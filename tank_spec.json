@@ -1,0 +1,63 @@
+{
+  "battery_mv_at_test": 11590,
+  "effective_track_width_m": 0.1682,
+  "from_config": {
+    "channels": {
+      "left": 1,
+      "right": 0
+    },
+    "counts_per_radps": 4.8886,
+    "counts_per_rev": 3177.0,
+    "max_speed_counts": 40,
+    "max_wheel_radps": 8.678,
+    "signs": {
+      "left": 1,
+      "right": 1
+    },
+    "wheel_radius_m": 0.044
+  },
+  "stopping_distance_m": 0.1638,
+  "stopping_time_s": 1.819,
+  "turn_response": [
+    {
+      "cmd_diff": 6,
+      "eff_track_width_m": 0.1662,
+      "fit_resid_rad": 0.0075,
+      "rotation_deg": 75.2,
+      "wheel_diff_radps": 2.48,
+      "yaw_rate_radps": 0.6566
+    },
+    {
+      "cmd_diff": 12,
+      "eff_track_width_m": 0.1656,
+      "fit_resid_rad": 0.0175,
+      "rotation_deg": 148.1,
+      "wheel_diff_radps": 4.92,
+      "yaw_rate_radps": 1.307
+    },
+    {
+      "cmd_diff": 20,
+      "eff_track_width_m": 0.1682,
+      "fit_resid_rad": 0.0306,
+      "rotation_deg": 245.6,
+      "wheel_diff_radps": 8.187,
+      "yaw_rate_radps": 2.1411
+    },
+    {
+      "cmd_diff": 30,
+      "eff_track_width_m": 0.1699,
+      "fit_resid_rad": 0.0386,
+      "rotation_deg": 364.6,
+      "wheel_diff_radps": 12.295,
+      "yaw_rate_radps": 3.1832
+    },
+    {
+      "cmd_diff": 40,
+      "eff_track_width_m": 0.1689,
+      "fit_resid_rad": 0.0328,
+      "rotation_deg": 447.0,
+      "wheel_diff_radps": 14.962,
+      "yaw_rate_radps": 3.8968
+    }
+  ]
+}

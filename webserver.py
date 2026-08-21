@@ -1,0 +1,551 @@
+"""webserver.py - the frontend transport. Python standard library only.
+
+The Jetson venv is numpy, torch and smbus2 (see requirements.txt). There is no
+Flask, no FastAPI, no `websockets`, and adding them to a robot that currently
+has a reproducible five-package environment is a bad trade for what is, at
+bottom, one socket upgrade and a frame codec. So this file implements RFC 6455
+server-side directly, on top of `http.server`.
+
+    GET  /                 the console (web/index.html)
+    GET  /<file>           anything else under web/, path-traversal checked
+    GET  /ws               the WebSocket upgrade
+    GET  /api/state        one snapshot as JSON, for curl and for debugging
+    POST /api/cmd          one command as JSON, for curl and for debugging
+
+WHAT GOES DOWN THE SOCKET
+
+    text frames    state snapshots at 10 Hz, and acks, as JSON
+    binary frames  the world map, run-length encoded, only when its revision
+                   changes and at most at 2 Hz
+
+CONTROL_API.md rule: the map is big and slow, the state is small and fast, so
+they travel separately. `map_rev` rides in every state frame, so a UI always
+knows whether the map it is drawing is stale.
+
+THE 50 Hz LOOP MUST NEVER BLOCK ON A SOCKET. Nothing here runs on it. The
+server owns its own threads, reads a `SnapshotBuffer` that the loop publishes
+into, and pushes commands onto a `CommandQueue` the loop drains when it likes.
+A client that stops reading gets its own socket buffer filled and then dropped;
+the tank does not care.
+
+KNOWN, DELIBERATE LIMITATION: the map is sent WHOLE, not as deltas. A 16 x 16 m
+room at 5 cm run-length encodes to a few kB, which at 2 Hz is nothing on a LAN.
+Deltas are the right answer for a 40 m warehouse and are not built. Saying so
+here rather than discovering it at 40 m.
+
+NO AUTHENTICATION BY DEFAULT. This is a robot on a lab LAN. `--token` adds a
+shared secret checked on both the WebSocket upgrade and the REST endpoints,
+which is worth turning on the moment the Jetson is on a network with anyone
+else. It is not TLS and does not pretend to be.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import mimetypes
+import os
+import socket
+import struct
+import threading
+import time
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Callable, Dict, Optional
+from urllib.parse import parse_qs, unquote, urlparse
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+OP_CONT = 0x0
+OP_TEXT = 0x1
+OP_BINARY = 0x2
+OP_CLOSE = 0x8
+OP_PING = 0x9
+OP_PONG = 0xA
+
+MAX_CLIENT_FRAME = 1 << 20        # 1 MB. Nothing a UI sends is near this.
+STATE_HZ = 10.0
+MAP_HZ = 2.0
+PING_EVERY_S = 15.0
+
+WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+
+MAP_MAGIC = b"TMAP"
+
+
+# ---------------------------------------------------------------------------
+# RFC 6455 frame codec
+# ---------------------------------------------------------------------------
+
+def encode_frame(payload: bytes, opcode: int = OP_TEXT, fin: bool = True) -> bytes:
+    """Server to client, so never masked (RFC 6455 section 5.1)."""
+    b0 = (0x80 if fin else 0x00) | (opcode & 0x0F)
+    n = len(payload)
+    if n < 126:
+        head = struct.pack("!BB", b0, n)
+    elif n < (1 << 16):
+        head = struct.pack("!BBH", b0, 126, n)
+    else:
+        head = struct.pack("!BBQ", b0, 127, n)
+    return head + payload
+
+
+def _recv_exactly(rfile, n: int) -> bytes:
+    """`rfile.read(n)` on a socket file can return short. Loop until it does
+    not, and treat a genuine short read as the peer having gone."""
+    chunks, got = [], 0
+    while got < n:
+        b = rfile.read(n - got)
+        if not b:
+            raise ConnectionError("peer closed mid-frame")
+        chunks.append(b)
+        got += len(b)
+    return b"".join(chunks)
+
+
+def read_frame(rfile):
+    """One frame. Returns (fin, opcode, payload). Raises on a protocol error.
+
+    Client frames MUST be masked; an unmasked one is a protocol violation and
+    is rejected rather than tolerated, because tolerating it is how a proxy
+    injecting frames goes unnoticed.
+    """
+    b0, b1 = struct.unpack("!BB", _recv_exactly(rfile, 2))
+    fin = bool(b0 & 0x80)
+    if b0 & 0x70:
+        raise ValueError("RSV bits set but no extension was negotiated")
+    opcode = b0 & 0x0F
+    masked = bool(b1 & 0x80)
+    n = b1 & 0x7F
+    if n == 126:
+        n = struct.unpack("!H", _recv_exactly(rfile, 2))[0]
+    elif n == 127:
+        n = struct.unpack("!Q", _recv_exactly(rfile, 8))[0]
+    if not masked:
+        raise ValueError("client frame was not masked")
+    if n > MAX_CLIENT_FRAME:
+        raise ValueError(f"client frame of {n} bytes exceeds the {MAX_CLIENT_FRAME} cap")
+    if opcode in (OP_CLOSE, OP_PING, OP_PONG):
+        # Control frames: never fragmented, payload never over 125 bytes.
+        if not fin or n > 125:
+            raise ValueError("malformed control frame")
+    key = _recv_exactly(rfile, 4)
+    data = bytearray(_recv_exactly(rfile, n))
+    for i in range(n):
+        data[i] ^= key[i & 3]
+    return fin, opcode, bytes(data)
+
+
+def accept_key(client_key: str) -> str:
+    digest = hashlib.sha1((client_key + WS_GUID).encode("ascii")).digest()
+    return base64.b64encode(digest).decode("ascii")
+
+
+# ---------------------------------------------------------------------------
+# one connection
+# ---------------------------------------------------------------------------
+
+class WSConnection:
+    """A live socket. Writes are serialised; reads happen on one thread."""
+
+    def __init__(self, sock: socket.socket, rfile, wfile):
+        self.sock = sock
+        self.rfile = rfile
+        self.wfile = wfile
+        self._wlock = threading.Lock()
+        self.open = True
+
+    def send(self, payload: bytes, opcode: int = OP_TEXT) -> bool:
+        if not self.open:
+            return False
+        try:
+            with self._wlock:
+                self.wfile.write(encode_frame(payload, opcode))
+                self.wfile.flush()
+            return True
+        except (OSError, ValueError):
+            self.open = False
+            return False
+
+    def send_json(self, obj: Any) -> bool:
+        return self.send(json.dumps(obj, separators=(",", ":")).encode("utf-8"),
+                         OP_TEXT)
+
+    def send_binary(self, blob: bytes) -> bool:
+        return self.send(blob, OP_BINARY)
+
+    def ping(self) -> bool:
+        return self.send(b"", OP_PING)
+
+    def close(self, code: int = 1000, reason: str = "") -> None:
+        if self.open:
+            self.send(struct.pack("!H", code) + reason.encode("utf-8"), OP_CLOSE)
+        self.open = False
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# the server
+# ---------------------------------------------------------------------------
+
+class TankServer:
+    """Serves the console and bridges it to the control loop.
+
+    `snapshots`  a tank_api.SnapshotBuffer the loop publishes into
+    `commands`   a tank_api.CommandQueue the loop drains
+    `map_source` callable returning (rev, header_dict, rle_bytes) or None.
+                 Called at most at MAP_HZ and only from server threads, so it
+                 must take whatever lock it needs itself.
+    """
+
+    def __init__(self, snapshots, commands, map_source: Optional[Callable] = None,
+                 host: str = "0.0.0.0", port: int = 8080,
+                 token: str = "", web_dir: str = WEB_DIR,
+                 caps: Optional[Dict[str, Any]] = None,
+                 log: Optional[Callable[[str], None]] = None):
+        self.snapshots = snapshots
+        self.commands = commands
+        self.map_source = map_source
+        # Robot constants the UI needs to draw and label correctly: chassis
+        # size, V_MAX, ray count. They ride in `hello` rather than living in
+        # the JavaScript, because a constant typed by a human into a second
+        # place is the exact failure CLAUDE.md section 12.2 generalises.
+        self.caps = dict(caps or {})
+        self.host = host
+        self.port = port
+        self.token = token
+        self.web_dir = os.path.abspath(web_dir)
+        self.log = log or (lambda msg: None)
+        self._httpd: Optional[ThreadingHTTPServer] = None
+        self._thread: Optional[threading.Thread] = None
+        self._clients: set = set()
+        self._clients_lock = threading.Lock()
+
+    # -- lifecycle ----------------------------------------------------------
+
+    def start(self) -> "TankServer":
+        server = self
+
+        class Handler(_TankHandler):
+            tank = server
+
+        # A robot loses its network and gets it back. Without SO_REUSEADDR the
+        # restart fails on TIME_WAIT and the operator is left staring at a
+        # bind error while the tank sits there.
+        class Http(ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+            # Each WS connection holds its thread for the whole session, so
+            # threads must not be joined at shutdown.
+
+        self._httpd = Http((self.host, self.port), Handler)
+        self._thread = threading.Thread(target=self._httpd.serve_forever,
+                                        kwargs={"poll_interval": 0.2},
+                                        name="tank-web", daemon=True)
+        self._thread.start()
+        self.log(f"web console on http://{self._display_host()}:{self.port}/")
+        return self
+
+    def _display_host(self) -> str:
+        if self.host not in ("0.0.0.0", "", "::"):
+            return self.host
+        # Best effort at the address a phone should be pointed at. No packet is
+        # actually sent to 8.8.8.8; connect() on UDP just picks the route.
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+        except OSError:
+            return socket.gethostname()
+        finally:
+            s.close()
+
+    @property
+    def url(self) -> str:
+        return f"http://{self._display_host()}:{self.port}/"
+
+    def stop(self) -> None:
+        with self._clients_lock:
+            clients = list(self._clients)
+        for c in clients:
+            try:
+                c.close(1001, "server shutting down")
+            except OSError:
+                pass
+        if self._httpd is not None:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+            self._httpd = None
+
+    @property
+    def n_clients(self) -> int:
+        with self._clients_lock:
+            return len(self._clients)
+
+    # -- client bookkeeping --------------------------------------------------
+
+    def _add(self, conn: WSConnection) -> None:
+        with self._clients_lock:
+            self._clients.add(conn)
+
+    def _drop(self, conn: WSConnection) -> None:
+        with self._clients_lock:
+            self._clients.discard(conn)
+
+    # -- auth ---------------------------------------------------------------
+
+    def authorised(self, query: Dict[str, list], headers) -> bool:
+        if not self.token:
+            return True
+        given = ""
+        if "token" in query and query["token"]:
+            given = query["token"][0]
+        elif headers.get("X-Tank-Token"):
+            given = headers.get("X-Tank-Token")
+        # Constant time: a token compared with == leaks its prefix to anyone
+        # patient enough to time the answers.
+        return hmac.compare_digest(given, self.token)
+
+
+class _TankHandler(BaseHTTPRequestHandler):
+    """One HTTP connection. ThreadingHTTPServer gives each one a thread, so
+    a WebSocket session can simply hold on to this one for its lifetime."""
+
+    tank: TankServer                     # set by the subclass in start()
+    protocol_version = "HTTP/1.1"
+    server_version = "tank/3"
+
+    # BaseHTTPRequestHandler logs every request to stderr, which would bury
+    # the control node's own output under 10 Hz of noise.
+    def log_message(self, fmt, *args):
+        self.tank.log("http " + (fmt % args))
+
+    # -- routing ------------------------------------------------------------
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        q = parse_qs(u.query)
+        path = unquote(u.path)
+
+        if path == "/ws":
+            if not self.tank.authorised(q, self.headers):
+                return self._json(403, {"ok": False, "reason": "bad token"})
+            return self._websocket()
+
+        if path == "/api/state":
+            if not self.tank.authorised(q, self.headers):
+                return self._json(403, {"ok": False, "reason": "bad token"})
+            return self._json(200, self.tank.snapshots.read())
+
+        if path in ("/", "/index.html"):
+            return self._static("index.html")
+        return self._static(path.lstrip("/"))
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        q = parse_qs(u.query)
+        if u.path != "/api/cmd":
+            return self._json(404, {"ok": False, "reason": "no such endpoint"})
+        if not self.tank.authorised(q, self.headers):
+            return self._json(403, {"ok": False, "reason": "bad token"})
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+            if n > MAX_CLIENT_FRAME:
+                return self._json(413, {"ok": False, "reason": "body too large"})
+            cmd = json.loads(self.rfile.read(n).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            return self._json(400, {"ok": False, "reason": f"bad JSON: {exc}"})
+
+        # REST is fire-and-forget: the loop's ack has nowhere to go, so say
+        # "queued", not "ok", and never imply the command has been acted on.
+        self.tank.commands.push(cmd, None)
+        return self._json(202, {"ok": True, "queued": True, "cmd": cmd.get("cmd")})
+
+    # -- static files -------------------------------------------------------
+
+    def _static(self, rel: str):
+        root = self.tank.web_dir
+        full = os.path.abspath(os.path.join(root, rel))
+        # Path traversal: compare with the separator appended, or "/webother"
+        # passes a plain startswith against "/web".
+        if not (full == root or full.startswith(root + os.sep)) or \
+                not os.path.isfile(full):
+            return self._json(404, {"ok": False, "reason": f"no {rel}"})
+        ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
+        if ctype.startswith("text/") or ctype in (
+                "application/javascript", "application/json",
+                "application/manifest+json"):
+            ctype += "; charset=utf-8"
+        try:
+            with open(full, "rb") as fh:
+                body = fh.read()
+        except OSError as exc:
+            return self._json(500, {"ok": False, "reason": str(exc)})
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        # The console changes whenever this repo does, and a stale cached
+        # app.js against a new snapshot schema is a confusing bug to chase.
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, code: int, obj: Any):
+        body = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    # -- the upgrade --------------------------------------------------------
+
+    def _websocket(self):
+        key = self.headers.get("Sec-WebSocket-Key")
+        upgrade = (self.headers.get("Upgrade") or "").lower()
+        if not key or upgrade != "websocket":
+            return self._json(400, {"ok": False, "reason": "not a websocket upgrade"})
+
+        self.send_response(101, "Switching Protocols")
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept_key(key))
+        self.end_headers()
+        self.wfile.flush()
+        self.close_connection = True     # this connection is ours now
+
+        conn = WSConnection(self.connection, self.rfile, self.wfile)
+        tank = self.tank
+        tank._add(conn)
+        tank.log(f"client connected from {self.client_address[0]} "
+                 f"({tank.n_clients} now)")
+
+        reader = threading.Thread(target=self._read_loop, args=(conn,),
+                                  name="tank-ws-rx", daemon=True)
+        reader.start()
+        try:
+            self._write_loop(conn)
+        finally:
+            conn.open = False
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            tank._drop(conn)
+            tank.log(f"client gone ({tank.n_clients} left)")
+
+    # -- reading commands ---------------------------------------------------
+
+    def _read_loop(self, conn: WSConnection):
+        tank = self.tank
+        buf = bytearray()
+        buf_op = None
+        try:
+            while conn.open:
+                fin, opcode, data = read_frame(self.rfile)
+                if opcode == OP_CLOSE:
+                    conn.open = False
+                    break
+                if opcode == OP_PING:
+                    conn.send(data, OP_PONG)
+                    continue
+                if opcode == OP_PONG:
+                    continue
+                if opcode == OP_CONT:
+                    if buf_op is None:
+                        raise ValueError("continuation with nothing to continue")
+                    buf += data
+                else:
+                    buf_op = opcode
+                    buf = bytearray(data)
+                if not fin:
+                    if len(buf) > MAX_CLIENT_FRAME:
+                        raise ValueError("fragmented message exceeds the cap")
+                    continue
+                payload, op, buf, buf_op = bytes(buf), buf_op, bytearray(), None
+                if op != OP_TEXT:
+                    continue
+                try:
+                    cmd = json.loads(payload.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError) as exc:
+                    conn.send_json({"type": "ack", "ok": False,
+                                    "reason": f"bad JSON: {exc}"})
+                    continue
+                if not isinstance(cmd, dict) or "cmd" not in cmd:
+                    conn.send_json({"type": "ack", "ok": False,
+                                    "reason": "expected {\"cmd\": ...}"})
+                    continue
+                # The reply closure is what makes acks work: the loop hands its
+                # answer back here, on this socket, without knowing what a
+                # socket is.
+                tank.commands.push(cmd, conn.send_json)
+        except (ConnectionError, OSError, ValueError, struct.error) as exc:
+            if conn.open:
+                tank.log(f"ws read ended: {exc}")
+        finally:
+            conn.open = False
+            try:
+                conn.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    # -- pushing state ------------------------------------------------------
+
+    def _write_loop(self, conn: WSConnection):
+        tank = self.tank
+        state_dt = 1.0 / STATE_HZ
+        map_dt = 1.0 / MAP_HZ
+        next_state = next_map = time.monotonic()
+        next_ping = time.monotonic() + PING_EVERY_S
+        sent_map_rev = -1
+
+        # Hello first: the UI needs to know the schema and the limits before it
+        # can draw anything, and it must not have to guess them.
+        conn.send_json({"type": "hello", "protocol": 3,
+                        "state_hz": STATE_HZ, "map_hz": MAP_HZ,
+                        "server_time": time.time(), "caps": tank.caps})
+        try:
+            while conn.open:
+                now = time.monotonic()
+                if now >= next_state:
+                    next_state = max(now, next_state + state_dt)
+                    if not conn.send_json(tank.snapshots.read()):
+                        break
+                if tank.map_source is not None and now >= next_map:
+                    next_map = max(now, next_map + map_dt)
+                    got = tank.map_source()
+                    if got is not None and got[0] != sent_map_rev:
+                        rev, header, blob = got
+                        if conn.send_binary(_pack_map(header, blob)):
+                            sent_map_rev = rev
+                        else:
+                            break
+                if now >= next_ping:
+                    next_ping = now + PING_EVERY_S
+                    if not conn.ping():
+                        break
+                time.sleep(min(0.02, max(0.0, min(next_state, next_map) - time.monotonic())))
+        except (OSError, ValueError) as exc:
+            tank.log(f"ws write ended: {exc}")
+        except Exception:
+            tank.log("ws write crashed:\n" + traceback.format_exc())
+
+
+def _pack_map(header: Dict[str, Any], blob: bytes) -> bytes:
+    """b'TMAP' + uint32 header length + UTF-8 JSON header + RLE payload.
+
+    A length-prefixed header rather than a second message, so the UI can never
+    pair a header with the wrong payload after a reconnect.
+    """
+    h = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    return MAP_MAGIC + struct.pack("<I", len(h)) + h + blob
+
+
+__all__ = ["TankServer", "WSConnection", "encode_frame", "read_frame",
+           "accept_key", "OP_TEXT", "OP_BINARY", "OP_CLOSE", "OP_PING",
+           "OP_PONG", "OP_CONT", "STATE_HZ", "MAP_HZ", "WEB_DIR"]

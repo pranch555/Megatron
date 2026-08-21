@@ -1,0 +1,332 @@
+# WEB_CONSOLE.md - the live console, laptop and phone
+
+Built 2026-08-18. This is `CONTROL_API.md` actually implemented, plus the
+frontend it was written to make cheap.
+
+---
+
+## 1. Website or app? One website, and here is why
+
+**One responsive web page, served by the Jetson itself. Not two apps.**
+
+- The tank already has a computer with a network connection. A page it serves
+  needs no store, no signing, no install, no update channel, and no second
+  codebase that drifts from the first.
+- The screen is not the hard part. What is hard is that the map, the ray fan,
+  the route and the command set stay correct, and that work is identical on
+  both devices. Writing it twice doubles the bugs and halves the testing.
+- A phone browser can do everything needed here: canvas, websockets, touch,
+  pinch zoom. There is nothing a native app would unlock.
+
+So there is **one page with two layouts**, chosen by screen width:
+
+| | Laptop, 861 px and wider | Phone, under 861 px |
+|---|---|---|
+| Map | left, fills the window | full screen above the sheet |
+| Controls | a permanent rail on the right | a bottom sheet behind three tabs |
+| Driving | drag pad, or `WASD` / arrow keys | thumb joystick |
+| Goal | click the map | tap the map |
+| Zoom | wheel, or the +/- buttons | pinch |
+
+Both are the same file, and both talk to the same socket. Landscape on a phone
+falls back to the rail layout, since there is no room for a sheet.
+
+**Home-screen icon on the phone**: there is a web manifest and a service
+worker, so on iOS "Add to Home Screen" gives a proper full-screen launch. On
+Android, Chrome will not offer "Install" and will not register the service
+worker, because the Jetson serves plain HTTP on a LAN address and that is not
+a secure context. The page still works perfectly as a normal tab, and an
+Android home-screen shortcut still opens it in one. This is a browser rule,
+not something to fix in the code.
+
+---
+
+## 2. Try it right now, with no robot
+
+There is a complete simulator behind the console. On the Windows machine:
+
+```
+cd C:\Users\user\Downloads\simTankJetson_2026-08-18\simTankJetson
+python sim_server.py --prefilled
+```
+
+It prints a URL. Open it on the laptop, and open the same URL on the phone
+over the same wifi. A fake 6.0 x 5.0 m room with a partition and a 0.9 m
+doorway; click anywhere and the tank drives there.
+
+- `--prefilled` starts with the room already mapped, so goals across the room
+  work immediately. Drop it to watch the map get built by the startup pivot
+  scan instead.
+- `--port 8080` to change the port, `--token secret` to require a shared
+  secret, `--speed 0.5` to start at half speed.
+
+**What is real in that and what is not.** Real: `TankController`, the mode
+arbiter, `RuntimeConfig`, the whole command set, `world_map`, `world_planner`,
+`ray_extractor_v2`, `safety.py`, the web server and every byte of the
+frontend. Fake: the room, the LiDAR (a 2D ray cast that does model the
+157.5 deg rear blind arc), and the chassis (first-order wheel lag into the
+measured yaw gain). **It proves the software works end to end. It says nothing
+about how the policy behaves on a real floor.**
+
+**The pilot is currently a stand-in.** Every checkpoint in `checkpoints/` is a
+112-dim observation model and `tank_runtime_v2` is the 144-dim runtime
+(`CLAUDE.md` 12.5), so none of them load. Rather than leave the whole AUTO
+path untestable until the retrain lands, `sim_server.py` falls back to
+`StubPilot`, which is pure pursuit with a clearance brake and nothing learned.
+The console shows an orange banner saying so, and `hello.caps.policy` reads
+`"stub"`. Drop the retrained checkpoint into `--checkpoint` and it loads the
+real thing with no other change.
+
+---
+
+## 3. On the Jetson
+
+```
+cd /mnt/ssd/simTankJetson
+.venv/bin/python control_node_v3.py --checkpoint checkpoints/<the retrain>.pt
+```
+
+Still needs, in separate terminals, and **LiDAR FIRST, then FAST-LIO**:
+
+```
+ros2 launch unitree_lidar_ros2 launch.py
+ros2 launch fast_lio mapping.launch.py config_file:=unilidar_l2.yaml
+```
+
+`control_node_v3.py` prints the URL to open. Useful flags:
+
+```
+--host 0.0.0.0 --port 8080     where to serve (default, i.e. the whole LAN)
+--token <secret>               require ?token=<secret>; use it on any shared network
+--map lab                      load maps/lab.npz at startup
+--speed 0.5                    start at half speed
+--no-scan                      skip the startup pivot
+--dry-run                      run everything, drive nothing
+--pose-velocity                differentiate the pose instead of the wheels
+```
+
+Everything else an operator might change is **not** a flag, deliberately. Per
+`CONTROL_API.md` rule 2, speed, wheel ceiling, stop distance, arrival radius,
+the geofence and the unknown-space policy all live in `RuntimeConfig` and are
+changed live from the console.
+
+`control_node_v2.py` is untouched and still runs the old configuration,
+exactly as v1 was left alone when v2 was written.
+
+---
+
+## 4. What the controls do
+
+**Mode strip and STOP.** Idle / Manual / Auto / Explore, and one red button.
+Priority is `ESTOP > MANUAL > AUTO/EXPLORE > IDLE`. ESTOP **latches**: it
+refuses every other transition until cleared, and clearing it returns to IDLE
+rather than resuming whatever was happening. `Space` is a keyboard estop.
+`safety.py` sits *below* all of it and applies to manual driving too.
+
+**Click or tap the map.** A green marker appears with the distance and a GO
+button. That second tap is on purpose: a stray tap while panning should not
+send the tank somewhere. If the route is impossible the bar turns red and says
+why, in words: "outside the mapped area", "that spot is inside an obstacle",
+"outside the geofence", "no route - it is walled off". A goal that lands a few
+centimetres inside a wall, which happens constantly when aiming at a doorway,
+is nudged clear rather than refused, and the toast says it was moved.
+
+**Manual driving.** Hold the pad, or hold `WASD` / the arrow keys. Release and
+it stops. The browser sends a drive command at 20 Hz and the robot drops the
+wheels to zero if none arrives for 300 ms, so a phone that walks out of wifi
+range stops the tank rather than leaving the last command running. Reverse is
+capped at 40% of forward speed, because the rear blind arc means the forward
+hard stop cannot help going backwards.
+
+**Explore.** Drives to the nearest frontier by *geodesic* distance, repeatedly,
+until nothing reachable is unmapped, then stops. Geodesic and not straight line
+because the nearest unmapped patch as the crow flies is usually behind the wall
+the tank is standing next to.
+
+**Spin and scan.** Re-runs the startup pivot to thicken the map from where the
+tank is now.
+
+**Keep-out fence.** Draw a circle by dragging, or an area by tapping corners
+and pressing Finish. The planner masks everything outside it as blocked, so no
+route ever leaves it, and `goto` refuses goals outside it. It is saved inside
+the map file. This is the main containment for testing.
+
+**Show.** Turn off the ray fan, the low-hazard ticks, the route or the fence.
+
+### Reading the map
+
+| | |
+|---|---|
+| dark slate | seen, and clear |
+| amber | seen, and solid |
+| near black | **never looked at**, which is not the same as clear |
+| dashed grey rays | that direction has never been observed |
+| bright cyan rays | a live return, with a dot at the hit |
+| orange ticks | the **low channel**: 33 to 70 mm things that stop the tank dead and that the main fan physically cannot see |
+| green line | the planned route |
+| two cyan dots | the waypoints the policy is actually chasing |
+| pink ring | the goal |
+
+The "never looked at" colour matters more than it sounds. Drawing unobserved
+space as clear is how an operator sends the tank into a wall it has not seen.
+
+---
+
+## 5. The speed slider is time dilation, not a cap
+
+This is the one design decision worth reading before using it.
+
+The obvious max-speed control clamps wheel speed. That is exactly the mistake
+`CLAUDE.md` 11.4 records: the safety layer scales *after* the policy has
+decided, so with the policy railed the steering differential collapsed to 1%
+of output and the tank could not turn at all.
+
+So the slider does not clamp anything. It sets `k = 1 / speed_scale`, and the
+loop runs `k` times slower while dividing every commanded velocity by `k`.
+Per-step displacement is then identical to what the policy trained on:
+
+```
+(v_policy / k) x (k / 50) = v_policy / 50
+```
+
+The policy never saturates, the differential is untouched, distances stay in
+real metres, and **half speed means half speed exactly, with no change in
+behaviour**. Manual driving is scaled by the same number but not dilated,
+because there is no trained per-step displacement to preserve and a stick
+should mean what it says right now.
+
+The separate "Wheel ceiling" slider is a genuine safety clamp and is capped at
+8.18 rad/s. Above that the bridge clips each wheel independently and destroys
+the differential (`CLAUDE.md` 11.5); `safety.py` scales both together and
+preserves it.
+
+Setting the slider to 1.0 and leaving it there also fixes HANDOFF 0.3 defect
+1 outright: v3 defaults to `k = 1.0` and applies it in v1's direction.
+
+---
+
+## 6. Using a room you already surveyed
+
+The rolling grid the policy sees is an 8 m window that forgets. The console
+needs something that remembers, so v3 keeps a second map: `world_map.WorldMap`,
+one fixed lattice in the dock frame, growable, 5 cm cells, three states per
+cell (unknown / free / occupied). Routes are planned on **that**, which is what
+makes "click anywhere in the room" work at all.
+
+To load a survey, put the cloud on the robot and use **Map -> Import a
+survey** with its path. Accepted: `.pcd` (ascii or binary, which is what
+FAST-LIO writes), `.ply` (ascii or binary little-endian, which is what Polycam
+exports), `.npy`, `.npz`, `.xyz`.
+
+**The cloud must be floor-levelled, with the floor at z = 0**, because the
+importer keeps only the 0.07 to 0.35 m band. If nothing lands in that band the
+import is refused and it tells you the z range it actually saw, which is
+almost always the levelling. `sensor_geom.load_level_rotation` and
+`floor_plane.py` are what do the levelling on the robot.
+
+What the import does:
+
+1. Points in the band become **occupied** cells.
+2. Nothing becomes free, because a bare cloud carries no sensor origins and so
+   cannot testify that anything was looked at and found empty.
+3. A flood fill from the tank's current position, bounded by those occupied
+   cells, marks the interior **free**. That is exactly the claim the walls in
+   the cloud license, and no more.
+
+That fill is deliberately run against occupancy dilated by one cell. A survey
+cloud does not land on the map lattice, so a solid wall regularly rasterises
+with a one-cell hole in it, and a strict fill walks through the hole, escapes
+the building and reports the whole map as free space. That is a silent, total
+failure that looks like a confident map. It is pinned by a test.
+
+**Save / Load / Forget** are in the same panel. Maps go to `maps/<name>.npz`
+and carry the geofence with them. Loading is refused while driving, since
+swapping the map out from under a live route leaves the policy chasing
+waypoints computed against a map that no longer exists.
+
+---
+
+## 7. Files
+
+New:
+
+| File | What it is |
+|---|---|
+| `tank_api.py` | the boundary: modes, `RuntimeConfig`, `CommandQueue`, `ModeArbiter`, snapshots. Pure stdlib, no numpy or torch |
+| `world_map.py` | the persistent dock-frame map, RLE wire format, `.npz` persistence, `.pcd` / `.ply` / `.npy` / `.xyz` readers |
+| `world_planner.py` | routes over the whole map, every refusal with a reason, frontier picking |
+| `webserver.py` | RFC 6455 and static files, python standard library only |
+| `control_node_v3.py` | the loop, rebuilt to the seams |
+| `sim_server.py` | the whole thing against a fake tank, on any laptop |
+| `web/` | the console: `index.html`, `style.css`, `app.js`, manifest, service worker, icons |
+| `tests/test_web_console.py` | arbiter, config, map, planner, websocket |
+| `tests/test_frontend.py` + `tests/js_harness.mjs` | assets, JS syntax, and the browser's decoder against python's encoder |
+
+Unchanged: `control_node_v2.py`, `control_node.py`, `safety.py`,
+`ray_extractor_v2.py`, `tank_runtime_v2.py`, `wavefront.py`, everything in
+`sim/`, every checkpoint.
+
+No new dependencies. `requirements.txt` is untouched: five packages, and the
+web server uses none of them.
+
+---
+
+## 8. What was verified here, and what was not
+
+Verified on this machine, `python run_all_tests.py`, **10 suites, 0 failures**,
+including the six that already existed:
+
+- the mode arbiter: estop latches and refuses transitions, the manual
+  heartbeat expires to zero, clearing an estop lands in IDLE not MANUAL
+- `RuntimeConfig`: every range rejected, a rejected batch changes nothing
+- the world map: RLE exact round trip, runs longer than a `uint16` split
+  correctly, save/load keeps the lattice, growth preserves world coordinates,
+  a diverged pose is refused instead of allocated, the pinhole leak is closed
+- all five cloud readers, including binary `.pcd` and a binary `.ply` with
+  colour, and `binary_compressed` refused loudly rather than decoded to garbage
+- the planner: routes through the doorway, and each refusal by name
+- RFC 6455 against the spec's own example key, every payload length boundary,
+  unmasked and oversized frames rejected
+- the server over a real socket: handshake, state frames, the map frame
+  decoded back to exactly the source grid, acks, **fragmented** commands
+  reassembled, client pings ponged, bad JSON answered not fatal, path
+  traversal blocked, the token enforced on both endpoints
+- **the browser's own `app.js`, run under node with a stub DOM, decoding a map
+  python encoded**, cells and image row order both exact
+- controller arbitration against a fake robot: the startup pivot outranks IDLE
+  (it did not at first, so the scan silently never ran and the "Spin and scan"
+  button silently did nothing), ESTOP outranks the pivot, plain IDLE drives
+  nothing
+- end to end against the simulator: `goto` planned a 5.54 m route, drove it,
+  arrived at 0.145 m, reported `arrived` and returned to IDLE; manual driving
+  moved the wheels and the heartbeat lapse zeroed them within 300 ms; the
+  speed slider took effect live
+
+Not verified here, and it needs the robot:
+
+- anything against real hardware: I2C, the motor bridge, FAST-LIO, the L2
+- the trained policy, because no compatible checkpoint exists yet
+- how the console behaves on your actual phone. The layout, touch handling and
+  iOS home-screen behaviour are written to spec and unexercised on a device
+- whether 10 Hz state and 2 Hz map are comfortable over your wifi. The frames
+  are small (a 16 x 16 m map RLEs to about 1.7 kB) but the link is untested
+
+---
+
+## 9. Known limits, stated rather than discovered later
+
+- **The map is sent whole, not as deltas.** A room-sized map RLEs to a couple
+  of kB and at 2 Hz that is nothing on a LAN. A 40 m warehouse would want
+  deltas, and they are not built.
+- **No authentication by default.** `--token` is a shared secret checked on
+  both the websocket and the REST endpoints. It is not TLS and does not
+  pretend to be. Turn it on the moment the Jetson is on a network with anyone
+  else.
+- **No PWA install on Android**, per section 1. Browser rule, not a bug.
+- **`sim_server.py` is not an evaluation harness.** `play_v2.py` and
+  `sim/room_eval.py` are.
+- **The A\* / waypoint layer question is now half answered.** `world_planner`
+  plans over the whole remembered map, so the classic "goal behind a wall"
+  case works. The 2026-08-08 local-trap stall (`CLAUDE.md` 11.8) is not fixed:
+  nothing here adds breadcrumb stuck-escape, and a reactive policy can still
+  sit in a trap the planner routes it out of. That remains open.

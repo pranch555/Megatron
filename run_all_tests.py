@@ -1,0 +1,71 @@
+"""Run every verification suite and report a single verdict.
+
+On the dev machine (Windows, plain python with torch):
+    python C:/simTankJetson/run_all_tests.py
+
+On the Jetson, after copying the tree over:
+    python3 ~/simTankJetson/run_all_tests.py
+
+Nothing here needs Isaac Sim to be running, but test_runtime.py and
+test_integration.py DO need C:/tank_rl on the same machine (they compare
+against the simulator's own obstacle_math.py) and the checkpoints under
+C:/IsaacLab/logs. They are skipped automatically when those are absent, which
+is the normal situation on the Jetson.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TESTS = [
+    ("test_motor_bridge.py", "motor board register map and unit conversion", []),
+    ("test_safety.py", "safety layer and step logger", []),
+    ("test_calibrate.py", "calibration procedure against a simulated board", []),
+    ("test_ray_extractor.py", "occupancy grid vs the simulator's raycaster",
+     ["C:/tank_rl/obstacle_math.py"]),
+    ("test_runtime.py", "policy runtime vs the simulator, closed loop",
+     ["C:/tank_rl/obstacle_math.py",
+      "C:/IsaacLab/logs/tank_velocity/2026-08-05_23-21-45/model_2200.pt"]),
+    ("test_integration.py", "full stack driving a simulated robot",
+     ["C:/tank_rl/obstacle_math.py",
+      "C:/IsaacLab/logs/tank_velocity/2026-08-05_23-21-45/model_2200.pt"]),
+    ("test_wavefront.py", "planner: wavefront, descent, waypoints, frontiers", []),
+    ("test_waypoint_bearing.py",
+     "waypoint GENERATOR bearing accuracy, empty-room golden scene", []),
+    ("test_startup_scan.py", "startup pivot scan state machine", []),
+    ("test_web_console.py",
+     "console boundary: arbiter, config, world map, planner, websocket", []),
+    ("test_frontend.py",
+     "the browser half: assets, JS syntax, map decoder vs python", []),
+]
+
+
+def main() -> int:
+    passed, failed, skipped = [], [], []
+    for fname, desc, needs in TESTS:
+        path = os.path.join(HERE, "tests", fname)
+        missing = [p for p in needs if not os.path.exists(p)]
+        print(f"\n{'=' * 72}\n{fname}  -  {desc}\n{'=' * 72}")
+        if missing:
+            print(f"SKIPPED: needs {missing[0]} (expected when off the dev machine)")
+            skipped.append(fname)
+            continue
+        r = subprocess.run([sys.executable, path], cwd=HERE)
+        (passed if r.returncode == 0 else failed).append(fname)
+
+    print(f"\n{'=' * 72}\nSUMMARY\n{'=' * 72}")
+    for f in passed:
+        print(f"  PASS    {f}")
+    for f in skipped:
+        print(f"  skipped {f}")
+    for f in failed:
+        print(f"  FAIL    {f}")
+    print(f"\n{len(passed)} passed, {len(failed)} failed, {len(skipped)} skipped")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

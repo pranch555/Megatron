@@ -1,0 +1,11 @@
+{
+  "offset_forward_m": 0.0575,
+  "offset_left_m": -0.0091,
+  "magnitude_m": 0.0582,
+  "circle_radius_m": 0.0598,
+  "circle_fit_rms_m": 0.00805,
+  "rotation_deg": 650.1,
+  "samples": 144,
+  "spread_forward_m": 0.0081,
+  "spread_left_m": 0.0089
+}

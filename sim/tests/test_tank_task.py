@@ -1,0 +1,1485 @@
+"""test_tank_task.py - the observation contract and the twelve reward terms.
+
+Every other sim module was checked against brute force or against hardware
+before being called done. This one carries the reward, which has twelve terms
+and several ways to be subtly wrong, and a 112-dim observation whose every
+index costs a full retrain to change. So the checks here are about MEANING,
+not about the code running:
+
+  1. the observation matches RETRAIN_PLAN section C field by field
+  2. geodesic progress goes POSITIVE driving around a wall, where Euclidean
+     progress goes negative - the mechanism behind the 550-step local trap
+  3. progress is measured to the FINAL GOAL, so the waypoint stream cannot be
+     farmed for reward
+  4. the settle gate rejects a fly-through arrival
+  5. reverse into unknown fires ONLY when the rear validity flags are unset
+  6. reward magnitudes match the section F.2 sanity ratios
+  7. a replan does not pay out - the progress clamp holds
+  8. term hygiene: every penalty stays negative, every bonus positive, nothing
+     goes NaN over a random rollout at every curriculum level
+  9. the measured 9/16 stationary coverage survives inside the task
+
+Scenes are built by hand rather than sampled, because a reward test that
+cannot say where the wall is proves nothing. Poses are set directly: for
+"does the reward point the right way" the correct instrument is a controlled
+displacement, not a driven one.
+
+    python3 sim/tests/test_tank_task.py
+"""
+
+import math
+import os
+import sys
+
+import torch
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))))
+sys.path.insert(0, ROOT)
+
+from sim import tank_spec_sim as S              # noqa: E402
+from sim.tank_task import (FWD_SECTORS, LOOKAHEADS_M,   # noqa: E402
+                           OBS_DIM, N_FAN, N_REAR, REAR_BLIND,
+                           CENTER_LEFT, CENTER_RIGHT,
+                           O_RAY, O_VALID, O_PREV, O_LOW,
+                           O_REAR, O_REAR_VALID, O_REAR_LOW, TankTask,
+                           W_ACTION_RATE, W_ARRIVAL, W_ARRIVAL_HEADING,
+                           W_CENTERING, W_CLEARANCE, W_COLLISION,
+                           W_PROGRESS, W_REVERSE, W_REVERSE_BLIND, W_TIME,
+                           W_UNKNOWN_CAUTION, W_WAYPOINT, CLEARANCE_TARGET_M,
+                           W_APPROACH, W_ACTION_OOB, to_sensor)
+from sim.sim_grid import N_SENSOR_RAYS          # noqa: E402
+import sensor_fan as FAN                        # noqa: E402
+
+N_ALL = FAN.N_ALL
+# the fan index nearest dead ahead (with 32 rays over 120 deg: index 16,
+# +1.875 deg) - derived, never a literal
+AHEAD = min(range(N_FAN),
+            key=lambda i: abs(FAN.fan_angles_rad()[i]))
+SENSOR_OFF = FAN.SENSOR_FORWARD_OFFSET_M
+
+FAILED = []
+
+RES = 0.05
+NC = 100                       # 5.0 m of grid
+X0, Y0, X1, Y1 = 10, 10, 89, 89        # a 4.0 x 4.0 m room interior
+
+
+def check(name, ok, detail=""):
+    print(f"  {'ok  ' if ok else 'FAIL'}  {name}" + (f"   {detail}" if detail else ""))
+    if not ok:
+        FAILED.append(name)
+
+
+def close(a, b, tol=1e-5):
+    return abs(float(a) - float(b)) <= tol
+
+
+def cw(c):
+    """Cell index to the world coordinate of its centre."""
+    return (c + 0.5) * RES
+
+
+# --------------------------------------------------------------------------
+# scene construction - hand built, so every check knows where the wall is
+# --------------------------------------------------------------------------
+
+def open_room():
+    """Everything outside the room is solid, exactly as world_gen does it."""
+    occ = torch.ones((NC, NC), dtype=torch.bool)
+    occ[X0:X1 + 1, Y0:Y1 + 1] = False
+    return occ
+
+
+def wall_room(wall_ix=50, gap_from=70):
+    """An open room split by a partition wall with the gap at the far end.
+
+    The robot and the goal sit on opposite sides at low iy, so the straight
+    line between them is blocked and the only route runs the length of the
+    wall to the gap. That is the shape where Euclidean progress lies.
+    """
+    occ = open_room()
+    occ[wall_ix, Y0:gap_from] = True
+    return occ
+
+
+def apply_scene(task, occ):
+    o = occ.unsqueeze(0).expand(task.n, NC, NC).clone()
+    task.world.static = o.clone()
+    task.world.truth = o.clone()
+    task.world.map = o.clone()
+    task.world.dyn_on[:] = False
+    # hand-built scenes declare their own small objects; nothing here is
+    # thin unless the test says so (see thin_mask / S.THIN_HIT_PROB)
+    task.world.thin_static[:] = False
+    task.world.room[:] = torch.tensor([X0, Y0, X1, Y1], dtype=torch.long)
+
+
+def place(task, x, y, yaw=0.0):
+    """Set the pose in WORLD metres and stop the body."""
+    task.dyn.x[:] = float(x)
+    task.dyn.y[:] = float(y)
+    task.dyn.yaw[:] = float(yaw)
+    for t in (task.dyn.v, task.dyn.w, task.dyn.wl, task.dyn.wr,
+              task.dyn.cmd_v, task.dyn.cmd_w):
+        t[:] = 0.0
+
+
+def setup(task, occ, robot_cell=(25, 20), goal_cells=((75, 20),),
+          yaw=0.0, pivot=True):
+    """Install a scene, a pose and a goal list, then plan against them.
+
+    Pins every stochastic knob so scene checks are exact: no ray noise, no
+    latency delay, no pose drift, nominal dynamics. Dedicated tests turn
+    each back on deliberately.
+    """
+    apply_scene(task, occ)
+    place(task, cw(robot_cell[0]), cw(robot_cell[1]), yaw)
+
+    task.ray_noise_std = 0.0
+    task.delay[:] = 0
+    for t in (task.drift_x, task.drift_y, task.drift_yaw,
+              task.drift_rate_xy, task.drift_rate_yaw):
+        t[:] = 0.0
+
+    idx = torch.arange(task.n)
+    task.grid.reset_idx(idx)
+    if pivot:
+        mask = torch.ones(task.n, dtype=torch.bool)
+        task.grid.prefill(to_sensor(task.world.truth), task.dyn.x, task.dyn.y,
+                          task.dyn.yaw, pivot=True, env_mask=mask)
+
+    task.n_goals[:] = len(goal_cells)
+    task.goal_i[:] = 0
+    for g, (gx, gy) in enumerate(goal_cells):
+        task.goals[:, g, 0] = cw(gx)
+        task.goals[:, g, 1] = cw(gy)
+
+    task.settle[:] = 0
+    task.reached[:] = 0
+    task.steps[:] = 1              # not a multiple of WAYPOINT_EVERY
+    task.prev_action[:] = 0.0
+    task.req_flag[:] = 0.0
+    task.req_heading[:] = 0.0
+    task.wp_paid[:] = False
+
+    task._replan()
+    task.prev_geo = task._lookup(task.geo, task.dyn.x, task.dyn.y) * task.res
+    task._sense()
+    task.prev_rays = task.rays.clone()
+    task.dyn.set_nominal()
+    return task
+
+
+def reward_for_move(task, frm, to):
+    """Reward terms for a controlled displacement from `frm` to `to`.
+
+    Both are world (x, y). prev_geo is seeded at `frm`, the robot is then
+    placed at `to`, and the reward is evaluated once. This isolates the
+    progress term from the body model, which has its own suite.
+    """
+    task.dyn.x[:] = float(frm[0])
+    task.dyn.y[:] = float(frm[1])
+    task.prev_geo = task._lookup(task.geo, task.dyn.x, task.dyn.y) * task.res
+    task.dyn.x[:] = float(to[0])
+    task.dyn.y[:] = float(to[1])
+    _, _, info = task._reward(torch.zeros((task.n, 2)))
+    return info["terms"]
+
+
+def new_task(n_envs=2, seed=0):
+    return TankTask(n_envs, n_cells=NC, res=RES, seed=seed)
+
+
+# --------------------------------------------------------------------------
+# 1. the observation contract, field by field
+# --------------------------------------------------------------------------
+
+def test_observation_contract():
+    print("\n1. the observation matches the v3 contract, field by field")
+    t = new_task(2)
+    check("OBS_DIM and every block boundary DERIVE from sensor_fan",
+          OBS_DIM == 19 + 4 * N_FAN + 3 * N_REAR
+          and O_RAY == 19 and O_VALID == O_RAY + N_FAN
+          and O_PREV == O_VALID + N_FAN and O_LOW == O_PREV + N_FAN
+          and O_REAR == O_LOW + N_FAN and O_REAR_VALID == O_REAR + N_REAR
+          and O_REAR_LOW == O_REAR_VALID + N_REAR
+          and OBS_DIM == O_REAR_LOW + N_REAR,
+          f"OBS_DIM {OBS_DIM}, fan {N_FAN}, rear {N_REAR}")
+    check(f"the confirmed geometry: {N_FAN} rays over the front "
+          f"{FAN.FAN_DEG:.0f} deg + {N_REAR} rear, OBS_DIM {OBS_DIM}",
+          N_FAN == 50 and FAN.FAN_DEG == 150.0 and N_REAR == 13
+          and OBS_DIM == 258)
+    # The property that actually matters is angular RESOLUTION, not the ray
+    # count: an object narrower than the gap between adjacent rays slips
+    # through the fan unseen. At 3.00 deg a 5 cm chair leg - the classic
+    # indoor-robot killer - is resolvable from 0.96 m, five stopping
+    # distances of warning, against the 0.25 m the old full circle gave.
+    #
+    # NOTE THE CRITERION, because two defensible ones differ by 1/cos:
+    # this is the PERPENDICULAR-PLATE form, (w/2)/tan(spacing/2), which
+    # treats the leg as a flat plate normal to the bisector. sensor_fan.py
+    # quotes the CHORD form, (w/2)/sin(spacing/2), which asks where the two
+    # beams actually LAND - the right question for a ray-sampling argument.
+    # The chord form is 1/cos(spacing/2) LARGER, about 0.03% at 3 deg, so
+    # the two agree here; the assertion below is a loose lower bound either
+    # way. Naming the form is what stops the next reader finding a
+    # mismatch they cannot attribute (CLAUDE.md 13.6b).
+    spacing = FAN.FAN_DEG / N_FAN
+    leg_m = 0.05 / (2.0 * math.tan(math.radians(0.5 * spacing)))
+    check("fan spacing still resolves a 5 cm chair leg beyond the stopping "
+          "chain", spacing <= 3.00 + 1e-9 and leg_m > 0.85,
+          f"{spacing:.3f} deg -> resolvable from {leg_m:.2f} m")
+    check("and the whole fan sits inside the 200 deg live FOV, so no fan "
+          "dim is structurally dead",
+          FAN.FAN_DEG <= 200.0,
+          f"fan {FAN.FAN_DEG:.0f} deg vs FOV 200 deg")
+
+    # -- idx 0-5, the two waypoints ------------------------------------
+    place(t, 1.0, 1.0, yaw=0.0)
+    t.wp[:, 0, 0], t.wp[:, 0, 1] = 1.6, 1.0        # 0.6 m dead ahead
+    t.wp[:, 1, 0], t.wp[:, 1, 1] = 1.0, 2.0        # 1.0 m to the left
+    t.wp_final[:] = False
+    o = t.observations()
+    check("idx 0 is distance to waypoint 1 over 3.0",
+          close(o[0, 0], 0.6 / S.RAY_MAX_M, 1e-6), f"{float(o[0, 0]):.4f}")
+    check("idx 1,2 are sin,cos of the bearing - ahead is (0, 1)",
+          close(o[0, 1], 0.0, 1e-6) and close(o[0, 2], 1.0, 1e-6),
+          f"({float(o[0, 1]):.3f}, {float(o[0, 2]):.3f})")
+    check("idx 3 is distance to waypoint 2, the one AFTER the current",
+          close(o[0, 3], 1.0 / S.RAY_MAX_M, 1e-6), f"{float(o[0, 3]):.4f}")
+    check("idx 4,5 are its bearing - 90 deg left is (1, 0)",
+          close(o[0, 4], 1.0, 1e-6) and close(o[0, 5], 0.0, 1e-6),
+          f"({float(o[0, 4]):.3f}, {float(o[0, 5]):.3f})")
+
+    t.wp[:, 0, 0] = 1.0 + 5.0                       # further than the clip
+    o = t.observations()
+    check("waypoint distance clips at 1.0, not at the raw range",
+          close(o[0, 0], 1.0, 1e-6), f"{float(o[0, 0]):.4f}")
+
+    place(t, 1.0, 1.0, yaw=math.pi / 2)             # now facing +y
+    t.wp[:, 0, 0], t.wp[:, 0, 1] = 2.0, 1.0         # 1 m along +x
+    o = t.observations()
+    check("bearing is in the ROBOT frame, CCW positive",
+          close(o[0, 1], -1.0, 1e-5) and close(o[0, 2], 0.0, 1e-5),
+          f"({float(o[0, 1]):.3f}, {float(o[0, 2]):.3f})")
+
+    # -- idx 6-9, the reserved heading slots and the final flag ---------
+    t.req_heading[:] = 0.7
+    t.req_flag[:] = 0.0
+    o = t.observations()
+    check("idx 6,7 are ZERO when no heading is required, cos included",
+          close(o[0, 6], 0.0) and close(o[0, 7], 0.0),
+          f"({float(o[0, 6]):.3f}, {float(o[0, 7]):.3f})")
+    check("idx 8 is the heading_required flag", close(o[0, 8], 0.0))
+    t.req_flag[:] = 1.0
+    o = t.observations()
+    check("with the flag set they carry sin,cos of the required heading",
+          close(o[0, 6], math.sin(0.7), 1e-6)
+          and close(o[0, 7], math.cos(0.7), 1e-6),
+          f"({float(o[0, 6]):.3f}, {float(o[0, 7]):.3f})")
+    t.wp_final[:] = True
+    o = t.observations()
+    check("idx 9 is the is_final_waypoint flag", close(o[0, 9], 1.0))
+
+    # -- idx 10-12, THE GOAL BLOCK (added 2026-08-20, chnages.md 7) ------
+    # Without it the policy had no concept of the goal at all: when the
+    # waypoint stream was wrong it was structurally unable to notice.
+    place(t, 1.0, 1.0, yaw=0.0)
+    t.goal_i[:] = 0
+    t.goals[:, 0, 0], t.goals[:, 0, 1] = 2.5, 1.0     # 1.5 m dead ahead
+    o = t.observations()
+    check("idx 10 is distance to the CURRENT goal over 3.0",
+          close(o[0, 10], 1.5 / S.RAY_MAX_M, 1e-6), f"{float(o[0, 10]):.4f}")
+    check("idx 11,12 are sin,cos of the goal bearing - ahead is (0, 1)",
+          close(o[0, 11], 0.0, 1e-6) and close(o[0, 12], 1.0, 1e-6))
+    place(t, 1.0, 1.0, yaw=math.pi / 2)               # face +y; goal now right
+    o = t.observations()
+    check("goal bearing is in the ROBOT frame, CCW positive",
+          close(o[0, 11], -1.0, 1e-5) and close(o[0, 12], 0.0, 1e-5),
+          f"({float(o[0, 11]):.3f}, {float(o[0, 12]):.3f})")
+    t.goals[:, 0, 0] = 1.0 + 7.0
+    o = t.observations()
+    check("goal distance clips at 1.0", close(o[0, 10], 1.0, 1e-6))
+    place(t, 1.0, 1.0, yaw=0.0)
+
+    # -- idx 13-18, body state and the previous action ------------------
+    t.dyn.v[:] = 0.5 * S.V_MAX
+    t.dyn.w[:] = -0.25 * S.W_MAX
+    t.dyn.cmd_v[:] = 0.25 * S.V_MAX
+    t.dyn.cmd_w[:] = 0.75 * S.W_MAX
+    t.prev_action[:, 0] = 0.3
+    t.prev_action[:, 1] = -0.4
+    o = t.observations()
+    check("idx 13,14 are v and w normalised by V_MAX and W_MAX",
+          close(o[0, 13], 0.5, 1e-6) and close(o[0, 14], -0.25, 1e-6),
+          f"({float(o[0, 13]):.3f}, {float(o[0, 14]):.3f})")
+    check("idx 15,16 are the EMA COMMAND state, not the raw action",
+          close(o[0, 15], 0.25, 1e-6) and close(o[0, 16], 0.75, 1e-6),
+          f"({float(o[0, 15]):.3f}, {float(o[0, 16]):.3f})")
+    check("idx 17,18 are the previous action",
+          close(o[0, 17], 0.3) and close(o[0, 18], -0.4))
+
+    # -- the ray blocks, fan and rear, that must not be confused ---------
+    rays = torch.arange(N_ALL, dtype=torch.float32) / 100.0
+    valid = (torch.arange(N_ALL) % 2 == 0).float()
+    prev = 1.0 - rays
+    low = 0.5 + rays
+    t.rays = rays.unsqueeze(0).expand(t.n, N_ALL).clone()
+    t.valid = valid.unsqueeze(0).expand(t.n, N_ALL).clone()
+    t.prev_rays = prev.unsqueeze(0).expand(t.n, N_ALL).clone()
+    t.low = low.unsqueeze(0).expand(t.n, N_ALL).clone()
+    o = t.observations()
+    check("the fan block carries the first N_FAN current rays",
+          torch.allclose(o[0, O_RAY:O_VALID], rays[:N_FAN]))
+    check("the validity block is not a copy of the rays",
+          torch.allclose(o[0, O_VALID:O_PREV], valid[:N_FAN]))
+    check("the frame stack carries the PREVIOUS fan frame",
+          torch.allclose(o[0, O_PREV:O_LOW], prev[:N_FAN]))
+    check("the low block carries the fan low channel",
+          torch.allclose(o[0, O_LOW:O_REAR], low[:N_FAN]))
+    check("the rear blocks carry the LAST N_REAR entries: rays, validity, low",
+          torch.allclose(o[0, O_REAR:O_REAR_VALID], rays[N_FAN:])
+          and torch.allclose(o[0, O_REAR_VALID:O_REAR_LOW], valid[N_FAN:])
+          and torch.allclose(o[0, O_REAR_LOW:OBS_DIM], low[N_FAN:]))
+    check("the blocks are distinguishable, so a swap would fail here",
+          not torch.allclose(rays, valid) and not torch.allclose(rays, prev))
+
+    # -- one refresh per POLICY STEP, stack one refresh old --------------
+    # The policy now decides at 12.5 Hz, once per sensor refresh
+    # (S.POLICY_DECIM body steps per decision), so no two consecutive
+    # decisions see a byte-identical scan, and the frame stack is exactly
+    # the PREVIOUS decision's refresh - a genuine motion signal.
+    t2 = setup(new_task(2), open_room(), robot_cell=(25, 25),
+               goal_cells=((70, 25),))
+    act = torch.tensor([[1.0, 0.0], [1.0, 0.0]])
+    frame0 = t2.rays.clone()                      # the reset-time refresh
+    o, _, _, _ = t2.step(act)
+    frame1 = t2.rays.clone()
+    check("each policy step delivers a FRESH refresh",
+          t2._tick % S.RAY_HOLD_STEPS == 0 and S.POLICY_DECIM ==
+          S.RAY_HOLD_STEPS,
+          f"tick {t2._tick}, decim {S.POLICY_DECIM}")
+    check("the frame stack holds the previous decision's refresh",
+          torch.allclose(o[:, O_PREV:O_LOW], frame0[:, :N_FAN]),
+          f"max diff "
+          f"{float((o[:, O_PREV:O_LOW] - frame0[:, :N_FAN]).abs().max()):.2e}")
+    o, _, _, _ = t2.step(act)
+    check("and it advances one refresh per step",
+          torch.allclose(o[:, O_PREV:O_LOW], frame1[:, :N_FAN]))
+    check("while the fan block always mirrors the live ray state",
+          torch.allclose(o[:, O_RAY:O_VALID], t2.rays[:, :N_FAN]))
+
+    # -- the fan geometry: dead ahead is the CENTRE of the fan -----------
+    t3 = setup(new_task(1), open_room(), robot_cell=(25, 50),
+               goal_cells=((70, 50),), yaw=0.0)
+    # The slab must be the NEAREST thing in any direction, or the argmin
+    # picks a wall instead and the check proves nothing.
+    occ = open_room()
+    occ[35:37, 45:56] = True                       # a slab 0.48 m dead ahead
+    apply_scene(t3, occ)
+    t3.grid.reset_idx(torch.arange(1))
+    t3.grid.prefill(to_sensor(t3.world.truth), t3.dyn.x, t3.dyn.y, t3.dyn.yaw,
+                    pivot=True, env_mask=torch.ones(1, dtype=torch.bool))
+    t3._sense()
+    o = t3.observations()
+    r = o[0, O_RAY:O_VALID]
+    near = int(torch.argmin(r))
+    # The slab is wide, so every central ray reads essentially the same
+    # (quantised) distance and argmin only reports which of the tie came
+    # first. The physical claim is that the shortest reading in the WHOLE
+    # fan is achieved by the dead-ahead cone.
+    check("a slab dead ahead is seen by the fan's CENTRE cone",
+          close(float(r[list(FWD_SECTORS)].min()), float(r.min()), 1e-6)
+          and abs(math.degrees(FAN.fan_angles_rad()[near]))
+          <= FAN.FAN_DEG / 6.0,
+          f"nearest fan index {near} "
+          f"({math.degrees(FAN.fan_angles_rad()[near]):.1f} deg), "
+          f"{float(r.min()) * S.RAY_MAX_M:.2f} m")
+    # rays are cast FROM THE SENSOR, so the reading is the sensor distance
+    expect = (35 * RES) - float(t3.dyn.x[0]) - SENSOR_OFF
+    check("and it reads the true SENSOR distance to it",
+          close(r[near] * S.RAY_MAX_M, expect, 0.06),
+          f"{float(r[near]) * S.RAY_MAX_M:.3f} m, geometry says "
+          f"{expect:.3f} m")
+    # A transposed world would put the slab at +90 deg - exactly where rear
+    # sector 0 points. Nothing is actually there.
+    rr = o[0, O_REAR:O_REAR_VALID]
+    check("nothing is reported where the TRANSPOSE of the slab would sit",
+          float(rr[0]) * S.RAY_MAX_M > 1.5,
+          f"rear ray 0 (+90 deg) reads {float(rr[0]) * S.RAY_MAX_M:.2f} m; "
+          f"a transposed world puts the slab there at ~0.45 m")
+
+
+# --------------------------------------------------------------------------
+# 2. THE HEADLINE - geodesic progress is positive going around a wall
+# --------------------------------------------------------------------------
+
+def test_geodesic_beats_euclidean():
+    print("\n2. driving around a wall pays POSITIVE, where Euclidean pays "
+          "negative")
+    t = setup(new_task(2), wall_room(), robot_cell=(25, 20),
+              goal_cells=((75, 20),))
+
+    gx, gy = float(t.goals[0, 0, 0]), float(t.goals[0, 0, 1])
+    ax, ay = cw(25), cw(20)
+    bx, by = cw(25), cw(28)                # 0.40 m ALONG the wall, toward the gap
+
+    euclid_a = math.hypot(gx - ax, gy - ay)
+    euclid_b = math.hypot(gx - bx, gy - by)
+    check("the scene is the adversarial one: the move INCREASES straight-line "
+          "distance", euclid_b > euclid_a,
+          f"{euclid_a:.3f} m -> {euclid_b:.3f} m, "
+          f"Euclidean progress {euclid_a - euclid_b:+.3f} m")
+
+    geo_a = float(t._lookup(t.geo, torch.tensor([ax]), torch.tensor([ay]))[0]) * RES
+    check("the wall really blocks: the geodesic route is far longer than the "
+          "straight line", geo_a > euclid_a * 1.5,
+          f"geodesic {geo_a:.2f} m vs straight line {euclid_a:.2f} m")
+
+    terms = reward_for_move(t, (ax, ay), (bx, by))
+    prog = float(terms["progress"][0])
+    check("GEODESIC PROGRESS IS POSITIVE for the same move", prog > 0.0,
+          f"{prog:+.4f} reward, versus "
+          f"{W_PROGRESS * (euclid_a - euclid_b):+.4f} under the old Euclidean "
+          f"term")
+    check("and its size matches the distance actually closed along the route",
+          close(prog, W_PROGRESS * 0.40, 0.06), f"{prog:+.4f} for a 0.40 m move")
+
+    # and the inverse: a move the OLD reward would have PAID for must cost.
+    # Backing away from the doorway shortens the straight line to the goal.
+    terms = reward_for_move(t, (bx, by), (ax, ay))
+    prog_back = float(terms["progress"][0])
+    check("turning back from the doorway SHORTENS the straight line",
+          euclid_a < euclid_b,
+          f"{euclid_b:.3f} m -> {euclid_a:.3f} m, so the old reward would "
+          f"have paid {W_PROGRESS * (euclid_b - euclid_a):+.3f}")
+    check("the geodesic term charges for it instead", prog_back < 0.0,
+          f"{prog_back:+.4f} reward")
+    check("and the two directions are equal and opposite, as a distance "
+          "field must be", close(prog_back, -prog, 1e-5),
+          f"{prog:+.4f} out, {prog_back:+.4f} back")
+
+    # the waypoint gradient must agree with the field
+    t.dyn.x[:], t.dyn.y[:] = ax, ay
+    t.wp, t.wp_final = t._descend_waypoints(t.plan, t.dyn.x, t.dyn.y)
+    check("waypoint 1 points along the detour, not at the wall",
+          float(t.wp[0, 0, 1]) > ay,
+          f"waypoint 1 at ({float(t.wp[0, 0, 0]):.2f}, "
+          f"{float(t.wp[0, 0, 1]):.2f}), robot at ({ax:.2f}, {ay:.2f})")
+    d1 = math.hypot(float(t.wp[0, 0, 0]) - ax, float(t.wp[0, 0, 1]) - ay)
+    d2 = math.hypot(float(t.wp[0, 1, 0]) - ax, float(t.wp[0, 1, 1]) - ay)
+    check("the two lookaheads are ordered and near their nominal distances",
+          d2 > d1, f"{d1:.2f} m then {d2:.2f} m, nominal {LOOKAHEADS_M}")
+
+
+# --------------------------------------------------------------------------
+# 3. progress is measured to the FINAL GOAL, not to the waypoint
+# --------------------------------------------------------------------------
+
+def test_progress_is_to_the_goal():
+    print("\n3. progress is measured to the GOAL, so the waypoint stream "
+          "cannot be farmed")
+    t = setup(new_task(2), wall_room(), robot_cell=(25, 20),
+              goal_cells=((75, 20),))
+
+    g = t._lookup(t.geo,
+                  t.goals[:, 0, 0].clone(), t.goals[:, 0, 1].clone())
+    check("the field is seeded at the goal: distance there is zero",
+          close(g[0], 0.0, 1e-4), f"{float(g[0]):.4f} cells")
+
+    wx, wy = float(t.wp[0, 0, 0]), float(t.wp[0, 0, 1])
+    gw = float(t._lookup(t.geo, torch.tensor([wx]), torch.tensor([wy]))[0]) * RES
+    check("and NOT at waypoint 1, which still has route left to run",
+          gw > 0.5, f"{gw:.2f} m of route remains from waypoint 1")
+
+    ax, ay = cw(25), cw(20)
+    bx, by = cw(25), cw(28)
+    base = float(reward_for_move(t, (ax, ay), (bx, by))["progress"][0])
+
+    # move the waypoints somewhere absurd and repeat the identical displacement
+    t.wp[:, 0, 0], t.wp[:, 0, 1] = ax - 1.0, ay - 1.0
+    t.wp[:, 1, 0], t.wp[:, 1, 1] = ax - 1.5, ay - 1.5
+    moved = float(reward_for_move(t, (ax, ay), (bx, by))["progress"][0])
+    check("relocating both waypoints changes the progress term by NOTHING",
+          close(base, moved, 1e-6), f"{base:+.6f} vs {moved:+.6f}")
+
+    # crossing a waypoint pays its own +2 and nothing more. The string-
+    # pulled waypoint 1 sits nearer the displacement path than the old
+    # dog-leg did, so the moves above may already have latched wp_paid;
+    # re-arm it, since THIS check is about the pay-once mechanism.
+    t.wp_paid[:] = False
+    t.wp[:, 0, 0], t.wp[:, 0, 1] = bx, by          # sit on waypoint 1
+    terms = reward_for_move(t, (ax, ay), (bx, by))
+    check("crossing waypoint 1 pays exactly the +2 waypoint bonus",
+          close(terms["waypoint"][0], W_WAYPOINT), f"{float(terms['waypoint'][0]):+.3f}")
+    check("and the progress term is still the same number",
+          close(terms["progress"][0], base, 1e-6))
+
+    t.wp[:, 0, 0], t.wp[:, 0, 1] = ax - 2.0, ay    # far from the robot
+    terms = reward_for_move(t, (ax, ay), (bx, by))
+    check("no bonus when the waypoint is not reached",
+          close(terms["waypoint"][0], 0.0))
+
+
+# --------------------------------------------------------------------------
+# 4. the settle gate
+# --------------------------------------------------------------------------
+
+def test_settle_gate():
+    print("\n4. arrival requires SETTLING, not merely passing through")
+    t = setup(new_task(2), open_room(), robot_cell=(45, 45),
+              goal_cells=((45, 45),))
+    zero = torch.zeros((t.n, 2))
+
+    def run(steps, v, w, dx=0.0):
+        t.dyn.v[:] = v
+        t.dyn.w[:] = w
+        t.dyn.x[:] = cw(45) + dx
+        out = []
+        for _ in range(steps):
+            _, _, info = t._reward(zero)
+            out.append((int(t.settle[0]), float(info["terms"]["arrival"][0])))
+        return out
+
+    # a fly-through: inside the radius, at speed
+    t.settle[:] = 0
+    hist = run(20, v=0.30, w=0.0)
+    check("a fly-through never settles, even sitting inside the radius",
+          max(s for s, _ in hist) == 0 and max(a for _, a in hist) == 0.0,
+          f"peak counter {max(s for s, _ in hist)}")
+
+    # spinning on the spot inside the radius
+    t.settle[:] = 0
+    hist = run(20, v=0.0, w=0.5)
+    check("nor does spinning on the spot: |w| must be under "
+          f"{S.SETTLE_W}", max(s for s, _ in hist) == 0)
+
+    # sitting outside the radius, stopped
+    t.settle[:] = 0
+    hist = run(20, v=0.0, w=0.0, dx=S.ARRIVAL_RADIUS_M + 0.05)
+    check("nor stopping just outside the arrival radius",
+          max(s for s, _ in hist) == 0,
+          f"at {S.ARRIVAL_RADIUS_M + 0.05:.2f} m from a "
+          f"{S.ARRIVAL_RADIUS_M:.2f} m radius")
+
+    # the real thing
+    t.settle[:] = 0
+    hist = run(S.SETTLE_STEPS, v=0.0, w=0.0)
+    early = [a for _, a in hist[:-1]]
+    check(f"stopping inside the radius pays nothing for the first "
+          f"{S.SETTLE_STEPS - 1} steps", max(early) == 0.0)
+    check(f"and credits +{W_ARRIVAL:.0f} on step {S.SETTLE_STEPS}",
+          close(hist[-1][1], W_ARRIVAL), f"{hist[-1][1]:+.2f}")
+
+    # an interrupted settle starts over
+    t.settle[:] = 0
+    run(S.SETTLE_STEPS - 2, v=0.0, w=0.0)
+    run(1, v=0.30, w=0.0)
+    check("one fast step resets the counter to zero", int(t.settle[0]) == 0)
+    hist = run(S.SETTLE_STEPS - 1, v=0.0, w=0.0)
+    check("so the hold must be served in full, not in pieces",
+          max(a for _, a in hist) == 0.0)
+
+    # boundaries
+    t.settle[:] = 0
+    run(1, v=S.SETTLE_V - 0.001, w=S.SETTLE_W - 0.001)
+    check("just inside both settle thresholds counts", int(t.settle[0]) == 1)
+    t.settle[:] = 0
+    run(1, v=S.SETTLE_V + 0.001, w=0.0)
+    check("just outside the speed threshold does not", int(t.settle[0]) == 0)
+
+    # the waypoint bonus must not double-pay at the goal
+    t.settle[:] = 0
+    t.wp[:, 0, 0], t.wp[:, 0, 1] = cw(45), cw(45)
+    t.dyn.v[:] = 0.0
+    t.dyn.w[:] = 0.0
+    t.dyn.x[:] = cw(45)
+    for _ in range(S.SETTLE_STEPS - 1):
+        t._reward(torch.zeros((t.n, 2)))
+    _, _, info = t._reward(torch.zeros((t.n, 2)))
+    check("the +2 waypoint bonus does not double-pay on the arrival step",
+          close(info["terms"]["waypoint"][0], 0.0),
+          f"waypoint {float(info['terms']['waypoint'][0]):+.2f}, "
+          f"arrival {float(info['terms']['arrival'][0]):+.2f}")
+
+    # the reserved arrival heading
+    t.settle[:] = 0
+    t.req_flag[:] = 1.0
+    t.req_heading[:] = 0.0
+    t.dyn.yaw[:] = 0.0
+    for _ in range(S.SETTLE_STEPS - 1):
+        t._reward(torch.zeros((t.n, 2)))
+    _, _, info = t._reward(torch.zeros((t.n, 2)))
+    check("arriving on the required heading adds the full "
+          f"+{W_ARRIVAL_HEADING:.0f}",
+          close(info["terms"]["arrival"][0], W_ARRIVAL + W_ARRIVAL_HEADING, 1e-4),
+          f"{float(info['terms']['arrival'][0]):+.2f}")
+
+    t.settle[:] = 0
+    t.dyn.yaw[:] = math.pi                       # arriving backwards
+    for _ in range(S.SETTLE_STEPS - 1):
+        t._reward(torch.zeros((t.n, 2)))
+    _, _, info = t._reward(torch.zeros((t.n, 2)))
+    check("arriving backwards costs the whole heading bonus",
+          close(info["terms"]["arrival"][0], W_ARRIVAL - W_ARRIVAL_HEADING, 1e-4),
+          f"{float(info['terms']['arrival'][0]):+.2f}")
+    t.req_flag[:] = 0.0
+
+
+# --------------------------------------------------------------------------
+# 5. reverse, and reverse into unknown
+# --------------------------------------------------------------------------
+
+def test_reverse_gating():
+    print("\n5. reverse into unknown fires ONLY when the rear is unknown")
+
+    # THE DIRECTION ASSERTIONS (aug20night 2.6): every reward sector group
+    # is checked against the PHYSICAL angle it claims, from the one shared
+    # table, so no future fan change can silently re-aim a term again.
+    fan_deg = [math.degrees(a) for a in FAN.fan_angles_rad()]
+    rear_deg = [math.degrees(a) for a in FAN.rear_angles_rad()]
+    # DERIVED, both directions: every blind sector must lie beyond the live
+    # FOV, and every sector inside it must be excluded. Retyping this set
+    # is the bug class this whole module exists to remove - it goes stale
+    # the moment the rear count changes.
+    half_fov = 0.5 * FAN.LIVE_FOV_DEG
+    blind_deg = [rear_deg[i] for i in FAN.REAR_BLIND_IDX]
+    live_deg = [d for j, d in enumerate(rear_deg)
+                if j not in FAN.REAR_BLIND_IDX]
+    check("every REAR_BLIND sector really is beyond the live FOV",
+          bool(blind_deg) and all(abs(d) > half_fov for d in blind_deg),
+          f"{len(blind_deg)} blind, nearest {min(abs(d) for d in blind_deg):.1f} "
+          f"deg vs FOV edge {half_fov:.0f} deg")
+    check("and every sector INSIDE the live FOV is excluded - a live flank "
+          "sector would pin rear_known well above zero on an unswept rear",
+          all(abs(d) <= half_fov for d in live_deg),
+          f"{len(live_deg)} live: {[round(d, 1) for d in live_deg]}")
+    check("the rear sectors tile the whole arc behind the fan, no gaps",
+          abs(len(rear_deg) * (360.0 - FAN.FAN_DEG) / N_REAR
+              - (360.0 - FAN.FAN_DEG)) < 1e-9
+          and all(abs(d) >= 0.5 * FAN.FAN_DEG for d in rear_deg),
+          f"{N_REAR} sectors of "
+          f"{(360.0 - FAN.FAN_DEG) / N_REAR:.1f} deg")
+    fwd = [fan_deg[i] for i in FWD_SECTORS]
+    check("FWD_SECTORS is one CONTIGUOUS cone dead ahead (middle third)",
+          max(abs(a) for a in fwd) <= FAN.FAN_DEG / 6.0 + 1e-6
+          and list(FWD_SECTORS) == list(range(FWD_SECTORS[0],
+                                              FWD_SECTORS[-1] + 1)),
+          f"{len(FWD_SECTORS)} rays within {max(abs(a) for a in fwd):.1f} deg")
+    check("CENTER_LEFT really is the LEFT outer third (all angles >= +20)",
+          all(fan_deg[i] >= FAN.FAN_DEG / 6.0 - 1e-6 for i in CENTER_LEFT))
+    check("CENTER_RIGHT really is the RIGHT outer third (all angles <= -20)",
+          all(fan_deg[i] <= -FAN.FAN_DEG / 6.0 + 1e-6 for i in CENTER_RIGHT))
+    check("fan index runs CCW: index 0 is the rightmost ray",
+          fan_deg[0] < 0 and fan_deg[-1] > 0 and
+          all(b > a for a, b in zip(fan_deg, fan_deg[1:])))
+
+    t = setup(new_task(2), open_room(), robot_cell=(45, 45),
+              goal_cells=((70, 45),))
+    zero = torch.zeros((t.n, 2))
+
+    def terms_with(v, rear_valid):
+        t.dyn.v[:] = v
+        t.valid[:] = 1.0
+        t.valid[:, list(REAR_BLIND)] = rear_valid
+        _, _, info = t._reward(zero)
+        return info["terms"]
+
+    # PROPORTIONAL since 2026-08-18: both terms scale with reverse speed as a
+    # fraction of |V_MIN|. Full weight at V_MIN (0.10 m/s), half at 0.05,
+    # nothing for jitter. The old step function on sign(v) produced a policy
+    # creeping backwards at 1.4 cm/s and paying full weight on every step.
+    vmin = abs(S.V_MIN)
+    tm = terms_with(-vmin, rear_valid=1.0)
+    check("reversing at V_MIN with a KNOWN rear costs the full plain reverse "
+          "penalty only",
+          close(tm["reverse"][0], W_REVERSE)
+          and close(tm["reverse_blind"][0], 0.0),
+          f"reverse {float(tm['reverse'][0]):+.3f}, "
+          f"blind {float(tm['reverse_blind'][0]):+.3f}")
+
+    tm = terms_with(-vmin, rear_valid=0.0)
+    check("reversing at V_MIN into an UNOBSERVED rear adds the full large penalty",
+          close(tm["reverse_blind"][0], W_REVERSE_BLIND),
+          f"{float(tm['reverse_blind'][0]):+.3f}")
+
+    tm = terms_with(-vmin, rear_valid=0.5)
+    check("and it scales with how much of the rear is unknown",
+          close(tm["reverse_blind"][0], 0.5 * W_REVERSE_BLIND),
+          f"{float(tm['reverse_blind'][0]):+.3f} at half known")
+
+    tm = terms_with(-0.5 * vmin, rear_valid=0.0)
+    check("and with how FAST it reverses: half speed, half penalty",
+          close(tm["reverse"][0], 0.5 * W_REVERSE)
+          and close(tm["reverse_blind"][0], 0.5 * W_REVERSE_BLIND),
+          f"reverse {float(tm['reverse'][0]):+.4f}, "
+          f"blind {float(tm['reverse_blind'][0]):+.4f}")
+
+    tm = terms_with(-0.001, rear_valid=0.0)
+    check("1 mm/s of backwards jitter is nearly free, not a cliff",
+          abs(float(tm["reverse"][0])) < 0.001
+          and abs(float(tm["reverse_blind"][0])) < 0.006,
+          f"reverse {float(tm['reverse'][0]):+.5f}, "
+          f"blind {float(tm['reverse_blind'][0]):+.5f} (the step function "
+          f"charged {W_REVERSE + W_REVERSE_BLIND:+.3f} here)")
+
+    tm = terms_with(+0.20, rear_valid=0.0)
+    check("driving FORWARD with an unknown rear costs nothing - the 'only "
+          "when' half",
+          close(tm["reverse"][0], 0.0) and close(tm["reverse_blind"][0], 0.0))
+
+    tm = terms_with(0.0, rear_valid=0.0)
+    check("nor does standing still", close(tm["reverse"][0], 0.0)
+          and close(tm["reverse_blind"][0], 0.0))
+
+    # unknown-space caution is the forward-facing mirror of the same idea
+    def caution(v, fwd_valid):
+        t.dyn.v[:] = v
+        t.valid[:] = 1.0
+        t.valid[:, list(FWD_SECTORS)] = fwd_valid
+        _, _, info = t._reward(zero)
+        return float(info["terms"]["unknown_caution"][0])
+
+    c_fog = caution(0.30, 0.0)
+    c_clear = caution(0.30, 1.0)
+    check("driving fast into unobserved space is penalised",
+          close(c_fog, W_UNKNOWN_CAUTION * 0.30, 1e-6), f"{c_fog:+.4f}")
+    check("and not at all when the space ahead has been observed",
+          close(c_clear, 0.0), f"{c_clear:+.4f}")
+    check("caution is proportional to speed, so slowing down in fog removes it",
+          close(caution(0.15, 0.0), 0.5 * c_fog, 1e-6))
+    check("reversing does not trigger the FORWARD caution term",
+          close(caution(-0.10, 0.0), 0.0))
+    t.valid[:] = 1.0
+
+
+# --------------------------------------------------------------------------
+# 6. magnitudes, against the section F.2 sanity ratios
+# --------------------------------------------------------------------------
+
+def test_reward_magnitudes():
+    print("\n6. reward magnitudes match the section F.2 ratios")
+    per_step = W_PROGRESS * S.V_MAX * S.CONTROL_DT
+    check("progress pays about 0.062 per step at V_MAX",
+          close(per_step, 0.062, 0.002),
+          f"{per_step:.4f} at V_MAX {S.V_MAX:.4f} m/s")
+
+    r_time = abs(W_TIME) / per_step
+    check("the time penalty is about 16% of a step of progress",
+          0.14 < r_time < 0.18, f"{r_time * 100:.1f}%")
+
+    r_rev = abs(W_REVERSE) / per_step
+    check("the reverse penalty is about 80%, so reverse must clearly win",
+          0.74 < r_rev < 0.86, f"{r_rev * 100:.1f}%")
+
+    # Collision is priced as a BUMP, not a lost future (contact is not
+    # terminal): one entry costs 0.8 m of progress on top of the time it
+    # wastes, while staying wedged for the full 10 s costs ~9x more.
+    check("a bump costs 0.8 m of progress; being wedged costs far more",
+          close(abs(W_COLLISION) / W_PROGRESS, 0.8)
+          and abs(-0.15 * 500) > abs(W_COLLISION) * 5,
+          f"bump {W_COLLISION}, wedged {-0.15 * 500:.0f}")
+    check("the kept rev-2 weights are unchanged",
+          W_PROGRESS == 10.0 and W_ARRIVAL == 10.0 and W_COLLISION == -8.0
+          and W_ACTION_RATE == -0.02)
+    check("the 2026-08-17 clearance rewrite is in place",
+          W_CLEARANCE == -0.25 and W_APPROACH == -0.5
+          and CLEARANCE_TARGET_M == 0.30 and W_ACTION_OOB == -0.5,
+          f"clearance {W_CLEARANCE}, approach {W_APPROACH}, "
+          f"target {CLEARANCE_TARGET_M}, oob {W_ACTION_OOB}")
+
+    # measured, not asserted: drive at full command and watch the term.
+    # A policy step is now POLICY_DECIM body steps, so realised progress
+    # per step() is DECIM x the per-body-step figure.
+    t = setup(new_task(2), open_room(), robot_cell=(25, 45),
+              goal_cells=((85, 45),), yaw=0.0)
+    act = torch.tensor([[1.0, 0.0], [1.0, 0.0]])
+    got = []
+    for i in range(60):
+        _, _, _, info = t.step(act)
+        if i >= 12:                                # skip the actuator ramp
+            got.append(float(info["terms"]["progress"].mean()))
+    mean_prog = sum(got) / len(got)
+    per_policy = per_step * S.POLICY_DECIM
+    check("and the REALISED progress per POLICY step matches when driving",
+          close(mean_prog, per_policy, 0.02),
+          f"{mean_prog:.4f} measured versus {per_policy:.4f} predicted")
+    check("the body reached the speed the action asked for",
+          close(float(t.dyn.v[0]), S.V_MAX, 0.01),
+          f"{float(t.dyn.v[0]):.4f} m/s, quantised from {S.V_MAX:.4f}")
+
+    # clearance shaping, against real geometry. The robot drives ALONGSIDE
+    # the bottom wall: nearest obstacle on its RIGHT FLANK.
+    t2 = setup(new_task(1), open_room(), robot_cell=(25, 45),
+               goal_cells=((85, 45),), yaw=0.0)
+    wall_centre = cw(Y0 - 1)                        # nearest occupied cell row
+    want_clear = 0.10
+    y = want_clear + 0.5 * S.WIDTH_M + wall_centre
+    t2.dyn.y[:] = y
+    deficit = CLEARANCE_TARGET_M - want_clear
+    # AT FULL SPEED the clearance term must still match the old magnitude,
+    # so the rewrite did not quietly change how hard the shaping bites.
+    t2.dyn.v[:] = S.V_MAX
+    _, _, info = t2._reward(torch.zeros((1, 2)))
+    expect = W_CLEARANCE * deficit * 1.0
+    check("clearance shaping at V_MAX pays -1.0 per metre of deficit "
+          "below 0.30 m",
+          close(info["terms"]["clearance"][0], expect, 2e-3),
+          f"{float(info['terms']['clearance'][0]):+.4f} at "
+          f"{want_clear:.2f} m of clearance, want {expect:+.4f}")
+    # THE OBSERVABILITY GATE on the braking teacher (2026-08-20): the
+    # nearest obstacle is on the flank, where the 120 deg fan cannot look,
+    # so the approach term must be SILENT - charging it here is charging
+    # for a distance the policy cannot measure (CLAUDE.md 12.3, R^2=0.026).
+    check("approach is SILENT for a flank obstacle the fan cannot see",
+          close(info["terms"]["approach"][0], 0.0),
+          f"{float(info['terms']['approach'][0]):+.4f}")
+    # Face the wall and it is dead ahead - now the braking teacher fires.
+    t2.dyn.yaw[:] = -math.pi / 2
+    clr_f = float(t2.fp.clearance(t2.world.truth, t2.dyn.x, t2.dyn.y,
+                                  t2.dyn.yaw)[0])
+    deficit_f = CLEARANCE_TARGET_M - clr_f
+    _, _, info = t2._reward(torch.zeros((1, 2)))
+    check("facing it, approach pays -2.0 x deficit x (v/V_MAX)^2 in full",
+          close(info["terms"]["approach"][0], W_APPROACH * deficit_f, 2e-3),
+          f"{float(info['terms']['approach'][0]):+.4f}, deficit "
+          f"{deficit_f:.3f} m")
+    # And REVERSING toward it (wall now behind): rear coverage applies.
+    t2.dyn.yaw[:] = math.pi / 2
+    t2.dyn.v[:] = S.V_MIN
+    clr_r = float(t2.fp.clearance(t2.world.truth, t2.dyn.x, t2.dyn.y,
+                                  t2.dyn.yaw)[0])
+    frac = (abs(S.V_MIN) / S.V_MAX) ** 2
+    _, _, info = t2._reward(torch.zeros((1, 2)))
+    check("reversing toward an obstacle BEHIND still pays approach",
+          close(info["terms"]["approach"][0],
+                W_APPROACH * (CLEARANCE_TARGET_M - clr_r) * frac, 2e-3),
+          f"{float(info['terms']['approach'][0]):+.4f}")
+
+    # THE WHOLE POINT OF THE 08-17 REWRITE, now with the wall AHEAD so the
+    # braking term is live: crossing the shaping band must cost LESS driven
+    # slowly. (The old per-step charge made halving your speed double the
+    # penalty, so full throttle was the optimal way to pass anything.)
+    t2.dyn.yaw[:] = -math.pi / 2
+
+    def cost_to_cross(speed, distance=0.5):
+        t2.dyn.v[:] = speed
+        _, _, i2 = t2._reward(torch.zeros((1, 2)))
+        per = (float(i2["terms"]["clearance"][0])
+               + float(i2["terms"]["approach"][0])
+               + W_TIME)
+        return per * distance / max(speed, 1e-9) / S.CONTROL_DT
+    fast = cost_to_cross(S.V_MAX)
+    slow = cost_to_cross(0.5 * S.V_MAX)
+    check("crossing the shaping band SLOWLY now costs less than fast",
+          slow > fast,
+          f"half speed {slow:+.2f} versus full speed {fast:+.2f} "
+          f"over 0.5 m")
+    check("and the speed-neutral part really is speed neutral",
+          close(float(W_CLEARANCE * deficit) / S.V_MAX,
+                float(W_CLEARANCE * deficit * 0.5) / (0.5 * S.V_MAX), 1e-9))
+
+    t2.dyn.v[:] = S.V_MAX
+    t2.dyn.yaw[:] = 0.0
+    t2.dyn.y[:] = cw(45)
+    _, _, info = t2._reward(torch.zeros((1, 2)))
+    check("and nothing at all in open space",
+          close(info["terms"]["clearance"][0], 0.0)
+          and close(info["terms"]["approach"][0], 0.0))
+    t2.dyn.v[:] = 0.0
+
+    # action rate and dither, at their extremes
+    t2.prev_action[:] = torch.tensor([-1.0, -1.0])
+    _, _, info = t2._reward(torch.tensor([[1.0, 1.0]]))
+    check("action rate at the largest possible jump is -0.16",
+          close(info["terms"]["action_rate"][0], W_ACTION_RATE * 8.0, 1e-6),
+          f"{float(info['terms']['action_rate'][0]):+.4f}")
+
+    # THE DITHER PENALTY IS GONE (chnages.md section 6): the quadratic form
+    # measured 1540x too small to decide anything and the flat flip cost
+    # made dithering 37% WORSE. Its causes - the octile waypoint dog-leg
+    # and W_MAX 0.6 - are now fixed at the source, so the term must NOT
+    # come back and quietly muddy the next experiment.
+    _, _, info = t2._reward(torch.zeros((1, 2)))
+    check("the failed dither penalty really is gone from the term set",
+          "dither" not in info["terms"],
+          f"terms: {sorted(info['terms'].keys())}")
+
+
+# --------------------------------------------------------------------------
+# 7. a replan must not pay out
+# --------------------------------------------------------------------------
+
+def test_replan_does_not_pay():
+    print("\n7. a replan must not pay out - the progress clamp")
+    t = setup(new_task(2), wall_room(), robot_cell=(25, 20),
+              goal_cells=((75, 20),))
+    zero = torch.zeros((t.n, 2))
+
+    geo = t._lookup(t.geo, t.dyn.x, t.dyn.y) * t.res
+    t.prev_geo = geo + 100.0                       # the field jumped underneath
+    _, _, info = t._reward(zero)
+    check("a huge apparent gain is clamped to half a metre of progress",
+          close(info["terms"]["progress"][0], W_PROGRESS * 0.5),
+          f"{float(info['terms']['progress'][0]):+.3f}, not "
+          f"{W_PROGRESS * 100:.0f}")
+
+    geo = t._lookup(t.geo, t.dyn.x, t.dyn.y) * t.res
+    t.prev_geo = geo - 100.0
+    _, _, info = t._reward(zero)
+    check("and a huge apparent loss is clamped the same way",
+          close(info["terms"]["progress"][0], -W_PROGRESS * 0.5),
+          f"{float(info['terms']['progress'][0]):+.3f}")
+
+    # an unreachable cell must contribute zero, not NaN
+    t.geo[:] = float("inf")
+    t.prev_geo = torch.full((t.n,), float("inf"))
+    _, _, info = t._reward(zero)
+    check("an unreachable pose pays zero progress rather than inf minus inf",
+          close(info["terms"]["progress"][0], 0.0)
+          and bool(torch.isfinite(info["terms"]["progress"]).all()),
+          f"{float(info['terms']['progress'][0]):+.3f}")
+
+    # advancing to the next goal reseeds prev_geo, so the first step is free
+    t = setup(new_task(2), open_room(), robot_cell=(45, 45),
+              goal_cells=((45, 45), (75, 45)))
+    t.dyn.v[:] = 0.0
+    t.dyn.w[:] = 0.0
+    for _ in range(S.SETTLE_STEPS - 1):
+        t._reward(zero)
+    _, _, info = t._reward(zero)
+    check("the first goal is reached and the task advances to the second",
+          bool(info["arrived"][0]) and int(t.goal_i[0]) == 1,
+          f"goal_i {int(t.goal_i[0])}, reached {int(t.reached[0])}")
+    _, _, info = t._reward(zero)
+    check("the step AFTER the advance pays no windfall from the new field",
+          abs(float(info["terms"]["progress"][0])) < 1e-3,
+          f"{float(info['terms']['progress'][0]):+.5f} for a stationary robot")
+    check("and the settle counter restarts for the new goal",
+          int(t.settle[0]) <= 1, f"settle {int(t.settle[0])}")
+
+
+# --------------------------------------------------------------------------
+# 8. term hygiene over a random rollout at every level
+# --------------------------------------------------------------------------
+
+def test_term_hygiene():
+    print("\n8. term hygiene over random rollouts at every curriculum level")
+    from sim.world_gen import N_LEVELS
+
+    n = 8
+    t = TankTask(n, n_cells=NC, res=RES, seed=17)
+    levels = torch.arange(n) % N_LEVELS
+    t.reset_idx(torch.arange(n), level=levels)
+
+    penalties = ["collision", "contact", "clearance", "approach",
+                 "action_rate", "time", "reverse", "reverse_blind",
+                 "unknown_caution", "centering", "action_oob"]
+    # boot_forward: the decaying bootstrap bonus added 2026-08-18 after the
+    # 200-iteration gate produced a spinner. Non-negative like the others.
+    bonuses = ["arrival", "waypoint", "boot_forward"]
+    seen = None
+    bad_sign, bad_finite, bad_range = 0, 0, 0
+
+    torch.manual_seed(3)
+    for i in range(100):
+        a = torch.rand((n, 2)) * 2.0 - 1.0
+        o, r, d, info = t.step(a)
+        seen = set(info["terms"].keys())
+        if not bool(torch.isfinite(o).all()) or not bool(torch.isfinite(r).all()):
+            bad_finite += 1
+        for k in penalties:
+            if float(info["terms"][k].max()) > 1e-6:
+                bad_sign += 1
+        for k in bonuses:
+            if float(info["terms"][k].min()) < -1e-6:
+                bad_sign += 1
+        rays = o[:, O_RAY:O_VALID]
+        val = o[:, O_VALID:O_PREV]
+        if float(rays.min()) < 0.0 or float(rays.max()) > 1.0:
+            bad_range += 1
+        if not bool(((val == 0.0) | (val == 1.0)).all()):
+            bad_range += 1
+        if d.any():
+            t.reset_idx(torch.nonzero(d, as_tuple=False).squeeze(-1))
+
+    check("all reward terms are present and named as in section F.2",
+          seen == set(penalties + bonuses + ["progress"]),
+          f"{len(seen)} terms: {sorted(seen)}")
+    check("nothing goes NaN or infinite over 100 steps x 8 envs",
+          bad_finite == 0, f"{bad_finite} bad steps")
+    check("every penalty term stays negative, every bonus positive",
+          bad_sign == 0, f"{bad_sign} sign violations")
+    check("rays stay in [0,1] and validity flags stay binary",
+          bad_range == 0, f"{bad_range} range violations")
+    check("observations are the contracted width", o.shape == (n, OBS_DIM),
+          str(tuple(o.shape)))
+
+
+# --------------------------------------------------------------------------
+# 9. the measured sensing signature survives inside the task
+# --------------------------------------------------------------------------
+
+def test_sensing_signature():
+    print("\n9. the task's own grid reproduces the measured coverage")
+    t = new_task(1)
+    apply_scene(t, open_room())
+    # The robot must sit at the exact centre of a symmetric room, as in
+    # test_sim_grid section 2, or the coverage pattern is asymmetric and the
+    # 9/16 signature is not the thing being measured.
+    centre = 0.5 * (X0 + X1 + 1) * RES
+    place(t, centre, centre, yaw=0.0)
+    idx = torch.arange(1)
+
+    t.grid.reset_idx(idx)
+    # 5 scans, not 3: with OCCUPIED_AT 3.0 (the 2026-08-19 sync) a wall
+    # needs 4 consecutive scans to confirm, and an unconfirmed wall makes
+    # its rays read misses whose validity then hangs on the occluded space
+    # behind it.
+    t.grid.prefill(to_sensor(t.world.truth), t.dyn.x, t.dyn.y, t.dyn.yaw,
+                   scans=5, env_mask=torch.ones(1, dtype=torch.bool))
+    _, v16 = t.grid.rays(t.dyn.x, t.dyn.y, t.dyn.yaw, 16)
+    n_valid = int(v16.sum())
+    blind = [i for i in range(16) if not bool(v16[0, i])]
+    check("standing still, 9 of 16 sectors are valid - the hardware "
+          "measurement", n_valid == 9,
+          f"{n_valid}/16 valid, blind sectors {blind}")
+    check("and the blind ones are the rear arc, sectors 5 to 11",
+          blind == list(range(5, 12)), f"{blind}")
+
+    t.grid.reset_idx(idx)
+    t.grid.prefill(to_sensor(t.world.truth), t.dyn.x, t.dyn.y, t.dyn.yaw,
+                   pivot=True, env_mask=torch.ones(1, dtype=torch.bool))
+    _, v16 = t.grid.rays(t.dyn.x, t.dyn.y, t.dyn.yaw, 16)
+    check("after the startup pivot scan every sector is valid",
+          int(v16.sum()) == 16, f"{int(v16.sum())}/16")
+
+    # THE SECOND TRANSPOSE. sim_grid indexes [iy, ix], like ray_extractor and
+    # wavefront; world_gen and footprint index [ix, iy]. A square grid makes
+    # the mismatch silent and a symmetric room makes it invisible, so this
+    # scene is deliberately asymmetric and off the diagonal.
+    t4 = new_task(1)
+    occ = open_room()
+    occ[60:75, 20:24] = True                     # a bar, well off the diagonal
+    apply_scene(t4, occ)
+    place(t4, cw(30), cw(22), yaw=0.0)           # looking straight along it
+    t4.delay[:] = 0                              # exact-scene check: no latency
+    t4.ray_noise_std = 0.0
+    t4.grid.reset_idx(idx)
+    t4.grid.prefill(to_sensor(t4.world.truth), t4.dyn.x, t4.dyn.y, t4.dyn.yaw,
+                    pivot=True, env_mask=torch.ones(1, dtype=torch.bool))
+    t4._sense()
+    r = t4.rays[0] * S.RAY_MAX_M
+    # rays are cast from the SENSOR, so subtract its forward offset
+    want = (60 * RES) - float(t4.dyn.x[0]) - SENSOR_OFF
+    check("an asymmetric obstacle is sensed where it actually IS",
+          close(r[AHEAD], want, 0.08),
+          f"centre ray reads {float(r[AHEAD]):.2f} m, geometry says "
+          f"{want:.2f} m")
+    check("the sensor and the collision model agree about which axis is x",
+          bool(t4.fp.collides(t4.world.truth, torch.tensor([cw(67)]),
+                              torch.tensor([cw(22)]),
+                              torch.tensor([0.0]))[0]),
+          "the footprint collides inside the same bar the rays report")
+    check("and the scene is asymmetric, so a transpose cannot hide in it",
+          not torch.equal(t4.world.truth[0], to_sensor(t4.world.truth)[0]))
+
+    check("the task builds its grid at the sampling the module requires",
+          t.grid.sensor_angles.numel() >= N_SENSOR_RAYS,
+          f"{t.grid.sensor_angles.numel()} sensor rays, module requires "
+          f"{N_SENSOR_RAYS}; below that the observed mask develops holes at "
+          f"range and forward rays read as never-looked")
+
+    # the validity flags must mean something during ordinary driving
+    t2 = setup(new_task(2), open_room(), robot_cell=(25, 45),
+               goal_cells=((85, 45),), yaw=0.0)
+    for _ in range(20):
+        o, _, _, _ = t2.step(torch.tensor([[1.0, 0.0], [1.0, 0.0]]))
+    fwd_valid = o[:, O_VALID:O_PREV][:, list(FWD_SECTORS)].mean()
+    check("driving forward, the space ahead reads as OBSERVED",
+          float(fwd_valid) > 0.95, f"{float(fwd_valid) * 100:.0f}% valid")
+
+    # THIN OBSTACLES CONFIRM SLOWLY, as they do on the real sensor.
+    # The L2's rosette only grazes a 3-5 cm leg about one scan in five
+    # (measured 17% live), while a ray-marched sim would hit it every scan.
+    # Under the shared evidence rules that is ~16 scans to confirm against
+    # ~4 for a dense surface, and a braking margin tuned on 4 leaves the
+    # real tank a second late. See S.THIN_HIT_PROB.
+    # Latency is STOCHASTIC, so this is measured over a batch rather than
+    # from one draw. A single draw asserted against a "slow enough"
+    # threshold flakes: the true distribution here is mean 16.0, median 15,
+    # p5 7 (200k-trial Monte Carlo under DECAY 0.98 / OCCUPIED_AT 3.0), so
+    # a >= 8 assertion on one sample fails 7% of the time - and it would
+    # fail reading "thin obstacles confirm too fast", pointing at the
+    # sensing model, which is the wrong place to look.
+    NTH = 32
+    tt = new_task(NTH)
+    occ_t = open_room()
+    occ_t[60, 50] = True                     # a single-cell leg
+    apply_scene(tt, occ_t)
+    # declare it a leg: thinness is recorded by the generator, never
+    # inferred from shape, because a one-cell PARTITION WALL looks
+    # identical to a leg under any neighbour-count test and a 3 m wall is
+    # not hard for the rosette to see
+    tt.world.thin_static[:] = False
+    tt.world.thin_static[:, 60, 50] = True
+    place(tt, cw(45), cw(50), yaw=0.0)
+    thin = tt.world.thin_mask()
+    check("a lone leg is classified thin, and the room walls are not",
+          bool(thin[0, 60, 50]) and not bool(thin[0, X0, 50]),
+          f"{int(thin[0].sum())} thin cells in the scene")
+    draws = torch.stack([tt._visible_now()[:, 60, 50] for _ in range(200)])
+    seen = float(draws.float().mean())
+    check("it is sensed on about a quarter of scans, not all of them",
+          abs(seen - S.THIN_HIT_PROB) < 0.03,
+          f"{seen * 100:.1f}% over {draws.numel()} draws, spec "
+          f"{S.THIN_HIT_PROB * 100:.0f}%")
+    tt.grid.reset_idx(torch.arange(NTH))
+    tt.ray_noise_std = 0.0
+    tt.delay[:] = 0
+    conf = torch.zeros(NTH, dtype=torch.long)
+    # 100, not 80. Measured over 400k trials the slowest confirmation was
+    # 93 scans, so a cap of 80 censors one leg in 133,000 and would fail
+    # "confirms eventually" about one run in 4,200. 100 measures 0.0000%
+    # and costs 20 more grid updates. The 80 was "captures 100% of the
+    # tail" by eye, which is exactly the kind of nearly-verified constant
+    # this project keeps getting caught by.
+    for k in range(100):
+        tt._refresh()
+        newly = (conf == 0) & tt.grid.occupied_mask()[:, 50, 60]  # [iy, ix]
+        conf[newly] = k + 1
+    got = conf[conf > 0].float()
+    check("every leg confirms eventually - none is invisible forever",
+          int((conf == 0).sum()) == 0,
+          f"{int((conf == 0).sum())} of {NTH} never confirmed")
+    # 4 is the HARD floor and has no flake in it: with the seen-decay,
+    # three consecutive hits reach only 2.94, so a fourth is always
+    # required (P(<4) = 0.0000% over 200k trials).
+    check("it can never confirm faster than a dense surface's 4 scans",
+          int(got.min()) >= 4, f"fastest {int(got.min())} scans")
+    # The mean over 32 samples has a standard error of 1.26 scans, so this
+    # band is about 4.7 sigma either side: tight enough to catch a real
+    # drift in THIN_HIT_PROB or the decay rule, loose enough not to flake.
+    check("and on average it takes far longer - the 1.3 s the real rosette "
+          "needs, not 0.33 s", 10.0 <= float(got.mean()) <= 22.0,
+          f"mean {float(got.mean()):.1f} scans over {NTH} legs "
+          f"(predicted 16.0), median {int(got.median())}")
+
+    # GOLDEN SCENE for the centering term (aug20night 2.6): a wall on ONE
+    # side only. The term must have the right SIGN structure - the blocked
+    # side reads shorter - and a non-trivial magnitude when both sides are
+    # close; and reverse_blind must actually fire on an unswept rear.
+    t5 = new_task(1)
+    occ5 = open_room()
+    occ5[:, 43:45] = True                  # a wall just LEFT of the corridor
+    occ5[:, 52:54] = True                  # and one just right: a corridor
+    apply_scene(t5, occ5)
+    place(t5, cw(45), cw(49), yaw=0.0)     # nearer the LEFT (+y) wall
+    t5.delay[:] = 0
+    t5.ray_noise_std = 0.0
+    t5.grid.reset_idx(torch.arange(1))
+    t5.grid.prefill(to_sensor(t5.world.truth), t5.dyn.x, t5.dyn.y,
+                    t5.dyn.yaw, pivot=True,
+                    env_mask=torch.ones(1, dtype=torch.bool))
+    t5._sense()
+    left_m = float(t5.rays[0, list(CENTER_LEFT)].min()) * S.RAY_MAX_M
+    right_m = float(t5.rays[0, list(CENTER_RIGHT)].min()) * S.RAY_MAX_M
+    check("off-centre in a corridor, the nearer side reads SHORTER on the "
+          "correct outer third", left_m < right_m,
+          f"left {left_m:.2f} m, right {right_m:.2f} m")
+    _, _, info5 = t5._reward(torch.zeros((1, 2)))
+    check("and the centering term fires with non-trivial magnitude",
+          float(info5["terms"]["centering"][0]) < -0.001,
+          f"{float(info5['terms']['centering'][0]):+.4f}")
+    # unswept rear: kill the observed mask, reverse, and the penalty bites
+    t5.grid.reset_idx(torch.arange(1))
+    t5._sense()                            # one forward-facing scan only
+    t5.dyn.v[:] = S.V_MIN
+    _, _, info5 = t5._reward(torch.zeros((1, 2)))
+    rear_known = float(t5.valid[0, list(REAR_BLIND)].mean())
+    check("a never-swept rear reads rear_known ~ 0, not ~0.5",
+          rear_known < 0.25, f"rear_known {rear_known:.2f}")
+    check("so reverse_blind fires at (nearly) full strength",
+          float(info5["terms"]["reverse_blind"][0]) < 0.7 * W_REVERSE_BLIND,
+          f"{float(info5['terms']['reverse_blind'][0]):+.3f} of "
+          f"{W_REVERSE_BLIND:+.1f}")
+    t5.dyn.v[:] = 0.0
+
+
+# --------------------------------------------------------------------------
+# 10. the pre-training audit fixes, each pinned
+# --------------------------------------------------------------------------
+
+def test_audit_fixes():
+    print("\n10. the 2026-08-13 pre-training audit fixes")
+
+    # -- the waypoint bonus pays ONCE per goal leg -----------------------
+    t = setup(new_task(1), open_room(), robot_cell=(45, 45),
+              goal_cells=((45, 45), (75, 45)))
+    t.wp[:, 0, 0], t.wp[:, 0, 1] = cw(45), cw(45)
+    t.dyn.v[:] = S.SETTLE_V + 0.01          # inside the radius, never settles
+    zero = torch.zeros((1, 2))
+    total = 0.0
+    for _ in range(50):
+        _, _, info = t._reward(zero)
+        total += float(info["terms"]["waypoint"][0])
+    check("hovering at a waypoint for 50 steps pays the +2 exactly ONCE",
+          close(total, W_WAYPOINT), f"{total:+.1f} total (was +100 before "
+          f"the fix, 10x the arrival bonus per second of orbiting)")
+    t.dyn.v[:] = 0.0                        # now settle goal 1 and advance
+    for _ in range(S.SETTLE_STEPS):
+        _, _, info = t._reward(zero)
+    check("advancing to the next goal re-arms the bonus",
+          int(t.goal_i[0]) == 1 and not bool(t.wp_paid[0]),
+          f"goal_i {int(t.goal_i[0])}, paid {bool(t.wp_paid[0])}")
+
+    # -- cold-start fraction ---------------------------------------------
+    # With the forward fan sitting entirely inside the live 200 deg FOV,
+    # the fan's validity is high even cold; the unknown-space signal now
+    # lives in the REAR dims (and in occlusion shadows). So the cold/warm
+    # contrast is asserted where it physically is: the true-blind rear.
+    import sim.tank_spec_sim as SS
+    t2 = new_task(4)
+    keep = SS.COLD_START_FRAC
+    try:
+        SS.COLD_START_FRAC = 1.0
+        t2.reset_idx(torch.arange(4))
+        cold_rear = float(t2.valid[:, list(REAR_BLIND)].mean())
+        cold_fan = float(t2.valid[:, :N_FAN].mean())
+        SS.COLD_START_FRAC = 0.0
+        t2.reset_idx(torch.arange(4))
+        warm_rear = float(t2.valid[:, list(REAR_BLIND)].mean())
+    finally:
+        SS.COLD_START_FRAC = keep
+    check("a cold start leaves the TRUE-BLIND rear unknown",
+          cold_rear < 0.30, f"{cold_rear * 100:.0f}% rear-valid when cold")
+    check("while the forward fan is live even cold - it sits inside the FOV",
+          cold_fan > 0.85, f"{cold_fan * 100:.0f}% fan-valid")
+    check("a warm start (boot pivot scan) has swept the rear",
+          warm_rear > 0.90, f"{warm_rear * 100:.0f}% rear-valid when warm")
+    check("so reverse_blind finally gets both halves of its signal",
+          warm_rear - cold_rear > 0.5,
+          f"{(warm_rear - cold_rear) * 100:.0f} points of difference")
+
+    # -- measured ray noise is applied at refresh ------------------------
+    t3 = setup(new_task(1), open_room(), robot_cell=(45, 45),
+               goal_cells=((70, 45),))
+    t3.ray_noise_std = S.RAY_NOISE_STD_M
+    torch.manual_seed(11)
+    reads = []
+    for _ in range(300):
+        r, _, _ = t3._scan()
+        reads.append(r[0].clone())
+    reads = torch.stack(reads) * S.RAY_MAX_M
+    hit_std = float(reads[:, AHEAD].std())    # centre ray: a wall hit
+    check("a hit ray carries the measured 0.0145 m noise",
+          0.010 < hit_std < 0.019, f"std {hit_std:.4f} m over 300 refreshes")
+    # Whichever rays genuinely miss - found, not assumed, so the check
+    # survives a change of fan geometry.
+    misses = (reads.min(dim=0).values >= S.RAY_MAX_M - 1e-6)
+    check("the scene contains at least one genuine max-range miss",
+          bool(misses.any()), f"{int(misses.sum())} of {reads.shape[1]} rays")
+    far = reads[:, misses]
+    check("a max-range miss stays exactly 3.0 - noise on nothing is nothing",
+          float((far - S.RAY_MAX_M).abs().max()) == 0.0,
+          f"over {int(misses.sum())} missing rays x 300 refreshes")
+
+    # -- the latency frame ring ------------------------------------------
+    t4 = setup(new_task(1), open_room(), robot_cell=(45, 45),
+               goal_cells=((70, 45),))
+    a = torch.full((1, N_ALL), 0.111)
+    b_ = torch.full((1, N_ALL), 0.222)
+    c = torch.full((1, N_ALL), 0.333)
+    t4.frames_r[:, 0], t4.frames_r[:, 1], t4.frames_r[:, 2] = a, b_, c
+    t4.delay[:] = 0
+    t4._deliver()
+    check("delay 0 delivers the newest frame and stacks the one before",
+          torch.equal(t4.rays, a) and torch.equal(t4.prev_rays, b_))
+    t4.delay[:] = 1
+    t4._deliver()
+    check("delay 1 delivers one refresh late - the policy lives in the past",
+          torch.equal(t4.rays, b_) and torch.equal(t4.prev_rays, c))
+    lo = round(S.LATENCY_MS_RANGE[0] / S.LATENCY_FRAME_MS)
+    hi = round(S.LATENCY_MS_RANGE[1] / S.LATENCY_FRAME_MS)
+    check("the per-episode draw spans the measured 80-180 ms as whole frames",
+          lo == 1 and hi == 2,
+          f"{S.LATENCY_MS_RANGE} ms -> {lo}..{hi} frames of "
+          f"{S.LATENCY_FRAME_MS:.0f} ms")
+    before = t4.frames_r[:, 0].clone()
+    t4._refresh()
+    check("a refresh AGES the history: the old newest slides one slot back",
+          torch.equal(t4.frames_r[:, 1], before))
+
+    # -- D2: the plan field comes from what the robot has OBSERVED -------
+    t5 = setup(new_task(1), wall_room(), robot_cell=(25, 20),
+               goal_cells=((75, 20),))
+    # the boot map LIES: it does not contain the wall
+    t5.world.map = open_room().unsqueeze(0).clone()
+    t5.grid.reset_idx(torch.arange(1))
+    t5.grid.prefill(to_sensor(t5.world.map), t5.dyn.x, t5.dyn.y, t5.dyn.yaw,
+                    pivot=True, env_mask=torch.ones(1, dtype=torch.bool))
+    t5._replan()
+    wp_before = float(t5.wp[0, 0, 1])
+    check("with the wall UNOBSERVED, the waypoint routes straight at it",
+          abs(wp_before - cw(20)) < 0.15,
+          f"waypoint y {wp_before:.2f}, robot y {cw(20):.2f} - the boot map "
+          f"said the way is clear")
+    geo_d = float(t5._lookup(t5.geo, t5.dyn.x, t5.dyn.y)[0]) * RES
+    check("while the REWARD field, privileged, already knows the detour",
+          geo_d > 4.0, f"geodesic {geo_d:.1f} m vs 2.5 m straight")
+    for _ in range(20):
+        # 4 refreshes confirm the wall in the OBS grid (OCCUPIED_AT 3.0,
+        # the 2026-08-19 sync); ~13 more accumulate the planner layer's
+        # votes past its own threshold - the same ~1.3 s a new wall takes
+        # to reach the deployed world_map end to end.
+        t5._refresh()
+    t5.plan[:] = t5._plan_field(torch.arange(1))
+    bx, by, _ = t5.believed_pose()
+    t5.wp, t5.wp_final = t5._descend_waypoints(t5.plan, bx, by)
+    wp_after = float(t5.wp[0, 0, 1])
+    check("after SEEING the wall, the same planner routes around it",
+          wp_after > cw(20) + 0.15,
+          f"waypoint y {wp_before:.2f} -> {wp_after:.2f}: the D2 loop "
+          f"corrected the lying boot map from observation")
+
+    # unreachable-on-the-observed-map degenerates to hold (L.4). The goal
+    # sits OUTSIDE a room SMALL enough that the pivot scan observes the
+    # whole perimeter (anything beyond the 3 m sensing range would stay
+    # unobserved, hence optimistically routable - correct D2 behaviour,
+    # which is exactly why the big-room version of this scene routes).
+    occ = torch.ones((NC, NC), dtype=torch.bool)
+    occ[35:76, 25:66] = False               # a 2 x 2 m room
+    t6 = setup(new_task(1), occ, robot_cell=(55, 45),
+               goal_cells=((90, 45),))
+    check("the scene is sealed on the OBSERVED map: the robot's cell is INF",
+          not bool(torch.isfinite(
+              t6.plan[0, int(cw(55) / t6.plan_res),
+                      int(cw(45) / t6.plan_res)])))
+    d_hold = math.hypot(float(t6.wp[0, 0, 0]) - cw(55),
+                        float(t6.wp[0, 0, 1]) - cw(45))
+    check("an unreachable goal degenerates to HOLD at the robot, not a lunge",
+          d_hold < 0.30, f"waypoint {d_hold:.2f} m from the robot")
+
+    # -- the episode budget: every generated route must be COMPLETABLE ---
+    # Run 1 drew 3-5 goals with no regard for the clock. Measured after the
+    # fact: mean route 9.88 m, which needs 39.2 s at V_MAX, against a 30 s
+    # episode. A PERFECT driver could finish only 34% of them, which is where
+    # the 76% timeout rate came from - the policy was graded on a clock it
+    # could not beat, and "hurry" and "stop cleanly" were never both possible.
+    t8 = TankTask(48, n_cells=160, res=RES, seed=23)
+    t8.reset_idx(torch.arange(48), level=torch.full((48,), 3,
+                                                    dtype=torch.long))
+    need = torch.zeros(48)
+    for e in range(48):
+        k = int(t8.n_goals[e])
+        px, py = float(t8.dyn.x[e]), float(t8.dyn.y[e])
+        run = 0.0
+        for g in range(k):
+            gx, gy = float(t8.goals[e, g, 0]), float(t8.goals[e, g, 1])
+            run += math.hypot(gx - px, gy - py)
+            px, py = gx, gy
+        need[e] = run * S.PATH_RATIO_EST / S.V_MAX + k * S.GOAL_OVERHEAD_S
+    cap = t8.episode_steps * S.CONTROL_DT
+    feasible = float((need <= cap).float().mean())
+    check("EVERY generated route fits inside the episode, for a perfect "
+          "driver", feasible == 1.0,
+          f"{feasible * 100:.0f}% feasible (run 1 was 34%); worst route "
+          f"needs {float(need.max()):.1f} s of a {cap:.0f} s episode")
+    check("and the routes still leave real headroom, not a photo finish",
+          float(need.max()) <= cap * 0.95,
+          f"worst {float(need.max()):.1f} s vs {cap:.0f} s cap")
+    check("multi-goal episodes survive the budget (plan L.5 wants 3-5)",
+          float(t8.n_goals.float().mean()) >= 2.5,
+          f"{float(t8.n_goals.float().mean()):.2f} goals per episode")
+    check("the episode is the corrected 60 s, not the 30 s of run 1",
+          t8.episode_steps == 3000, f"{t8.episode_steps} steps "
+          f"({t8.episode_steps * S.CONTROL_DT:.0f} s)")
+
+    # -- the waypoint must NOT snap to the plan grid ---------------------
+    # Snapping to 10 cm cell centres made the waypoint hop a mean 0.136 m on
+    # every refresh - a 15.2 deg bearing swing at the 0.5 m lookahead - which
+    # the policy chased, producing 1.71 steering reversals per metre. The
+    # deployed wavefront.waypoints() interpolates; so must this.
+    t9 = setup(new_task(1), open_room(), robot_cell=(20, 45),
+               goal_cells=((85, 45),), yaw=0.0)
+    on_lattice = 0
+    offsets = []
+    for _ in range(40):
+        t9.dyn.x += 0.01                      # creep along, replan each time
+        bx, by, _ = t9.believed_pose()
+        wp, _fin = t9._descend_waypoints(t9.plan, bx, by)
+        for k in range(2):
+            r = float(wp[0, k, 0]) / t9.plan_res
+            offsets.append(abs(r - math.floor(r) - 0.5))
+    on_lattice = sum(1 for o in offsets if o < 1e-4)
+    check("waypoints are interpolated, not snapped to plan-grid centres",
+          on_lattice < 0.5 * len(offsets),
+          f"{on_lattice}/{len(offsets)} landed exactly on a cell centre; "
+          f"snapping would give {len(offsets)}/{len(offsets)}")
+
+    # and the resulting stream must be smooth as the robot creeps forward
+    t10 = setup(new_task(1), open_room(), robot_cell=(20, 45),
+                goal_cells=((85, 45),), yaw=0.0)
+    prev = None
+    jumps = []
+    for _ in range(60):
+        t10.dyn.x += 0.005                    # 5 mm of travel per sample
+        bx, by, _ = t10.believed_pose()
+        wp, _fin = t10._descend_waypoints(t10.plan, bx, by)
+        cur = wp[0, 0].clone()
+        if prev is not None:
+            jumps.append(float((cur - prev).norm()))
+        prev = cur
+    worst = max(jumps)
+    check("a 5 mm robot move never jerks the waypoint by a whole plan cell",
+          worst < t10.plan_res,
+          f"worst waypoint jump {worst:.4f} m for a 0.005 m move; the plan "
+          f"cell is {t10.plan_res:.2f} m")
+
+    # -- pose drift bends the observation, never the reward --------------
+    t7 = setup(new_task(1), open_room(), robot_cell=(45, 45),
+               goal_cells=((70, 45),))
+    t7.wp[:, 0, 0], t7.wp[:, 0, 1] = cw(45) + 1.0, cw(45)   # 1 m dead ahead
+    o_true = t7.observations()[0, 0]
+    _, _, info_a = t7._reward(torch.zeros((1, 2)))
+    t7.drift_x[:] = 0.4                  # believes it is 0.4 m further along
+    o_drift = t7.observations()[0, 0]
+    _, _, info_b = t7._reward(torch.zeros((1, 2)))
+    check("drift moves the BELIEVED waypoint distance",
+          close(o_true - o_drift, 0.4 / S.RAY_MAX_M, 1e-4),
+          f"{float(o_true):.3f} -> {float(o_drift):.3f}")
+    same = all(torch.allclose(info_a["terms"][k], info_b["terms"][k])
+               for k in info_a["terms"])
+    check("and changes NOTHING in the reward, which stays privileged", same)
+
+
+# --------------------------------------------------------------------------
+
+def main():
+    print("=" * 74)
+    print("tank_task.py - the observation contract and the twelve reward terms")
+    print("=" * 74)
+    print(f"  {TankTask(1, n_cells=NC)}")
+    test_observation_contract()
+    test_geodesic_beats_euclidean()
+    test_progress_is_to_the_goal()
+    test_settle_gate()
+    test_reverse_gating()
+    test_reward_magnitudes()
+    test_replan_does_not_pay()
+    test_term_hygiene()
+    test_sensing_signature()
+    test_audit_fixes()
+    print("\n" + "=" * 74)
+    if FAILED:
+        print(f"FAILED: {len(FAILED)} check(s)")
+        for f in FAILED:
+            print(f"  - {f}")
+        return 1
+    print("ALL CHECKS PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

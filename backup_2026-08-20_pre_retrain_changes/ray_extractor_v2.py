@@ -1,0 +1,298 @@
+"""ray_extractor_v2.py - 32 rays plus the validity flags, for the v2 policy.
+
+The deployed `ray_extractor.py` produces 16 rays and cannot say whether a
+reading of RAY_MAX means "clear to 3 m" or "never looked". The v2 policy is
+trained on both halves of that distinction (obs idx 48..79), so deployment
+needs a grid that tracks VISIBILITY, not just hits.
+
+WHAT IS NEW HERE
+
+  observed[]        a second bool grid, rolled in lockstep with the hit grid.
+                    A cell becomes observed once a sensor ray has actually
+                    reached it. Cells behind a return stay unobserved, which
+                    is what makes an occluded region distinguishable from an
+                    empty one.
+
+  32 rays           index 0 dead ahead, advancing counter-clockwise at
+                    11.25 deg, matching sim_grid.rays() exactly.
+
+  valid[]           a ray is valid when it hit something, or when at least
+                    OBSERVED_FRACTION of the cells along it are observed.
+
+HOW VISIBILITY IS MARKED FROM A REAL CLOUD
+
+The simulator marches rays against ground truth. Deployment has no ground
+truth, only returns, so the marking is driven by the returns themselves:
+points are binned by azimuth, the NEAREST return in each bin is where that
+ray stopped, and the cells between the sensor and it are marked observed.
+
+That is faithful in the way that matters. A bin with no returns is never
+marked, so the rear arc the tank's own body blanks stays correctly
+unobserved instead of being quietly claimed as free. Marking a fixed fan of
+rays across the full 360 instead would assert observation of exactly the
+sectors the sensor cannot see, which is the bug the validity flags exist to
+prevent.
+
+Binning also decouples cost from cloud size: 720 bins is finer than one cell
+at RAY_MAX (0.05 m subtends 0.95 deg at 3 m), so nothing is lost.
+
+The rays are cast from the ROBOT CENTRE while visibility is marked from the
+SENSOR, 0.0575 m ahead of it. That asymmetry is deliberate and copied from
+the sim: the policy reasons about its own body, the physics of what can be
+seen belongs to the sensor.
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from ray_extractor import (BAND_Z_MAX, BAND_Z_MIN, DECAY, HIT_INCREMENT,
+                           HIT_MAX, OCCUPIED_AT, RAY_MIN_M, RESOLUTION,
+                           SELF_RADIUS, WINDOW_M, OccupancyGrid)
+
+# Sim-matched. Sources: sim/tank_spec_sim.py and sim/sim_grid.py.
+N_RAYS = 32                       # S.N_RAYS
+RAY_MAX = 3.0                     # S.RAY_MAX_M
+OBSERVED_FRACTION = 0.9           # sim_grid.OBSERVED_FRACTION
+SENSOR_FORWARD_OFFSET_M = 0.0575  # sim_grid.SENSOR_FORWARD_OFFSET_M
+
+LOW_RAY_MAX = 1.5                 # S.LOW_RAY_MAX_M, the honest edge of the
+                                  # sensor for something lying on the floor
+
+MARK_BINS = 720                   # azimuth bins for visibility marking
+MARK_MAX_M = 4.0                  # half the 8 m window; beyond this nothing
+                                  # in the observation can reference a cell
+
+
+def _shift2d(a: np.ndarray, dx: int, dy: int, fill) -> np.ndarray:
+    """Roll a grid by whole cells and clear what rolled in. Matches
+    OccupancyGrid.recenter so the two grids never drift apart."""
+    n = a.shape[0]
+    if abs(dx) >= n or abs(dy) >= n:
+        a[:] = fill
+        return a
+    a = np.roll(a, shift=(-dy, -dx), axis=(0, 1))
+    if dx > 0:
+        a[:, -dx:] = fill
+    elif dx < 0:
+        a[:, :-dx] = fill
+    if dy > 0:
+        a[-dy:, :] = fill
+    elif dy < 0:
+        a[:-dy, :] = fill
+    return a
+
+
+class OccupancyGridV2(OccupancyGrid):
+    """Rolling grid that also remembers what it has actually looked at."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.observed = np.zeros((self.n, self.n), dtype=bool)
+        # Second hit grid: returns BELOW the main band's floor. Cables and
+        # socks the tank drives over, and the 0.033 to 0.07 m things that stop
+        # it dead and which the main band cannot see.
+        self.low = np.zeros((self.n, self.n), dtype=np.float32)
+        step = self.res * 0.5
+        self._t = np.arange(1, int(math.ceil(MARK_MAX_M / step)) + 1,
+                            dtype=np.float32) * step
+        self._t_ray = self._t[self._t <= RAY_MAX]
+        edges = np.linspace(-math.pi, math.pi, MARK_BINS + 1, dtype=np.float64)
+        self._bin_mid = (0.5 * (edges[:-1] + edges[1:])).astype(np.float32)
+
+    # -- geometry -----------------------------------------------------------
+
+    def recenter(self, robot_xy) -> None:
+        nx, ny = self._lattice(robot_xy)
+        if not self._initialised:
+            super().recenter(robot_xy)
+            self.observed[:] = False
+            return
+        dx, dy = nx - self._ox, ny - self._oy
+        super().recenter(robot_xy)
+        if dx or dy:
+            self.observed = _shift2d(self.observed, dx, dy, False)
+            self.low = _shift2d(self.low, dx, dy, 0.0)
+
+    def _cells(self, px: np.ndarray, py: np.ndarray):
+        ix = np.floor(px / self.res).astype(np.int64) - self._ox
+        iy = np.floor(py / self.res).astype(np.int64) - self._oy
+        inside = (ix >= 0) & (ix < self.n) & (iy >= 0) & (iy < self.n)
+        return np.clip(ix, 0, self.n - 1), np.clip(iy, 0, self.n - 1), inside
+
+    # -- update -------------------------------------------------------------
+
+    def update(self, points: np.ndarray, robot_xy, yaw: float = 0.0) -> int:
+        """Fold one cloud in: accumulate hits AND mark what was seen.
+
+        `points` is (N, 3) odom-frame XYZ with the floor at z = 0, exactly as
+        the v1 extractor expects. `yaw` places the sensor ahead of the centre
+        of rotation; pass the robot's heading in radians.
+        """
+        # The visibility pass has to run BEFORE the parent's decay, because
+        # it is what says which cells are allowed to fade. Recentre first so
+        # _cells() is valid, then mark, then hand the mask down.
+        self.recenter(robot_xy)
+        seen_now = self._visibility(points, robot_xy, yaw)
+        if seen_now is not None:
+            # Before the paint pass, not after: a scan whose in-band returns
+            # all sit beyond INTEGRATE_MAX_M paints nothing, but it looked
+            # through everything up to them, and the validity flags need it.
+            self.observed |= seen_now
+        used = super().update(points, robot_xy, seen=seen_now)
+        self._accumulate_low(points, robot_xy, seen_now)
+        return used
+
+    def _accumulate_low(self, points, robot_xy, seen_now) -> None:
+        """Fold returns BELOW the band floor into the low grid.
+
+        Same accumulate-and-decay rule as the main grid, so a low reading
+        means the same kind of thing a main reading does. Only cells the scan
+        actually looked through fade, for the same reason the main grid does:
+        the tank is blind behind itself and fading what it cannot see is not
+        forgetting, it is losing information.
+        """
+        if self.decay < 1.0:
+            if seen_now is None:
+                self.low *= self.decay
+            else:
+                np.multiply(self.low, np.where(seen_now, self.decay, 1.0),
+                            out=self.low, casting="unsafe")
+        p = np.asarray(points, dtype=np.float32)
+        keep = np.zeros(len(p), dtype=bool)
+        if len(p):
+            z = p[:, 2]
+            keep = (z > 0.0) & (z < self.z_min)      # under the main band
+            if self.self_radius > 0.0:
+                dx = p[:, 0] - float(robot_xy[0])
+                dy = p[:, 1] - float(robot_xy[1])
+                d2 = dx * dx + dy * dy
+                keep &= (d2 >= self.self_radius ** 2) & (d2 <= LOW_RAY_MAX ** 2)
+        p = p[keep]
+        if not len(p):
+            self._fade_unconfirmed(self.low, None, seen_now)
+            return
+        ix, iy, inside = self._cells(p[:, 0], p[:, 1])
+        ix, iy = ix[inside], iy[inside]
+        if not len(ix):
+            self._fade_unconfirmed(self.low, None, seen_now)
+            return
+        flat = np.bincount(iy * self.n + ix, minlength=self.n * self.n)
+        # One scan, one vote per cell, and pending evidence expires unless it
+        # keeps arriving - the same consecutive-evidence rule as the main
+        # grid. See UNCONFIRMED_DECAY in ray_extractor.py.
+        hit = flat.reshape(self.n, self.n) > 0
+        self._fade_unconfirmed(self.low, hit, seen_now)
+        self.low += hit.astype(np.float32)
+        np.clip(self.low, 0.0, HIT_MAX, out=self.low)
+
+    def _visibility(self, points: np.ndarray, robot_xy, yaw: float):
+        """Cells this scan actually looked through, (n, n) bool or None.
+
+        Returns from the cloud are binned by azimuth; the nearest return in a
+        bin is where that ray stopped, and everything between the sensor and
+        it was looked through. A bin with no returns is never marked, so the
+        arc the tank's own body blanks stays correctly unknown rather than
+        being claimed as free.
+        """
+        p = np.asarray(points, dtype=np.float32)
+        z = p[:, 2]
+        keep = (z >= self.z_min) & (z <= self.z_max)
+        if self.self_radius > 0.0:
+            dx = p[:, 0] - float(robot_xy[0])
+            dy = p[:, 1] - float(robot_xy[1])
+            keep &= (dx * dx + dy * dy) >= (self.self_radius ** 2)
+        p = p[keep]
+        if len(p) == 0:
+            return None
+
+        sx = float(robot_xy[0]) + SENSOR_FORWARD_OFFSET_M * math.cos(yaw)
+        sy = float(robot_xy[1]) + SENSOR_FORWARD_OFFSET_M * math.sin(yaw)
+
+        dx = p[:, 0] - sx
+        dy = p[:, 1] - sy
+        rng = np.hypot(dx, dy)
+        az = np.arctan2(dy, dx)
+
+        b = np.floor((az + math.pi) / (2.0 * math.pi) * MARK_BINS).astype(np.int64)
+        np.clip(b, 0, MARK_BINS - 1, out=b)
+        # Nearest return per bin is where that ray stopped.
+        nearest = np.full(MARK_BINS, np.inf, dtype=np.float32)
+        np.minimum.at(nearest, b, rng.astype(np.float32))
+        live = np.isfinite(nearest)
+        if not live.any():
+            return None
+
+        ang = self._bin_mid[live]
+        stop = np.minimum(nearest[live], MARK_MAX_M)
+        t = self._t                                            # (S,)
+        px = sx + np.cos(ang)[:, None] * t[None, :]
+        py = sy + np.sin(ang)[:, None] * t[None, :]
+        ix, iy, inside = self._cells(px, py)
+        # Up to and including the return; everything past it is occluded.
+        seen = inside & (t[None, :] <= stop[:, None] + 0.5 * self.res)
+        out = np.zeros((self.n, self.n), dtype=bool)
+        out[iy[seen], ix[seen]] = True
+        return out
+
+    # -- extraction ---------------------------------------------------------
+
+    def extract_rays_v2(self, robot_xy, yaw: float, n_rays: int = N_RAYS,
+                        max_range: float = RAY_MAX):
+        """March the grid. Returns (dist (R,), valid (R,) bool).
+
+        Index 0 is dead ahead, advancing counter-clockwise. Misses read
+        `max_range`. Mirrors sim_grid.rays() term for term.
+        """
+        occ = self.occupied_mask()
+        t = self._t_ray if max_range == RAY_MAX else \
+            self._t[self._t <= max_range]
+        offs = np.arange(n_rays, dtype=np.float32) * (2.0 * math.pi / n_rays)
+        ang = (float(yaw) + offs).astype(np.float32)
+
+        rx, ry = float(robot_xy[0]), float(robot_xy[1])
+        px = rx + np.cos(ang)[:, None] * t[None, :]
+        py = ry + np.sin(ang)[:, None] * t[None, :]
+        ix, iy, inside = self._cells(px, py)
+
+        hit = occ[iy, ix] & inside & (t[None, :] >= RAY_MIN_M)
+        any_hit = hit.any(axis=-1)
+        first = np.argmax(hit, axis=-1)
+        dist = np.where(any_hit, t[first], max_range).astype(np.float32)
+
+        obs_along = self.observed[iy, ix] & inside
+        frac = obs_along.mean(axis=-1)
+        valid = any_hit | (frac >= OBSERVED_FRACTION)
+        return np.clip(dist, 0.0, max_range), valid
+
+    def extract_low_rays(self, robot_xy, yaw: float, n_rays: int = N_RAYS,
+                         max_range: float = LOW_RAY_MAX):
+        """Distance to the nearest LOW thing per direction. Mirrors
+        sim_grid.low_rays(). A miss reads `max_range`, which means "nothing
+        low within 1.5 m", NOT "clear to 3 m"."""
+        occ = self.low >= self.occupied_at
+        t = self._t[self._t <= max_range]
+        offs = np.arange(n_rays, dtype=np.float32) * (2.0 * math.pi / n_rays)
+        ang = (float(yaw) + offs).astype(np.float32)
+        rx, ry = float(robot_xy[0]), float(robot_xy[1])
+        px = rx + np.cos(ang)[:, None] * t[None, :]
+        py = ry + np.sin(ang)[:, None] * t[None, :]
+        ix, iy, inside = self._cells(px, py)
+        hit = occ[iy, ix] & inside & (t[None, :] >= RAY_MIN_M)
+        any_hit = hit.any(axis=-1)
+        first = np.argmax(hit, axis=-1)
+        dist = np.where(any_hit, t[first], max_range).astype(np.float32)
+        return np.clip(dist, 0.0, max_range)
+
+    def coverage(self, robot_xy, yaw: float, n_rays: int = N_RAYS) -> float:
+        """Fraction of rays that are valid. The measured steady value on the
+        real robot standing still is 9/16 = 0.5625."""
+        return float(self.extract_rays_v2(robot_xy, yaw, n_rays)[1].mean())
+
+
+__all__ = ["OccupancyGridV2", "N_RAYS", "RAY_MAX", "OBSERVED_FRACTION",
+           "SENSOR_FORWARD_OFFSET_M", "BAND_Z_MIN", "BAND_Z_MAX", "LOW_RAY_MAX",
+           "RESOLUTION", "WINDOW_M", "OCCUPIED_AT", "SELF_RADIUS", "RAY_MIN_M",
+           "HIT_INCREMENT", "HIT_MAX", "DECAY"]

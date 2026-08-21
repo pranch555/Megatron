@@ -1,0 +1,271 @@
+"""tank_runtime_v3.py - deployment runtime for the RETRAINED (v3) policy.
+
+`tank_runtime_v2.py` is left exactly as it is: it carries the contract of the
+checkpoints that actually drove the tank, and nothing about a retrain should
+be able to break a stack that works. This file is the v3 twin.
+
+WHAT CHANGED, and why each change exists (all from chnages.md /
+aug20night.md, applied to the simulator on 2026-08-20):
+
+  OBSERVATION 144 -> 258 dims, and every offset is DERIVED from
+  `sensor_fan.py` rather than typed. Three reward terms once read the wrong
+  compass directions because indices were hand-written twice; deriving them
+  is the structural fix.
+
+  THE RAY FAN is the front 150 degrees at 50 rays (3.00 deg spacing, a 5 cm
+  chair leg resolvable from 0.96 m instead of 0.25 m) plus 13 coarse rear
+  sectors carrying range, validity AND the low channel, so reversing for
+  extraction is not blind.
+
+  A GOAL BLOCK (idx 10..12): distance and bearing to the current goal. The
+  old policy had no concept of the goal at all, so when the waypoint stream
+  was wrong it was structurally unable to notice.
+
+  12.5 Hz DECISIONS. The policy is asked once per sensor refresh, and the
+  command it returns is held for the four 50 Hz body steps in between while
+  the EMA keeps filtering per body step. That is what the simulator does
+  (S.POLICY_DECIM), and it is also what the LiDAR can actually feed: at
+  50 Hz three of every four decisions saw a byte-identical scan.
+
+  Call `step()` at the CLOUD cadence and `tick()` at 50 Hz - or just call
+  `step()` at 50 Hz and it will hold internally, whichever fits the node.
+
+Everything else - the units and signs contract, the EMA, the wheel
+arithmetic, the reverse asymmetry - is unchanged from v2 and is still
+authoritative.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import sys
+from typing import Optional, Sequence, Tuple
+
+import numpy as np
+import torch
+from torch import nn
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "sim"))
+sys.path.insert(0, HERE)
+import tank_spec_sim as S                                   # noqa: E402
+import sensor_fan as FAN                                    # noqa: E402
+from tank_runtime_v2 import cmd_to_wheels                   # noqa: E402
+
+N_FAN = FAN.N_FAN
+N_REAR = FAN.N_REAR
+N_ALL = FAN.N_ALL
+
+# Layout, derived exactly as sim/tank_task.py derives it.
+O_RAY = 19
+O_VALID = O_RAY + N_FAN
+O_PREV = O_VALID + N_FAN
+O_LOW = O_PREV + N_FAN
+O_REAR = O_LOW + N_FAN
+O_REAR_VALID = O_REAR + N_REAR
+O_REAR_LOW = O_REAR_VALID + N_REAR
+OBS_DIM = O_REAR_LOW + N_REAR                # 258 at 50 fan + 13 rear
+
+RAY_ANGLES = np.asarray(FAN.all_angles_rad(), dtype=np.float32)
+LOOKAHEADS_M = (0.5, 1.2)                    # sim/tank_task.py LOOKAHEADS_M
+
+
+def build_actor() -> nn.Sequential:
+    """OBS_DIM-128-128-64-2, ELU. Matches the actor v3 checkpoints hold."""
+    return nn.Sequential(
+        nn.Linear(OBS_DIM, 128), nn.ELU(),
+        nn.Linear(128, 128), nn.ELU(),
+        nn.Linear(128, 64), nn.ELU(),
+        nn.Linear(64, 2),
+    )
+
+
+def load_actor(ckpt_path: str, device: str = "cpu") -> nn.Sequential:
+    """Load an rsl_rl checkpoint, keeping only the actor.
+
+    `weights_only=False` is required for rsl_rl checkpoints - a long-standing
+    quirk recorded in CLAUDE.md section 2. `strict=True` on purpose: loading
+    a 144-dim v2 checkpoint here must fail loudly, not silently half-load.
+    """
+    ck = torch.load(ckpt_path, map_location=device, weights_only=False)
+    sd = ck.get("model_state_dict", ck)
+    actor_sd = {k[len("actor."):]: v for k, v in sd.items()
+                if k.startswith("actor.")}
+    if not actor_sd:
+        raise ValueError(f"{ckpt_path} holds no actor.* weights")
+    net = build_actor()
+    net.load_state_dict(actor_sd, strict=True)
+    net.to(device).eval()
+    for p in net.parameters():
+        p.requires_grad_(False)
+    return net
+
+
+class TankPolicyV3:
+    """Stateful runtime for the v3 policy: decides at 12.5 Hz, drives at 50.
+
+    Units and signs, which are the contract:
+      pose      (x, y, yaw) in the odom frame, metres, yaw radians CCW+
+      waypoints world-frame (x, y), from wavefront.waypoints(blocked=...)
+      goal      world-frame (x, y) of the CURRENT goal
+      v         body forward velocity, m/s
+      w         yaw rate, rad/s, CCW positive
+      rays      (N_ALL,) metres in RAY_ANGLES order: N_FAN fan rays
+                spanning the front FAN_DEG (index 0 rightmost, advancing
+                CCW), then N_REAR rear sectors tiling the arc behind it
+      valid     (N_ALL,) bool or 0/1, same order
+      low       (N_ALL,) metres below the band, clipped 1.5 m, same order
+    """
+
+    def __init__(self, ckpt_path: str, device: str = "cpu"):
+        self.device = device
+        self.net = load_actor(ckpt_path, device)
+        self.reset()
+
+    def reset(self) -> None:
+        self.cmd_v = 0.0
+        self.cmd_w = 0.0
+        self.prev_action = np.zeros(2, dtype=np.float32)
+        # Sim boots both frames at 1.0, i.e. normalised RAY_MAX, with nothing
+        # yet observed. Matching that matters: the real grid needs 5.54 s to
+        # fill, so the first seconds of a drive genuinely are this state.
+        self.rays_n = np.ones(N_ALL, dtype=np.float32)
+        self.prev_rays_n = np.ones(N_ALL, dtype=np.float32)
+        self.valid = np.zeros(N_ALL, dtype=np.float32)
+        # 1.0 means "nothing low within 1.5 m", which is the right boot state
+        self.low_n = np.ones(N_ALL, dtype=np.float32)
+        self.n_scans = 0
+        self._held = 0
+
+    # -- sensing ------------------------------------------------------------
+
+    def push_scan(self, rays_m: Sequence[float], valid: Sequence[bool],
+                  low_m: Optional[Sequence[float]] = None) -> None:
+        """Fold one ray refresh in, at the cloud cadence. Not every step.
+
+        Arrays are N_ALL long, in RAY_ANGLES order. `low_m` is the
+        low-obstacle channel in metres, normalised by 1.5 m rather than 3.0;
+        omitting it holds the previous frame, which is the right behaviour
+        for a scan that produced no usable floor returns.
+        """
+        r = np.asarray(rays_m, dtype=np.float32)
+        if r.shape != (N_ALL,):
+            raise ValueError(f"rays must be ({N_ALL},), got {r.shape}")
+        self.prev_rays_n = self.rays_n
+        self.rays_n = np.clip(r / S.RAY_MAX_M, 0.0, 1.0).astype(np.float32)
+        self.valid = np.asarray(valid, dtype=np.float32).reshape(N_ALL)
+        if low_m is not None:
+            lo = np.asarray(low_m, dtype=np.float32).reshape(N_ALL)
+            self.low_n = np.clip(lo / S.LOW_RAY_MAX_M, 0.0,
+                                 1.0).astype(np.float32)
+        self.n_scans += 1
+
+    # -- observation --------------------------------------------------------
+
+    def build_obs(self, pose, waypoints, goal, v: float, w: float,
+                  is_final: bool = False,
+                  req_heading: Optional[float] = None) -> np.ndarray:
+        """Assemble the OBS_DIM vector. Layout derived; see sim/tank_task.py."""
+        x, y, yaw = float(pose[0]), float(pose[1]), float(pose[2])
+        o = np.zeros(OBS_DIM, dtype=np.float32)
+
+        if len(waypoints) < 2:
+            raise ValueError("need two waypoints; the planner returned "
+                             f"{len(waypoints)}")
+        for k in range(2):
+            dx = float(waypoints[k][0]) - x
+            dy = float(waypoints[k][1]) - y
+            bear = math.atan2(dy, dx) - yaw
+            base = 0 if k == 0 else 3
+            o[base] = min(math.hypot(dx, dy) / S.RAY_MAX_M, 1.0)
+            o[base + 1] = math.sin(bear)
+            o[base + 2] = math.cos(bear)
+
+        if req_heading is not None:
+            o[6] = math.sin(req_heading)
+            o[7] = math.cos(req_heading)
+            o[8] = 1.0
+        o[9] = 1.0 if is_final else 0.0
+
+        # the goal block: the sanity reference the v2 policy never had
+        gdx = float(goal[0]) - x
+        gdy = float(goal[1]) - y
+        gbear = math.atan2(gdy, gdx) - yaw
+        o[10] = min(math.hypot(gdx, gdy) / S.RAY_MAX_M, 1.0)
+        o[11] = math.sin(gbear)
+        o[12] = math.cos(gbear)
+
+        o[13] = v / S.V_MAX
+        o[14] = w / S.W_MAX
+        o[15] = self.cmd_v / S.V_MAX
+        o[16] = self.cmd_w / S.W_MAX
+        o[17:19] = self.prev_action
+
+        o[O_RAY:O_VALID] = self.rays_n[:N_FAN]
+        o[O_VALID:O_PREV] = self.valid[:N_FAN]
+        o[O_PREV:O_LOW] = self.prev_rays_n[:N_FAN]
+        o[O_LOW:O_REAR] = self.low_n[:N_FAN]
+        o[O_REAR:O_REAR_VALID] = self.rays_n[N_FAN:]
+        o[O_REAR_VALID:O_REAR_LOW] = self.valid[N_FAN:]
+        o[O_REAR_LOW:OBS_DIM] = self.low_n[N_FAN:]
+        return o
+
+    # -- step ---------------------------------------------------------------
+
+    def act(self, obs: np.ndarray) -> np.ndarray:
+        with torch.no_grad():
+            t = torch.from_numpy(np.asarray(obs, dtype=np.float32)) \
+                .to(self.device)
+            a = self.net(t.unsqueeze(0)).squeeze(0).cpu().numpy()
+        return np.clip(a, -1.0, 1.0).astype(np.float32)
+
+    def decide(self, pose, waypoints, goal, v: float, w: float,
+               is_final: bool = False,
+               req_heading: Optional[float] = None) -> Tuple[float, float]:
+        """A POLICY decision (12.5 Hz): run the network, then one EMA tick.
+        Returns the filtered (v_cmd, w_cmd)."""
+        obs = self.build_obs(pose, waypoints, goal, v, w, is_final,
+                             req_heading)
+        a = self.act(obs)
+        # v is asymmetric on purpose: reverse exists for extraction, not travel
+        self._v_target = float(a[0] * S.V_MAX if a[0] >= 0
+                               else a[0] * abs(S.V_MIN))
+        self._w_target = float(a[1] * S.W_MAX)
+        self.prev_action = a
+        self._held = 0
+        return self.tick()
+
+    def tick(self) -> Tuple[float, float]:
+        """One 50 Hz BODY step under the current decision: advance the EMA.
+
+        The simulator filters per body step while the action is held, so the
+        deployed loop must too - the EMA is observation state, and a
+        mismatch here is a sim-to-real gap in the one filter the policy can
+        see itself through."""
+        self.cmd_v = S.CMD_EMA * self.cmd_v + (1.0 - S.CMD_EMA) * \
+            getattr(self, "_v_target", 0.0)
+        self.cmd_w = S.CMD_EMA * self.cmd_w + (1.0 - S.CMD_EMA) * \
+            getattr(self, "_w_target", 0.0)
+        self._held += 1
+        return self.cmd_v, self.cmd_w
+
+    def step(self, pose, waypoints, goal, v: float, w: float,
+             is_final: bool = False,
+             req_heading: Optional[float] = None) -> Tuple[float, float]:
+        """Call at 50 Hz and let the runtime decimate itself: the network
+        runs once every S.POLICY_DECIM calls, the EMA advances every call."""
+        if self._held >= S.POLICY_DECIM or not hasattr(self, "_v_target"):
+            return self.decide(pose, waypoints, goal, v, w, is_final,
+                               req_heading)
+        return self.tick()
+
+    def step_wheels(self, *args, **kwargs) -> Tuple[float, float]:
+        """`step()` then the wheel arithmetic. Returns (left, right) rad/s."""
+        return cmd_to_wheels(*self.step(*args, **kwargs))
+
+
+__all__ = ["TankPolicyV3", "build_actor", "load_actor", "cmd_to_wheels",
+           "OBS_DIM", "N_FAN", "N_REAR", "N_ALL", "RAY_ANGLES",
+           "LOOKAHEADS_M", "O_RAY", "O_VALID", "O_PREV", "O_LOW",
+           "O_REAR", "O_REAR_VALID", "O_REAR_LOW"]

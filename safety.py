@@ -1,0 +1,227 @@
+"""Safety layer sitting between TankPolicy and the motors.
+
+The trained policy is the primary obstacle avoider. This layer is a backstop
+for the failure modes the policy structurally cannot handle: stale sensors, a
+human hitting the kill switch, and obstacles the policy drove into anyway
+(including ones LiDAR cannot see, like glass).
+
+Order of precedence, highest first:
+  1. estop        - latched, cleared only by an explicit clear_estop()
+  2. watchdog     - odom or scan data older than the allowed age
+  3. blocked      - something inside the stop distance in the forward arc
+  4. speed cap    - proportional scaling down to the configured ceiling
+
+BLOCKED IS NOT A FULL STOP, ON PURPOSE
+--------------------------------------
+Zeroing both wheels when an obstacle is close deadlocks the robot: the
+navigator has no reverse gear (v_cmd is 0..0.5 m/s by construction), so a tank
+stopped nose-to-wall can never earn its way out. Instead the layer decomposes
+the command into a common forward part and a differential turn part, zeroes
+only the forward part, and lets the turn through. The robot pivots in place
+until the forward arc clears, then resumes. Spinning in place is safe because
+the footprint is a circle of ROBOT_RADIUS about the origin.
+
+The speed cap scales both wheels by a common factor rather than clipping each
+independently, so the commanded turn radius is preserved. Independent clipping
+would silently straighten out turns near the cap, which is exactly when the
+robot is moving fastest.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass, field
+
+# Rays within +-45 degrees of straight ahead (16 rays, 22.5 deg apart).
+FORWARD_ARC = (0, 1, 2, 14, 15)
+
+STATE_OK = "ok"
+STATE_ESTOP = "estop"
+STATE_WATCHDOG_ODOM = "watchdog_odom"
+STATE_WATCHDOG_SCAN = "watchdog_scan"
+STATE_BLOCKED = "blocked"
+STATE_CAPPED = "capped"
+STATE_NO_GOAL = "no_goal"
+STATE_DIVERGED = "diverged"
+
+
+@dataclass
+class SafetyConfig:
+    stop_distance: float = 0.25      # m, ROBOT_RADIUS 0.18 plus a 7 cm margin
+    forward_arc: tuple = FORWARD_ARC
+    max_wheel_radps: float = 18.0    # lower this hard for the first drives
+    odom_max_age: float = 0.15       # s, FAST-LIO2 runs well above 50 Hz
+    scan_max_age: float = 0.50       # s, extractor runs at ~10 Hz
+    require_goal: bool = True
+    # Localisation plausibility. FAST-LIO can diverge outright - after fast
+    # pivots the estimator blew up and kept publishing FRESH messages while
+    # reporting a stationary tank at 9791 m, moving 600 m per sample. Age checks
+    # cannot catch that: the data is recent, just invented. Any pose implying a
+    # speed the tank physically cannot reach is rejected and the stop LATCHES,
+    # because a diverged estimator does not recover on its own.
+    max_plausible_speed: float = 1.2      # m/s; the tank tops out near 0.36
+    max_plausible_jump: float = 0.30      # m between consecutive poses
+    stop_persistence: int = 1        # consecutive blocked samples before acting
+    log_transitions: bool = True
+
+
+@dataclass
+class SafetyStatus:
+    state: str = STATE_OK
+    wl: float = 0.0
+    wl_in: float = 0.0
+    wr: float = 0.0
+    wr_in: float = 0.0
+    min_forward_ray: float = 0.0
+    reasons: list = field(default_factory=list)
+
+    @property
+    def intervened(self) -> bool:
+        return self.state != STATE_OK
+
+
+class SafetyLayer:
+    def __init__(self, cfg: SafetyConfig | None = None, clock=time.monotonic):
+        self.cfg = cfg or SafetyConfig()
+        self._clock = clock
+        self._estop = False
+        self._last_odom = None
+        self._last_scan = None
+        self._last_pose = None
+        self._diverged = False
+        self._diverge_reason = ""
+        self._have_goal = not self.cfg.require_goal
+        self._blocked_count = 0
+        self._last_state = STATE_OK
+
+    # -- inputs from the control loop ---------------------------------------
+
+    def feed_odom(self, t: float | None = None) -> None:
+        self._last_odom = self._clock() if t is None else t
+
+    def feed_pose(self, x: float, y: float, t: float | None = None) -> bool:
+        """Check a pose for physical plausibility. False means diverged.
+
+        Call once per control step with the pose actually being used. Latches,
+        so a single implausible sample stops the robot until clear_estop().
+        """
+        now = self._clock() if t is None else t
+        prev = self._last_pose
+        self._last_pose = (x, y, now)
+        if prev is None:
+            return True
+        dt = now - prev[2]
+        if dt <= 1e-6:
+            return True
+        jump = math.hypot(x - prev[0], y - prev[1])
+        speed = jump / dt
+        if jump > self.cfg.max_plausible_jump or \
+                speed > self.cfg.max_plausible_speed:
+            self._diverged = True
+            self._diverge_reason = (
+                f"pose jumped {jump:.2f} m in {dt * 1000:.0f} ms "
+                f"({speed:.1f} m/s); the tank cannot exceed "
+                f"{self.cfg.max_plausible_speed:.1f} m/s. Localisation has "
+                f"diverged - restart FAST-LIO.")
+            return False
+        return True
+
+    def feed_scan(self, t: float | None = None) -> None:
+        self._last_scan = self._clock() if t is None else t
+
+    def set_goal_valid(self, valid: bool) -> None:
+        self._have_goal = valid or not self.cfg.require_goal
+
+    def estop(self) -> None:
+        """Latch the emergency stop. Survives until clear_estop()."""
+        self._estop = True
+
+    def clear_diverged(self) -> None:
+        """Clear a latched divergence. Only after restarting FAST-LIO."""
+        self._diverged = False
+        self._diverge_reason = ""
+        self._last_pose = None
+
+    def clear_estop(self) -> None:
+        self._estop = False
+
+    @property
+    def estopped(self) -> bool:
+        return self._estop
+
+    # -- the gate -----------------------------------------------------------
+
+    def filter(self, wl: float, wr: float, rays) -> SafetyStatus:
+        """Gate one wheel command. Returns the command actually to be sent."""
+        cfg = self.cfg
+        now = self._clock()
+        st = SafetyStatus(wl_in=wl, wr_in=wr)
+
+        fwd = [float(rays[i]) for i in cfg.forward_arc] if rays is not None else []
+        st.min_forward_ray = min(fwd) if fwd else float("inf")
+
+        # 1. latched estop
+        if self._estop:
+            st.state = STATE_ESTOP
+            st.reasons.append("estop latched")
+            return self._finish(st, 0.0, 0.0)
+
+        # 2. localisation divergence, latched
+        if self._diverged:
+            st.state = STATE_DIVERGED
+            st.reasons.append(self._diverge_reason)
+            return self._finish(st, 0.0, 0.0)
+
+        # 3. watchdogs
+        if self._last_odom is None or (now - self._last_odom) > cfg.odom_max_age:
+            age = float("inf") if self._last_odom is None else now - self._last_odom
+            st.state = STATE_WATCHDOG_ODOM
+            st.reasons.append(f"odom age {age:.3f}s > {cfg.odom_max_age}s")
+            return self._finish(st, 0.0, 0.0)
+        if self._last_scan is None or (now - self._last_scan) > cfg.scan_max_age:
+            age = float("inf") if self._last_scan is None else now - self._last_scan
+            st.state = STATE_WATCHDOG_SCAN
+            st.reasons.append(f"scan age {age:.3f}s > {cfg.scan_max_age}s")
+            return self._finish(st, 0.0, 0.0)
+
+        # 4. no goal
+        if not self._have_goal:
+            st.state = STATE_NO_GOAL
+            st.reasons.append("no valid goal")
+            return self._finish(st, 0.0, 0.0)
+
+        # 5. forward arc blocked: kill forward motion, keep the pivot
+        if st.min_forward_ray < cfg.stop_distance:
+            self._blocked_count += 1
+        else:
+            self._blocked_count = 0
+        if self._blocked_count >= cfg.stop_persistence:
+            common = 0.5 * (wl + wr)
+            turn = 0.5 * (wr - wl)
+            if common > 0.0:
+                wl, wr = -turn, turn      # pure pivot, forward part removed
+                st.state = STATE_BLOCKED
+                st.reasons.append(
+                    f"forward ray {st.min_forward_ray:.2f}m < {cfg.stop_distance}m; "
+                    f"forward motion removed, pivot retained"
+                )
+
+        # 5. proportional speed cap
+        peak = max(abs(wl), abs(wr))
+        if peak > cfg.max_wheel_radps and peak > 0.0:
+            scale = cfg.max_wheel_radps / peak
+            wl, wr = wl * scale, wr * scale
+            if st.state == STATE_OK:
+                st.state = STATE_CAPPED
+            st.reasons.append(f"scaled by {scale:.3f} to the {cfg.max_wheel_radps} rad/s cap")
+
+        return self._finish(st, wl, wr)
+
+    def _finish(self, st: SafetyStatus, wl: float, wr: float) -> SafetyStatus:
+        st.wl, st.wr = wl, wr
+        if self.cfg.log_transitions and st.state != self._last_state:
+            detail = "; ".join(st.reasons) if st.reasons else "clear"
+            print(f"[safety] {self._last_state} -> {st.state}: {detail}")
+        self._last_state = st.state
+        return st

@@ -1,0 +1,322 @@
+#!/usr/bin/env bash
+#
+# run_tank.sh - bring the whole tank up with one command.
+#
+#   ./run_tank.sh              live map on the console, motors DISABLED
+#   ./run_tank.sh --drive      the same, with the motors armed
+#
+# Starts the three things that must run, in the one order that works, and
+# waits for each to be genuinely ready before starting the next:
+#
+#   1. the Unitree L2 driver          publishes /unilidar/cloud + /unilidar/imu
+#   2. FAST-LIO2                      publishes /Odometry + /cloud_registered
+#   3. control_node_v3.py             the policy, the map and the web console
+#
+# START ORDER IS NOT COSMETIC. Started into silence FAST-LIO stalls at
+# "Node init finished" forever, never reaches "IMU Initial Done", and never
+# recovers when data appears later. It has to be restarted. So this script
+# refuses to start FAST-LIO until the LiDAR topics are actually live, and
+# refuses to start the control node until /Odometry actually carries a message.
+#
+# Ctrl-C once shuts all three down in reverse order.
+
+set -uo pipefail
+
+# ---------------------------------------------------------------- paths
+# TANK_HOME, not TANK_DIR: tank_env.sh exports its own stale TANK_DIR that
+# points at an old Desktop copy, and sourcing it would clobber ours.
+TANK_HOME=/mnt/ssd/simTankJetson101
+ROS_ENV=/mnt/ssd/tank_ros_ws/tank_env.sh
+VENV_PY=/mnt/ssd/tank_venv/bin/python
+CKPT=checkpoints/2026-08-18_23-05-45/model_1999.pt
+LIDAR_IF=enP8p1s0
+I2C_BUS=7
+FASTLIO_CFG=unilidar_l2.yaml
+PORT=8080
+
+STAMP=$(date +%Y-%m-%d_%H-%M-%S)
+LOG_DIR="$TANK_HOME/logs"
+LIDAR_LOG="$LOG_DIR/lidar_$STAMP.log"
+FASTLIO_LOG="$LOG_DIR/fastlio_$STAMP.log"
+
+DRIVE=0
+RESTART=0
+USE_RVIZ=0
+SKIP_CHECKS=0
+PASSTHRU=()
+
+# ---------------------------------------------------------------- args
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --drive)       DRIVE=1; shift ;;
+        --restart)     RESTART=1; shift ;;
+        --rviz)        USE_RVIZ=1; shift ;;
+        --skip-checks) SKIP_CHECKS=1; shift ;;
+        --checkpoint)  CKPT="$2"; shift 2 ;;
+        --port)        PORT="$2"; PASSTHRU+=(--port "$2"); shift 2 ;;
+        -h|--help)
+            sed -n '3,21p' "$0" | sed 's/^# \{0,1\}//'
+            echo
+            echo "Anything not listed above is forwarded to control_node_v3.py,"
+            echo "for example --speed 0.5, --token secret, --map lab, --scan."
+            exit 0 ;;
+        *)             PASSTHRU+=("$1"); shift ;;
+    esac
+done
+
+red()  { printf '\033[31m%s\033[0m\n' "$*"; }
+grn()  { printf '\033[32m%s\033[0m\n' "$*"; }
+ylw()  { printf '\033[33m%s\033[0m\n' "$*"; }
+step() { printf '\n\033[1m==== %s\033[0m\n' "$*"; }
+
+die() { red "FAILED: $*"; exit 1; }
+
+# ---------------------------------------------------------------- cleanup
+LIDAR_PID=""
+FASTLIO_PID=""
+
+cleanup() {
+    trap - INT TERM EXIT
+    echo
+    step "shutting down"
+    # Reverse order, and kill the whole process GROUP: ros2 launch spawns
+    # children that outlive the launcher if you only signal the launcher.
+    for entry in "FAST-LIO:$FASTLIO_PID" "LiDAR:$LIDAR_PID"; do
+        name=${entry%%:*}
+        pid=${entry#*:}
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            echo "  stopping $name (pgid $pid)"
+            kill -TERM -"$pid" 2>/dev/null
+        fi
+    done
+    sleep 2
+    for pid in "$FASTLIO_PID" "$LIDAR_PID"; do
+        [ -n "$pid" ] && kill -KILL -"$pid" 2>/dev/null
+    done
+    grn "  all stopped. logs in $LOG_DIR"
+}
+trap cleanup INT TERM EXIT
+
+# ---------------------------------------------------------------- helpers
+# Wait until a topic exists AND has at least one publisher. Topic presence
+# alone is not enough: a topic can be listed by a subscriber with nothing
+# behind it.
+#
+# All three helpers time out on WALL CLOCK, not on loop iterations. Every
+# `ros2` invocation spins up its own node and costs a second or two, so a
+# counter bumped once per pass runs at roughly half the requested rate.
+wait_for_publisher() {
+    local topic=$1 timeout=$2 start=$SECONDS info
+    while [ $((SECONDS - start)) -lt "$timeout" ]; do
+        # NOT `ros2 topic info ... | grep -q`. grep -q exits at the first
+        # match, ros2 takes SIGPIPE and returns 141, and `set -o pipefail`
+        # then reports the whole pipeline as failed. The check could never
+        # succeed no matter how healthy the topic was.
+        info=$(ros2 topic info "$topic" 2>/dev/null)
+        if [[ "$info" == *"Publisher count: "[1-9]* ]]; then
+            printf '\r%*s\r' 60 ''
+            return 0
+        fi
+        printf '\r  waiting for %s ... %ds/%ds ' "$topic" "$((SECONDS - start))" "$timeout"
+        sleep 1
+    done
+    printf '\n'
+    return 1
+}
+
+# Wait until a topic actually delivers a message. This is the stronger gate:
+# a publisher can exist and publish nothing.
+wait_for_message() {
+    local topic=$1 timeout=$2 start=$SECONDS
+    while [ $((SECONDS - start)) -lt "$timeout" ]; do
+        if timeout 5 ros2 topic echo "$topic" --once >/dev/null 2>&1; then
+            printf '\r%*s\r' 60 ''
+            return 0
+        fi
+        printf '\r  waiting for data on %s ... %ds/%ds ' "$topic" "$((SECONDS - start))" "$timeout"
+    done
+    printf '\n'
+    return 1
+}
+
+# Wait for a marker line in a node's log.
+wait_for_log() {
+    local file=$1 pattern=$2 timeout=$3 start=$SECONDS
+    while [ $((SECONDS - start)) -lt "$timeout" ]; do
+        if grep -q "$pattern" "$file" 2>/dev/null; then
+            printf '\r%*s\r' 60 ''
+            return 0
+        fi
+        printf '\r  waiting for "%s" ... %ds/%ds ' "$pattern" "$((SECONDS - start))" "$timeout"
+        sleep 1
+    done
+    printf '\n'
+    return 1
+}
+
+show_tail() { echo; ylw "  last 25 lines of $1:"; tail -25 "$1" 2>/dev/null | sed 's/^/    /'; }
+
+# ---------------------------------------------------------------- preflight
+cd "$TANK_HOME" || die "no $TANK_HOME"
+
+step "preflight"
+
+[ -f "$CKPT" ] || die "checkpoint not found: $TANK_HOME/$CKPT"
+grn "  checkpoint : $CKPT"
+
+for f in tank_hw_config.json tank_level_calib.json tank_lidar_offset.json tank_yaw_align.json; do
+    [ -f "$f" ] || ylw "  MISSING calibration file $f (the node may fall back to defaults)"
+done
+
+if [ "$RESTART" -eq 1 ]; then
+    echo "  --restart: killing any stale nodes"
+    pkill -f unitree_lidar_ros2 2>/dev/null
+    pkill -f fastlio_mapping 2>/dev/null
+    pkill -f control_node_v3 2>/dev/null
+    sleep 2
+fi
+
+for proc in unitree_lidar_ros2 fastlio_mapping control_node_v3; do
+    if pgrep -f "$proc" >/dev/null 2>&1; then
+        die "$proc is already running. Stop it, or re-run with --restart"
+    fi
+done
+
+if ss -ltn 2>/dev/null | grep -q ":$PORT "; then
+    die "port $PORT is already in use. Free it, or pass --port 8081"
+fi
+
+if [ "$SKIP_CHECKS" -eq 0 ]; then
+    carrier=$(cat "/sys/class/net/$LIDAR_IF/carrier" 2>/dev/null)
+    if [ "$carrier" != "1" ]; then
+        red "  LiDAR ethernet $LIDAR_IF has NO LINK (carrier=${carrier:-none})"
+        echo "     the L2 is not plugged in, or not powered and spinning."
+        echo "     if the cable is in, force the address with:  nmcli connection up Lidar"
+        die "no LiDAR link"
+    fi
+    if ip -br addr show "$LIDAR_IF" 2>/dev/null | grep -q 192.168.123.120; then
+        grn "  LiDAR link : up, 192.168.123.120 applied"
+    else
+        ylw "  LiDAR link is up but 192.168.123.120 is NOT applied yet"
+        echo "     trying: nmcli connection up Lidar"
+        nmcli connection up Lidar >/dev/null 2>&1
+        sleep 2
+        ip -br addr show "$LIDAR_IF" | grep -q 192.168.123.120 \
+            && grn "  address applied" || die "could not apply the Lidar profile"
+    fi
+
+    mv_raw=$(i2cget -y "$I2C_BUS" 0x34 0x00 w 2>/dev/null)
+    if [ -n "$mv_raw" ]; then
+        mv=$((mv_raw))
+        volts=$(awk "BEGIN{printf \"%.2f\", $mv/1000}")
+        if [ "$mv" -lt 10000 ]; then
+            ylw "  motor board: found, battery ${volts} V  <-- LOW, charge before driving"
+        else
+            grn "  motor board: found on bus $I2C_BUS, battery ${volts} V"
+        fi
+    else
+        if [ "$DRIVE" -eq 1 ]; then
+            die "motor board not answering on i2c bus $I2C_BUS, refusing to arm the motors"
+        fi
+        ylw "  motor board: NOT found on bus $I2C_BUS (fine for a dry run)"
+    fi
+fi
+
+mkdir -p "$LOG_DIR"
+
+# ROS's own setup.bash reads unset variables (AMENT_TRACE_SETUP_FILES and
+# friends), which `set -u` turns into a fatal error. Relax it just here.
+set +u
+# shellcheck disable=SC1090
+source "$ROS_ENV" || die "could not source $ROS_ENV"
+set -u
+# tank_env.sh exports a stale TANK_DIR. Ours is TANK_HOME, so just re-assert
+# the working directory and move on.
+cd "$TANK_HOME" || die "no $TANK_HOME"
+grn "  ros2       : humble, workspace sourced"
+
+# ---------------------------------------------------------------- 1. LiDAR
+step "1/3  Unitree L2 driver"
+if [ "$USE_RVIZ" -eq 1 ]; then
+    echo "  --rviz: using the stock launch file (needs a display)"
+    setsid ros2 launch unitree_lidar_ros2 launch.py >"$LIDAR_LOG" 2>&1 &
+else
+    # Stock launch.py also starts rviz, which aborts with exit code -6 on a
+    # headless Jetson and buries the real output in Qt errors.
+    setsid ros2 launch "$TANK_HOME/lidar_headless.launch.py" >"$LIDAR_LOG" 2>&1 &
+fi
+LIDAR_PID=$!
+echo "  pid $LIDAR_PID, log $LIDAR_LOG"
+echo "  the L2 can take over a minute to bind its socket and start streaming"
+
+# 180s, measured: the node binds UDP port 6201 within a couple of seconds but
+# does not create the cloud publisher until frames are actually parsed, and
+# that gap ran past 60s on the first cold start of the session.
+if ! wait_for_publisher /unilidar/cloud 180; then
+    show_tail "$LIDAR_LOG"
+    die "/unilidar/cloud never appeared. Is the L2 powered and spinning?"
+fi
+grn "  /unilidar/cloud publisher up"
+
+if ! wait_for_publisher /unilidar/imu 30; then
+    show_tail "$LIDAR_LOG"
+    die "/unilidar/imu never appeared. FAST-LIO cannot initialise without IMU"
+fi
+
+# The IMU message is small, so echoing one is cheap, and it proves frames are
+# really being parsed rather than a publisher merely existing.
+if ! wait_for_message /unilidar/imu 30; then
+    show_tail "$LIDAR_LOG"
+    die "/unilidar/imu carries no data"
+fi
+grn "  LiDAR is publishing cloud and imu, with real data"
+
+# ---------------------------------------------------------------- 2. FAST-LIO
+step "2/3  FAST-LIO2"
+setsid ros2 launch fast_lio mapping.launch.py config_file:="$FASTLIO_CFG" \
+    >"$FASTLIO_LOG" 2>&1 &
+FASTLIO_PID=$!
+echo "  pid $FASTLIO_PID, log $FASTLIO_LOG"
+
+if ! wait_for_log "$FASTLIO_LOG" "IMU Initial Done" 60; then
+    show_tail "$FASTLIO_LOG"
+    red "  FAST-LIO never reached 'IMU Initial Done'."
+    red "  This is the classic started-into-silence stall. It does not recover."
+    die "FAST-LIO failed to initialise"
+fi
+grn "  IMU Initial Done"
+
+if wait_for_log "$FASTLIO_LOG" "Initialize the map kdtree" 30; then
+    grn "  map kdtree initialised"
+else
+    ylw "  kdtree marker not seen, continuing on the /Odometry gate"
+fi
+
+# The gate that actually matters. FAST-LIO can print its banners and still
+# publish nothing, and the control node is useless without pose.
+if ! wait_for_message /Odometry 45; then
+    show_tail "$FASTLIO_LOG"
+    die "/Odometry never carried a message"
+fi
+grn "  /Odometry is live"
+
+# ---------------------------------------------------------------- 3. control
+step "3/3  control node"
+
+CTRL_ARGS=(--checkpoint "$CKPT")
+if [ "$DRIVE" -eq 1 ]; then
+    ylw "  MOTORS ARMED. The tank can move. Space bar or the red button is STOP."
+else
+    CTRL_ARGS+=(--dry-run)
+    grn "  DRY RUN: full perception, map and policy, motors disabled."
+    echo "           re-run with --drive when you want it to move."
+fi
+CTRL_ARGS+=("${PASSTHRU[@]+"${PASSTHRU[@]}"}")
+
+IP=$(hostname -I | awk '{print $1}')
+echo
+grn "  OPEN THIS:  http://$IP:$PORT/"
+echo
+
+# Foreground, so Ctrl-C lands here and the trap tears the other two down.
+"$VENV_PY" control_node_v3.py "${CTRL_ARGS[@]}"

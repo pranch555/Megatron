@@ -1,0 +1,15 @@
+{
+  "yaw_offset_deg": -5.33,
+  "yaw_offset_rad": -0.093026,
+  "runs_deg": [
+    -5.19,
+    -5.52,
+    -5.29,
+    -5.75,
+    -5.2,
+    -5.02
+  ],
+  "spread_deg": 0.73,
+  "mech_pull_deg_per_m": 1.9,
+  "note": "course-over-ground minus reported yaw, 3 straight open-loop runs, 1.19-1.24 m each, yaw drift under 3 deg. Add this to the reported yaw to get the chassis heading."
+}

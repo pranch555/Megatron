@@ -1,0 +1,262 @@
+[
+  {
+    "tag": "",
+    "n_scans": 213,
+    "accel_spread": 0.3648,
+    "mount_tilt_deg": 33.8,
+    "floor_z_sensor_frame_m": -0.2408,
+    "band_m": [
+      0.4,
+      1.5
+    ],
+    "walls": [
+      {
+        "n_points": 27935,
+        "distance_m": 0.4061,
+        "rms_all_m": 0.017,
+        "mean_range_m": 1.0313,
+        "n_noise_points": 2678,
+        "range_noise_m": 0.01079
+      },
+      {
+        "n_points": 22465,
+        "distance_m": 2.5125,
+        "rms_all_m": 0.01216,
+        "mean_range_m": 2.7274,
+        "n_noise_points": 25019,
+        "range_noise_m": 0.01852
+      },
+      {
+        "n_points": 17528,
+        "distance_m": 0.4952,
+        "rms_all_m": 0.01704,
+        "mean_range_m": 0.9573,
+        "n_noise_points": 3547,
+        "range_noise_m": 0.02089
+      },
+      {
+        "n_points": 17349,
+        "distance_m": 2.0721,
+        "rms_all_m": 0.01163,
+        "mean_range_m": 2.5301,
+        "n_noise_points": 18129,
+        "range_noise_m": 0.01708
+      }
+    ],
+    "spans": [
+      {
+        "walls": [
+          1,
+          3
+        ],
+        "span_m": 4.5846,
+        "scan_to_scan_std_m": 0.00562,
+        "n_scans_used": 187
+      }
+    ],
+    "tape_spans_m": [
+      4.3053,
+      5.842
+    ],
+    "range_scale": 1.064873,
+    "range_offset_m": null,
+    "noise_vs_range": [
+      [
+        0.9573,
+        0.02089
+      ],
+      [
+        1.0313,
+        0.01079
+      ],
+      [
+        2.5301,
+        0.01708
+      ],
+      [
+        2.7274,
+        0.01852
+      ]
+    ],
+    "verdict": "FAIL"
+  },
+  {
+    "tag": "",
+    "n_scans": 240,
+    "accel_spread": 0.0572,
+    "mount_tilt_deg": 33.87,
+    "floor_z_sensor_frame_m": -0.2469,
+    "band_m": [
+      0.4,
+      1.5
+    ],
+    "vertical": {
+      "height_m": 2.866,
+      "n_floor": 123017,
+      "n_ceiling": 589123,
+      "floor_rms_m": 0.02276,
+      "ceiling_spread_m": 0.04049,
+      "floor_tilt_deg": 0.747
+    },
+    "tape_height_m": 2.7432,
+    "height_scale": 1.044765,
+    "walls": [
+      {
+        "n_points": 30568,
+        "distance_m": 0.4005,
+        "rms_all_m": 0.01722,
+        "mean_range_m": 1.0213,
+        "n_noise_points": 48717,
+        "range_noise_m": 0.07545
+      },
+      {
+        "n_points": 23619,
+        "distance_m": 2.0883,
+        "rms_all_m": 0.01172,
+        "mean_range_m": 2.7283,
+        "n_noise_points": 24048,
+        "range_noise_m": 0.01821
+      },
+      {
+        "n_points": 26403,
+        "distance_m": 2.5184,
+        "rms_all_m": 0.01342,
+        "mean_range_m": 2.7264,
+        "n_noise_points": 29601,
+        "range_noise_m": 0.02221
+      },
+      {
+        "n_points": 29108,
+        "distance_m": 3.1805,
+        "rms_all_m": 0.01359,
+        "mean_range_m": 3.3816,
+        "n_noise_points": 30510,
+        "range_noise_m": 0.01934
+      }
+    ],
+    "spans": [
+      {
+        "walls": [
+          1,
+          2
+        ],
+        "span_m": 4.6067,
+        "scan_to_scan_std_m": 0.00764,
+        "n_scans_used": 212
+      }
+    ],
+    "tape_spans_m": [
+      4.3053,
+      5.842
+    ],
+    "range_scale": 1.070002,
+    "range_offset_m": null,
+    "noise_vs_range": [
+      [
+        1.0213,
+        0.07545
+      ],
+      [
+        2.7264,
+        0.02221
+      ],
+      [
+        2.7283,
+        0.01821
+      ],
+      [
+        3.3816,
+        0.01934
+      ]
+    ],
+    "verdict": "FAIL"
+  },
+  {
+    "tag": "",
+    "n_scans": 241,
+    "accel_spread": 0.0099,
+    "mount_tilt_deg": 32.754,
+    "floor_z_sensor_frame_m": -0.2119,
+    "band_m": [
+      0.4,
+      1.5
+    ],
+    "vertical": {
+      "height_m": 2.8512,
+      "n_floor": 118347,
+      "n_ceiling": 628826,
+      "floor_rms_m": 0.02225,
+      "ceiling_spread_m": 0.03832,
+      "floor_tilt_deg": 0.778
+    },
+    "tape_height_m": null,
+    "height_scale": null,
+    "walls": [
+      {
+        "n_points": 26116,
+        "distance_m": 1.83,
+        "rms_all_m": 0.01183,
+        "mean_range_m": 2.4807,
+        "n_noise_points": 26993,
+        "range_noise_m": 0.01886
+      },
+      {
+        "n_points": 28914,
+        "distance_m": 3.1684,
+        "rms_all_m": 0.01436,
+        "mean_range_m": 3.338,
+        "n_noise_points": 27766,
+        "range_noise_m": 0.01977
+      },
+      {
+        "n_points": 22408,
+        "distance_m": 0.8977,
+        "rms_all_m": 0.01648,
+        "mean_range_m": 1.2302,
+        "n_noise_points": 34253,
+        "range_noise_m": 0.04692
+      },
+      {
+        "n_points": 20634,
+        "distance_m": 2.7305,
+        "rms_all_m": 0.0164,
+        "mean_range_m": 2.9687,
+        "n_noise_points": 26317,
+        "range_noise_m": 0.0305
+      }
+    ],
+    "spans": [
+      {
+        "walls": [
+          0,
+          3
+        ],
+        "span_m": 4.5605,
+        "scan_to_scan_std_m": 0.01039,
+        "n_scans_used": 216
+      }
+    ],
+    "tape_spans_m": null,
+    "range_scale": null,
+    "range_offset_m": null,
+    "noise_vs_range": [
+      [
+        1.2302,
+        0.04692
+      ],
+      [
+        2.4807,
+        0.01886
+      ],
+      [
+        2.9687,
+        0.0305
+      ],
+      [
+        3.338,
+        0.01977
+      ]
+    ],
+    "verdict": null
+  }
+]

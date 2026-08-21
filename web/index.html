@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#171b22">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Tank Console</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<a class="skip" href="#map-canvas">Skip to the map</a>
+
+<header class="bar" role="banner">
+  <div class="bar-left">
+    <span class="mark" aria-hidden="true">Tank<i>&nbsp;/&nbsp;</i>Console</span>
+    <span id="link-dot" class="dot" aria-hidden="true"></span>
+    <span id="link-text" class="link-text" role="status" aria-live="polite">connecting</span>
+  </div>
+
+  <nav class="modes" aria-label="Drive mode">
+    <button class="mode" data-mode="IDLE"    type="button">Idle</button>
+    <button class="mode" data-mode="MANUAL"  type="button">Manual</button>
+    <button class="mode" data-mode="AUTO"    type="button">Auto</button>
+    <button class="mode" data-mode="EXPLORE" type="button">Explore</button>
+  </nav>
+
+  <button id="estop" class="estop" type="button" aria-pressed="false">STOP</button>
+</header>
+
+<div id="banner" class="banner" hidden role="alert"></div>
+
+<main class="stage">
+  <section class="mapwrap" aria-label="Room map">
+    <canvas id="map-canvas" tabindex="0"
+            aria-label="Top-down map of the room. Click or tap a spot to choose a goal."></canvas>
+
+    <div class="overlay-tl">
+      <div class="cluster" id="hud">
+        <div class="cluster-main">
+          <div class="gauge">
+            <span class="gauge-val" id="hud-v">-</span><span class="gauge-unit">m/s</span>
+            <span class="gauge-key">Speed</span>
+          </div>
+          <div class="gauge">
+            <span class="gauge-val" id="hud-w">-</span><span class="gauge-unit">rad/s</span>
+            <span class="gauge-key">Turn</span>
+          </div>
+        </div>
+        <div class="cluster-sub">
+          <div class="cell">
+            <span class="cell-key">Wheels L / R</span>
+            <span class="cell-val" id="hud-wheels">-</span>
+          </div>
+          <div class="cell">
+            <span class="cell-key">Nearest</span>
+            <span class="cell-val" id="hud-ray">-</span>
+          </div>
+          <div class="cell">
+            <span class="cell-key">Safety</span>
+            <span class="cell-val" id="hud-safety">-</span>
+          </div>
+          <div class="cell">
+            <span class="cell-key">Mapped</span>
+            <span class="cell-val" id="hud-cov">-</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="overlay-tr">
+      <button id="btn-follow" class="chip" type="button" aria-pressed="true">Follow</button>
+      <button id="btn-zoom-in" class="chip square" type="button" aria-label="Zoom in">+</button>
+      <button id="btn-zoom-out" class="chip square" type="button" aria-label="Zoom out">&minus;</button>
+      <button id="btn-fit" class="chip" type="button">Fit</button>
+    </div>
+
+    <div class="overlay-bl legend" aria-hidden="true">
+      <span><i class="sw sw-free"></i>clear</span>
+      <span><i class="sw sw-occ"></i>obstacle</span>
+      <span><i class="sw sw-unk"></i>not seen</span>
+      <span><i class="sw sw-low"></i>low hazard</span>
+    </div>
+
+    <div id="scalebar" class="scalebar" aria-hidden="true"><span></span><b>1 m</b></div>
+
+    <div id="goalbar" class="goalbar" hidden>
+      <div class="goalbar-text">
+        <strong id="goalbar-title">Go here</strong>
+        <span id="goalbar-sub"></span>
+      </div>
+      <button id="goalbar-cancel" class="btn ghost" type="button">Cancel</button>
+      <button id="goalbar-go" class="btn go" type="button">GO</button>
+    </div>
+  </section>
+
+  <aside class="rail" aria-label="Controls">
+
+    <section class="panel" data-tab="drive">
+      <h2>Manual drive</h2>
+      <p class="hint" id="drive-hint">Hold the pad to drive. Let go and it stops.</p>
+      <div class="padwrap">
+        <div id="joystick" class="joystick" role="application"
+             aria-label="Drive pad. Drag to drive; release to stop.">
+          <div id="joyknob" class="joyknob"></div>
+        </div>
+        <canvas id="radar" class="radar" width="220" height="220"
+                aria-label="What the tank sees right now, from above, nose upward."></canvas>
+      </div>
+      <p class="hint">Laptop: hold <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> or the arrow keys. <kbd>Space</kbd> is stop.</p>
+    </section>
+
+    <section class="panel" data-tab="drive">
+      <h2>Task</h2>
+      <button id="btn-explore" class="btn wide" type="button">Explore the room</button>
+      <button id="btn-rescan" class="btn ghost wide" type="button">Spin and scan</button>
+      <button id="btn-cancel" class="btn ghost wide" type="button">Cancel the goal</button>
+      <p class="hint" id="task-hint"></p>
+    </section>
+
+    <section class="panel" data-tab="setup">
+      <h2>Speed</h2>
+      <label class="slider">
+        <span class="slider-label">Max speed <output id="speed-out">100%</output></span>
+        <input id="speed" type="range" min="20" max="100" step="5" value="100">
+      </label>
+      <p class="hint" id="speed-hint">
+        This slows the whole control loop in step with the wheels, so the tank
+        drives exactly as it was trained to, only slower.
+      </p>
+      <label class="slider">
+        <span class="slider-label">Wheel ceiling <output id="wheel-out">8.18</output> rad/s</span>
+        <input id="maxwheel" type="range" min="2" max="8.18" step="0.02" value="8.18">
+      </label>
+      <label class="slider">
+        <span class="slider-label">Stop distance <output id="stop-out">0.25</output> m</span>
+        <input id="stopdist" type="range" min="0.10" max="0.80" step="0.01" value="0.25">
+      </label>
+      <label class="slider">
+        <span class="slider-label">Arrival radius <output id="arrive-out">0.25</output> m</span>
+        <input id="arrive" type="range" min="0.15" max="0.80" step="0.01" value="0.25">
+      </label>
+      <label class="check">
+        <input id="unknown" type="checkbox" checked>
+        <span>Allow routes through unmapped space</span>
+      </label>
+    </section>
+
+    <section class="panel" data-tab="setup">
+      <h2>Keep-out fence</h2>
+      <div class="row">
+        <button id="fence-circle" class="btn ghost" type="button">Draw circle</button>
+        <button id="fence-poly" class="btn ghost" type="button">Draw area</button>
+      </div>
+      <div class="row">
+        <button id="fence-close" class="btn" type="button" hidden>Finish area</button>
+        <button id="fence-clear" class="btn ghost" type="button">Remove fence</button>
+      </div>
+      <p class="hint" id="fence-hint">The tank will not plan a route outside the fence.</p>
+    </section>
+
+    <section class="panel" data-tab="map">
+      <h2>Map</h2>
+      <p class="hint" id="map-hint">-</p>
+      <div class="row">
+        <input id="map-name" type="text" value="room" spellcheck="false"
+               aria-label="Map name" placeholder="name">
+        <button id="map-save" class="btn" type="button">Save</button>
+      </div>
+      <div class="row">
+        <select id="map-list" aria-label="Saved maps"></select>
+        <button id="map-load" class="btn ghost" type="button">Load</button>
+      </div>
+      <button id="map-clear" class="btn ghost wide" type="button">Forget the map</button>
+      <h3>Import a survey</h3>
+      <div class="row">
+        <input id="cloud-path" type="text" spellcheck="false"
+               aria-label="Point cloud file path on the robot"
+               placeholder="/mnt/ssd/scans/room.pcd">
+        <button id="cloud-import" class="btn ghost" type="button">Import</button>
+      </div>
+      <p class="hint">
+        A .pcd, .ply, .npy or .xyz file <em>on the robot</em>, floor-levelled to
+        z = 0. The walls become obstacles and the room around the tank is filled in.
+      </p>
+    </section>
+
+    <section class="panel" data-tab="setup">
+      <h2>Show</h2>
+      <label class="check"><input id="show-rays" type="checkbox" checked><span>Ray fan</span></label>
+      <label class="check"><input id="show-low" type="checkbox" checked><span>Low hazards</span></label>
+      <label class="check"><input id="show-path" type="checkbox" checked><span>Planned route</span></label>
+      <label class="check"><input id="show-fence" type="checkbox" checked><span>Fence</span></label>
+      <p class="hint" id="build-hint"></p>
+    </section>
+
+  </aside>
+</main>
+
+<nav class="tabs" aria-label="Panels">
+  <button class="tab is-on" data-tab="map" type="button">Map</button>
+  <button class="tab" data-tab="drive" type="button">Drive</button>
+  <button class="tab" data-tab="setup" type="button">Setup</button>
+</nav>
+
+<div id="toasts" class="toasts" role="log" aria-live="polite"></div>
+
+<script src="app.js"></script>
+</body>
+</html>

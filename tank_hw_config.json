@@ -1,0 +1,24 @@
+{
+  "address": 52,
+  "channels": {
+    "left": 1,
+    "right": 0
+  },
+  "counts_per_radps": 4.8886,
+  "counts_per_rev": 3177.0,
+  "encoder_polarity": 0,
+  "encoder_signs": {
+    "left": 1,
+    "right": 1
+  },
+  "i2c_bus": 7,
+  "max_speed_counts": 40,
+  "max_wheel_radps": 8.678,
+  "motor_type": 3,
+  "signs": {
+    "left": 1,
+    "right": 1
+  },
+  "speed_ema": 0.0,
+  "wheel_radius_m": 0.044
+}

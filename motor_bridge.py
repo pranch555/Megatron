@@ -1,0 +1,376 @@
+"""Hiwonder 4-Channel Encoder Motor Driver bridge for the tank.
+
+Two layers:
+
+  HiwonderEMM  - register-level I2C access to the board. Knows nothing about
+                 the tank: channels are 0..3 in board order.
+  MotorBridge  - the robot-level view. Converts the policy's (wl, wr) in rad/s
+                 into per-channel board units and back, using the measured
+                 values in tank_hw_config.json produced by motor_calibrate.py.
+
+Board facts (from the handoff / PX4 hiwonder_emm driver register map):
+  I2C address 0x34, bus speed 400 kHz.
+  0x00  battery millivolts, uint16 little endian
+  0x14  motor type          uint8   0 none / 1 TT / 2 N20 / 3 JGB37-520
+  0x15  encoder polarity    uint8
+  0x1F  open-loop PWM       4 x int8
+  0x33  closed-loop speed   4 x int8
+  0x3C  encoder totals      4 x int32 little endian
+
+The board runs its own closed-loop speed control on register 0x33, which is
+why the frozen Task A driver's velocity-target assumption transfers to
+hardware at all. Register 0x1F (raw PWM) is open loop and is used ONLY by the
+calibration script; the control loop must never touch it.
+
+UNIT CAUTION: the board's 0x33 speed unit is believed to be encoder pulses per
+10 ms, but nothing here depends on that. MotorBridge uses `counts_per_radps`,
+a single measured linear scale from motor_calibrate.py step 5, so any linear
+unit works. If the board turns out to be non-linear near the top of its range,
+calibration step 5 will show it as a bent curve.
+
+The bus object is injected, so the whole file is testable off-hardware against
+a simulated board (see tests/test_motor_bridge.py).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import time
+from typing import Sequence
+
+# ---------------------------------------------------------------------------
+# Register-level board access
+# ---------------------------------------------------------------------------
+
+REG_BATTERY = 0x00
+REG_MOTOR_TYPE = 0x14
+REG_ENCODER_POLARITY = 0x15
+REG_PWM = 0x1F
+REG_SPEED = 0x33
+REG_ENCODER = 0x3C
+
+MOTOR_TYPE_NONE = 0
+MOTOR_TYPE_TT = 1
+MOTOR_TYPE_N20 = 2
+MOTOR_TYPE_JGB37_520 = 3
+MOTOR_TYPE_NAMES = {0: "none", 1: "TT", 2: "N20", 3: "JGB37-520"}
+
+DEFAULT_ADDRESS = 0x34
+DEFAULT_BUS = 7
+INT32_SPAN = 1 << 32
+
+
+def open_smbus(bus_number: int):
+    """Open a real I2C bus. Imported lazily so this module loads on Windows."""
+    try:
+        from smbus2 import SMBus
+    except ImportError as e:  # pragma: no cover - hardware path
+        raise ImportError(
+            "smbus2 is required to talk to the motor board. On the Orin Nano:\n"
+            "    sudo apt install -y python3-smbus i2c-tools\n"
+            "    pip3 install smbus2"
+        ) from e
+    return SMBus(bus_number)
+
+
+def _to_int8(value: int) -> int:
+    """Two's complement byte for a signed value, clamped to the int8 range."""
+    v = int(max(-128, min(127, value)))
+    return v & 0xFF
+
+
+def _from_int32_le(b: Sequence[int]) -> int:
+    u = b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24)
+    return u - INT32_SPAN if u >= (1 << 31) else u
+
+
+class HiwonderEMM:
+    """Register-level driver for the Hiwonder 4-channel encoder motor board."""
+
+    def __init__(self, bus, address: int = DEFAULT_ADDRESS):
+        self.bus = bus
+        self.address = address
+
+    # -- raw helpers --------------------------------------------------------
+
+    def _write(self, reg: int, data: Sequence[int]) -> None:
+        self.bus.write_i2c_block_data(self.address, reg, list(data))
+
+    def _read(self, reg: int, length: int) -> list[int]:
+        return list(self.bus.read_i2c_block_data(self.address, reg, length))
+
+    # -- board state --------------------------------------------------------
+
+    def read_battery_mv(self) -> int:
+        b = self._read(REG_BATTERY, 2)
+        return b[0] | (b[1] << 8)
+
+    def read_battery_v(self) -> float:
+        return self.read_battery_mv() / 1000.0
+
+    def set_motor_type(self, motor_type: int) -> None:
+        if motor_type not in MOTOR_TYPE_NAMES:
+            raise ValueError(f"motor type must be one of {sorted(MOTOR_TYPE_NAMES)}")
+        self._write(REG_MOTOR_TYPE, [motor_type & 0xFF])
+
+    def get_motor_type(self) -> int:
+        return self._read(REG_MOTOR_TYPE, 1)[0]
+
+    def set_encoder_polarity(self, polarity: int) -> None:
+        self._write(REG_ENCODER_POLARITY, [polarity & 0xFF])
+
+    def get_encoder_polarity(self) -> int:
+        return self._read(REG_ENCODER_POLARITY, 1)[0]
+
+    # -- actuation ----------------------------------------------------------
+
+    def set_speed(self, speeds: Sequence[int]) -> None:
+        """Closed-loop speed for all 4 channels, board units, int8 range."""
+        if len(speeds) != 4:
+            raise ValueError("set_speed expects exactly 4 channel values")
+        self._write(REG_SPEED, [_to_int8(s) for s in speeds])
+
+    def set_pwm(self, pwms: Sequence[int]) -> None:
+        """OPEN LOOP duty for all 4 channels. Calibration only, never the loop."""
+        if len(pwms) != 4:
+            raise ValueError("set_pwm expects exactly 4 channel values")
+        self._write(REG_PWM, [_to_int8(p) for p in pwms])
+
+    def stop(self) -> None:
+        """Zero both actuation registers. Safe to call repeatedly."""
+        self.set_speed([0, 0, 0, 0])
+        self.set_pwm([0, 0, 0, 0])
+
+    # -- sensing ------------------------------------------------------------
+
+    def read_encoders(self) -> list[int]:
+        """Cumulative encoder counts for all 4 channels, signed 32-bit."""
+        b = self._read(REG_ENCODER, 16)
+        return [_from_int32_le(b[i * 4:i * 4 + 4]) for i in range(4)]
+
+
+# ---------------------------------------------------------------------------
+# Robot-level bridge
+# ---------------------------------------------------------------------------
+
+# THIS ROBOT USES THE 2-KEY SCHEMA BELOW. The four-key layout is retained only
+# so a genuine 4-motor chassis still works; tank_hw_config.json here contains
+# {"left": 1, "right": 0} and MotorBridge picks the layout from those keys.
+WHEEL_KEYS = ("front_left", "front_right", "rear_left", "rear_right")
+LEFT_KEYS = ("front_left", "rear_left")
+RIGHT_KEYS = ("front_right", "rear_right")
+
+# 2-motor differential chassis: one driven wheel per side, the rest idlers
+# coupled by the track. The board then has two unused channels, commanded 0.
+WHEEL_KEYS_2 = ("left", "right")
+LEFT_KEYS_2 = ("left",)
+RIGHT_KEYS_2 = ("right",)
+
+DEFAULT_CONFIG = {
+    "i2c_bus": DEFAULT_BUS,
+    "address": DEFAULT_ADDRESS,
+    "motor_type": MOTOR_TYPE_JGB37_520,
+    "encoder_polarity": 0,
+    # wheel name -> board channel index 0..3
+    "channels": {"front_left": 0, "front_right": 1, "rear_left": 2, "rear_right": 3},
+    # per wheel: +1 if a positive board command drives that wheel forward
+    "signs": {"front_left": 1, "front_right": 1, "rear_left": 1, "rear_right": 1},
+    # per wheel: +1 if encoder counts increase when the wheel drives forward
+    "encoder_signs": {"front_left": 1, "front_right": 1, "rear_left": 1, "rear_right": 1},
+    "counts_per_rev": 0.0,        # encoder counts per ONE full wheel revolution
+    "counts_per_radps": 0.0,      # board speed units per rad/s (measured, linear)
+    "max_speed_counts": 100,      # board units, safety cap below the int8 limit
+    "max_wheel_radps": 0.0,       # measured top speed, informational
+    "wheel_radius_m": 0.044,
+    "speed_ema": 0.0,             # 0 = raw differentiation (matches sim)
+}
+
+CONFIG_PATH = "tank_hw_config.json"
+
+
+def load_config(path: str = CONFIG_PATH) -> dict:
+    with open(path, "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+    merged = dict(DEFAULT_CONFIG)
+    merged.update(cfg)
+    return merged
+
+
+def save_config(cfg: dict, path: str = CONFIG_PATH) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2, sort_keys=True)
+        f.write("\n")
+
+
+class MotorBridge:
+    """rad/s in, rad/s out. The only object the control loop should touch.
+
+    set_wheel_speeds(wl, wr) takes the TankPolicy output directly.
+    read_wheel_speeds() returns (jl, jr), the mean measured left/right wheel
+    angular velocity that TankPolicy.step() needs back as input.
+    """
+
+    def __init__(self, board: HiwonderEMM, cfg: dict, clock=time.monotonic):
+        self.board = board
+        self.cfg = cfg
+        self._clock = clock
+
+        cpr = float(cfg.get("counts_per_rev", 0.0))
+        cprs = float(cfg.get("counts_per_radps", 0.0))
+        if cpr <= 0.0:
+            raise ValueError(
+                "counts_per_rev is not set in tank_hw_config.json. "
+                "Run motor_calibrate.py (step 4) before driving."
+            )
+        if cprs <= 0.0:
+            raise ValueError(
+                "counts_per_radps is not set in tank_hw_config.json. "
+                "Run motor_calibrate.py (step 5) before driving."
+            )
+        self.counts_per_rev = cpr
+        self.counts_per_radps = cprs
+        self.max_counts = int(cfg.get("max_speed_counts", 100))
+        self.ema = float(cfg.get("speed_ema", 0.0))
+
+        # The channels dict decides the chassis layout: four named wheels for a
+        # 4-motor chassis, or plain left/right for a 2-motor differential one.
+        keys = set(cfg["channels"])
+        if keys == set(WHEEL_KEYS):
+            self.wheel_keys, self.left_keys, self.right_keys = (
+                WHEEL_KEYS, LEFT_KEYS, RIGHT_KEYS)
+        elif keys == set(WHEEL_KEYS_2):
+            self.wheel_keys, self.left_keys, self.right_keys = (
+                WHEEL_KEYS_2, LEFT_KEYS_2, RIGHT_KEYS_2)
+        else:
+            raise ValueError(
+                f"channels keys must be {sorted(WHEEL_KEYS)} for a 4-motor "
+                f"chassis or {sorted(WHEEL_KEYS_2)} for a 2-motor differential "
+                f"chassis, got {sorted(keys)}"
+            )
+
+        self.channels = {k: int(cfg["channels"][k]) for k in self.wheel_keys}
+        self.signs = {k: int(cfg["signs"][k]) for k in self.wheel_keys}
+        self.enc_signs = {k: int(cfg.get("encoder_signs", {}).get(k, 1))
+                          for k in self.wheel_keys}
+
+        chans = sorted(self.channels.values())
+        if len(set(chans)) != len(chans) or not all(0 <= c <= 3 for c in chans):
+            raise ValueError(
+                f"channels must be distinct board indices in 0..3, got "
+                f"{self.channels}"
+            )
+
+        self._last_counts: list[int] | None = None
+        self._last_t: float | None = None
+        self._jl = 0.0
+        self._jr = 0.0
+        self.last_counts_cmd = [0, 0, 0, 0]
+        self.saturated = False
+
+    # -- setup --------------------------------------------------------------
+
+    def configure_board(self) -> None:
+        """Push motor type and encoder polarity. Call once at startup."""
+        self.board.set_motor_type(int(self.cfg["motor_type"]))
+        self.board.set_encoder_polarity(int(self.cfg["encoder_polarity"]))
+        self.board.stop()
+
+    # -- actuation ----------------------------------------------------------
+
+    def radps_to_counts(self, radps: float) -> int:
+        return int(round(radps * self.counts_per_radps))
+
+    def set_wheel_speeds(self, wl: float, wr: float) -> list[int]:
+        """Command left and right wheel pairs in rad/s. Returns the board units."""
+        per_wheel = {name: wl for name in self.left_keys}
+        per_wheel.update({name: wr for name in self.right_keys})
+        # Unused board channels stay at 0 for the whole command.
+        out = [0, 0, 0, 0]
+        sat = False
+        for name, radps in per_wheel.items():
+            counts = self.radps_to_counts(radps) * self.signs[name]
+            if abs(counts) > self.max_counts:
+                counts = self.max_counts if counts > 0 else -self.max_counts
+                sat = True
+            out[self.channels[name]] = counts
+        self.board.set_speed(out)
+        self.last_counts_cmd = out
+        self.saturated = sat
+        return out
+
+    def stop(self) -> None:
+        self.board.stop()
+        self.last_counts_cmd = [0, 0, 0, 0]
+
+    # -- sensing ------------------------------------------------------------
+
+    def read_wheel_speeds(self) -> tuple[float, float]:
+        """(jl, jr) in rad/s, the mean of each side's two wheels.
+
+        Differentiates the board's cumulative encoder counts. Handles int32
+        wraparound. The first call after construction or reset_odometry() has
+        no previous sample and returns the last known value (0.0 at startup).
+        """
+        counts = self.board.read_encoders()
+        now = self._clock()
+        if self._last_counts is None or self._last_t is None:
+            self._last_counts, self._last_t = counts, now
+            return self._jl, self._jr
+
+        dt = now - self._last_t
+        if dt <= 0.0:
+            return self._jl, self._jr
+
+        radps = {}
+        for name in self.wheel_keys:
+            ch = self.channels[name]
+            d = counts[ch] - self._last_counts[ch]
+            # int32 wraparound correction
+            if d > (1 << 31):
+                d -= INT32_SPAN
+            elif d < -(1 << 31):
+                d += INT32_SPAN
+            revs = (d * self.enc_signs[name]) / self.counts_per_rev
+            radps[name] = revs * 2.0 * math.pi / dt
+
+        jl = sum(radps[n] for n in self.left_keys) / len(self.left_keys)
+        jr = sum(radps[n] for n in self.right_keys) / len(self.right_keys)
+
+        if self.ema > 0.0:
+            a = self.ema
+            jl = a * self._jl + (1.0 - a) * jl
+            jr = a * self._jr + (1.0 - a) * jr
+
+        self._jl, self._jr = jl, jr
+        self._last_counts, self._last_t = counts, now
+        return jl, jr
+
+    def reset_odometry(self) -> None:
+        """Drop the differentiation baseline. Call alongside TankPolicy.reset()."""
+        self._last_counts = None
+        self._last_t = None
+        self._jl = 0.0
+        self._jr = 0.0
+
+    # -- lifecycle ----------------------------------------------------------
+
+    def __enter__(self) -> "MotorBridge":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        try:
+            self.stop()
+        except Exception:  # noqa: BLE001 - never mask the original exception
+            pass
+
+
+def connect(config_path: str = CONFIG_PATH, bus=None) -> MotorBridge:
+    """Convenience: load the config, open the bus, build a configured bridge."""
+    cfg = load_config(config_path)
+    if bus is None:
+        bus = open_smbus(int(cfg["i2c_bus"]))
+    board = HiwonderEMM(bus, int(cfg["address"]))
+    bridge = MotorBridge(board, cfg)
+    bridge.configure_board()
+    return bridge

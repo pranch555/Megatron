@@ -1,0 +1,982 @@
+"""control_node_v3.py - the control loop, rebuilt to CONTROL_API.md.
+
+Same policy, same sensing, same safety layer as `control_node_v2.py`. What is
+different is the SHAPE: v2 is a script that takes a goal in argv, drives to it
+and exits. v3 is a service that runs until told to stop, takes every operational
+value from a live `RuntimeConfig`, obeys a mode arbiter, remembers the whole
+room in a `WorldMap`, and publishes a state snapshot a frontend can read.
+
+    commands  --->  [ CommandQueue ]  --->  this loop  ---> wheels
+    frontend  <---  [ SnapshotBuffer ] <---     |
+                    [ world map RLE  ] <--------+
+
+v2 is left untouched, exactly as v1 was left untouched when v2 was written, so
+the configuration that last drove is always still one command away.
+
+WHAT V3 FIXES FROM HANDOFF 0.3, because they could not be left in a node that
+an operator drives interactively:
+
+  defect 1  time dilation was inverted, and defaulted to 1.52 when it should
+            be 1.0. Here k comes from the speed slider, defaults to 1.0, and
+            is applied in v1's direction: policy sees v*k, wheels get cmd/k,
+            the period is k/50. See tank_api.py for why the slider is
+            dilation rather than a cap.
+  defect 5  no --vel-from-wheels. `--vel-from-wheels` is now the DEFAULT when
+            an encoder-capable bridge is present: pose differentiation on a
+            stationary tank showed 35% of V_MAX in pure noise.
+  defect 6  no config header in the log. The header now includes the full
+            RuntimeConfig, and every live config change is logged as an event,
+            so a drive is reconstructible even though the settings moved
+            during it.
+
+THE LOOP OWNS NO INTERFACE. It does not print. `TankController.run()` is
+callable from a test with a fake source and a fake actuator, which is how
+`sim_server.py` drives the entire frontend with no ROS, no I2C and no robot.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import re
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import numpy as np
+
+import world_planner as wp
+from ray_extractor_v2 import (BAND_Z_MAX, BAND_Z_MIN, N_RAYS, RAY_MAX,
+                              OccupancyGridV2)
+from safety import SafetyConfig, SafetyLayer
+from startup_scan import PivotScan
+from step_logger import StepLogger
+from tank_api import (MODE_AUTO, MODE_ESTOP, MODE_EXPLORE, MODE_IDLE,
+                      MODE_MANUAL, Ack, CommandQueue, Geofence, ModeArbiter,
+                      RuntimeConfig, SnapshotBuffer, build_snapshot)
+from tank_runtime_v2 import LOOKAHEADS_M, TankPolicyV2, cmd_to_wheels
+from world_map import WorldMap, read_cloud
+
+import sys                                                        # noqa: E402
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "sim"))
+import tank_spec_sim as S                                         # noqa: E402
+
+DEFAULT_CKPT = "checkpoints/v2b_model_3999_FINAL.pt"
+
+# +/-45 deg on a 32-ray fan. safety.FORWARD_ARC is the SIXTEEN-ray version;
+# handed 32 rays those indices point almost backwards. Same value as v2.
+V2_FORWARD_ARC = (0, 1, 2, 3, 4, 28, 29, 30, 31)
+
+WAYPOINT_EVERY = 5          # replan at 10 Hz, matches sim/tank_task.py
+PUBLISH_HZ = 10.0
+MAP_CACHE_HZ = 2.0
+HERE = os.path.dirname(os.path.abspath(__file__))
+MAP_DIR = os.path.join(HERE, "maps")
+
+_SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+
+# ---------------------------------------------------------------------------
+# the controller
+# ---------------------------------------------------------------------------
+
+class TankController:
+    """The 50 Hz loop. Source-agnostic and actuator-agnostic on purpose.
+
+    `source`   .poll(), .pose -> (x, y, yaw) | None, .t_odom, .t_cloud,
+               .take_cloud() -> (N, 3) | None, .shutdown()
+    `actuator` .set_wheel_speeds(wl, wr), .stop(); optionally .battery_mv()
+               and .wheel_speeds() -> (wl, wr) measured, which is what makes
+               velocity-from-wheels possible.
+    """
+
+    def __init__(self, source, actuator, policy: Optional[TankPolicyV2], *,
+                 config: Optional[RuntimeConfig] = None,
+                 world: Optional[WorldMap] = None,
+                 logger: Optional[StepLogger] = None,
+                 vel_from_wheels: bool = True,
+                 scan_on_start: bool = False,
+                 scan_kw: Optional[Dict[str, Any]] = None,
+                 log: Optional[Callable[[str], None]] = None):
+        self.src = source
+        self.act = actuator
+        self.policy = policy
+        self.cfg = config or RuntimeConfig()
+        self.world = world or WorldMap()
+        self.logger = logger
+        self.log = log or (lambda msg: None)
+        self.vel_from_wheels = bool(vel_from_wheels) and hasattr(
+            actuator, "wheel_speeds")
+
+        self.commands = CommandQueue()
+        self.snapshots = SnapshotBuffer()
+        self.arbiter = ModeArbiter()
+        self.grid = OccupancyGridV2(z_min=BAND_Z_MIN, z_max=BAND_Z_MAX)
+        c = self.cfg.snapshot()
+        self.safety = SafetyLayer(SafetyConfig(
+            stop_distance=c["stop_distance"], forward_arc=V2_FORWARD_ARC,
+            max_wheel_radps=c["max_wheel_radps"]))
+
+        self.goal: Optional[Tuple[float, float]] = None
+        self.plan = wp.Plan()
+        self.explore_status: Dict[str, Any] = {"active": False,
+                                               "frontiers_left": 0,
+                                               "pct_complete": 0.0}
+        self._scan: Optional[PivotScan] = None
+        self._scan_on_start = bool(scan_on_start)
+        self._scan_kw = dict(scan_kw or {})
+        self._note = ""
+        self._stop = threading.Event()
+        self.step = 0
+        self.t0 = time.monotonic()
+
+        # Map cache, so the server thread never touches a mutating array.
+        self._map_lock = threading.Lock()
+        self._map_cache: Optional[Tuple[int, Dict[str, Any], bytes]] = None
+        self._map_cached_rev = -1
+
+        os.makedirs(MAP_DIR, exist_ok=True)
+
+    # -- what the web server reads ------------------------------------------
+
+    def map_source(self) -> Optional[Tuple[int, Dict[str, Any], bytes]]:
+        with self._map_lock:
+            return self._map_cache
+
+    def _refresh_map_cache(self) -> None:
+        if self.world.rev == self._map_cached_rev:
+            return
+        spec = self.world.grid_spec()
+        blob = self.world.encode_rle()
+        header = dict(spec, rev=self.world.rev, encoding="rle8",
+                      coverage=round(self.world.coverage(), 4))
+        with self._map_lock:
+            self._map_cache = (self.world.rev, header, blob)
+        self._map_cached_rev = self.world.rev
+
+    # -- lifecycle ----------------------------------------------------------
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def run(self, max_seconds: Optional[float] = None) -> str:
+        """Drive until stopped. Returns the reason it ended."""
+        self.t0 = time.monotonic()
+        reason = "stopped"
+        next_t = time.monotonic()
+        next_pub = 0.0
+        next_map = 0.0
+        prev_xy: Optional[Tuple[float, float]] = None
+        prev_t: Optional[float] = None
+        prev_yaw = 0.0
+        last_odom_t = None
+        v = w = 0.0
+        rays = np.full(N_RAYS, RAY_MAX, dtype=np.float32)
+        valid = np.zeros(N_RAYS, dtype=np.float32)
+        low = np.full(N_RAYS, S.LOW_RAY_MAX_M, dtype=np.float32)
+
+        if self._scan_on_start:
+            self._begin_scan()
+
+        try:
+            while not self._stop.is_set():
+                now = time.monotonic()
+                if max_seconds is not None and now - self.t0 > max_seconds:
+                    reason = "max_seconds"
+                    break
+
+                k = self.cfg.time_scale
+                dt = k / S.CONTROL_HZ
+
+                self._apply_commands()
+                self.src.poll()
+                if self.src.pose is None:
+                    # No localisation yet. Publish anyway so the UI can say so
+                    # rather than showing a frozen page and no explanation.
+                    self._publish_boot("waiting for odometry")
+                    time.sleep(0.05)
+                    continue
+
+                x, y, yaw = self.src.pose
+                self.safety.feed_odom(self.src.t_odom)
+                new_odom = (self.src.t_odom is not None
+                            and self.src.t_odom != last_odom_t)
+                if new_odom and not self.safety.feed_pose(x, y, self.src.t_odom):
+                    # A diverged estimator does not recover on its own, and it
+                    # publishes fresh, plausible, invented poses while diverged.
+                    self.arbiter.estop(True)
+                    self._note = "localisation diverged - FAST-LIO estop"
+                    self.log(self._note)
+                    if self.logger:
+                        self.logger.event("diverged", x=x, y=y)
+
+                cloud = self.src.take_cloud()
+                if cloud is not None:
+                    self.grid.update(cloud, (x, y), yaw)
+                    rays, vb = self.grid.extract_rays_v2((x, y), yaw,
+                                                         RAY_SPEC)
+                    valid = vb.astype(np.float32)
+                    low = self.grid.extract_low_rays((x, y), yaw, RAY_SPEC)
+                    if self.policy is not None:
+                        self.policy.push_scan(rays, valid, low)
+                    self.safety.feed_scan(self.src.t_cloud)
+                    try:
+                        self.world.integrate_grid(self.grid, (x, y))
+                    except MemoryError as exc:
+                        self.arbiter.estop(True)
+                        self._note = str(exc)
+                        self.log(self._note)
+
+                # velocity
+                if self.vel_from_wheels:
+                    v, w = self._vel_from_wheels()
+                elif new_odom:
+                    if prev_xy is not None and self.src.t_odom > prev_t:
+                        h = self.src.t_odom - prev_t
+                        v = _body_forward((x - prev_xy[0]) / h,
+                                          (y - prev_xy[1]) / h, yaw)
+                        dyaw = math.atan2(math.sin(yaw - prev_yaw),
+                                          math.cos(yaw - prev_yaw))
+                        w = dyaw / h
+                if new_odom:
+                    prev_xy, prev_t, prev_yaw = (x, y), self.src.t_odom, yaw
+                    last_odom_t = self.src.t_odom
+
+                # planning
+                if self.step % WAYPOINT_EVERY == 0:
+                    self._replan((x, y))
+
+                mode = self.arbiter.mode
+                wl, wr, phase = self._command_wheels(mode, (x, y, yaw), v, w, k)
+                st = self.safety.filter(wl, wr, rays)
+                self.act.set_wheel_speeds(st.wl, st.wr)
+
+                if self.logger:
+                    self.logger.step(step=self.step, phase=phase, mode=mode,
+                                     x=x, y=y, yaw=yaw, v=v, w=w,
+                                     rays=rays.tolist(), valid=valid.tolist(),
+                                     low=low.tolist(),
+                                     wps=[list(p) for p in self.plan.waypoints],
+                                     geo=self.plan.geodesic_m,
+                                     wl=st.wl, wr=st.wr, state=st.state,
+                                     enc=getattr(self.act, "enc", None))
+
+                now = time.monotonic()
+                if now >= next_pub:
+                    next_pub = now + 1.0 / PUBLISH_HZ
+                    self._publish((x, y, yaw), (v, w), (st.wl, st.wr),
+                                  rays, valid, low, st, phase)
+                if now >= next_map:
+                    next_map = now + 1.0 / MAP_CACHE_HZ
+                    self._refresh_map_cache()
+
+                self.step += 1
+                next_t += dt
+                sleep = next_t - time.monotonic()
+                if sleep < -0.5:
+                    # Fell badly behind (a big replan, or the Jetson thermally
+                    # throttled). Re-base rather than sprint to catch up, which
+                    # would run the policy far faster than it trained.
+                    next_t = time.monotonic()
+                else:
+                    time.sleep(max(0.0, sleep))
+        except KeyboardInterrupt:
+            reason = "interrupted"
+        finally:
+            try:
+                self.act.stop()
+            except Exception:                          # noqa: BLE001
+                self.log("actuator refused to stop cleanly")
+            if self.logger:
+                self.logger.event("stopped", reason=reason, steps=self.step)
+        return reason
+
+    # -- velocity -----------------------------------------------------------
+
+    def _vel_from_wheels(self) -> Tuple[float, float]:
+        """Encoders, not pose differentiation. HANDOFF 0.3 defect 5: on a
+        STATIONARY tank, differentiating FAST-LIO's 12 Hz pose produced up to
+        0.109 m/s and 0.266 rad/s of pure noise straight into obs idx 10/11."""
+        wl, wr = self.act.wheel_speeds()
+        v = 0.5 * (wl + wr) * S.WHEEL_RADIUS_M
+        w = S.YAW_GAIN * (wr - wl)
+        return float(v), float(w)
+
+    # -- planning -----------------------------------------------------------
+
+    def _replan(self, robot_xy) -> None:
+        c = self.cfg.snapshot()
+        mode = self.arbiter.mode
+        if mode not in (MODE_AUTO, MODE_EXPLORE) or self.goal is None:
+            if mode != MODE_EXPLORE:
+                return
+        try:
+            field = wp.build_field(
+                self.world, geofence=self.cfg.geofence,
+                through_unknown=c["plan_through_unknown"])
+        except ValueError:
+            return
+
+        if mode == MODE_EXPLORE:
+            goal, status = wp.frontier_goal(self.world, robot_xy,
+                                            geofence=self.cfg.geofence)
+            self.explore_status = status
+            if goal is None:
+                self.goal = None
+                self.plan = wp.Plan(reason="exploration complete")
+                self.arbiter.set_mode(MODE_IDLE)
+                self._note = "explored everything reachable"
+                return
+            self.goal = goal
+        if self.goal is None:
+            return
+        self.plan = wp.plan_to(self.world, robot_xy, self.goal,
+                               geofence=self.cfg.geofence,
+                               through_unknown=c["plan_through_unknown"],
+                               field=field, lookaheads=LOOKAHEADS_M)
+
+    # -- who drives the wheels ----------------------------------------------
+
+    def _command_wheels(self, mode, pose, v, w, k) -> Tuple[float, float, str]:
+        c = self.cfg.snapshot()
+        # The safety layer's own limits track the live config. It is not a
+        # mode and it applies to MANUAL too.
+        self.safety.cfg.max_wheel_radps = c["max_wheel_radps"]
+        self.safety.cfg.stop_distance = c["stop_distance"]
+
+        if mode == MODE_ESTOP:
+            self.safety.set_goal_valid(True)   # not a goal problem; stay quiet
+            return 0.0, 0.0, mode.lower()
+
+        # THE SCAN OUTRANKS IDLE, and that ordering is load bearing. The node
+        # boots in IDLE, so with the scan below the IDLE check the startup
+        # pivot never ran and the console's "Spin and scan" button did nothing
+        # at all - it set a state machine that was never ticked. A pivot is
+        # safe by construction (the chassis sweeps only its own circumradius)
+        # and ESTOP still outranks it.
+        if self._scan is not None and not self._scan.done:
+            x, y, yaw = pose
+            cov = self.grid.coverage((x, y), yaw)
+            if self._scan.update(yaw, time.monotonic(), cov):
+                self._note = ("startup scan timed out, map may be thin"
+                              if self._scan.timed_out else "startup scan done")
+                self.log(self._note)
+                if self.logger:
+                    self.logger.event("scan_done",
+                                      timed_out=self._scan.timed_out,
+                                      rotation_deg=math.degrees(self._scan.rotation),
+                                      coverage=self._scan.coverage)
+            self.safety.set_goal_valid(True)   # the scan IS the task for now
+            swl, swr = self._scan.wheels()
+            return swl, swr, "scan"
+
+        if mode == MODE_IDLE:
+            self.safety.set_goal_valid(True)
+            return 0.0, 0.0, "idle"
+
+        if mode == MODE_MANUAL:
+            mv, mw, fresh = self.arbiter.manual_command()
+            self.safety.set_goal_valid(True)
+            if not fresh:
+                return 0.0, 0.0, "manual_stale"
+            # Manual is scaled by the same slider, but NOT time dilated: there
+            # is no trained per-step displacement to preserve, and an operator
+            # expects the stick to mean what it says right now.
+            s = c["speed_scale"]
+            wl, wr = cmd_to_wheels(mv * s, mw * s,
+                                   wheel_max=c["max_wheel_radps"])
+            return wl, wr, "manual"
+
+        # AUTO / EXPLORE
+        x, y, yaw = pose
+        if self.goal is not None:
+            if math.hypot(self.goal[0] - x, self.goal[1] - y) < c["arrival_radius"]:
+                if mode == MODE_AUTO:
+                    self.goal = None
+                    self.plan = wp.Plan(ok=True, reason="arrived")
+                    self.arbiter.set_mode(MODE_IDLE)
+                    self._note = "arrived"
+                    self.log("arrived")
+                    if self.logger:
+                        self.logger.event("arrived", x=x, y=y)
+                    return 0.0, 0.0, "arrived"
+                self.goal = None            # EXPLORE picks the next frontier
+                return 0.0, 0.0, "explore_hop"
+
+        if self.policy is None or not self.plan.ok or len(self.plan.waypoints) < 2:
+            # No route is a STOP, never "drive at it anyway".
+            self.safety.set_goal_valid(False)
+            return 0.0, 0.0, "no_route"
+
+        self.safety.set_goal_valid(True)
+        cv, cw = self.policy.step((x, y, yaw), self.plan.waypoints, v * k, w * k,
+                                  is_final=(self.plan.geodesic_m < LOOKAHEADS_M[1]))
+        wl, wr = cmd_to_wheels(cv / k, cw / k, wheel_max=c["max_wheel_radps"])
+        return wl, wr, mode.lower()
+
+    # -- publishing ---------------------------------------------------------
+
+    def _publish(self, pose, vel, wheels, rays, valid, low, st, phase) -> None:
+        goal_json = None
+        if self.goal is not None:
+            goal_json = {"x": round(self.goal[0], 3), "y": round(self.goal[1], 3),
+                         "reachable": bool(self.plan.ok),
+                         "geodesic_m": (round(self.plan.geodesic_m, 2)
+                                        if math.isfinite(self.plan.geodesic_m)
+                                        else None),
+                         "reason": self.plan.reason}
+        snap = build_snapshot(
+            t=time.monotonic() - self.t0, mode=self.arbiter.mode, pose=pose,
+            vel=vel, wheels=wheels, goal=goal_json, path=self.plan.path,
+            waypoints=self.plan.waypoints, rays=rays, ray_valid=valid,
+            ray_low=low, cfg=self.cfg.snapshot(), safety_state=st.state,
+            safety_reasons=st.reasons, explore=self.explore_status,
+            battery_mv=self._battery(), map_rev=self.world.rev, phase=phase,
+            note=self._note)
+        snap["step"] = self.step
+        snap["scan"] = (None if self._scan is None else
+                        {"done": self._scan.done,
+                         "rotation_deg": round(math.degrees(self._scan.rotation), 1),
+                         "coverage": round(self._scan.coverage, 3),
+                         "target": self._scan.coverage_target})
+        self.snapshots.publish(snap)
+
+    def _publish_boot(self, note: str) -> None:
+        self.snapshots.publish({"type": "state", "t": time.monotonic() - self.t0,
+                                "mode": self.arbiter.mode, "boot": True,
+                                "note": note, "config": self.cfg.snapshot(),
+                                "map_rev": self.world.rev})
+
+    def _battery(self) -> Optional[int]:
+        fn = getattr(self.act, "battery_mv", None)
+        if fn is None:
+            return None
+        try:
+            return int(fn())
+        except Exception:                              # noqa: BLE001
+            return None
+
+    # -- commands -----------------------------------------------------------
+
+    def _begin_scan(self) -> None:
+        c = self.cfg.snapshot()
+        self._scan = PivotScan(c["max_wheel_radps"], **self._scan_kw)
+
+    def _apply_commands(self) -> None:
+        for cmd, reply in self.commands.drain():
+            try:
+                ack = self._handle(cmd)
+            except Exception as exc:                   # noqa: BLE001
+                # A malformed command from a browser must never take the loop
+                # down. Answer it and keep driving.
+                ack = Ack(False, str(cmd.get("cmd", "?")),
+                          reason=f"{type(exc).__name__}: {exc}")
+            ack.id = cmd.get("id", ack.id)
+            if self.logger and cmd.get("cmd") not in ("drive", "ping"):
+                self.logger.event("command", cmd=cmd, ok=ack.ok,
+                                  reason=ack.reason)
+            if reply is not None:
+                try:
+                    reply(ack.to_json())
+                except Exception:                      # noqa: BLE001
+                    pass
+
+    def _handle(self, cmd: Dict[str, Any]) -> Ack:
+        name = str(cmd.get("cmd", ""))
+
+        if name == "ping":
+            return Ack(True, name, data={"t": time.time()})
+
+        if name == "estop":
+            on = bool(cmd.get("on", True))
+            if not on:
+                self.safety.clear_estop()
+                self.safety.clear_diverged()
+            else:
+                self.safety.estop()
+            self._note = "ESTOP" if on else "estop cleared"
+            return self.arbiter.estop(on)
+
+        if name == "set_mode":
+            mode = str(cmd.get("mode", ""))
+            if mode in (MODE_AUTO, MODE_EXPLORE) and self.policy is None:
+                return Ack(False, name, reason="no policy loaded; MANUAL only")
+            if mode == MODE_AUTO and self.goal is None:
+                return Ack(False, name, reason="set a goal first")
+            if mode == MODE_EXPLORE:
+                self.explore_status = {"active": True, "frontiers_left": 0,
+                                       "pct_complete": 0.0}
+                self.goal = None
+            if mode == MODE_IDLE:
+                self.explore_status["active"] = False
+            return self.arbiter.set_mode(mode)
+
+        if name == "drive":
+            return self.arbiter.drive(float(cmd.get("v", 0.0)),
+                                      float(cmd.get("w", 0.0)))
+
+        if name == "goto":
+            return self._cmd_goto(cmd)
+
+        if name == "cancel":
+            self.goal = None
+            self.plan = wp.Plan(reason="cancelled")
+            self.explore_status["active"] = False
+            self.arbiter.set_mode(MODE_IDLE)
+            self._note = "cancelled"
+            return Ack(True, name, data={"mode": MODE_IDLE})
+
+        if name == "set_config":
+            keys = ("speed_scale", "max_wheel_radps", "arrival_radius",
+                    "stop_distance", "plan_through_unknown")
+            got = self.cfg.update(**{k: cmd[k] for k in keys if k in cmd})
+            if self.logger:
+                self.logger.event("config_change", **got)
+            return Ack(True, name, data={"config": got})
+
+        if name == "set_geofence":
+            fence = Geofence.from_json(cmd.get("geofence", cmd))
+            got = self.cfg.update(geofence=fence)
+            if self.logger:
+                self.logger.event("config_change", **got)
+            return Ack(True, name, data={"config": got})
+
+        if name == "explore":
+            action = str(cmd.get("action", "start"))
+            if action == "start":
+                return self._handle({"cmd": "set_mode", "mode": MODE_EXPLORE})
+            self.explore_status["active"] = False
+            return self.arbiter.set_mode(MODE_IDLE)
+
+        if name == "scan":
+            self._begin_scan()
+            self._note = "rescanning"
+            return Ack(True, name)
+
+        if name == "save_map":
+            return self._cmd_save_map(cmd)
+        if name == "load_map":
+            return self._cmd_load_map(cmd)
+        if name == "list_maps":
+            return Ack(True, name, data={"maps": _list_maps()})
+        if name == "clear_map":
+            self.world = WorldMap(res=self.world.res)
+            self.goal = None
+            self.plan = wp.Plan(reason="map cleared")
+            self.arbiter.set_mode(MODE_IDLE)
+            self._map_cached_rev = -1
+            self._note = "map cleared"
+            return Ack(True, name)
+        if name == "import_cloud":
+            return self._cmd_import_cloud(cmd)
+
+        return Ack(False, name or "?", reason=f"unknown command {name!r}")
+
+    def _cmd_goto(self, cmd: Dict[str, Any]) -> Ack:
+        if self.policy is None:
+            return Ack(False, "goto", reason="no policy loaded; MANUAL only")
+        if self.arbiter.estopped:
+            return Ack(False, "goto", reason="estop latched")
+        if self.src.pose is None:
+            return Ack(False, "goto", reason="no localisation yet")
+        gx, gy = float(cmd["x"]), float(cmd["y"])
+        c = self.cfg.snapshot()
+        plan = wp.plan_to(self.world, self.src.pose[:2], (gx, gy),
+                          geofence=self.cfg.geofence,
+                          through_unknown=c["plan_through_unknown"],
+                          lookaheads=LOOKAHEADS_M)
+        if not plan.ok:
+            # This is the refusal CONTROL_API.md insists on. The UI shows the
+            # reason; nothing moves.
+            return Ack(False, "goto", reason=plan.reason,
+                       data={"x": gx, "y": gy})
+        self.goal = plan.goal_xy
+        self.plan = plan
+        self.explore_status["active"] = False
+        ack = self.arbiter.set_mode(MODE_AUTO)
+        if not ack.ok:
+            return ack
+        self._note = ""
+        return Ack(True, "goto", data={"x": self.goal[0], "y": self.goal[1],
+                                       "nudged": plan.nudged,
+                                       "geodesic_m": round(plan.geodesic_m, 2),
+                                       "mode": MODE_AUTO})
+
+    def _cmd_save_map(self, cmd: Dict[str, Any]) -> Ack:
+        name = str(cmd.get("name", "room"))
+        if not _SAFE_NAME.match(name):
+            return Ack(False, "save_map", reason="name must be letters, digits, . _ -")
+        path = os.path.join(MAP_DIR, name + ".npz")
+        self.world.save(path, geofence=self.cfg.geofence.to_json(),
+                        meta={"saved": time.time(), "steps": self.step,
+                              "coverage": self.world.coverage()})
+        self._note = f"saved map {name}"
+        return Ack(True, "save_map", data={"name": name, "path": path,
+                                           "maps": _list_maps()})
+
+    def _cmd_load_map(self, cmd: Dict[str, Any]) -> Ack:
+        name = str(cmd.get("name", ""))
+        if not _SAFE_NAME.match(name):
+            return Ack(False, "load_map", reason="name must be letters, digits, . _ -")
+        path = os.path.join(MAP_DIR, name + ".npz")
+        if not os.path.isfile(path):
+            return Ack(False, "load_map", reason=f"no saved map {name!r}")
+        if self.arbiter.mode in (MODE_AUTO, MODE_EXPLORE):
+            # Swapping the map out from under a live route would leave the
+            # policy chasing waypoints computed against a map that is gone.
+            return Ack(False, "load_map", reason="stop driving first")
+        world, fence, meta = WorldMap.load(path)
+        self.world = world
+        self._map_cached_rev = -1
+        self.goal = None
+        self.plan = wp.Plan(reason="map loaded")
+        if fence and fence.get("type", "none") != "none":
+            self.cfg.update(geofence=Geofence.from_json(fence))
+        self._note = f"loaded map {name}"
+        return Ack(True, "load_map",
+                   data={"name": name, "coverage": round(world.coverage(), 3),
+                         "meta": meta, "config": self.cfg.snapshot()})
+
+    def _cmd_import_cloud(self, cmd: Dict[str, Any]) -> Ack:
+        """Fold a surveyed room in. This is the 'I already have the whole room
+        as a point cloud' path: import the walls, then flood fill the interior
+        from a point known to be inside it, and the map is drivable."""
+        path = str(cmd.get("path", ""))
+        if not path or not os.path.isfile(path):
+            return Ack(False, "import_cloud", reason=f"no such file: {path!r}")
+        if self.arbiter.mode in (MODE_AUTO, MODE_EXPLORE):
+            return Ack(False, "import_cloud", reason="stop driving first")
+        pts = read_cloud(path)
+        z_min = float(cmd.get("z_min", BAND_Z_MIN))
+        z_max = float(cmd.get("z_max", BAND_Z_MAX))
+        n_occ = self.world.import_cloud(pts, z_min, z_max)
+        if n_occ == 0:
+            # Almost always the levelling: a raw FAST-LIO cloud is not floor
+            # levelled, so the whole room sits outside the band. Say that
+            # rather than reporting a successful import of nothing.
+            zs = pts[:, 2]
+            return Ack(False, "import_cloud",
+                       reason=(f"no points in the {z_min}-{z_max} m band. The "
+                               f"cloud spans z {zs.min():.2f} to {zs.max():.2f} m "
+                               "- is it floor-levelled?"))
+        seed = cmd.get("seed")
+        if seed is None and self.src.pose is not None:
+            seed = [self.src.pose[0], self.src.pose[1]]
+        n_free = 0
+        if seed is not None:
+            n_free = self.world.seed_free(float(seed[0]), float(seed[1]))
+        self._map_cached_rev = -1
+        self._note = f"imported {os.path.basename(path)}"
+        return Ack(True, "import_cloud",
+                   data={"points": int(len(pts)), "occupied_cells": n_occ,
+                         "free_cells": n_free,
+                         "seeded": seed is not None,
+                         "warning": ("" if n_free else
+                                     "nothing was flood filled: no seed point "
+                                     "inside the room, so everything is still "
+                                     "UNKNOWN")})
+
+
+def _list_maps() -> List[Dict[str, Any]]:
+    out = []
+    if not os.path.isdir(MAP_DIR):
+        return out
+    for fn in sorted(os.listdir(MAP_DIR)):
+        if fn.endswith(".npz"):
+            p = os.path.join(MAP_DIR, fn)
+            out.append({"name": fn[:-4],
+                        "bytes": os.path.getsize(p),
+                        "mtime": os.path.getmtime(p)})
+    return out
+
+
+def _body_forward(vx: float, vy: float, yaw: float) -> float:
+    return vx * math.cos(yaw) + vy * math.sin(yaw)
+
+
+# THE RAY SPEC THIS NODE CASTS - one definition, read by both the extractor
+# calls and the caps the viewer draws from.
+#
+# The node currently runs the v2 policy, whose contract is a 32-ray FULL
+# CIRCLE, so that is what it casts and that is what the viewer must draw.
+# When the retrained v3 policy lands, this becomes
+# `sensor_fan.all_angles_rad()` - the front fan plus the rear sectors -
+# and extraction, the observation and the viewer all follow from this one
+# line. Never let them drift apart: a viewer drawing angles the node did not
+# cast is a plausible lie, and this console exists to diagnose exactly the
+# failures such a lie would hide.
+RAY_SPEC = N_RAYS
+
+
+def ray_angles() -> List[float]:
+    """Robot-frame directions of the rays this node casts, radians CCW+."""
+    if isinstance(RAY_SPEC, int):
+        return [i * 2.0 * math.pi / RAY_SPEC for i in range(RAY_SPEC)]
+    return [float(a) for a in RAY_SPEC]
+
+
+def robot_caps() -> Dict[str, Any]:
+    """The constants the console needs, taken from the measured spec.
+
+    Sent to the browser in `hello`. The alternative - typing 0.3302 into a
+    JavaScript file - creates a second copy of a measured value that nothing
+    checks, which is precisely the class of bug CLAUDE.md section 12.2 says to
+    stop creating.
+    """
+    from tank_api import MAX_SPEED_SCALE, MIN_SPEED_SCALE, MODES
+    return {
+        "v_max": S.V_MAX, "v_min": S.V_MIN, "w_max": S.W_MAX,
+        "control_hz": S.CONTROL_HZ,
+        "n_rays": N_RAYS, "ray_max_m": RAY_MAX,
+        # THE RAY DIRECTIONS THE NODE ACTUALLY CASTS, in degrees, robot
+        # frame, CCW+. The viewer draws these instead of assuming an even
+        # full circle: with the retrained fan (a narrow front fan plus
+        # rear sectors) that assumption would draw every ray pointing somewhere
+        # the robot never looked, and it would look entirely normal. Same
+        # rule as the rest of this dict - never type a measured table twice.
+        "ray_angles_deg": [round(math.degrees(a), 4) for a in ray_angles()],
+        "low_ray_max_m": S.LOW_RAY_MAX_M,
+        "band_z": [BAND_Z_MIN, BAND_Z_MAX],
+        "chassis": {"length_m": S.LENGTH_M, "width_m": S.WIDTH_M,
+                    "height_m": S.HEIGHT_M,
+                    "footprint_radius_m": S.FOOTPRINT_RADIUS_M},
+        "wheel_max_radps": S.WHEEL_MAX_RADPS,
+        "speed_scale": {"min": MIN_SPEED_SCALE, "max": MAX_SPEED_SCALE},
+        "modes": list(MODES),
+    }
+
+
+# ---------------------------------------------------------------------------
+# hardware wiring
+# ---------------------------------------------------------------------------
+
+def _rise_tau(target_abs: float) -> float:
+    """Scalar mirror of sim/tank_dynamics._lerp_table over RISE_TAU_KNOTS."""
+    ks = S.RISE_TAU_KNOTS
+    if target_abs <= ks[0][0]:
+        return ks[0][1]
+    for (x0, y0), (x1, y1) in zip(ks, ks[1:]):
+        if target_abs <= x1:
+            f = (target_abs - x0) / (x1 - x0)
+            return y0 + f * (y1 - y0)
+    return ks[-1][1]
+
+
+class BridgeActuator:
+    """MotorBridge plus the v/w source that makes vel-from-wheels possible.
+
+    THE POLICY'S v AND w COME FROM A MODEL OF THE COMMAND, NOT FROM THE
+    ENCODER READ. Decided 2026-08-19 from drive_v3_2026-08-19_15-21-43:
+    differentiating the board's cumulative counts once per 13-20 ms control
+    tick produced garbage - the median reported w was 0.18x the true yaw rate
+    (from the FAST-LIO pose), v was 0.07x, the readings sat at zero through
+    sustained rotation and burst to ~2x truth when the board's registers
+    batched, and any I2C hiccup silently substituted the raw command. The
+    policy could not feel itself turn, so every heading change overshot by
+    100-200 deg and converged only after 20 s of swinging (the same failure
+    as HANDOFF's zero-twist killer, arriving through a different door).
+
+    The model instead runs the COMMANDED wheel speeds through the identical
+    asymmetric first-order lag the policy was trained against
+    (sim/tank_dynamics._lag: rise tau interpolated on the target speed,
+    fall tau FALL_TAU_S, drive vs coast asymmetry). This is sound because
+    the board's own loop tracks commands to 1% (CLAUDE.md 11.2), and
+    training randomised the yaw gain 0.8-1.25, so floor-slip error between
+    model and truth is inside the training distribution by construction.
+    The encoder read is kept as TELEMETRY (self.enc, logged every step) so
+    drive logs can validate the model against the pose and the encoder path
+    can be rehabilitated on a bench later.
+    """
+
+    def __init__(self, bridge):
+        self.bridge = bridge
+        self._last = (0.0, 0.0)
+        self._est = [0.0, 0.0]
+        self._est_t = None
+        self.enc = None                    # last raw encoder read, log only
+
+    def set_wheel_speeds(self, wl: float, wr: float) -> None:
+        self._last = (wl, wr)
+        self.bridge.set_wheel_speeds(wl, wr)
+
+    def _advance(self, now: float) -> None:
+        if self._est_t is None:
+            self._est_t = now
+            return
+        dt = now - self._est_t
+        self._est_t = now
+        if dt <= 0.0:
+            return
+        dt = min(dt, 0.25)             # a loop stall must not teleport the model
+        for i, tgt in enumerate(self._last):
+            cur = self._est[i]
+            driving = abs(tgt) > abs(cur) or (tgt * cur) < 0.0
+            tau = _rise_tau(abs(tgt)) if driving else S.FALL_TAU_S
+            alpha = 1.0 - math.exp(-dt / max(tau, 1e-4))
+            self._est[i] = cur + alpha * (tgt - cur)
+
+    def wheel_speeds(self) -> Tuple[float, float]:
+        self._advance(time.monotonic())
+        fn = getattr(self.bridge, "read_wheel_speeds", None)
+        if fn is not None:
+            try:
+                self.enc = fn()            # telemetry only, never fed forward
+            except Exception:              # noqa: BLE001
+                self.enc = None
+        return float(self._est[0]), float(self._est[1])
+
+    def stop(self) -> None:
+        self._last = (0.0, 0.0)
+        self.bridge.stop()
+
+    def battery_mv(self) -> int:
+        return int(self.bridge.board.read_battery_v() * 1000.0)
+
+
+class NullActuator:
+    """--dry-run. Records the commands, drives nothing."""
+
+    def __init__(self):
+        self.last = (0.0, 0.0)
+
+    def set_wheel_speeds(self, wl: float, wr: float) -> None:
+        self.last = (float(wl), float(wr))
+
+    def wheel_speeds(self) -> Tuple[float, float]:
+        return self.last
+
+    def stop(self) -> None:
+        self.last = (0.0, 0.0)
+
+
+def main() -> int:
+    import argparse
+
+    from control_node_v2 import Ros2SourceV2
+    from webserver import TankServer
+
+    ap = argparse.ArgumentParser(
+        description="v3 control node: the v2 policy behind a live web console")
+    # Startup-only flags. Per CONTROL_API.md rule 2, anything an operator might
+    # change WHILE DRIVING is not here - it is in RuntimeConfig, over the wire.
+    ap.add_argument("--checkpoint", default=DEFAULT_CKPT)
+    ap.add_argument("--config", default="tank_hw_config.json")
+    ap.add_argument("--cloud-topic", default="/cloud_registered")
+    ap.add_argument("--odom-topic", default="/Odometry")
+    ap.add_argument("--floor-z", type=float, default=None,
+                    help="pin the floor height; default is to TRACK it from "
+                         "the cloud, which also absorbs mount-tilt drift")
+    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--token", default="",
+                    help="shared secret for the console; empty means open")
+    ap.add_argument("--map", default="", help="load this saved map at startup")
+    ap.add_argument("--speed", type=float, default=1.0,
+                    help="initial speed scale 0.2..1.0; the console changes it live")
+    ap.add_argument("--max-wheel", type=float, default=8.18)
+    # THE STARTUP PIVOT IS OFF BY DEFAULT, 2026-08-20 (Pranav's call).
+    # It rotated the tank twice in place at 30% throttle for ~10 s before
+    # the first drive. What it bought was map DENSITY: standing still the
+    # L2 covers 9 of 16 sectors, a full pivot reaches 70-94%. What it cost
+    # was 10 s of spinning at the start of every mission.
+    #
+    # Dropping it means the first drive begins with a sparse forward map
+    # and a blind rear. That case IS trained for - S.COLD_START_FRAC of
+    # episodes start from exactly this state (5 forward scans, the
+    # measured 9/16 coverage) - so the policy has seen it. The accumulated
+    # map then fills as the tank drives. --scan restores the old
+    # behaviour, and the console's "Spin and scan" button still works.
+    ap.add_argument("--scan", action="store_true",
+                    help="run the startup pivot scan before driving "
+                         "(off by default since 2026-08-20)")
+    ap.add_argument("--no-scan", action="store_true",
+                    help=argparse.SUPPRESS)      # accepted, now the default
+    ap.add_argument("--pose-velocity", action="store_true",
+                    help="differentiate the pose instead of using the wheels. "
+                         "HANDOFF 0.3 defect 5 says do not.")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--log-dir", default="logs")
+    a = ap.parse_args()
+
+    def log(msg: str) -> None:
+        print(f"  {msg}", flush=True)
+
+    print("\ncontrol_node_v3 - live console\n")
+    cfg = RuntimeConfig(speed_scale=a.speed, max_wheel_radps=a.max_wheel)
+
+    # A checkpoint that will not load must NOT stop the console from coming
+    # up: MANUAL driving and the map are exactly what an operator needs in
+    # order to work out why. It is reported loudly instead.
+    policy, policy_kind = None, "none"
+    if not os.path.isfile(a.checkpoint):
+        log(f"NO POLICY : {a.checkpoint} not found - MANUAL driving only")
+    else:
+        try:
+            policy = TankPolicyV2(a.checkpoint)
+            policy_kind = "policy"
+            log(f"policy    : {a.checkpoint}")
+        except Exception as exc:                               # noqa: BLE001
+            detail = str(exc)
+            if "size mismatch" in detail and "112" in detail:
+                detail = ("it is a 112-dim observation model and this runtime "
+                          "is 144-dim (CLAUDE.md 12.5) - it needs the retrain "
+                          "output")
+            log(f"NO POLICY : {a.checkpoint} would not load: {detail}")
+            log("            MANUAL driving only")
+
+    world = WorldMap()
+    if a.map:
+        path = os.path.join(MAP_DIR, a.map + ".npz")
+        world, fence, meta = WorldMap.load(path)
+        if fence.get("type", "none") != "none":
+            cfg.update(geofence=Geofence.from_json(fence))
+        log(f"map       : {a.map} ({world.coverage():.0%} observed)")
+
+    src = Ros2SourceV2(a.cloud_topic, a.odom_topic, a.floor_z)
+
+    actuator = NullActuator()
+    if not a.dry_run:
+        from motor_bridge import (DEFAULT_ADDRESS, DEFAULT_BUS, HiwonderEMM,
+                                  MotorBridge, load_config, open_smbus)
+        hw = load_config(a.config)
+        bus = open_smbus(int(hw.get("i2c_bus", DEFAULT_BUS)))
+        board = HiwonderEMM(bus, int(hw.get("address", DEFAULT_ADDRESS)))
+        bridge = MotorBridge(board, hw)
+        # Register 0x14 is VOLATILE: it resets to 0 ("no motor") on every power
+        # cycle, and with type 0 the board silently refuses to drive.
+        bridge.configure_board()
+        actuator = BridgeActuator(bridge)
+        log(f"motors    : battery {board.read_battery_v():.2f} V")
+    else:
+        log("DRY RUN   : no motor commands")
+
+    logger = StepLogger(a.log_dir,
+                        name=time.strftime("drive_v3_%Y-%m-%d_%H-%M-%S.jsonl"))
+    ctl = TankController(src, actuator, policy, config=cfg, world=world,
+                         logger=logger, vel_from_wheels=not a.pose_velocity,
+                         scan_on_start=a.scan, log=log)
+    logger.event("config", node="v3", checkpoint=a.checkpoint,
+                 dry_run=bool(a.dry_run), floor_z=("tracked" if a.floor_z is None
+                                                   else float(a.floor_z)),
+                 vel_from_wheels=ctl.vel_from_wheels,
+                 scan_on_start=a.scan, **cfg.snapshot())
+
+    server = TankServer(ctl.snapshots, ctl.commands, map_source=ctl.map_source,
+                        host=a.host, port=a.port, token=a.token,
+                        caps=dict(robot_caps(), policy=policy_kind), log=log)
+    server.start()
+    print(f"\n  OPEN THIS ON YOUR LAPTOP OR PHONE:  {server.url}\n")
+    print("  waiting for odometry - start the L2 node FIRST, then FAST-LIO\n")
+
+    try:
+        reason = ctl.run()
+    finally:
+        server.stop()
+        logger.close()
+        src.shutdown()
+    print(f"\n  stopped: {reason} after {ctl.step} steps")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,44 @@
+{
+  "runs": [
+    {
+      "n_fit": 32,
+      "tau_exp_s": 0.2154,
+      "r2_exp": 0.90102,
+      "decel_lin_radps2": 17.108,
+      "r2_lin": 0.95652,
+      "t_368_s": 0.2659,
+      "v0_radps": 7.7,
+      "v0_ms": 0.3388,
+      "coast_distance_m": 0.0792
+    },
+    {
+      "n_fit": 33,
+      "tau_exp_s": 0.1811,
+      "r2_exp": 0.96019,
+      "decel_lin_radps2": 18.255,
+      "r2_lin": 0.98858,
+      "t_368_s": 0.2758,
+      "v0_radps": 7.561,
+      "v0_ms": 0.3327,
+      "coast_distance_m": 0.0777
+    },
+    {
+      "n_fit": 32,
+      "tau_exp_s": 0.1876,
+      "r2_exp": 0.9776,
+      "decel_lin_radps2": 15.94,
+      "r2_lin": 0.95116,
+      "t_368_s": 0.2758,
+      "v0_radps": 7.225,
+      "v0_ms": 0.3179,
+      "coast_distance_m": 0.0797
+    }
+  ],
+  "battery_mv": 11577,
+  "drive_cmd": 40,
+  "sample_hz": 100.0,
+  "best_model": "ambiguous",
+  "fall_tau_floor_s": 0.1947,
+  "decel_linear_radps2": 17.101,
+  "coast_distance_m": 0.0789
+}

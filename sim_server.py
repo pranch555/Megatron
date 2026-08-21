@@ -1,0 +1,452 @@
+"""sim_server.py - the whole console, driven by a fake tank, on any laptop.
+
+    python sim_server.py
+
+then open the URL it prints. No ROS, no I2C, no Jetson, no robot. It runs the
+REAL `TankController`, the REAL policy checkpoint, the REAL occupancy grid,
+planner, safety layer and web server, against a synthetic room and a kinematic
+tank standing in for the hardware.
+
+WHY THIS EXISTS. Every deployment defect in HANDOFF section 0 was found by
+running the pipeline and measuring it, not by reading it. A console that can
+only be exercised by carrying a tank into a room and starting three ROS nodes
+gets exercised once. This one gets exercised every time anything changes.
+
+WHAT IS REAL HERE AND WHAT IS NOT, because that distinction is the whole value:
+
+  REAL   TankController, the mode arbiter, RuntimeConfig, the command set,
+         world_map, world_planner, ray_extractor_v2, safety.py, the web server
+         and every byte of the frontend
+  FAKE   the room (procedurally drawn, not a scan), the LiDAR (a 2D ray cast
+         emitting band-height points), and the chassis (first-order wheel lag
+         into the measured yaw gain)
+
+So this proves the SOFTWARE works end to end. It proves nothing about how the
+policy behaves on a real floor, and it is not an evaluation harness - play_v2.py
+and sim/room_eval.py are. Do not read a good drive here as a good drive there.
+
+The LiDAR model does carry two real properties that matter to the UI, because
+without them the validity flags and the map look better than they ever are:
+the 157.5 deg REAR BLIND ARC of the 32 deg downward L2 mount, and range noise.
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import os
+import time
+from typing import Optional, Tuple
+
+import numpy as np
+
+from control_node_v3 import (MAP_DIR, V2_FORWARD_ARC, TankController,
+                             robot_caps)
+from ray_extractor_v2 import BAND_Z_MAX, BAND_Z_MIN
+from tank_api import RuntimeConfig
+from tank_runtime_v2 import TankPolicyV2
+from webserver import TankServer
+from world_map import WorldMap
+
+import sys                                                        # noqa: E402
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "sim"))
+import tank_spec_sim as S                                         # noqa: E402
+
+# TANK_SPEC: the L2 is mounted 32 deg down, and the accepted price is a
+# 157.5 deg blind arc behind. 360 - 157.5 = 202.5 deg of usable fan.
+FOV_DEG = 202.5
+SENSOR_FORWARD_M = 0.0575          # sim_grid.SENSOR_FORWARD_OFFSET_M
+LIDAR_HZ = 12.0                    # what FAST-LIO republishes at
+ODOM_HZ = 12.0                     # FAST-LIO's real pose rate, not the loop's
+RANGE_SIGMA_M = 0.01
+SCAN_BEAMS = 540
+BAND_HEIGHTS = (0.10, 0.22, 0.34)  # the three slices the sim band uses
+
+
+# ---------------------------------------------------------------------------
+# a stand-in pilot, for when no compatible checkpoint exists yet
+# ---------------------------------------------------------------------------
+
+class StubPilot:
+    """NOT THE POLICY. Pure pursuit with a clearance brake, nothing learned.
+
+    The checkpoints in `checkpoints/` are 112-dim observation models and
+    `tank_runtime_v2` is the 144-dim runtime (CLAUDE.md 12.5), so until the
+    retrain lands there is no loadable policy. Rather than leave the whole
+    AUTO path untestable until then, this drives the same interface:
+    `push_scan` / `step`, waypoints in, (v_cmd, w_cmd) out, same EMA.
+
+    It exists to exercise the CONSOLE - click a goal, watch a route, watch the
+    tank follow it. It is announced to the browser as `policy: "stub"` and the
+    console shows a warning banner, because a stand-in that is mistaken for
+    the policy is worse than no stand-in at all.
+    """
+
+    KIND = "stub"
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self) -> None:
+        self.cmd_v = 0.0
+        self.cmd_w = 0.0
+        self.rays = np.full(32, 3.0, dtype=np.float32)
+
+    def push_scan(self, rays_m, valid, low_m=None) -> None:
+        self.rays = np.asarray(rays_m, dtype=np.float32)
+
+    def step(self, pose, waypoints, v, w, is_final=False, req_heading=None):
+        x, y, yaw = pose
+        wx, wy = waypoints[0]
+        bear = math.atan2(wy - y, wx - x) - yaw
+        bear = math.atan2(math.sin(bear), math.cos(bear))
+
+        w_t = float(np.clip(2.2 * bear, -S.W_MAX, S.W_MAX))
+        # Slow for the turn, then brake on the forward arc. Crude on purpose:
+        # the learned policy is what is supposed to be good at this.
+        v_t = S.V_MAX * float(np.clip(1.0 - abs(bear) / 0.9, 0.0, 1.0))
+        front = float(self.rays[list(V2_FORWARD_ARC)].min())
+        if front < 0.9:
+            v_t *= float(np.clip((front - 0.30) / 0.60, 0.0, 1.0))
+        if is_final:
+            v_t = min(v_t, 0.6 * S.V_MAX)
+
+        self.cmd_v = S.CMD_EMA * self.cmd_v + (1.0 - S.CMD_EMA) * v_t
+        self.cmd_w = S.CMD_EMA * self.cmd_w + (1.0 - S.CMD_EMA) * w_t
+        return self.cmd_v, self.cmd_w
+
+
+def load_pilot(path: str, allow_stub: bool = True):
+    """(pilot, kind, message). Never raises: a missing or mismatched
+    checkpoint must not stop the console from coming up."""
+    if not os.path.isfile(path):
+        if not allow_stub:
+            return None, "none", f"{path} not found - MANUAL driving only"
+        return StubPilot(), "stub", f"{path} not found - using the STUB pilot"
+    try:
+        return TankPolicyV2(path), "policy", f"policy: {path}"
+    except Exception as exc:                                   # noqa: BLE001
+        msg = str(exc)
+        if "size mismatch" in msg and "112" in msg:
+            msg = (f"{os.path.basename(path)} is a 112-dim observation model; "
+                   "tank_runtime_v2 is the 144-dim runtime (CLAUDE.md 12.5). "
+                   "It needs the retrain output.")
+        if not allow_stub:
+            return None, "none", f"could not load {path}: {msg}"
+        return StubPilot(), "stub", f"could not load {path}: {msg}"
+
+
+# ---------------------------------------------------------------------------
+# a room
+# ---------------------------------------------------------------------------
+
+class SimRoom:
+    """A 2D occupancy bitmap with world coordinates. Walls are 2 m tall and
+    everything in it sits inside the sensing band, which is the assumption the
+    ray extractor is built on."""
+
+    def __init__(self, width_m: float, height_m: float, res: float = 0.05,
+                 origin=(-1.0, -1.0)):
+        self.res = res
+        self.ox, self.oy = origin
+        self.w = int(round(width_m / res))
+        self.h = int(round(height_m / res))
+        self.occ = np.zeros((self.h, self.w), dtype=bool)
+
+    def rect(self, x0, y0, x1, y1) -> None:
+        i0, j0 = self._cell(x0, y0)
+        i1, j1 = self._cell(x1, y1)
+        i0, i1 = sorted((max(0, i0), min(self.w, i1)))
+        j0, j1 = sorted((max(0, j0), min(self.h, j1)))
+        self.occ[j0:j1, i0:i1] = True
+
+    def clear_rect(self, x0, y0, x1, y1) -> None:
+        i0, j0 = self._cell(x0, y0)
+        i1, j1 = self._cell(x1, y1)
+        i0, i1 = sorted((max(0, i0), min(self.w, i1)))
+        j0, j1 = sorted((max(0, j0), min(self.h, j1)))
+        self.occ[j0:j1, i0:i1] = False
+
+    def _cell(self, x, y) -> Tuple[int, int]:
+        return (int(round((x - self.ox) / self.res)),
+                int(round((y - self.oy) / self.res)))
+
+    def solid_at(self, x: float, y: float) -> bool:
+        i, j = self._cell(x, y)
+        if not (0 <= i < self.w and 0 <= j < self.h):
+            return True                     # outside the room is solid
+        return bool(self.occ[j, i])
+
+    def blocked_disc(self, x: float, y: float, r: float) -> bool:
+        for a in np.linspace(0, 2 * math.pi, 12, endpoint=False):
+            if self.solid_at(x + r * math.cos(a), y + r * math.sin(a)):
+                return True
+        return self.solid_at(x, y)
+
+    def raycast(self, ox: float, oy: float, angles: np.ndarray,
+                max_range: float, step: float = 0.02) -> np.ndarray:
+        """Distance to the first solid cell along each angle, max_range if
+        none. Marching, not DDA: 2 cm steps over 6 m is 300 samples and this
+        runs 540 beams at 12 Hz on one core without noticing."""
+        ts = np.arange(step, max_range + step, step, dtype=np.float32)
+        cx = ox + np.cos(angles)[:, None] * ts[None, :]
+        cy = oy + np.sin(angles)[:, None] * ts[None, :]
+        i = np.round((cx - self.ox) / self.res).astype(np.int32)
+        j = np.round((cy - self.oy) / self.res).astype(np.int32)
+        outside = (i < 0) | (i >= self.w) | (j < 0) | (j >= self.h)
+        np.clip(i, 0, self.w - 1, out=i)
+        np.clip(j, 0, self.h - 1, out=j)
+        hit = self.occ[j, i] | outside
+        first = np.argmax(hit, axis=1)
+        any_hit = hit.any(axis=1)
+        d = np.where(any_hit, ts[np.clip(first, 0, len(ts) - 1)], max_range)
+        return d.astype(np.float32)
+
+
+def default_room() -> Tuple[SimRoom, Tuple[float, float, float]]:
+    """A 6.0 x 5.0 m room with a partition, a doorway and clutter.
+
+    Deliberately not the scanned room. CLAUDE.md section 6 keeps that one as a
+    held-out benchmark, and a demo world that quietly became a training or
+    tuning world is exactly how a held-out benchmark stops being one.
+    """
+    room = SimRoom(8.0, 7.0, origin=(-1.0, -1.0))
+    t = 0.10                                    # wall thickness
+    room.rect(-t, -t, 6.0 + t, 0.0)             # south
+    room.rect(-t, 5.0, 6.0 + t, 5.0 + t)        # north
+    room.rect(-t, 0.0, 0.0, 5.0)                # west
+    room.rect(6.0, 0.0, 6.0 + t, 5.0)           # east
+
+    room.rect(3.2, 0.0, 3.2 + t, 5.0)           # partition
+    room.clear_rect(3.2, 1.9, 3.2 + t, 2.8)     # 0.9 m doorway
+
+    room.rect(0.8, 3.4, 1.7, 4.3)               # a desk
+    room.rect(1.9, 0.6, 2.3, 1.1)               # a box
+    room.rect(4.4, 3.6, 5.5, 4.1)               # a shelf
+    room.rect(4.6, 0.7, 5.0, 1.1)               # a bin
+    return room, (1.0, 1.0, 0.0)
+
+
+# ---------------------------------------------------------------------------
+# the fake robot
+# ---------------------------------------------------------------------------
+
+class SimTank:
+    """First-order wheel lag into the measured skid-steer yaw gain.
+
+    The lag constants are the real measured ones (TANK_SPEC via
+    tank_spec_sim), because a UI built against instant-response wheels looks
+    fine and then feels wrong on the robot.
+    """
+
+    def __init__(self, room: SimRoom, pose: Tuple[float, float, float],
+                 rng: np.random.Generator):
+        self.room = room
+        self.x, self.y, self.yaw = pose
+        self.wl = self.wr = 0.0
+        self.cmd = (0.0, 0.0)
+        self.rng = rng
+        self.collisions = 0
+        # The sim's OWN clock, advanced only by integration. Pose and time
+        # must come from one clock: stamping the pose with the wall clock
+        # while moving it with an integration step means the two disagree by
+        # whatever the loop's jitter was, and a 15 ms sleep against a 30 ms
+        # step reads as double speed - which trips safety.py's divergence
+        # latch on a tank that is behaving perfectly.
+        #
+        # It STARTS at time.monotonic() because safety.py compares the stamps
+        # it is given against its own monotonic clock for the staleness
+        # watchdogs. A clock starting at zero would read as hours stale.
+        self.t = time.monotonic()
+
+    def integrate(self, dt: float) -> None:
+        cl, cr = self.cmd
+        for name, cmd in (("wl", cl), ("wr", cr)):
+            cur = getattr(self, name)
+            tau = S.RISE_TAU_KNOTS[-1][1] if abs(cmd) > abs(cur) else S.FALL_TAU_S
+            alpha = 1.0 - math.exp(-dt / max(tau, 1e-3))
+            setattr(self, name, cur + alpha * (cmd - cur))
+
+        v = 0.5 * (self.wl + self.wr) * S.WHEEL_RADIUS_M
+        w = S.YAW_GAIN * (self.wr - self.wl)
+        nx = self.x + v * math.cos(self.yaw) * dt
+        ny = self.y + v * math.sin(self.yaw) * dt
+        if self.room.blocked_disc(nx, ny, S.FOOTPRINT_RADIUS_M):
+            self.collisions += 1            # a wall is a wall: do not pass
+            self.wl = self.wr = 0.0
+        else:
+            self.x, self.y = nx, ny
+        self.yaw = math.atan2(math.sin(self.yaw + w * dt),
+                              math.cos(self.yaw + w * dt))
+        self.t += dt
+
+
+class SimSource:
+    """Stands in for Ros2SourceV2: pose plus a band-height point cloud."""
+
+    def __init__(self, tank: SimTank, rng: np.random.Generator,
+                 fov_deg: float = FOV_DEG):
+        self.tank = tank
+        self.rng = rng
+        self.fov = math.radians(fov_deg)
+        self._cloud: Optional[np.ndarray] = None
+        self.t_odom: Optional[float] = None
+        self.t_cloud: Optional[float] = None
+        self._next_scan = 0.0
+        self._next_odom = 0.0
+        self._pose: Optional[Tuple[float, float, float]] = None
+
+    @property
+    def pose(self):
+        return self._pose
+
+    def poll(self) -> None:
+        # Everything is timed by the tank's own clock, and the pose is
+        # published at FAST-LIO's real 12 Hz rather than at the loop rate.
+        # Publishing every control step would divide one frame of motion by
+        # the loop period and overstate speed - the same trap control_node_v2
+        # documents for the real thing.
+        now = self.tank.t
+        if self._pose is None or now >= self._next_odom:
+            self._next_odom = now + 1.0 / ODOM_HZ
+            self._pose = (self.tank.x, self.tank.y, self.tank.yaw)
+            self.t_odom = now
+        if self._pose is None or now < self._next_scan:
+            return
+        self._next_scan = now + 1.0 / LIDAR_HZ
+
+        # Beams span the FOV, centred on forward. Nothing is emitted into the
+        # rear blind arc, so the grid's `observed` channel correctly refuses to
+        # claim it - which is what the policy's validity flags are for.
+        rel = np.linspace(-0.5 * self.fov, 0.5 * self.fov, SCAN_BEAMS,
+                          dtype=np.float32)
+        px, py, pyaw = self._pose
+        ang = rel + pyaw
+        sx = px + SENSOR_FORWARD_M * math.cos(pyaw)
+        sy = py + SENSOR_FORWARD_M * math.sin(pyaw)
+        d = self.tank.room.raycast(sx, sy, ang, max_range=6.0)
+        d = d + self.rng.normal(0.0, RANGE_SIGMA_M, size=d.shape).astype(np.float32)
+        hit = d < 5.99
+
+        ax, ay = np.cos(ang[hit]) * d[hit], np.sin(ang[hit]) * d[hit]
+        pts = []
+        for z in BAND_HEIGHTS:
+            block = np.empty((ax.size, 3), dtype=np.float64)
+            block[:, 0] = sx + ax
+            block[:, 1] = sy + ay
+            block[:, 2] = z
+            pts.append(block)
+        self._cloud = np.concatenate(pts, axis=0) if pts else None
+        self.t_cloud = now
+
+    def take_cloud(self):
+        c, self._cloud = self._cloud, None
+        return c
+
+    def shutdown(self) -> None:
+        pass
+
+
+class SimActuator:
+    """Takes wheel commands and advances the tank. One integration per control
+    step, timed by the wall clock, so the loop's own period (and therefore the
+    speed slider's time dilation) is honoured exactly as on the robot."""
+
+    def __init__(self, tank: SimTank):
+        self.tank = tank
+        self._last_t = time.monotonic()
+
+    def set_wheel_speeds(self, wl: float, wr: float) -> None:
+        now = time.monotonic()
+        dt = min(0.1, max(0.0, now - self._last_t))
+        self._last_t = now
+        self.tank.cmd = (float(wl), float(wr))
+        self.tank.integrate(dt)
+
+    def wheel_speeds(self) -> Tuple[float, float]:
+        return self.tank.wl, self.tank.wr
+
+    def stop(self) -> None:
+        self.tank.cmd = (0.0, 0.0)
+        self.tank.wl = self.tank.wr = 0.0
+
+    def battery_mv(self) -> int:
+        return 11800
+
+
+# ---------------------------------------------------------------------------
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="the tank console, on a fake tank")
+    ap.add_argument("--checkpoint", default="checkpoints/v2b_model_3999_FINAL.pt")
+    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--token", default="")
+    ap.add_argument("--speed", type=float, default=1.0)
+    ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--no-scan", action="store_true",
+                    help="skip the startup pivot scan (starts with a blank map)")
+    ap.add_argument("--prefilled", action="store_true",
+                    help="start with the whole room already mapped, as if a "
+                         "survey had been imported. Use this to try clicking "
+                         "goals across the room straight away.")
+    ap.add_argument("--no-stub", action="store_true",
+                    help="refuse the stand-in pilot; MANUAL only if the "
+                         "checkpoint will not load")
+    ap.add_argument("--max-seconds", type=float, default=None)
+    a = ap.parse_args()
+
+    rng = np.random.default_rng(a.seed)
+    room, start = default_room()
+    tank = SimTank(room, start, rng)
+    src = SimSource(tank, rng)
+    act = SimActuator(tank)
+
+    policy, kind, message = load_pilot(a.checkpoint,
+                                       allow_stub=not a.no_stub)
+    print(f"  pilot     : {message}")
+
+    world = WorldMap()
+    if a.prefilled:
+        # Exactly what `import_cloud` + `seed_free` do on the robot, but from
+        # the sim room's own geometry: mark the walls, then flood fill the
+        # interior from the tank. Same code path, so if the map looks right
+        # here the imported-survey path is right too.
+        ys, xs = np.nonzero(room.occ)
+        # CELL CENTRES, not corners. A point sitting exactly on a cell
+        # boundary rounds either way, which rasterises a solid wall with
+        # one-cell pinholes in it - see world_map.seed_free.
+        wx = room.ox + (xs + 0.5) * room.res
+        wy = room.oy + (ys + 0.5) * room.res
+        cloud = np.stack([wx, wy, np.full(wx.shape, 0.2)], axis=1)
+        world.import_cloud(cloud, BAND_Z_MIN, BAND_Z_MAX)
+        world.seed_free(start[0], start[1])
+        print(f"  map       : prefilled, {world.coverage():.0%} observed")
+
+    cfg = RuntimeConfig(speed_scale=a.speed)
+    ctl = TankController(src, act, policy, config=cfg, world=world,
+                         vel_from_wheels=True,
+                         scan_on_start=not (a.no_scan or a.prefilled),
+                         log=lambda m: print(f"  {m}", flush=True))
+
+    server = TankServer(ctl.snapshots, ctl.commands, map_source=ctl.map_source,
+                        host=a.host, port=a.port, token=a.token,
+                        caps=dict(robot_caps(), simulated=True, policy=kind),
+                        log=lambda m: None)
+    server.start()
+    os.makedirs(MAP_DIR, exist_ok=True)
+    print("\n  SIMULATED TANK - nothing here touches hardware")
+    print(f"  room      : 6.0 x 5.0 m, partition with a 0.9 m doorway")
+    print(f"\n  OPEN THIS:  {server.url}\n")
+
+    try:
+        reason = ctl.run(max_seconds=a.max_seconds)
+    finally:
+        server.stop()
+    print(f"\n  stopped: {reason} after {ctl.step} steps, "
+          f"{tank.collisions} contacts")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

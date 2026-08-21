@@ -1,0 +1,268 @@
+"""Analytic tank body, batched in torch. Decision D1.
+
+Replaces the PhysX articulation entirely. The sim advances the robot from
+constants measured on the real machine rather than from a physics engine tuned
+with guessed damping and effort limits.
+
+    (v_cmd, w_cmd)                        the policy's output, after the EMA
+        |
+        |  exact differential-drive arithmetic, effective track width
+        v
+    target wheel speeds
+        |
+        |  saturation: scale BOTH wheels by one factor, never clip each
+        |              independently, or the steering differential dies
+        v
+    quantise to int8 board units (~0.2 rad/s steps)
+        |
+        |  asymmetric first-order lag, driving vs coasting
+        v
+    actual wheel speeds
+        |
+        |  v = r x mean,   w = YAW_GAIN x difference   (R^2 = 0.99993)
+        v
+    body velocity  --->  exact arc integration  --->  pose
+
+WHY THIS IS MORE FAITHFUL THAN PhysX HERE
+-----------------------------------------
+The three PhysX parameters the old sim needed (WHEEL_DAMPING,
+WHEEL_EFFORT_LIMIT, SIM_DT/DECIMATION) were guesses that could never be checked
+against the robot, because they describe an articulation rather than anything
+measurable. The four constants this module needs were all measured directly.
+Mass is not a parameter here: it is already baked into the time constants and
+the yaw gain, which were measured on the loaded 2.8 kg robot.
+
+All state is (num_envs,) float32 tensors. Nothing here allocates per step.
+"""
+
+from __future__ import annotations
+
+from typing import Optional, Tuple
+
+import torch
+
+from . import tank_spec_sim as S
+
+
+def _lerp_table(x: torch.Tensor,
+                xs: Tuple[float, ...],
+                ys: Tuple[float, ...]) -> torch.Tensor:
+    """Piecewise-linear interpolation, flat outside the knots."""
+    out = torch.full_like(x, ys[0])
+    out = torch.where(x >= xs[-1], torch.full_like(x, ys[-1]), out)
+    for i in range(len(xs) - 1):
+        x0, x1 = xs[i], xs[i + 1]
+        y0, y1 = ys[i], ys[i + 1]
+        t = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0)
+        seg = y0 + t * (y1 - y0)
+        out = torch.where((x >= x0) & (x < x1), seg, out)
+    return out
+
+
+class TankDynamics:
+    """Batched analytic body. One instance owns all environments."""
+
+    def __init__(self,
+                 num_envs: int,
+                 device: torch.device | str = "cpu",
+                 dt: float = S.CONTROL_DT,
+                 quantise: bool = True,
+                 rise_tau_variable: bool = True):
+        self.n = int(num_envs)
+        self.device = torch.device(device)
+        self.dt = float(dt)
+        self.quantise = bool(quantise)
+        self.rise_tau_variable = bool(rise_tau_variable)
+
+        z = lambda: torch.zeros(self.n, dtype=torch.float32, device=self.device)
+
+        # pose and body state
+        self.x, self.y, self.yaw = z(), z(), z()
+        self.v, self.w = z(), z()
+        # actual wheel speeds, virtual rad/s
+        self.wl, self.wr = z(), z()
+        # the EMA-filtered command, which is also observation state
+        self.cmd_v, self.cmd_w = z(), z()
+
+        # per-episode randomised parameters
+        o = lambda val: torch.full((self.n,), float(val),
+                                   dtype=torch.float32, device=self.device)
+        self.track_width = o(S.TRACK_WIDTH_EFF_M)
+        self.yaw_gain = o(S.YAW_GAIN)
+        self.tau_scale = o(1.0)
+        self.wheel_max = o(S.WHEEL_MAX_RADPS)
+        # Mechanical pull as a yaw-rate bias per metre travelled. The old
+        # wheel-speed bias was smaller than the int8 quantisation step, so it
+        # rounded away to nothing or a full count - see tank_spec_sim.
+        self.yaw_pull = z()              # rad of yaw per metre, + is leftward
+
+        self._rise_x = tuple(k[0] for k in S.RISE_TAU_KNOTS)
+        self._rise_y = tuple(k[1] for k in S.RISE_TAU_KNOTS)
+
+    # ---------------------------------------------------------------- reset
+
+    def reset_idx(self, idx: torch.Tensor,
+                  x: Optional[torch.Tensor] = None,
+                  y: Optional[torch.Tensor] = None,
+                  yaw: Optional[torch.Tensor] = None,
+                  randomise: bool = True) -> None:
+        """Reset the given environments. Zeroes motion, optionally re-rolls
+        the randomised parameters."""
+        if idx.numel() == 0:
+            return
+        for t in (self.v, self.w, self.wl, self.wr, self.cmd_v, self.cmd_w):
+            t[idx] = 0.0
+        self.x[idx] = 0.0 if x is None else x
+        self.y[idx] = 0.0 if y is None else y
+        self.yaw[idx] = 0.0 if yaw is None else yaw
+        if randomise:
+            self.randomise_idx(idx)
+
+    def randomise_idx(self, idx: torch.Tensor) -> None:
+        """Roll the domain randomisation for these environments."""
+        k = idx.numel()
+        if k == 0:
+            return
+
+        def u(lo, hi):
+            return torch.rand(k, device=self.device) * (hi - lo) + lo
+
+        self.track_width[idx] = S.TRACK_WIDTH_EFF_M * u(*S.RAND_TRACK_WIDTH)
+        self.yaw_gain[idx] = S.YAW_GAIN * u(*S.RAND_YAW_GAIN)
+        self.tau_scale[idx] = u(*S.RAND_TAU_SCALE)
+        self.wheel_max[idx] = S.WHEEL_MAX_RADPS * u(*S.RAND_BATTERY)
+        self.yaw_pull[idx] = u(*S.RAND_YAW_PULL)
+
+    def set_nominal(self) -> None:
+        """Pin every randomised parameter to its measured value. Used by the
+        tests and by deterministic evaluation."""
+        self.track_width[:] = S.TRACK_WIDTH_EFF_M
+        self.yaw_gain[:] = S.YAW_GAIN
+        self.tau_scale[:] = 1.0
+        self.wheel_max[:] = S.WHEEL_MAX_RADPS
+        self.yaw_pull[:] = 0.0
+
+    # ------------------------------------------------------------ conversion
+
+    def cmd_to_wheels(self, v: torch.Tensor, w: torch.Tensor
+                      ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """(v, w) -> target wheel speeds, saturation included.
+
+        The saturation scales both wheels by a single factor. Clipping each
+        wheel independently silently straightens out turns exactly when the
+        robot is moving fastest, which is what killed steering on hardware.
+        """
+        half = 0.5 * self.track_width
+        wl = (v - w * half) / S.WHEEL_RADIUS_M
+        wr = (v + w * half) / S.WHEEL_RADIUS_M
+        peak = torch.maximum(wl.abs(), wr.abs())
+        scale = torch.where(peak > self.wheel_max,
+                            self.wheel_max / peak.clamp(min=1e-9),
+                            torch.ones_like(peak))
+        return wl * scale, wr * scale
+
+    def _quantise(self, omega: torch.Tensor) -> torch.Tensor:
+        """The board takes an int8 speed. With counts_per_radps near 4.9 the
+        smallest increment is about 0.2 rad/s; the sim has infinite
+        resolution and must not."""
+        if not self.quantise:
+            return omega
+        counts = torch.round(omega * S.COUNTS_PER_RADPS)
+        counts = counts.clamp(-S.MAX_SPEED_COUNTS, S.MAX_SPEED_COUNTS)
+        return counts / S.COUNTS_PER_RADPS
+
+    def _lag(self, current: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        """Asymmetric first-order lag.
+
+        The motor DRIVES when it has to increase wheel speed or reverse it,
+        and COASTS when it has to slow down, because the board sets PWM to
+        zero rather than braking. Coasting is 4x to 7x slower, and a
+        differential drive turns by slowing one track, so this asymmetry is
+        what shapes the steering response.
+        """
+        err = target - current
+        driving = (target.abs() > current.abs()) | \
+                  (torch.sign(target) * torch.sign(current) < 0)
+
+        # The rise tau is interpolated on the TARGET speed, not on the
+        # instantaneous error. That matters: the bench measured the tau of a
+        # complete step from zero to a commanded speed, so the tau must stay
+        # fixed for the duration of that step to reproduce it. Keying on the
+        # shrinking error would slow the tail of every ramp and no measured
+        # step response would come out right.
+        if self.rise_tau_variable:
+            tau_rise = _lerp_table(target.abs(), self._rise_x, self._rise_y)
+        else:
+            tau_rise = torch.full_like(current, self._rise_y[-1])
+        tau = torch.where(driving, tau_rise,
+                          torch.full_like(current, S.FALL_TAU_S))
+        tau = (tau * self.tau_scale).clamp(min=1e-4)
+
+        alpha = 1.0 - torch.exp(-self.dt / tau)
+        return current + alpha * err
+
+    # ----------------------------------------------------------------- step
+
+    def step(self, action_v: torch.Tensor, action_w: torch.Tensor
+             ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Advance one control step.
+
+        `action_v` and `action_w` are the RAW targets in m/s and rad/s. The
+        EMA is applied here, so `cmd_v` / `cmd_w` remain the filtered state
+        the observation carries.
+
+        Returns the new (v, w).
+        """
+        self.cmd_v = S.CMD_EMA * self.cmd_v + (1.0 - S.CMD_EMA) * action_v
+        self.cmd_w = S.CMD_EMA * self.cmd_w + (1.0 - S.CMD_EMA) * action_w
+
+        tl, tr = self.cmd_to_wheels(self.cmd_v, self.cmd_w)
+        tl = self._quantise(tl)
+        tr = self._quantise(tr)
+
+        self.wl = self._lag(self.wl, tl)
+        self.wr = self._lag(self.wr, tr)
+
+        self.v = S.WHEEL_RADIUS_M * 0.5 * (self.wl + self.wr)
+        # The pull enters AFTER the wheels: it is track slip the board's own
+        # speed loop cannot see, so it survives quantisation, exactly as the
+        # measured +1.9 deg/m survives the board tracking both wheels to 1%.
+        self.w = self.yaw_gain * (self.wr - self.wl) + self.yaw_pull * self.v
+
+        self._integrate()
+        return self.v, self.w
+
+    def _integrate(self) -> None:
+        """Exact constant-velocity arc over dt, not an Euler step.
+
+        For a differential drive holding (v, w) constant the path is a
+        circular arc, and integrating it exactly removes a per-step error
+        that would otherwise accumulate over a 30 second episode.
+        """
+        dt = self.dt
+        yaw0 = self.yaw
+        dyaw = self.w * dt
+        yaw1 = yaw0 + dyaw
+
+        straight = self.w.abs() < 1e-6
+        # arc form: R = v / w
+        r = self.v / torch.where(straight, torch.ones_like(self.w), self.w)
+        dx_arc = r * (torch.sin(yaw1) - torch.sin(yaw0))
+        dy_arc = -r * (torch.cos(yaw1) - torch.cos(yaw0))
+        dx_str = self.v * torch.cos(yaw0) * dt
+        dy_str = self.v * torch.sin(yaw0) * dt
+
+        self.x = self.x + torch.where(straight, dx_str, dx_arc)
+        self.y = self.y + torch.where(straight, dy_str, dy_arc)
+        self.yaw = torch.atan2(torch.sin(yaw1), torch.cos(yaw1))
+
+    # ------------------------------------------------------------- helpers
+
+    def wheel_speeds(self) -> Tuple[torch.Tensor, torch.Tensor]:
+        return self.wl, self.wr
+
+    def pose(self) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self.x, self.y, self.yaw
+
+
+__all__ = ["TankDynamics"]

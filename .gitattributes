@@ -1,0 +1,7 @@
+# Hardware drive logs and FAST-LIO console logs go through Git LFS. They are
+# 280 MB in total and one of them is 149 MB, which is over GitHub's 100 MB
+# hard limit for a normal blob. They are kept rather than dropped because
+# HANDOFF.md records them as unreproducible without the robot: plan section P
+# item 5 validates a retrained policy by replaying them through the sim.
+logs/*.jsonl filter=lfs diff=lfs merge=lfs -text
+logs/*.log   filter=lfs diff=lfs merge=lfs -text

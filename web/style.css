@@ -1,0 +1,588 @@
+/* style.css - the tank console. One stylesheet, two shapes.
+ *
+ * DIRECTION: glass and depth.
+ * Nothing here is a slab. The bar, the readouts and every control group are
+ * translucent panes that float above a soft lit ground, with the blur and the
+ * shadow doing the work that borders and fills used to do. Depth separates
+ * things, so colour does not have to.
+ *
+ * That is the whole reason this palette is nearly neutral. One soft periwinkle
+ * carries every interactive state; the map adds a warm sand for matter and a
+ * muted mint for the route, and that is the entire hue budget. Red belongs to
+ * the ESTOP and appears nowhere else, so it is never ambiguous what stops the
+ * tank.
+ *
+ * The ground is deliberately LIFTED, not near-black. A console gets read for
+ * hours; a black field with bright panes punched into it is a glare source.
+ *
+ * TYPE: the system sans, with tabular figures switched on for the telemetry so
+ * the numbers do not jitter as they update ten times a second. No web fonts
+ * anywhere: the Jetson serves this over a LAN that may have no route to the
+ * internet, and a console whose type collapses when the uplink is down is a
+ * console that fails exactly when it is needed.
+ *
+ * Touch targets are 44 px minimum.
+ *
+ * Laptop: map on the left, a column of floating cards on the right. Phone: map
+ * fills the screen and the same cards become a bottom sheet behind three tabs.
+ * Same DOM either way - the panels carry data-tab and the phone layout is what
+ * makes those groups mean anything.
+ */
+
+:root {
+  /* ground: lit, not black */
+  --bg:        #171b22;
+  --bg-lift:   #2a3040;
+
+  /* glass */
+  --pane:      rgba(255, 255, 255, .055);
+  --pane-hi:   rgba(255, 255, 255, .09);
+  --pane-on:   rgba(255, 255, 255, .14);
+  --stroke:    rgba(255, 255, 255, .11);
+  --stroke-hi: rgba(255, 255, 255, .19);
+  --lift:      0 10px 34px rgba(0, 0, 0, .34);
+  --lift-sm:   0 4px 14px rgba(0, 0, 0, .26);
+  --blur:      blur(26px) saturate(160%);
+
+  /* meaning - one accent, and red reserved for the stop */
+  --accent:    #8fb0ff;
+  --accent-in: #1b2437;   /* ink ON the accent */
+  --accent-wash: rgba(143, 176, 255, .16);
+  --matter:    #d9b489;   /* walls and obstacles, on the map */
+  --route:     #86e3c0;   /* where the tank intends to go */
+  --goal:      #f2a2c0;
+  --low:       #e89a6b;   /* the low channel: 33-70 mm, stops the tank dead */
+  --halt:      #ff6f6f;   /* ESTOP. Nothing else. */
+
+  /* ink */
+  --ink:       #f3f5f9;
+  --ink-dim:   rgba(243, 245, 249, .66);
+  --ink-faint: rgba(243, 245, 249, .58);
+
+  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui,
+          "Segoe UI Variable Text", "Segoe UI", Roboto, "Helvetica Neue",
+          sans-serif;
+
+  --r:    16px;
+  --r-sm: 11px;
+  --tap:  44px;
+  --safe-b: env(safe-area-inset-bottom, 0px);
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+
+/* The JS hides things with `el.hidden = true`, which relies on the browser's
+ * own [hidden] { display: none }. That rule lives in the UA stylesheet, so ANY
+ * author rule setting display beats it and the element stays on screen with no
+ * error anywhere. It bit .goalbar (display: flex), which left the GO bar up
+ * over the map for the whole drive. Stated once, here, so no future pane can
+ * reintroduce it. */
+[hidden] { display: none !important; }
+
+html, body { height: 100%; }
+
+body {
+  margin: 0;
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 14px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  -webkit-text-size-adjust: 100%;
+  background:
+    radial-gradient(1100px 720px at 18% -6%, var(--bg-lift) 0%, transparent 62%),
+    radial-gradient(900px 620px at 104% 106%, #212734 0%, transparent 58%),
+    var(--bg);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+
+.skip {
+  position: absolute; left: -9999px; top: 0; z-index: 50;
+  background: var(--accent); color: var(--accent-in);
+  padding: 10px 16px; border-radius: var(--r-sm);
+}
+.skip:focus { left: 10px; top: 10px; }
+
+/* Every floating surface is the same recipe. */
+.bar, .cluster, .chip, .legend, .goalbar, .panel, .toast, .tabs {
+  backdrop-filter: var(--blur);
+  -webkit-backdrop-filter: var(--blur);
+}
+
+/* ------------------------------------------------------------------- bar */
+
+.bar {
+  position: relative; z-index: 5; flex: none;
+  display: flex; align-items: center; gap: 16px;
+  height: 60px; padding: 0 16px;
+  background: var(--pane);
+  border-bottom: 1px solid var(--stroke);
+}
+
+.bar-left { display: flex; align-items: center; gap: 14px; min-width: 0; }
+
+.mark {
+  font-size: 13px; font-weight: 600; letter-spacing: .01em;
+  color: var(--ink-dim); white-space: nowrap;
+}
+.mark i { color: var(--ink-faint); font-style: normal; font-weight: 400; }
+
+.dot {
+  width: 8px; height: 8px; border-radius: 50%;
+  background: var(--ink-faint); flex: none;
+}
+.dot.live {
+  background: var(--accent);
+  box-shadow: 0 0 0 4px var(--accent-wash);
+  animation: pulse 2.8s ease-in-out infinite;
+}
+.dot.stale { background: var(--matter); box-shadow: 0 0 0 4px rgba(217, 180, 137, .16); }
+@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
+
+.link-text {
+  font-size: 13px; color: var(--ink-dim);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+/* Segmented control, inset into the bar. */
+.modes {
+  display: flex; gap: 2px; margin-left: auto;
+  padding: 3px;
+  background: rgba(0, 0, 0, .18);
+  border: 1px solid var(--stroke);
+  border-radius: 13px;
+}
+
+.mode {
+  min-height: 36px; padding: 0 15px;
+  background: none; border: none; border-radius: 10px;
+  color: var(--ink-dim);
+  font: inherit; font-size: 13px; font-weight: 500;
+  cursor: pointer;
+  transition: background .16s, color .16s;
+}
+.mode:hover { color: var(--ink); background: var(--pane-hi); }
+.mode.is-on {
+  color: var(--accent-in); background: var(--accent);
+  box-shadow: 0 4px 14px rgba(143, 176, 255, .28);
+}
+
+/* The one red thing on the page. */
+.estop {
+  min-width: 96px; min-height: 40px; padding: 0 18px;
+  background: var(--halt); color: #2a0d0d;
+  border: none; border-radius: 12px;
+  font: inherit; font-size: 14px; font-weight: 700; letter-spacing: .04em;
+  cursor: pointer;
+  box-shadow: 0 6px 20px rgba(255, 111, 111, .3);
+  transition: filter .16s, transform .1s;
+}
+.estop:hover { filter: brightness(1.08); }
+.estop:active { transform: translateY(1px); }
+.estop[aria-pressed="true"] {
+  background: transparent; color: var(--halt);
+  box-shadow: inset 0 0 0 1.5px var(--halt);
+  animation: latched 1.2s ease-in-out infinite;
+}
+@keyframes latched { 0%, 100% { opacity: 1; } 50% { opacity: .5; } }
+
+.banner {
+  flex: none; z-index: 4;
+  padding: 11px 16px;
+  background: rgba(217, 180, 137, .1);
+  border-bottom: 1px solid rgba(217, 180, 137, .2);
+  color: #e8c9a0;
+  font-size: 13px;
+}
+
+/* ----------------------------------------------------------------- stage */
+
+.stage { flex: 1; display: flex; min-height: 0; }
+
+.mapwrap { position: relative; flex: 1; min-width: 0; }
+
+#map-canvas {
+  display: block; width: 100%; height: 100%;
+  touch-action: none; cursor: crosshair;
+}
+
+.overlay-tl { position: absolute; top: 16px; left: 16px; z-index: 3; }
+.overlay-tr {
+  position: absolute; top: 16px; right: 16px; z-index: 3;
+  display: flex; gap: 8px;
+}
+.overlay-bl { position: absolute; bottom: 16px; left: 16px; z-index: 3; }
+
+/* --------------------------------------------------- the readout card */
+
+/* Telemetry is the content of this page, so it gets the one large type size
+ * and its own floating pane. */
+.cluster {
+  background: var(--pane);
+  border: 1px solid var(--stroke);
+  border-radius: var(--r);
+  box-shadow: var(--lift);
+  overflow: hidden;
+}
+
+.cluster-main { display: flex; }
+
+.gauge { padding: 14px 20px 12px; min-width: 124px; }
+.gauge + .gauge { border-left: 1px solid var(--stroke); }
+
+.gauge-val {
+  font-size: 30px; font-weight: 600; line-height: 1.05;
+  letter-spacing: -.02em; color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.gauge-unit { font-size: 12px; color: var(--ink-faint); margin-left: 5px; }
+.gauge-key {
+  display: block; margin-top: 3px;
+  font-size: 12px; color: var(--ink-faint);
+}
+
+.cluster-sub { display: flex; border-top: 1px solid var(--stroke); }
+
+.cell { padding: 9px 14px; min-width: 84px; }
+.cell + .cell { border-left: 1px solid var(--stroke); }
+
+.cell-key { display: block; font-size: 11px; color: var(--ink-faint); }
+.cell-val {
+  display: block; margin-top: 1px;
+  font-size: 14px; font-weight: 500; color: var(--ink-dim);
+  font-variant-numeric: tabular-nums;
+}
+.cell-val.warn { color: var(--matter); }
+.cell-val.bad  { color: var(--halt); }
+
+/* ------------------------------------------------------------- overlays */
+
+.chip {
+  min-height: 36px; padding: 0 14px;
+  background: var(--pane);
+  color: var(--ink-dim);
+  border: 1px solid var(--stroke);
+  border-radius: var(--r-sm);
+  box-shadow: var(--lift-sm);
+  font: inherit; font-size: 13px; font-weight: 500;
+  cursor: pointer;
+  transition: background .16s, color .16s;
+}
+.chip:hover { color: var(--ink); background: var(--pane-hi); }
+.chip.square { width: 36px; padding: 0; }
+.chip[aria-pressed="true"] { color: var(--ink); background: var(--pane-on); }
+
+.legend {
+  display: flex; gap: 14px;
+  padding: 9px 14px;
+  background: var(--pane);
+  border: 1px solid var(--stroke);
+  border-radius: var(--r-sm);
+  box-shadow: var(--lift-sm);
+  font-size: 12px; color: var(--ink-dim);
+}
+.legend span { display: flex; align-items: center; gap: 6px; }
+.sw { width: 10px; height: 10px; border-radius: 3px; display: block; }
+.sw-free { background: #303747; box-shadow: inset 0 0 0 1px rgba(255,255,255,.14); }
+.sw-occ  { background: var(--matter); }
+.sw-unk  { background: #1e222c; box-shadow: inset 0 0 0 1px rgba(255,255,255,.08); }
+.sw-low  { background: var(--low); }
+
+.scalebar {
+  position: absolute; right: 18px; bottom: 18px; z-index: 3;
+  display: flex; align-items: center; gap: 8px;
+  font-size: 12px; color: var(--ink-faint);
+}
+.scalebar span {
+  display: block; height: 6px; width: 62px;
+  border: 1px solid var(--ink-faint); border-top: none;
+}
+
+/* The goal confirmation. Two taps on purpose: a stray tap while panning must
+ * not send the tank somewhere. */
+.goalbar {
+  position: absolute; left: 50%; transform: translateX(-50%);
+  bottom: 20px; z-index: 4;
+  display: flex; align-items: center; gap: 14px;
+  max-width: calc(100% - 28px);
+  padding: 10px 10px 10px 18px;
+  background: var(--pane-hi);
+  border: 1px solid var(--stroke-hi);
+  border-radius: var(--r);
+  box-shadow: var(--lift);
+}
+.goalbar-text { display: flex; flex-direction: column; min-width: 0; }
+.goalbar-text strong { font-size: 14px; font-weight: 600; color: var(--ink); }
+.goalbar-text span {
+  font-size: 13px; color: var(--ink-dim);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.goalbar.bad { box-shadow: var(--lift), inset 0 0 0 1px var(--halt); }
+.goalbar.bad strong { color: var(--halt); }
+
+/* ------------------------------------------------------------------ rail */
+
+/* Not a slab with dividers: a column of separate floating cards, with the
+ * ground showing between them. */
+.rail {
+  flex: none; width: 348px;
+  overflow-y: auto; overscroll-behavior: contain;
+  padding: 16px 16px 28px;
+  display: flex; flex-direction: column; gap: 14px;
+}
+
+.panel {
+  padding: 18px;
+  background: var(--pane);
+  border: 1px solid var(--stroke);
+  border-radius: var(--r);
+  box-shadow: var(--lift);
+}
+
+.panel h2 {
+  margin: 0 0 14px;
+  font-size: 13px; font-weight: 600; letter-spacing: .01em;
+  color: var(--ink);
+}
+.panel h3 {
+  margin: 20px 0 10px;
+  font-size: 12px; font-weight: 600; color: var(--ink-dim);
+}
+
+.hint { margin: 12px 0 0; font-size: 13px; color: var(--ink-dim); }
+.hint em { color: var(--ink); font-style: normal; }
+
+kbd {
+  display: inline-block; padding: 1px 6px; margin: 0 1px;
+  background: var(--pane-hi); border: 1px solid var(--stroke);
+  border-radius: 6px;
+  font: inherit; font-size: 12px; color: var(--ink);
+}
+
+.row { display: flex; gap: 10px; margin-bottom: 10px; }
+.row > .btn { flex: 1; }
+.row > input, .row > select { flex: 1; min-width: 0; }
+
+/* --------------------------------------------------------------- inputs */
+
+.btn {
+  min-height: var(--tap); padding: 0 16px;
+  background: var(--pane-hi); color: var(--ink);
+  border: 1px solid var(--stroke); border-radius: var(--r-sm);
+  font: inherit; font-size: 14px; font-weight: 500;
+  cursor: pointer;
+  transition: background .16s, transform .1s;
+}
+.btn:hover { background: var(--pane-on); }
+.btn:active { transform: translateY(1px); }
+.btn.wide { width: 100%; }
+.btn.wide + .btn.wide { margin-top: 10px; }
+
+.btn.ghost { background: transparent; color: var(--ink-dim); }
+.btn.ghost:hover { background: var(--pane); color: var(--ink); }
+
+.btn.go {
+  background: var(--accent); color: var(--accent-in);
+  border-color: transparent; font-weight: 600;
+  min-width: 82px;
+  box-shadow: 0 6px 18px rgba(143, 176, 255, .26);
+}
+.btn.go:hover { background: #a3beff; }
+
+.btn.is-on {
+  background: var(--accent); color: var(--accent-in); border-color: transparent;
+  box-shadow: 0 6px 18px rgba(143, 176, 255, .26);
+}
+
+input[type="text"], select {
+  min-height: var(--tap); padding: 0 12px;
+  background: rgba(0, 0, 0, .2); color: var(--ink);
+  border: 1px solid var(--stroke); border-radius: var(--r-sm);
+  font: inherit; font-size: 14px;
+}
+input[type="text"]::placeholder { color: var(--ink-faint); }
+input[type="text"]:focus, select:focus { border-color: var(--accent); }
+
+.slider { display: block; margin-bottom: 18px; }
+.slider-label {
+  display: flex; align-items: baseline; gap: 6px;
+  margin-bottom: 10px;
+  font-size: 13px; color: var(--ink-dim);
+}
+.slider-label output {
+  margin-left: auto;
+  font-size: 14px; font-weight: 600; color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+input[type="range"] {
+  -webkit-appearance: none; appearance: none;
+  width: 100%; height: 24px; background: none; cursor: pointer;
+}
+input[type="range"]::-webkit-slider-runnable-track {
+  height: 4px; border-radius: 2px; background: rgba(255, 255, 255, .14);
+}
+input[type="range"]::-moz-range-track {
+  height: 4px; border-radius: 2px; background: rgba(255, 255, 255, .14);
+}
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none; appearance: none;
+  width: 18px; height: 18px; margin-top: -7px;
+  background: #fff; border: none; border-radius: 50%;
+  box-shadow: var(--lift-sm);
+}
+input[type="range"]::-moz-range-thumb {
+  width: 18px; height: 18px;
+  background: #fff; border: none; border-radius: 50%;
+  box-shadow: var(--lift-sm);
+}
+
+.check {
+  display: flex; align-items: center; gap: 12px;
+  min-height: var(--tap);
+  font-size: 13px; color: var(--ink-dim); cursor: pointer;
+}
+.check input { width: 18px; height: 18px; flex: none; accent-color: var(--accent); }
+
+/* ------------------------------------------------------- pad and radar */
+
+.padwrap { display: flex; gap: 14px; align-items: center; }
+
+.joystick {
+  position: relative; flex: none;
+  width: 136px; height: 136px;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, .22);
+  border: 1px solid var(--stroke);
+  box-shadow: inset 0 2px 14px rgba(0, 0, 0, .3);
+  touch-action: none; cursor: grab;
+}
+/* Crosshair, so the neutral point is visible before you touch it. */
+.joystick::before, .joystick::after {
+  content: ""; position: absolute; background: rgba(255, 255, 255, .1);
+}
+.joystick::before { left: 14%; right: 14%; top: 50%; height: 1px; }
+.joystick::after  { top: 14%; bottom: 14%; left: 50%; width: 1px; }
+.joystick.is-live { border-color: var(--stroke-hi); cursor: grabbing; }
+
+.joyknob {
+  position: absolute; left: 50%; top: 50%;
+  width: 34%; height: 34%; margin: -17% 0 0 -17%;
+  border-radius: 50%;
+  background: linear-gradient(180deg, #fdfdff, #cdd8f0);
+  box-shadow: var(--lift-sm);
+  pointer-events: none;
+}
+
+.radar {
+  flex: none; width: 136px; height: 136px;
+  border-radius: 50%;
+  border: 1px solid var(--stroke);
+  background: rgba(0, 0, 0, .22);
+}
+
+/* ------------------------------------------------------------- toasts */
+
+.toasts {
+  position: fixed; left: 50%; transform: translateX(-50%);
+  bottom: 26px; z-index: 40;
+  display: flex; flex-direction: column; gap: 10px; align-items: center;
+  pointer-events: none;
+}
+.toast {
+  padding: 11px 18px;
+  background: var(--pane-on);
+  border: 1px solid var(--stroke-hi);
+  border-radius: var(--r-sm);
+  font-size: 13px; color: var(--ink);
+  box-shadow: var(--lift);
+  animation: rise .2s ease-out;
+}
+.toast.good { box-shadow: var(--lift), inset 0 0 0 1px rgba(134, 227, 192, .5); }
+.toast.bad  { color: var(--halt); box-shadow: var(--lift), inset 0 0 0 1px var(--halt); }
+@keyframes rise {
+  from { opacity: 0; transform: translateY(8px); }
+  to   { opacity: 1; transform: none; }
+}
+
+.tabs { display: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  * { animation: none !important; transition: none !important; }
+}
+
+/* Phone and small tablet: the rail becomes a bottom sheet behind tabs, and
+ * the map keeps the whole screen above it. */
+@media (max-width: 860px) {
+  .stage { flex-direction: column; }
+
+  .mapwrap { flex: 1; min-height: 0; }
+
+  .rail {
+    width: auto; flex: none;
+    max-height: 46vh; padding: 12px 12px 4px; gap: 12px;
+  }
+
+  /* Only the selected tab's panels are in the sheet. */
+  .rail .panel { display: none; }
+  .rail[data-show="map"]   .panel[data-tab="map"],
+  .rail[data-show="drive"] .panel[data-tab="drive"],
+  .rail[data-show="setup"] .panel[data-tab="setup"] { display: block; }
+
+  /* The Map tab is the map itself, so the sheet collapses away entirely. */
+  .rail[data-show="map"] { max-height: 34vh; }
+
+  .tabs {
+    display: flex; flex: none;
+    background: var(--pane);
+    border-top: 1px solid var(--stroke);
+    padding-bottom: var(--safe-b);
+  }
+  .tab {
+    flex: 1; min-height: 54px;
+    background: none; border: none;
+    color: var(--ink-faint);
+    font: inherit; font-size: 13px; font-weight: 500;
+    cursor: pointer;
+  }
+  .tab.is-on { color: var(--ink); }
+
+  .bar { height: 56px; gap: 10px; padding: 0 12px; }
+  .mark, .link-text { display: none; }
+  .modes { padding: 2px; }
+  .mode { padding: 0 11px; font-size: 13px; min-height: 34px; }
+  .estop { min-width: 74px; min-height: 36px; padding: 0 12px; font-size: 13px; }
+
+  /* The card and the map chips both want the top of a 390 px screen, and side
+   * by side they collide. The chips go vertical down the right edge, which is
+   * where a thumb reaches anyway. */
+  .overlay-tl, .overlay-tr { top: 10px; }
+  .overlay-tl { left: 10px; }
+  .overlay-tr { right: 10px; flex-direction: column; align-items: stretch; }
+  .overlay-tr .chip, .overlay-tr .chip.square { width: 68px; padding: 0; }
+
+  .gauge { min-width: 92px; padding: 11px 14px 9px; }
+  .gauge-val { font-size: 24px; }
+  .gauge-key { font-size: 11px; }
+  .cell { min-width: 70px; padding: 7px 12px; }
+  /* Wheels and nearest are the two that matter with a thumb on the stick. */
+  .cell:nth-child(n+3) { display: none; }
+
+  .legend { display: none; }
+  .padwrap { justify-content: space-around; }
+  .joystick { width: 40vw; height: 40vw; max-width: 190px; max-height: 190px; }
+  .radar { width: 34vw; height: 34vw; max-width: 170px; max-height: 170px; }
+}
+
+/* Landscape phone: no room for a sheet, so keep the rail beside the map. */
+@media (max-width: 860px) and (orientation: landscape) and (max-height: 520px) {
+  .stage { flex-direction: row; }
+  .rail { max-height: none; width: 300px; }
+  .rail[data-show="map"] { max-height: none; }
+}
