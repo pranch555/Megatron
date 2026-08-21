@@ -28,9 +28,14 @@ short version is:
 
 | GPU | num_envs | 2000 iterations |
 |---|---|---|
-| T4 (free tier) | 4096 | roughly 5 to 9 hours, so plan on resuming |
-| L4 | 4096 | roughly 2.5 to 4 hours |
-| A100 | 4096 | roughly 1 to 2 hours |
+| T4 (free tier) | 4096 | **plan on 15 to 30 hours and MULTIPLE resumes** |
+| L4 | 4096 | roughly 8 to 13 hours |
+| A100 | 4096 | roughly 4 to 6 hours |
+
+**These are 3.6x the numbers this table used to give, and section 12 explains
+why.** The old figures came from a throughput measurement taken 2026-08-13,
+before the policy started deciding at 12.5 Hz. Measure your own number off
+the section 7 sanity run before committing to a session.
 
 **Keep `--num_envs 4096` on all three.** VRAM is not the constraint on any of
 them (4096 envs needs about 2.6 GiB). What num_envs actually controls is the
@@ -121,7 +126,23 @@ runtime dies, because the master copy was never on the runtime.
 
 ---
 
-## 5. Gate 1: the twelve test suites
+## 5. Gate 0: is the code up to date with both fix lists?
+
+```python
+!python /content/Megatron/verify_fixlists.py
+```
+
+Fifty checks, no GPU, under a minute. It cross-references every actionable
+item in `chnages.md` and `aug20night.md` against the **live code**, and each
+line names the document item it came from, so a failure tells you exactly
+what to go read. It also prints the still-open decisions at the end.
+
+Run it first, because it is the cheapest way to catch a stale working copy:
+if the sync cell did not run, this fails before you spend anything.
+
+---
+
+## 5b. Gate 1: the twelve test suites
 
 Run these before any training, every time you change `sim/`. They need only
 torch and numpy and take a couple of minutes:
@@ -170,7 +191,9 @@ It asserts levels 0 and 1 only - 90 percent success and a path ratio under
 reflexes, so its scores from level 2 up are the baseline the trained policy
 exists to beat, not a bar for the task. Measured 2026-08-20 on 64 envs and
 200 episodes per level: level 0 99.0 percent at ratio 0.861, level 1 95.5
-percent at ratio 0.862.
+percent at ratio 0.862. Re-measured after the cold-start change the same day
+(64 envs, 96 episodes, CPU): level 0 99.0 percent at ratio 0.862, level 1
+97.9 percent at ratio 0.864 - removing the boot pivot scan did not move it.
 
 The cluttered levels are slow because their episodes run the full 60 seconds
 instead of finishing early. For the verdict alone, add `--levels 0,1`.
@@ -191,6 +214,14 @@ This is mandatory before any long run. What you are checking:
   `sensor_fan.py` - 19 head dims plus 4 x 50 fan channels plus 3 x 13 rear -
   so if it prints 144 or 212 the working copy is stale and the sync cell did
   not run
+- **`Reward / unknown_caution` must NOT appear.** It was deleted 2026-08-20.
+  If you see it, the working copy is stale.
+- `Reward / progress` is clearly POSITIVE and RISING by iteration 200, and
+  `Mean reward` has turned upward. A gate that only proves "not broken" is
+  not the gate - see TRAINING_CHANGES section 9b. The specific thing to
+  watch this time is that the policy does not learn to spin in place:
+  `W_MAX` went 0.6 -> 2.0, so spinning is 3.3x easier to reach than when
+  that defence was last validated.
 - `[tank_v2] noise floor active: std clamped to min sigma 0.15` appears. If it
   raised instead, the rsl_rl version is wrong.
 - the log line `[tank_v2] logging to: /content/drive/MyDrive/...` confirms
@@ -331,7 +362,8 @@ Measured facts this is built on:
   `FIELD_CHUNK = 512` envs, both deliberately, plus the CUDA context.
 - So **4096 envs is about 2.6 GiB** and 8192 is about 3.9 GiB.
 - Baseline throughput: **16.2k steps/s at 4096 envs** on an RTX 4000 Ada laptop
-  card under Windows.
+  card under Windows. **MEASURED 2026-08-13 AND NOW STALE BY ABOUT 3.6x - see
+  the correction below before using it.**
 
 Wall clock is exactly:
 
@@ -341,6 +373,28 @@ hours = iterations x 24 x num_envs / steps_per_second / 3600
 
 so 2000 iterations at 4096 envs is 196.6M steps: 3.4 hours at 16.2k steps/s,
 6.8 hours at 8k, 1.4 hours at 40k.
+
+### THE 16.2k FIGURE IS STALE. Correction, 2026-08-20.
+
+That measurement was taken **2026-08-13**, which is BEFORE two changes that
+both made an `env.step()` call more expensive:
+
+- **`POLICY_DECIM` 1 -> 4** (2026-08-20). One env.step() is now one policy
+  decision held for FOUR 50 Hz body steps, so it runs four dynamics
+  integrations, four collision checks and four reward evaluations instead of
+  one. Directly measured on CPU at 64 envs: **97.9 ms per step against
+  27.1 ms, a factor of 3.62.**
+- **the ray fan 32 -> 63 rays** (50 forward plus 13 rear), which roughly
+  doubles the raycasting inside each sensor refresh. The refresh rate is
+  unchanged, so this lands on top of the 3.62x rather than multiplying it.
+
+The GPU ratio will not be exactly 3.62 - kernel-launch overhead and the
+raycast tiling shift the balance - but it is well above 1, so treat every
+hour figure in this section as **at least 3x** what it says until the sanity
+run gives you a real number. That is the difference between a T4 run
+finishing inside a free-tier session and needing four resumes.
+
+The formula itself is still correct. Only the steps/s input is stale.
 
 | GPU | VRAM | fits 4096 envs | estimated steps/s | 2000 iterations |
 |---|---|---|---|---|

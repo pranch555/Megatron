@@ -21,9 +21,10 @@ and the source JSON sits on disk next to this file.
 | Property | Value | Source |
 |---|---|---|
 | **Driven wheels** | **2**, one motor per side | direct |
-| Length | **0.3048 m** (12 in) | tape, re-measured 2026-08-12 |
+| Bare body length | **0.270 m** | tape, re-measured 2026-08-20 |
+| Total length, including LiDAR/front extension | **0.3048 m** (12 in) | tape, re-measured 2026-08-20 |
 | Width | **0.1905 m** (7.5 in) | tape, re-measured 2026-08-12 |
-| Height, floor to top | **0.3302 m** (13 in) | tape |
+| Height, floor to top with LiDAR fitted | **0.3048 m** (12 in) | tape, re-measured 2026-08-20 |
 | Footprint radius | **0.1797 m** | computed; sim's 0.18 is right to 0.2% |
 | Aspect ratio | **1.60 : 1** | circle model is 1.89x too wide for straight gaps |
 | Track width, geometric | **0.1524 m** (6 in) | tape |
@@ -143,7 +144,7 @@ Measurement records, read by humans and not loaded by anything:
 
 ### The circular footprint is costing real capability
 
-At 0.3048 x 0.1905 m the bounding circle is **0.359 m across** while the tank is
+At a 0.3048 x 0.1905 m total envelope, the bounding circle is **0.359 m across** while the tank is
 only **0.191 m wide** driving straight. The sim's collision model believes the
 robot is **1.89x wider than it is**.
 
@@ -166,7 +167,7 @@ all three dimensions at once:
 
 | Axis | It believed | Reality | Error |
 |---|---|---|---|
-| Height | 0.50 m (band top) | **0.3302 m** | 0.17 m too tall |
+| Height | 0.50 m (band top) | **0.3048 m** | 0.20 m too tall |
 | Width | 0.359 m (bounding circle) | **0.1905 m** | **1.89x too wide** |
 | Length | 0.359 m (bounding circle) | 0.3048 m | 0.054 m too long |
 
@@ -176,7 +177,8 @@ a doorway is passable.
 **Note on `ROBOT_RADIUS`:** after the 2026-08-12 re-measure the true bounding
 radius is **0.1797 m** against the sim's 0.18, so the *radius* was right all
 along, to 0.2%. Earlier notes calling it "4.2% too small" were based on the
-superseded 13 in length. **The error was never the radius, it is the shape.**
+superseded 13 in body-length reading. **The error was never the radius, it is
+the shape.**
 
 ### The 0.164 m stopping distance was a measurement artifact
 
@@ -400,7 +402,7 @@ read as evidence that the Jetson is short of headroom.
 | W_MAX | 0.6 rad/s | achievable | ok |
 | Ray count / spacing | 16 at 22.5 deg | **32 at 11.25 deg** | **FIX**, 16 rays are 0.39 m apart at 1 m and miss chair legs |
 | Ray max range | 3.0 m | same | ok |
-| Sensing band | 0.07-0.50 m | **0.07-0.35 m** | **FIXED 2026-08-12.** The tank is 0.3302 m tall, so the old 0.50 top made it believe it was 0.17 m taller than it is and refuse overhangs it fits under |
+| Sensing band | 0.07-0.50 m | **0.07-0.35 m** | **FIXED 2026-08-12.** The tank is 0.3048 m tall with the LiDAR fitted, so the old 0.50 top made it believe it was about 0.20 m taller than it is and refuse overhangs it fits under |
 | Ray noise sigma | 0.05 m | **0.0145 m** | **FIX**, 3.4x too noisy |
 | Ray coverage | perfect 360 | **9/16 stationary** | **FIX** |
 | Low-obstacle sensing | not modelled | fewer than **1 ring** across a 0.10 m object beyond 1.5 m | **FIX**, clip the low channel at 1.5 m in sim too |

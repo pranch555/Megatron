@@ -3,7 +3,12 @@
 Autonomous tracked tank: LiDAR navigation via hierarchical RL trained in Isaac Lab,
 deploying to a Jetson Orin Nano.
 
-> **START A NEW SESSION BY READING `HANDOFF.md`.**
+> **START A NEW SESSION BY READING `HANDOFF.md`, THEN SECTION 14 OF THIS
+> FILE.** Section 14 (2026-08-20 evening) is the newest state: it records a
+> real observation defect that was found and fixed, four deliberate task
+> changes, and the one gate still outstanding. `TRAINING_EXPLAINED.md` is
+> the companion walk-through of how the reward and the training loop
+> actually work, with measured numbers.
 >
 > **2026-08-12: the robot now drives autonomously on real hardware.** Section 11
 > at the end corrects several things this file says about the ROBOT (two motors
@@ -498,8 +503,8 @@ not re-learn the hard way.
   saturation makes per-step displacement 2.31x what training used.
 - Section 11.5's deployed command includes `--floor-z -0.25`. `control_node_v2`
   defaulted that to **0.0**, which lifts the 0.07-0.35 m sensing band to
-  0.32-0.60 m above the real floor. The tank is 0.3302 m tall. It is now
-  tracked from the cloud instead and the flag is an override.
+  0.32-0.60 m above the real floor. The tank is 0.3048 m tall with the LiDAR
+  fitted. It is now tracked from the cloud instead and the flag is an override.
 
 ### 12.2 A FIFTH SILENT KILLER, and it is the same shape as the other four
 
@@ -647,7 +652,7 @@ floor plane, retrain fixes and the new runtime parity suite.
 - **Rays are cast FROM THE SENSOR**, the same origin that fills the grid, in
   sim and on the robot. Both used to agree with each other and disagree with
   the hardware.
-- **The near-field dead zone is modelled**: a 15 cm disc on the SENSOR, so
+- **The near-field dead zone is modelled**: a 36 cm disc on the SENSOR, so
   nothing can be freshly seen inside it. Rays still READ remembered cells
   there, which is exactly what the accumulated map is for.
 - **`sim_grid` is synced to the 2026-08-19 map-hygiene rules** (OCCUPIED_AT
@@ -909,3 +914,366 @@ numbers in prose has to be re-derivable too.
   Harmless, left alone.
 - The `--time-scale` / dilation question is settled and unchanged: V_MAX is
   executable, so it stays 1.0.
+
+---
+
+## 14. THE 2026-08-20 EVENING CHANGES - read before training
+
+Section 13 ends with "BOTH GATES ARE GREEN, the next step is a real run".
+Before that run happened, a review pass over the whole training path found
+one real defect and Pranav made four deliberate changes to the task. All
+five are applied, every suite is green, and the expert gate was re-measured
+afterwards. **Nothing has been trained yet.**
+
+`TRAINING_EXPLAINED.md` is new and is the companion to this section: it is
+the full walk-through of the observation, the reward, the PPO loop and the
+curriculum, with measured contributions rather than intended ones.
+
+### 14.1 THE DEFECT: obs 6/7 were a WORLD-frame angle, and unreadable
+
+The arrival-heading requirement handed the policy `sin(req_heading)` and
+`cos(req_heading)` of an **absolute world yaw**. The policy has no absolute
+yaw input anywhere - every other angle in the 258 has already had yaw
+subtracted and is relative to its own nose - so it could not compute the
+error it was being paid on.
+
+Measured: with the required heading held at 1.0 rad and the robot rotated
+through 8 yaws, **obs 6/7 were byte-identical every time** while the reward
+bonus swung -4.89 to +4.89. Over 143 real arrivals the bonus came out mean
+-0.22, std **3.54**: i.e. 35% irreducible noise on the +10 arrival, the
+sparsest and most valuable event in the reward, on a third of all legs.
+
+This is CLAUDE.md 12.3 again - charged for a quantity it cannot measure -
+and it survived because the test that pinned it asserted `sin^2 + cos^2 = 1`,
+which is true in either frame.
+
+> **The rule: a unit-circle assertion does not test a FRAME. When an angle
+> enters an observation, the test that matters is that it MOVES when the
+> robot turns.** That check now exists in two suites.
+
+### 14.2 Arrival facing: every leg, and it selects a SIDE
+
+On instruction, and folded into the same fix:
+
+- `heading_task_frac` **0.30 -> 1.0**. Every goal leg now carries a facing
+  requirement, not 30% of them.
+- The requirement is no longer a random absolute yaw. It is **"this side of
+  the tank points at the goal"**, set by one constant,
+  `S.ARRIVAL_FACE_OFFSET_RAD`, which is the bearing the goal must sit at in
+  the robot frame on arrival:
+
+  ```
+  0.0      FRONT faces the goal    <- the default, and the camera case
+  +pi/2    LEFT side faces the goal
+  -pi/2    RIGHT side faces the goal
+  pi       REAR faces the goal     (backing into a dock)
+  ```
+
+- obs 6/7 now carry the robot-frame error STILL TO TURN, from the believed
+  pose; the reward uses the identical function on the true pose. One
+  definition, `TankTask._heading_error()`, so they cannot drift apart.
+- The constant lives in `sim/tank_spec_sim.py`, not `tank_task.py`, because
+  `tank_runtime_v3.py` on the Jetson needs the same value and does not
+  import the sim package. `test_runtime_v3.py` confirms the two build
+  identical vectors to **3e-8**.
+- `tank_runtime_v3` now takes `require_heading: bool` instead of
+  `req_heading: float`. There is no angle to hand over any more, so there is
+  no frame for a caller to get wrong.
+
+Arriving correctly pays +15, backwards +5. Changing the offset changes what
+the policy is trained to do, so change it BEFORE training.
+
+Measured over 432 real arrivals, expert driver, before and after:
+
+| | arrival payout | noise share | could the policy see the error |
+|---|---|---|---|
+| before (world frame, 30% of legs) | +10 **-0.22 +/- 3.54** | 35% | **no** - obs 6/7 did not move when the tank turned |
+| after (robot frame, every leg) | +10 **+4.92 +/- 0.60** | 6% | yes, obs 6/7, mean error seen 2.6 deg |
+
+90.5% of arrivals now pay the full +5 and 0.5% pay anything negative.
+
+**Be honest about what this term is at offset 0.0:** a driver that drives at
+its goal mostly arrives facing it anyway, so this is a "do not arrive
+crooked" correctness guard rather than a hard new skill. It becomes a real
+learned skill at +/-pi/2 or pi, where the tank has to deliberately present a
+different side. The machinery is identical either way - one constant.
+
+### 14.3 The boot pivot scan is OUT of training
+
+`COLD_START_FRAC` **0.30 -> 1.0**, on instruction. No training episode is
+handed a pre-swept map. Every episode now starts the way a robot dropped
+into an unknown room starts: it sees what is in front of it and builds the
+rest by driving.
+
+**The `prefill(pivot=True)` path is deliberately KEPT and still tested.** It
+is the same mechanism that would seed the grid from a pre-scanned room, and
+deleting it would delete that capability. See 14.6.
+
+Measured effect, expert driver, 150 steps per level:
+
+| | with pivot | without |
+|---|---|---|
+| rear-blind sectors valid | 0.97 | **0.72** |
+| steps with any invalid fan ray, level 6 | 11.5% | **16.4%** |
+| forward fan valid | 0.996 | **0.993** |
+
+So `reverse_blind` finally has a live signal (its multiplier went 0.03 ->
+0.28, about 9x) and it is now 7.1% of a random policy's reward mass, up from
+1.8%. **If the trained policy refuses to reverse out of a wedge, that is the
+first term to look at.**
+
+The forward fan barely moved, which is the point below.
+
+**Deployment consequence:** `startup_scan.py` still pivots at boot on the
+real robot, so the tank will arrive at its first step with a BETTER map than
+any training episode had. That direction of mismatch is safe - same format,
+more true information - but launch with `--skip-scan` if you want an exact
+match.
+
+### 14.4 `unknown_caution` is deleted
+
+On instruction: "I only want to train it to drive around any room and avoid
+obstacles as it tries to reach its goal."
+
+It was also doing nothing. Measured over real rollouts: **0.16% of the total
+reward mass, firing on 2.6% of steps.** The forward cone reads 99.0 to
+99.98% observed at every curriculum level, and **still does with the pivot
+scan removed**, because the fan points where the tank is driving and fills
+itself in. Someone had already raised it -0.1 -> -0.5 to "make it bite";
+that was 5x on almost nothing.
+
+TRAINING_CHANGES section 8 item 8 ("to be careful in the fog") is therefore
+**withdrawn**. That capability will not be learned, by decision.
+
+Note this IS a behavioural choice now, not a cleanup: with cold starts the
+term would finally have had signal. What still protects the tank in unmapped
+space is `clearance` and `approach` (privileged true clearance, all-around),
+`collision`, `contact`, and the map filling in ahead of it as it goes.
+
+Two terms remain measurably inert and are left alone: `centering` (0.03% of
+mass) and `waypoint` (near-constant). Neither is harmful.
+
+### 14.5 The Colab wall-clock table was stale by 3.6x
+
+`colab_setup.md` section 12 was built on **16.2k steps/s measured
+2026-08-13** - before `POLICY_DECIM` went 1 -> 4 and before the fan went 32
+-> 63 rays. One `env.step()` now runs four body steps: **directly measured
+at 97.9 ms against 27.1 ms, a factor of 3.62.**
+
+The T4 row said "5.5 to 9 hours". Realistically it is 15 to 30. Both
+`colab_setup.md` and `Tank_Train.ipynb` now say so and point at the sanity
+run's printed `steps/s` as the number to trust.
+
+### 14.6 Importing a pre-scanned room LATER still works
+
+Asked directly, and the answer is yes, with no architectural change.
+
+The policy never touches a map. It reads rays, waypoints and a goal bearing;
+the map sits upstream of all three. Seeding it from a room scan leaves every
+downstream number with the same meaning, in the same units, only more
+correct. From the policy's point of view it is the same state it reaches a
+few seconds into any episode once it has looked around, handed over at step
+1. Training on cold starts does not close that door - it is the harder half
+of the same distribution.
+
+Two constraints when doing it: seed **through the raycaster** so the sensor
+model, the decay and live correction all still apply, and **keep sensing
+on**, because a stored map is allowed to be wrong (curriculum levels 6 and 7
+train exactly that case). Full write-up in `TRAINING_EXPLAINED.md` section 9.
+
+The real prize there is not obstacle avoidance, which the policy already
+does. It is that the PLANNER stops having to discover topology - which is
+section 11.8's open item, and the thing PPO structurally cannot solve.
+
+### 14.7 What was verified, and what was not
+
+Verified on this machine after the changes:
+
+- every suite green: 5 `sim/tests` suites, `test_retrain_fixes`,
+  `test_map_hygiene`, `test_floor_plane`, `test_runtime_v2` (26/26),
+  `test_runtime_v3`, `test_waypoint_bearing`, `test_wavefront`,
+  `test_safety`, `test_motor_bridge`, `test_startup_scan`
+- sim and deployment runtime build identical 258-dim vectors to **3e-8**,
+  including the new obs 6/7
+- **expert gate re-run in full after the cold-start change**, 64 envs, 96
+  episodes per level, all 8 levels, **GATE PASSED**:
+
+  ```
+  lv  eps  success  ratio  flips/m  minclr   bump  stuck  tmout  goals
+   0   96    99.0%  0.862     0.98   0.423   0.0%   0.0%   1.0%   3.39
+   1   96    97.9%  0.864     1.41   0.207   1.0%   0.0%   2.1%   3.44
+   2   97    64.9%  0.878     3.41   0.212   5.2%   3.1%  32.0%   2.70
+   3   96    69.8%  0.868     2.64   0.235   2.1%   2.1%  28.1%   2.75
+   4   96    62.5%  0.858     3.15   0.153   9.4%   4.2%  33.3%   2.48
+   5   96    40.6%  0.911     3.88   0.047  62.5%   4.2%  55.2%   2.12
+   6   96    50.0%  0.910     3.61   0.045  66.7%   3.1%  46.9%   2.41
+   7   96    51.0%  0.880     4.02   0.037  72.9%   4.2%  44.8%   2.39
+  ```
+
+  Compare 13.6: this tracks the pre-change table within sampling noise at
+  every level, and levels 2, 3 and 6 came out slightly better. **Removing
+  the boot pivot scan did not make the task harder to drive.** Path ratio
+  never leaves 0.858 to 0.911, so the waypoint stream is still sound
+  everywhere, which is the thing this gate exists to prove.
+- reward balance re-measured: expert **+0.19**/policy step, parked **-0.05**,
+  random **-0.31**. `progress` is 49% of the mass and `arrival` 26%.
+- `tank_env_v2.py`, the one file in the training path with no suite, smoke
+  tested: obs shape, auto-reset, curriculum, all 20 log keys, `time_outs`,
+  `freeze_curriculum`, no non-finite values over 400 random steps.
+
+NOT verified here, and the one thing left to do:
+
+- **THE 64-ENV SANITY RUN HAS NOT BEEN RE-RUN.** It needs rsl_rl, which is
+  not installed on this machine. It is 2.5 minutes and it is mandatory:
+  the observation changed (obs 6/7), a reward term was removed, and the map
+  regime changed. It has caught four run-ending bugs that were invisible to
+  reading the code.
+
+### 14.8 Still open, still baked in by training
+
+Updated from 13.8 after the 2026-08-20 measurement pass. The near-field
+sensor model and chassis dimensions are now settled for this run; the
+deployment handoff below is still open.
+
+- **`SENSOR_DEAD_ZONE_M = 0.36`** is now the training and deployment value.
+  This is the conservative near-field value from the real blind-zone
+  observations. Do not train at 0.15 while hardware may be blind to about
+  0.36 m. Re-measure later if needed, but treat 0.36 as settled for this
+  retrain.
+- **`control_node_v3.py` is not yet on the fan.** `RAY_SPEC = N_RAYS` is
+  still the legacy full circle and it imports `TankPolicyV2`. Post-training
+  work, but do not discover it on drive day.
+
+**Length settled 2026-08-20:** the bare body is about **27 cm** long, and
+the LiDAR/front extension brings the total physical envelope to **1 ft**.
+The sim keeps `LENGTH_M = 0.3048` as the collision footprint envelope and
+records `BARE_BODY_LENGTH_M = 0.2700` separately. That resolves the earlier
+"23 cm from the back" mismatch without moving the LiDAR origin.
+
+**Range scale decided off for this run:** `TANK_SPEC.md` still records the L2
+range scale failure, but do not change it in the training sim unless Pranav
+explicitly reopens it.
+
+### 14.9 THE ROTATION CENTRE IS SETTLED, and the LiDAR is where it should be
+
+Pranav tape-measured it directly on 2026-08-20: **the LiDAR is 9 cm ahead of
+the centre of the tank**, 23 cm forward of the back. That is the measurement
+aug20night 2.2 was waiting for, and it closes the last geometry question.
+
+The two readings were never in conflict, they were measured from different
+origins:
+
+| | |
+|---|---|
+| 0.0900 m | LiDAR ahead of the **geometric centre**, tape |
+| 0.0575 m | LiDAR ahead of the **centre of rotation**, 144-sample circle fit over 650 deg, rms 8.1 mm |
+
+A tracked vehicle turns about its **pressure centre**, and this one carries
+mass high and forward, so the rotation centre sits 0.0325 m ahead of the
+middle of the box.
+
+**Applied:** `S.BODY_OFFSET_X_M = -0.0325`, threaded through `RectFootprint`
+(SDF, clearance, bearing, `max_height`, `corners`, window sizing). The
+dynamics rotate about `(x, y)`, so `(x, y)` IS the rotation centre; the
+chassis box is now drawn 3.25 cm behind it and the ray origin stays
+0.0575 m ahead of it. Net effect, which is the point:
+
+```
+rays now originate 0.0575 + 0.0325 = 0.0900 m ahead of the CHASSIS CENTRE
+```
+
+exactly where the LiDAR physically is. `S.LIDAR_AHEAD_OF_CHASSIS_CENTRE_M`
+records the tape value and `tank_spec_sim._check_lidar_geometry()` asserts
+the identity **at import**, so changing either offset alone now fails loudly
+instead of silently moving the sensor.
+
+**`SENSOR_FORWARD_OFFSET_M` STAYS 0.0575 AND MUST NOT BE SET TO 0.09.** It is
+measured from the rotation centre, which is also the point FAST-LIO's pivot
+swing is undone about (`control_node_v2.py:186`). aug20night 2.2:
+"Substituting 9 cm would over-correct and reintroduce a swing the other way."
+Both numbers are now true at once.
+
+**What it fixes.** The sim believed every corner swept the same 0.1797 m
+bounding radius:
+
+```
+modelled sweep (centred)   0.1797 m, every corner alike
+real REAR corner           0.2080 m   +15.7%,  28.3 mm further out
+real FRONT corner          0.1531 m   -14.8%
+```
+
+The tank believed it was longer in front than it is and **shorter behind than
+it is**, and the rear is the half that matters, because pivoting out of a
+wedge is what the reverse gear exists for. A full pivot sweeps 41.6 cm
+across, not the 35.9 cm modelled. 28.3 mm is over half a grid cell.
+
+`S.SWEPT_RADIUS_M` (0.2080, derived) now sizes spawn and goal placement, so
+the tank is never dropped somewhere it cannot turn. Field inflation still
+uses `FOOTPRINT_RADIUS_M` deliberately - that is a routing heuristic, and
+widening it would make the planner refuse gaps the tank drives through
+forwards.
+
+**A second defect fell out of it.** `clearance_and_bearing` returned the
+bearing of the nearest obstacle measured from the same origin as the
+clearance. But those two answer different questions: the clearance is to the
+RECTANGLE, because that is what collides, while the bearing feeds
+`approach`'s observability gate, which only asks **"could the fan have seen
+this"** - and the fan is cast from the LiDAR, 0.09 m further forward. At
+close range that is not a rounding error:
+
+```
+obstacle 0.25 m out, 60 deg from the chassis centre
+   bearing from the chassis   64.5 deg   -> INSIDE  a +/-75 deg fan
+   bearing from the SENSOR    85.6 deg   -> OUTSIDE it
+```
+
+Every combination of 0.25 to 0.50 m and 60 to 75 deg flips the gate, and
+0.25 to 0.50 m near the fan edge is exactly the braking regime `approach`
+exists for. It would have charged for obstacles the fan never looked at,
+which is the CLAUDE.md 12.3 R^2 = 0.026 failure creeping back in through the
+geometry rather than through the reward. `clearance_and_bearing` now takes
+`bearing_from_x` and `tank_task` passes the sensor offset. At 1.5 m the two
+origins agree to 3.1 deg, as they should.
+
+Pinned by `sim/tests/test_footprint.py` group 8, including brute-force
+collision and clearance references rebuilt around the offset, and the
+close-range gate flip above.
+
+**Expert gate re-run in full with the offset geometry LIVE, GATE PASSED:**
+
+```
+lv  eps  success  ratio  flips/m  minclr   bump  stuck  tmout  goals
+ 0   96   100.0%  0.859     0.92   0.447   0.0%   0.0%   0.0%   3.46
+ 1   96    96.9%  0.866     1.38   0.253   1.0%   1.0%   2.1%   3.44
+ 2   96    62.5%  0.860     2.38   0.235   3.1%   3.1%  34.4%   2.64
+ 3   96    64.6%  0.869     3.09   0.251   2.1%   1.0%  34.4%   2.67
+ 4   96    68.8%  0.848     2.64   0.198   7.3%   3.1%  28.1%   2.83
+ 5   96    43.8%  0.900     4.95   0.045  68.8%   9.4%  46.9%   2.17
+ 6   96    45.8%  0.888     3.98   0.039  68.8%   2.1%  52.1%   2.29
+ 7   96    56.2%  0.889     4.75   0.042  69.8%   5.2%  38.5%   2.60
+```
+
+Within sampling noise of both earlier tables at every level - the corrected
+geometry (spawns sized by the swept radius, the rectangle shifted back, the
+sensor-origin bearing) did not make the task harder to drive.
+
+### 14.10 `verify_fixlists.py` - the cross-reference, as code
+
+```
+python3 verify_fixlists.py        # 50 checks, no GPU, under a minute
+```
+
+Every actionable item in `chnages.md` and `aug20night.md`, plus section 14,
+checked against the **live code** rather than against prose. Each line names
+the document item it came from, so a failure tells you what to go read.
+**Currently 50/50.**
+
+It exists because this project's recurring failure is a document that stops
+being true while still reading as authoritative. Two of the checks were
+written as text greps first and were wrong: `_inflate` "contains no roll"
+failed on the docstring that explains the old bug. Both are now behavioural -
+put an obstacle on the grid edge, assert nothing appears on the opposite
+edge. **A grep tests the prose; only running the code tests the code.**
+
+It also prints the still-open items at the end, so they cannot quietly drop
+off the list.

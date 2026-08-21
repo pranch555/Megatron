@@ -337,9 +337,10 @@ inability to tell "empty" from "unknown".
 
 ### D.2 Sensing band drops to 0.07-0.35 m - APPLIED 2026-08-12
 
-The old band was 0.07 to 0.50 m while **the tank is only 0.3302 m tall**. It
-treated anything up to 0.50 m as a blocking obstacle, so the robot believed it
-was 0.17 m taller than it is and refused gaps and overhangs it fits under.
+The old band was 0.07 to 0.50 m while **the tank is only 0.3048 m tall with
+the LiDAR fitted**. It treated anything up to 0.50 m as a blocking obstacle,
+so the robot believed it was about 0.20 m taller than it is and refused gaps
+and overhangs it fits under.
 
 `BAND_Z_MAX` is now **0.35 m** in `ray_extractor.py`. That blocks any overhang
 leaving under about 2 cm of headroom and passes everything above it. Nothing is

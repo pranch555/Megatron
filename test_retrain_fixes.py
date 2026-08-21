@@ -27,7 +27,7 @@ from sim import tank_spec_sim as S
 from sim.sim_grid import RAY_MIN_M as SIM_RAY_MIN
 from sim.sim_grid import SELF_RADIUS as SIM_SELF_RADIUS
 from sim.tank_task import (CLEARANCE_TARGET_M, W_ACTION_OOB, W_APPROACH,
-                           W_CLEARANCE, W_TIME, W_UNKNOWN_CAUTION)
+                           W_CLEARANCE, W_TIME)
 
 FAILED = []
 
@@ -399,37 +399,56 @@ check("the failed dither penalty is gone entirely",
       not hasattr(_tt, "W_DITHER") and not hasattr(_tt, "W_DITHER_FLIP"),
       "two attempts failed; the causes (waypoint dog-leg, W_MAX 0.6) are "
       "fixed at the source instead")
-check("unknown_caution now outweighs progress in fully unmapped space",
-      abs(W_UNKNOWN_CAUTION) * S.V_MAX > per_step_progress,
-      f"{abs(W_UNKNOWN_CAUTION) * S.V_MAX:.4f} charged versus "
-      f"{per_step_progress:.4f} earned (it was 0.0310 versus 0.0619)")
+import sim.tank_task as _ttm
+check("the unknown-space caution term is GONE, not merely reweighted",
+      not hasattr(_ttm, "W_UNKNOWN_CAUTION"),
+      "measured at 0.16% of the reward mass and 2.6% firing rate; removed "
+      "2026-08-20 on instruction. Do not resurrect without measuring.")
+check("and no training episode is handed a pre-swept map any more",
+      S.COLD_START_FRAC == 1.0,
+      f"COLD_START_FRAC {S.COLD_START_FRAC} - the boot pivot scan is out")
 
-print("\n11. ARRIVAL HEADINGS ARE ON, PER GOAL LEG (decided 2026-08-18)")
-print("   obs 6-8 used to be drawn once per episode and reused for every")
-print("   goal, one fixed absolute yaw at 3-5 places. The camera goal source")
-print("   needs 'arrive FACING the object', so each leg rolls its own.")
-from sim.tank_task import TankTask, W_ARRIVAL_HEADING  # noqa: E402
+print("\n11. ARRIVAL FACING: EVERY LEG, ROBOT FRAME (rewritten 2026-08-20)")
+print("   obs 6-8 used to carry an ABSOLUTE WORLD yaw on 30% of legs. The")
+print("   policy has no absolute-yaw input, so it could not read them:")
+print("   measured identical across 8 robot yaws while the bonus swung")
+print("   -4.89..+4.89, i.e. 35% pure noise on the +10 arrival. Now it is")
+print("   the ROBOT-FRAME error to put ARRIVAL_FACE_OFFSET_RAD on the goal,")
+print("   and it is required on every leg.")
+from sim.tank_task import (TankTask, W_ARRIVAL_HEADING,   # noqa: E402
+                           ARRIVAL_FACE_OFFSET_RAD)
 _t = TankTask(256, n_cells=160, res=S.GRID_RES_M, device="cpu", seed=9,
               episode_steps=S.EPISODE_STEPS)
 _t.reset_idx(torch.arange(256), level=torch.zeros(256, dtype=torch.long))
 _o = _t.observations()
 frac = float(_o[:, 8].mean())
-check("about 30% of legs require a heading at reset",
-      0.20 <= frac <= 0.40, f"{frac:.0%} of 256 envs (target 0.30)")
+check("EVERY leg requires a facing now, not 30%",
+      frac == 1.0, f"{frac:.0%} of 256 envs")
+check("the one constant is shared, not typed twice",
+      ARRIVAL_FACE_OFFSET_RAD == S.ARRIVAL_FACE_OFFSET_RAD,
+      f"tank_task {ARRIVAL_FACE_OFFSET_RAD} == tank_spec_sim "
+      f"{S.ARRIVAL_FACE_OFFSET_RAD}")
 on = _o[:, 8] > 0.5
 check("when required, obs 6/7 carry a unit sin/cos",
       bool(torch.allclose(_o[on, 6] ** 2 + _o[on, 7] ** 2,
                           torch.ones(int(on.sum())), atol=1e-5)))
-check("when not required, obs 6/7 are exactly zero",
-      bool((_o[~on, 6:8] == 0).all()))
-# a fresh roll per leg: advancing the goal must change the requirement for
-# a large fraction of envs, which a once-per-episode draw never does
-h0 = _t.req_heading.clone()
-f0 = _t.req_flag.clone()
-_t._draw_heading(torch.arange(256))
-changed = float(((_t.req_heading != h0) | (_t.req_flag != f0)).float().mean())
-check("re-rolling on goal advance changes the requirement",
-      changed > 0.90, f"{changed:.0%} of envs changed")
+# THE REGRESSION GUARD. Same world, same goals, only yaw changes: the old
+# world-frame form returned the identical pair every time.
+_before = _t.observations()[:, 6:8].clone()
+_t.dyn.yaw += 1.3
+_after = _t.observations()[:, 6:8]
+moved = float((_before - _after).abs().max(dim=1).values.gt(1e-4)
+              .float().mean())
+check("rotating the tank MOVES obs 6/7 - the world-frame bug cannot return",
+      moved > 0.99, f"{moved:.0%} of envs changed on a 1.3 rad turn")
+_t.dyn.yaw -= 1.3
+# and it agrees with the reward's own error, computed on the true pose
+_err = _t._heading_error(_t.dyn.x, _t.dyn.y, _t.dyn.yaw)
+_oo = _t.observations()
+check("the observation and the reward use the SAME error",
+      bool(torch.allclose(_oo[:, 6], torch.sin(_err), atol=1e-5)
+           and torch.allclose(_oo[:, 7], torch.cos(_err), atol=1e-5)),
+      "no drift is applied in this fixture, so believed == true pose")
 check("the heading bonus is worth having but does not swamp arrival",
       0.25 * 10.0 <= W_ARRIVAL_HEADING <= 10.0,
       f"W_ARRIVAL_HEADING {W_ARRIVAL_HEADING} vs W_ARRIVAL 10.0")

@@ -299,8 +299,14 @@ class OccupancyGridV2(OccupancyGrid):
         first = np.argmax(hit, axis=-1)
         dist = np.where(any_hit, t[first], max_range).astype(np.float32)
 
-        obs_along = self.observed[iy, ix] & inside
-        frac = obs_along.mean(axis=-1)
+        # Do not count the sensor dead zone against validity. Cells inside
+        # that near-field disc cannot receive fresh returns, so they are not
+        # part of the swept segment for "clear to max range" versus "never
+        # looked".
+        sampleable = inside & (t[None, :] >= SENSOR_DEAD_ZONE_M)
+        obs_along = self.observed[iy, ix] & sampleable
+        denom = np.maximum(sampleable.sum(axis=-1), 1)
+        frac = obs_along.sum(axis=-1) / denom
         valid = any_hit | (frac >= OBSERVED_FRACTION)
         return np.clip(dist, 0.0, max_range), valid
 

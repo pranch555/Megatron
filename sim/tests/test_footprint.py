@@ -114,16 +114,27 @@ def test_rotation():
 
     d0 = float(fp.signed_distance(occ, x, y, torch.tensor([0.0])))
     d90 = float(fp.signed_distance(occ, x, y, torch.tensor([math.pi / 2])))
-    # nose-on the long half-extent faces it; side-on the short one does
-    want0 = 0.20 - 0.5 * S.LENGTH_M
+    # nose-on the long half-extent faces it; side-on the short one does.
+    # BODY OFFSET: the rectangle is not centred on (x, y). At yaw 0 the box
+    # sits `body_offset_x` along +X, so the gap to an obstacle on +X grows
+    # by that much; at yaw 90 the offset is along +Y and the obstacle on +X
+    # is unaffected in range, so only the half-extent changes.
+    off = fp.body_offset_x
+    want0 = 0.20 - off - 0.5 * S.LENGTH_M
     want90 = 0.20 - 0.5 * S.WIDTH_M
     check("facing the obstacle uses the LONG half-extent",
           abs(d0 - want0) < 0.02, f"got {d0:+.4f}, want {want0:+.4f}")
     check("side-on uses the SHORT half-extent",
           abs(d90 - want90) < 0.02, f"got {d90:+.4f}, want {want90:+.4f}")
-    check("so heading changes clearance by (length-width)/2",
-          d90 - d0 > 0.05,
-          f"{d90 - d0:.4f} m, expected {(S.LENGTH_M - S.WIDTH_M) / 2:.4f}")
+    # With a symmetric box this gap is exactly (length - width)/2. The body
+    # offset subtracts from it, because turning side-on also swings the box
+    # off the obstacle's bearing. Written as the derivation, not a constant,
+    # so it stays checkable if the offset ever changes again.
+    want_gap = 0.5 * (S.LENGTH_M - S.WIDTH_M) + off
+    check("heading still changes clearance, by (length-width)/2 + offset",
+          abs((d90 - d0) - want_gap) < 0.02 and (d90 - d0) > 0.01,
+          f"{d90 - d0:.4f} m, want {want_gap:.4f} "
+          f"= {(S.LENGTH_M - S.WIDTH_M) / 2:.4f} {off:+.4f}")
 
 
 # --------------------------------------------------------------------------
@@ -145,6 +156,9 @@ def test_collision_bruteforce():
 
     hl = 0.5 * S.LENGTH_M + fp.margin
     hw = 0.5 * S.WIDTH_M + fp.margin
+    # the rectangle is centred body_offset_x along the heading, NOT on (x, y)
+    cx = x + fp.body_offset_x * torch.cos(yaw)
+    cy = y + fp.body_offset_x * torch.sin(yaw)
     mismatch = 0
     for e in range(b):
         want = False
@@ -154,7 +168,7 @@ def test_collision_bruteforce():
                     continue
                 px = (ix + 0.5) * res
                 py = (iy + 0.5) * res
-                if ref_point_to_rect(px, py, float(x[e]), float(y[e]),
+                if ref_point_to_rect(px, py, float(cx[e]), float(cy[e]),
                                      float(yaw[e]), hl, hw) < 0.0:
                     want = True
                     break
@@ -181,6 +195,8 @@ def test_clearance_bruteforce():
     y = 0.35 + torch.rand(b) * (n * res - 0.7)
     yaw = (torch.rand(b) - 0.5) * 2 * math.pi
     got = fp.signed_distance(occ, x, y, yaw)
+    cx = x + fp.body_offset_x * torch.cos(yaw)
+    cy = y + fp.body_offset_x * torch.sin(yaw)
 
     worst = 0.0
     for e in range(b):
@@ -190,7 +206,8 @@ def test_clearance_bruteforce():
                 if not bool(occ[e, ix, iy]):
                     continue
                 d = ref_point_to_rect((ix + 0.5) * res, (iy + 0.5) * res,
-                                      float(x[e]), float(y[e]), float(yaw[e]),
+                                      float(cx[e]), float(cy[e]),
+                                      float(yaw[e]),
                                       0.5 * S.LENGTH_M, 0.5 * S.WIDTH_M)
                 best = min(best, d)
         worst = max(worst, abs(best - float(got[e])))
@@ -307,11 +324,123 @@ def test_batching():
           f"got {float(side[0]):.4f}, want {S.WIDTH_M:.4f}")
 
 
+# --------------------------------------------------------------------------
+# 8. THE ROTATION CENTRE (aug20night 2.2, still open)
+# --------------------------------------------------------------------------
+
+
+def test_body_offset():
+    print("\n8. body offset: where the chassis sits vs the point it turns about")
+    import sim.tank_spec_sim as SS
+    fp0 = RectFootprint(res=0.05, body_offset_x=0.0)
+    check("the shipped offset is the measured -0.0325, not the old symmetric 0",
+          abs(SS.BODY_OFFSET_X_M - (-0.0325)) < 1e-9,
+          f"BODY_OFFSET_X_M {SS.BODY_OFFSET_X_M:+.4f} m: the rotation centre "
+          f"sits 3.25 cm ahead of the geometric centre (tape 0.0900 to the "
+          f"LiDAR, pivot fit 0.0575)")
+    check("the default RectFootprint picks it up without being told",
+          abs(RectFootprint(res=0.05).body_offset_x - SS.BODY_OFFSET_X_M) < 1e-12)
+    check("SWEPT_RADIUS_M is DERIVED from it, never typed",
+          abs(SS.SWEPT_RADIUS_M - RectFootprint(res=0.05).swept_radius()) < 1e-9,
+          f"{SS.SWEPT_RADIUS_M:.4f} m vs FOOTPRINT_RADIUS_M "
+          f"{SS.FOOTPRINT_RADIUS_M:.4f} m")
+    # THE TIE THAT KEEPS THE LIDAR WHERE IT PHYSICALLY IS. The ray origin is
+    # placed from the ROTATION centre; the tape was taken from the CHASSIS
+    # centre. Both must be satisfied at once.
+    import sensor_fan as _FAN
+    ahead = _FAN.SENSOR_FORWARD_OFFSET_M - SS.BODY_OFFSET_X_M
+    check("rays originate 0.09 m ahead of the CHASSIS centre, as tape-measured",
+          abs(ahead - SS.LIDAR_AHEAD_OF_CHASSIS_CENTRE_M) < 1e-6,
+          f"{_FAN.SENSOR_FORWARD_OFFSET_M:.4f} from the rotation centre "
+          f"+ {abs(SS.BODY_OFFSET_X_M):.4f} = {ahead:.4f} m")
+    nose = 0.5 * SS.LENGTH_M - ahead
+    check("which puts the LiDAR inside the chassis, not off the nose",
+          0.0 < nose < 0.5 * SS.LENGTH_M,
+          f"{nose * 100:.1f} cm behind the front face of a "
+          f"{SS.LENGTH_M * 100:.1f} cm chassis")
+    r0 = fp0.swept_radius()
+    check("centred, every corner sweeps the bounding radius",
+          abs(r0 - S.FOOTPRINT_RADIUS_M) < 1e-9,
+          f"{r0:.4f} m == FOOTPRINT_RADIUS_M {S.FOOTPRINT_RADIUS_M:.4f}")
+
+    # the value implied by the two LiDAR measurements: tape says 0.0900 m from
+    # the GEOMETRIC centre, the 144-sample pivot fit says 0.0575 m from the
+    # ROTATION centre, so the rotation centre is 0.0325 m ahead of geometric
+    off = -0.0325
+    fp1 = RectFootprint(res=0.05, body_offset_x=off)
+    r1 = fp1.swept_radius()
+    check("offsetting the chassis makes the trailing corner sweep WIDER",
+          r1 > r0, f"{r0:.4f} -> {r1:.4f} m ({(r1 / r0 - 1) * 100:+.1f}%, "
+                   f"{(r1 - r0) * 1000:.1f} mm further out)")
+    check("and that is more than half a grid cell, so it is not rounding",
+          (r1 - r0) > 0.5 * 0.05,
+          f"{(r1 - r0) * 1000:.1f} mm vs a 25 mm half-cell")
+
+    # it must actually move the collision geometry, not just a reported number
+    occ = torch.zeros((1, 40, 40), dtype=torch.bool)
+    occ[0, 15, 20] = True                       # a cell BEHIND the origin
+    x = torch.tensor([1.0]); y = torch.tensor([1.025]); yaw = torch.zeros(1)
+    d0 = float(fp0.clearance(occ, x, y, yaw))
+    d1 = float(fp1.clearance(occ, x, y, yaw))
+    check("a cell behind the tank is CLOSER once the box shifts back",
+          d1 < d0 - 0.02,
+          f"clearance {d0:.4f} m centred -> {d1:.4f} m offset "
+          f"({(d0 - d1) * 1000:.1f} mm nearer)")
+    # and the corners the viewer and the tests draw must agree with it
+    c0 = fp0.corners(x, y, yaw)[0]
+    c1 = fp1.corners(x, y, yaw)[0]
+    # THE BEARING ORIGIN. Clearance is measured to the rectangle; the
+    # bearing must be measured from wherever the rays are cast, or the
+    # observability gate charges for things the fan never looked at.
+    occ2 = torch.zeros((1, 60, 60), dtype=torch.bool)
+    # an obstacle 0.25 m out at 60 deg from the chassis centre, tank at yaw 0
+    rr, th = 0.25, math.radians(60.0)
+    cxw = 1.5 + fp1.body_offset_x
+    ox, oy = cxw + rr * math.cos(th), 1.5 + rr * math.sin(th)
+    occ2[0, int(ox / 0.05), int(oy / 0.05)] = True
+    x2 = torch.tensor([1.5]); y2 = torch.tensor([1.5]); yaw2 = torch.zeros(1)
+    _, b_body = fp1.clearance_and_bearing(occ2, x2, y2, yaw2)
+    _, b_sens = fp1.clearance_and_bearing(
+        occ2, x2, y2, yaw2, bearing_from_x=_FAN.SENSOR_FORWARD_OFFSET_M)
+    half_fan = 0.5 * _FAN.FAN_DEG
+    check("bearing from the SENSOR differs materially from the body bearing",
+          abs(math.degrees(float(b_sens - b_body))) > 10.0,
+          f"body {math.degrees(float(b_body)):.1f} deg vs sensor "
+          f"{math.degrees(float(b_sens)):.1f} deg, "
+          f"{abs(math.degrees(float(b_sens - b_body))):.1f} deg apart at "
+          f"{rr:.2f} m")
+    check("and it flips the fan observability gate at close range",
+          (abs(math.degrees(float(b_body))) <= half_fan)
+          != (abs(math.degrees(float(b_sens))) <= half_fan),
+          f"+/-{half_fan:.0f} deg fan: body says "
+          f"{'inside' if abs(math.degrees(float(b_body))) <= half_fan else 'outside'}"
+          f", sensor says "
+          f"{'inside' if abs(math.degrees(float(b_sens))) <= half_fan else 'outside'}"
+          f" - `approach` must use the sensor one or it charges for what the "
+          f"fan never looked at")
+    # far away the two agree, which is the sanity half of the same check
+    occ3 = torch.zeros((1, 60, 60), dtype=torch.bool)
+    ox3, oy3 = cxw + 1.5 * math.cos(th), 1.5 + 1.5 * math.sin(th)
+    occ3[0, int(ox3 / 0.05), int(oy3 / 0.05)] = True
+    fp_far = RectFootprint(res=0.05, window_m=2.0)
+    _, f_body = fp_far.clearance_and_bearing(occ3, x2, y2, yaw2)
+    _, f_sens = fp_far.clearance_and_bearing(
+        occ3, x2, y2, yaw2, bearing_from_x=_FAN.SENSOR_FORWARD_OFFSET_M)
+    check("at 1.5 m the parallax is small, as it should be",
+          abs(math.degrees(float(f_sens - f_body))) < 5.0,
+          f"{abs(math.degrees(float(f_sens - f_body))):.1f} deg apart")
+
+    check("corners() moves by exactly the offset, so drawings stay honest",
+          abs(float(c1[:, 0].mean() - c0[:, 0].mean()) - off) < 1e-6,
+          f"mean corner x moved {float(c1[:, 0].mean() - c0[:, 0].mean()):+.4f} m")
+
+
 def main():
     print("=" * 74)
     print("footprint.py - rectangle vs disc, verified against brute force")
     print("=" * 74)
     print(f"  {RectFootprint()}")
+
     test_sdf()
     test_rotation()
     test_collision_bruteforce()
@@ -319,6 +448,7 @@ def main():
     test_gap_traversal()
     test_pivot_sweeps_radius()
     test_batching()
+    test_body_offset()
     print("\n" + "=" * 74)
     if FAILED:
         print(f"FAILED: {len(FAILED)} check(s)")

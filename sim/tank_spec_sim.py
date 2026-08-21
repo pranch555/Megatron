@@ -15,13 +15,79 @@ fitted in. The physical rolling radius is 0.02743 m and the two differ by
 import math
 
 # ---------------------------------------------------------------------------
-# chassis, tape-measured 2026-08-12
+# chassis / collision envelope
 # ---------------------------------------------------------------------------
-LENGTH_M = 0.3048               # 12 in
+# Pranav re-measured this on 2026-08-20: the bare tank body is about 27 cm
+# long, and the LiDAR/front extension brings the total physical envelope to
+# 1 ft. Use the TOTAL envelope for the 2D collision footprint, because that
+# is what clips walls and furniture when the robot turns.
+BARE_BODY_LENGTH_M = 0.2700
+LENGTH_M = 0.3048               # 12 in total, including the LiDAR extension
 WIDTH_M = 0.1905                # 7.5 in
-HEIGHT_M = 0.3302               # 13 in
+HEIGHT_M = 0.3048               # 12 in total height with the LiDAR fitted
 GROUND_CLEARANCE_M = 0.0330     # 1.3 in
 FOOTPRINT_RADIUS_M = 0.5 * math.hypot(LENGTH_M, WIDTH_M)      # 0.1797
+
+# WHERE THE CHASSIS SITS RELATIVE TO THE CENTRE OF ROTATION, metres, forward
+# positive. The dynamics rotate about (x, y), so (x, y) IS the rotation
+# centre, and this says where the box is drawn around it.
+#
+# SET 2026-08-20 from Pranav's direct tape measurement, which is what
+# aug20night.md section 2.2 was waiting for. Two readings of the SAME LiDAR
+# disagreed because they are measured from DIFFERENT ORIGINS:
+#
+#   0.0900 m   LiDAR ahead of the GEOMETRIC CENTRE of the chassis, tape
+#   0.0575 m   LiDAR ahead of the CENTRE OF ROTATION, from a 144-sample
+#              circle fit over 650 deg of pivot, rms 8.1 mm
+#              (tank_lidar_offset.json)
+#
+# Both hold. A tracked vehicle turns about its PRESSURE centre, not its
+# geometric middle, and this tank carries mass high and forward. So:
+#
+#     rotation centre = geometric centre + 0.0900 - 0.0575 = +0.0325 m
+#
+# i.e. the tank pivots about a point 3.25 cm AHEAD of the middle of its own
+# box, and the box must therefore be drawn 3.25 cm BEHIND (x, y).
+#
+# WHAT THIS FIXES. Before, RectFootprint drew the rectangle dead-centred on
+# (x, y), so the sim believed every corner swept the same 0.1797 m bounding
+# radius. Measured in sim/tests/test_footprint.py group 8:
+#
+#     modelled sweep (centred)     0.1797 m, every corner alike
+#     real REAR corner             0.2080 m   +15.7%,  28.3 mm further out
+#     real FRONT corner            0.1531 m   -14.8%
+#
+# The tank believed it was longer in front than it is and SHORTER BEHIND
+# than it is. The rear is the half that matters: pivoting out of a wedge is
+# the manoeuvre the whole reverse gear exists for, and 28.3 mm is over half
+# a grid cell. A full pivot sweeps 41.6 cm across, not the 35.9 cm modelled.
+#
+# WHY SENSOR_FORWARD_OFFSET_M STAYS 0.0575 AND MUST NOT BE SET TO 0.09.
+# That constant is measured FROM THE ROTATION CENTRE, which is exactly the
+# point the sim rotates about and exactly the point FAST-LIO's pivot swing
+# is undone about (control_node_v2.py:186). aug20night 2.2: "Substituting
+# 9 cm would over-correct and reintroduce a swing the other way." With the
+# body offset in place, the ray origin still lands 0.0575 + 0.0325 = 0.0900 m
+# ahead of the CHASSIS CENTRE, which is where the LiDAR physically is. Both
+# numbers are now true at once, and the assertion below keeps them that way.
+BODY_OFFSET_X_M = -0.0325
+
+# Radius of the circle the tank actually sweeps when it pivots in place,
+# about the point it actually pivots about. DERIVED, never typed: with the
+# body offset the trailing corner swings wider than the bounding circle.
+#   BODY_OFFSET_X_M  0.0     -> 0.1797 m (the old symmetric assumption)
+#   BODY_OFFSET_X_M -0.0325  -> 0.2080 m
+SWEPT_RADIUS_M = math.hypot(abs(BODY_OFFSET_X_M) + 0.5 * LENGTH_M,
+                            0.5 * WIDTH_M)
+
+# THE LIDAR'S PHYSICAL POSITION, and the tie that keeps the two offsets
+# honest. Pranav's tape: the LiDAR sits 0.09 m ahead of the chassis centre.
+# The sim places the ray origin SENSOR_FORWARD_OFFSET_M ahead of (x, y) and
+# the chassis centre BODY_OFFSET_X_M from (x, y), so the distance between
+# them must come out at 0.09. Asserted at import rather than trusted,
+# because these two constants live in different files and a future edit to
+# either one would silently move the LiDAR.
+LIDAR_AHEAD_OF_CHASSIS_CENTRE_M = 0.0900
 
 TRACK_WIDTH_GEOM_M = 0.1524     # 6 in, centre to centre
 TRACK_WIDTH_EFF_M = 0.168       # measured from 5 pivot tests, spread 2.4%
@@ -127,6 +193,22 @@ SETTLE_V = 0.05                 # m/s, arrival also requires being nearly stoppe
 SETTLE_W = 0.2                  # rad/s
 SETTLE_STEPS = 10
 
+# WHICH SIDE OF THE TANK MUST FACE THE GOAL ON ARRIVAL, radians in the ROBOT
+# frame, CCW positive, 0 = dead ahead. Set here rather than in tank_task.py
+# because the deployment runtime (tank_runtime_v3.py) needs the identical
+# value and imports this module but not the sim package.
+#
+#     0.0        FRONT faces the goal   <- default, and the camera case
+#     +pi/2      LEFT side faces the goal
+#     -pi/2      RIGHT side faces the goal
+#     math.pi    REAR faces the goal    (backing into a dock)
+#
+# Read it as: at arrival the goal must sit at THIS bearing in the robot
+# frame. Required on EVERY goal leg since 2026-08-20 (tank_task
+# heading_task_frac 1.0). Changing this number changes what the policy is
+# trained to do, so change it BEFORE training, not after.
+ARRIVAL_FACE_OFFSET_RAD = 0.0
+
 # ---------------------------------------------------------------------------
 # EPISODE BUDGET - corrected 2026-08-13 after run 1
 # ---------------------------------------------------------------------------
@@ -155,7 +237,7 @@ RAY_NOISE_STD_M = 0.0145        # measured; the old sim used 0.05, 3.4x too much
 GRID_RES_M = 0.05               # collision and sensing grid
 PLAN_RES_M = 0.10               # wavefront planning grid
 BAND_Z_MIN = 0.07
-BAND_Z_MAX = 0.35               # the tank is 0.3302 m tall, not 0.50
+BAND_Z_MAX = 0.35               # total height is 0.3048 m, not 0.50
 
 # LOW-OBSTACLE CHANNEL, added 2026-08-17. A second set of rays reporting
 # the nearest thing on the floor that sits BELOW the main band's floor: cables
@@ -226,12 +308,34 @@ COLD_START_S = 5.54             # time for the real grid to reach steady coverag
 LATENCY_MS_RANGE = (80.0, 180.0)
 LATENCY_FRAME_MS = 1000.0 * RAY_HOLD_STEPS / CONTROL_HZ      # 80 ms
 
-# Fraction of episodes that start COLD: a single forward scan (the measured
-# 9/16 coverage) instead of the boot pivot scan. Deployment always pivots at
-# boot, but mid-mission the robot constantly faces unswept space, and without
-# cold episodes the validity flags sit at 1 forever and the unknown-space
-# terms never fire during training.
-COLD_START_FRAC = 0.30
+# Fraction of episodes that start COLD: a few scans from the start pose (the
+# measured 9/16 forward coverage) instead of the boot pivot scan.
+#
+# SET TO 1.0 ON 2026-08-20, on Pranav's direct instruction: "I don't want the
+# tank to do the 2 turn pivot scan that fills the map. I want that removed
+# from training." So NO training episode is handed a pre-swept map any more.
+# Every episode now begins the way a robot dropped into an unknown room
+# begins: it can see what is in front of it and nothing else, and the map
+# fills in as it drives.
+#
+# What this changes, measured before and after:
+#   - the forward fan used to read 99.6-99.98% observed at every level, so
+#     the validity dims and every term multiplying by them were dead
+#   - the tank now has to build its own map while driving, which is the
+#     actual deployed situation between the boot scan and the first metre
+#
+# The pivot path is NOT deleted. SimOccupancyGrid.prefill(pivot=True) still
+# exists and is still tested, because it is exactly the mechanism that seeds
+# the map from a PRE-SCANNED ROOM (see "importing a known map" in
+# TRAINING_EXPLAINED.md). Training simply stops using it.
+#
+# Consequence for deployment: startup_scan.py still pivots at boot on the
+# real robot, so the tank arrives at its first step with a BETTER map than
+# any training episode ever had. That direction of mismatch is safe - it is
+# the same observation format carrying more true information - but it is a
+# mismatch, so if you want the deployed robot to match training exactly,
+# launch with --skip-scan.
+COLD_START_FRAC = 1.0
 
 # ---------------------------------------------------------------------------
 # waypoints, RETRAIN_PLAN section C
@@ -268,9 +372,38 @@ RAND_POSE_DRIFT_YAW = 0.0002    # rad / sqrt(step), max
 REPLAN_PERIOD_S = 2.0
 
 
+def _check_lidar_geometry() -> None:
+    """The ray origin must land where the LiDAR physically is.
+
+    sensor_fan.SENSOR_FORWARD_OFFSET_M is measured from the CENTRE OF
+    ROTATION (pivot circle fit). BODY_OFFSET_X_M places the chassis box
+    relative to that same point. Their difference is the LiDAR's distance
+    ahead of the chassis centre, which Pranav tape-measured at 0.09 m.
+    Checked here so that changing either constant alone fails loudly.
+    """
+    import os
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    import sensor_fan as _FAN
+    got = _FAN.SENSOR_FORWARD_OFFSET_M - BODY_OFFSET_X_M
+    if abs(got - LIDAR_AHEAD_OF_CHASSIS_CENTRE_M) > 1e-6:
+        raise AssertionError(
+            f"LiDAR geometry inconsistent: sensor offset "
+            f"{_FAN.SENSOR_FORWARD_OFFSET_M:+.4f} (from the rotation centre) "
+            f"minus body offset {BODY_OFFSET_X_M:+.4f} gives {got:.4f} m "
+            f"ahead of the chassis centre, but the tape says "
+            f"{LIDAR_AHEAD_OF_CHASSIS_CENTRE_M:.4f} m. Fix one of the three.")
+
+
+_check_lidar_geometry()
+
+
 def summary() -> str:
     return (
         f"tank: {LENGTH_M:.4f} x {WIDTH_M:.4f} m, radius {FOOTPRINT_RADIUS_M:.4f} m\n"
+        f"body offset {BODY_OFFSET_X_M:+.4f} m, swept radius "
+        f"{SWEPT_RADIUS_M:.4f} m, LiDAR {LIDAR_AHEAD_OF_CHASSIS_CENTRE_M:.4f} m "
+        f"ahead of the chassis centre\n"
         f"wheels: r={WHEEL_RADIUS_M} virtual, max {WHEEL_MAX_RADPS:.3f} rad/s\n"
         f"speed: V_MAX {V_MAX:.4f} m/s, V_MIN {V_MIN}, W_MAX {W_MAX} rad/s\n"
         f"lag: rise {RISE_TAU_KNOTS[-1][1]} s at speed, fall {FALL_TAU_S} s\n"

@@ -108,7 +108,7 @@ REAR_BLIND_IDX = tuple(
 # must not claim them. See sim_grid.update() and
 # ray_extractor_v2._visibility().
 #
-# *** THIS NUMBER IS NOT SETTLED. DO NOT TREAT 0.15 AS MEASURED. ***
+# *** SET FOR TRAINING PARITY 2026-08-20. ***
 #
 # 0.15 came from "Pranav reports at least 15 cm" - a floor, not a
 # measurement. Two later observations both say the real zone is larger:
@@ -122,12 +122,13 @@ REAR_BLIND_IDX = tuple(
 #     were in the way, but an object at the band bottom (0.07 m) is first
 #     seen about 0.363 m from the sensor
 #
-# If that holds, the sim models a near blind zone less than half the real
-# one, and forward blindness is precisely the 2026-08-17 bag collision. A
-# scan to confirm WHICH body part occludes was running when this was
-# written. Resolve it before trusting a trained policy's close-range
-# behaviour; the constant is one edit and everything downstream derives.
-SENSOR_DEAD_ZONE_M = 0.15
+# A one-to-one sim cannot train on 0.15 while the robot is plausibly blind
+# until ~0.36: that teaches the policy it gets fresh close-in returns that
+# hardware may never provide. Until a direct near-field scan says otherwise,
+# use the conservative value implied by the body-occlusion geometry. This
+# number is shared by sim_grid.py and ray_extractor_v2.py, so sim and robot
+# change together.
+SENSOR_DEAD_ZONE_M = 0.36
 
 # The sensor sits ahead of the centre of rotation (pivot-fit measurement,
 # tank_lidar_offset.json; correct BY CONSTRUCTION for undoing pivot swing).

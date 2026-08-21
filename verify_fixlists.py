@@ -1,0 +1,350 @@
+"""verify_fixlists.py - is the training code actually up to date?
+
+Cross-references EVERY actionable item in `chnages.md` (2026-08-19) and
+`aug20night.md` (2026-08-20) against the live code, plus the changes made
+2026-08-20 evening (CLAUDE.md section 14).
+
+Prose goes stale. This does not: it imports the real modules and checks the
+real behaviour, so if someone reverts a fix or a constant drifts, this fails
+instead of a document quietly becoming wrong.
+
+    python3 verify_fixlists.py
+
+Every line prints the source item it comes from, so a failure tells you which
+document to go read. Nothing here needs a GPU, rsl_rl or Isaac.
+"""
+
+from __future__ import annotations
+
+import inspect
+import math
+import os
+import sys
+
+import torch
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+from sim import tank_spec_sim as S              # noqa: E402
+import sim.tank_task as TT                      # noqa: E402
+import sim.sim_grid as SG                       # noqa: E402
+import sim.world_gen as WG                      # noqa: E402
+import sim.footprint as FP                      # noqa: E402
+import sensor_fan as FAN                        # noqa: E402
+
+FAILED: list[str] = []
+N = 0
+
+
+def check(item: str, what: str, ok: bool, detail: str = "") -> None:
+    global N
+    N += 1
+    mark = "ok  " if ok else "FAIL"
+    if not ok:
+        FAILED.append(f"[{item}] {what}")
+    print(f"  {mark}  {item:<16} {what}" + (f"\n{'':<24}{detail}" if detail else ""))
+
+
+def head(title: str) -> None:
+    print(f"\n{title}\n" + "-" * len(title))
+
+
+# ===========================================================================
+head("P0 - the four that had to land before any retrain (aug20night 5)")
+# ===========================================================================
+
+src = inspect.getsource(TT.TankTask._descend_waypoints)
+check("aug20night P0.1", "line-of-sight string pull is in _descend_waypoints",
+      ("los" in src.lower() or "line-of-sight" in src.lower()
+       or "line of sight" in src.lower()) and "LOS_SAMPLES" in src,
+      "the octile field makes 'all diagonal then all straight' cost the same "
+      "as the straight line, so steepest descent always emitted a dog-leg")
+
+import wavefront                                # noqa: E402
+check("chnages 1", "wavefront.waypoints takes a `blocked` grid to shortcut on",
+      "blocked" in inspect.signature(wavefront.waypoints).parameters,
+      "BOTH generators need the shortcut, or the robot and the sim disagree")
+
+check("aug20night P0.2", "the empty-room bearing test exists",
+      os.path.exists(os.path.join(HERE, "tests", "test_waypoint_bearing.py")),
+      "the class of bug that got past a 113-check suite: everything "
+      "downstream of the waypoint was tested, the waypoint itself never was")
+
+check("aug20night P0.3", "W_MAX raised 0.6 -> 2.0", S.W_MAX == 2.0,
+      f"W_MAX {S.W_MAX} rad/s; at 0.6 the min turn radius was 0.52 m against "
+      f"a 0.25 m arrival circle, so it could not curve into its own goal")
+check("aug20night P0.3", "V_MAX PINNED at 0.3096, not derived from W_MAX",
+      abs(S.V_MAX - 0.3096) < 1e-9,
+      f"V_MAX {S.V_MAX}; the old formula would have cut it to 0.192 (-38%) "
+      f"the moment W_MAX rose")
+r_min = S.V_MAX / S.W_MAX
+check("chnages 2", "min turn radius now fits inside the arrival circle",
+      r_min < S.ARRIVAL_RADIUS_M,
+      f"{r_min:.3f} m vs arrival radius {S.ARRIVAL_RADIUS_M} m (was 0.52 m)")
+
+check("aug20night P0.4", "the scripted expert gate exists",
+      os.path.exists(os.path.join(HERE, "expert_gate.py")),
+      "if a hand-written driver cannot do the task, the network cannot either")
+
+
+# ===========================================================================
+head("P1 - the observation changes, one retrain between them (aug20night 5)")
+# ===========================================================================
+
+check("aug20night P1.5", "ray fan narrowed to a forward fan plus rear sectors",
+      FAN.FAN_DEG < 360.0 and FAN.N_REAR > 0,
+      f"{FAN.N_FAN} rays over {FAN.FAN_DEG:.0f} deg "
+      f"({FAN.FAN_DEG / FAN.N_FAN:.2f} deg spacing) + {FAN.N_REAR} rear")
+check("aug20night P1.5", "the fan sits inside the 200 deg live FOV",
+      FAN.FAN_DEG <= FAN.LIVE_FOV_DEG,
+      "of the old 32 full-circle rays, 15 pointed where the sensor cannot see")
+leg = 0.05 / (2 * math.tan(math.radians(FAN.FAN_DEG / FAN.N_FAN) / 2))
+check("aug20night 2.5", "a 5 cm leg resolves well outside the stopping chain",
+      leg > 4 * 0.190,
+      f"resolvable from {leg:.2f} m vs a 0.190 m perceive-decide-stop chain "
+      f"(the old full circle managed 0.25 m, INSIDE it)")
+
+check("aug20night P1.6", "reward sector groups are DERIVED from angles",
+      (TT.FWD_SECTORS is FAN.FWD_SECTORS
+       and TT.CENTER_LEFT is FAN.CENTER_LEFT
+       and TT.CENTER_RIGHT is FAN.CENTER_RIGHT),
+      "index literals in two places is how three reward terms silently read "
+      "the wrong compass direction (aug20night 2.6)")
+fan = [math.degrees(a) for a in FAN.fan_angles_rad()]
+check("aug20night P1.6", "FWD_SECTORS really is the centre of the fan",
+      all(abs(fan[i]) <= FAN.FAN_DEG / 6 + 1e-6 for i in TT.FWD_SECTORS))
+check("aug20night P1.6", "CENTER_LEFT really is to the LEFT (CCW positive)",
+      all(fan[i] > 0 for i in TT.CENTER_LEFT))
+check("aug20night P1.6", "CENTER_RIGHT really is to the RIGHT",
+      all(fan[i] < 0 for i in TT.CENTER_RIGHT))
+check("aug20night 2.6", "reverse_blind reads ONLY beyond the live FOV",
+      len(FAN.REAR_BLIND_IDX) < FAN.N_REAR and len(FAN.REAR_BLIND_IDX) >= 2,
+      f"{len(FAN.REAR_BLIND_IDX)} of {FAN.N_REAR} sectors are truly blind; "
+      f"averaging the live flanks in would pin rear_known above zero")
+
+for fn in ("update", "rays", "low_rays"):
+    s = inspect.getsource(getattr(SG.SimOccupancyGrid, fn))
+    check("aug20night P1.7", f"sim_grid.{fn}() casts FROM THE SENSOR",
+          "SENSOR_FORWARD_OFFSET_M" in s,
+          "sim and robot used to agree with each other and both disagree "
+          "with the hardware")
+import ray_extractor_v2 as RX                   # noqa: E402
+rsrc = inspect.getsource(RX)
+check("aug20night P1.7", "the robot's extractor casts from the sensor too",
+      "SENSOR_FORWARD_OFFSET_M" in rsrc or "sensor_fan" in rsrc)
+
+check("aug20night P1.8", "the near-field dead zone is a disc on the SENSOR",
+      hasattr(FAN, "SENSOR_DEAD_ZONE_M") and FAN.SENSOR_DEAD_ZONE_M > 0,
+      f"{FAN.SENSOR_DEAD_ZONE_M} m - shared by sim_grid and ray_extractor_v2")
+
+check("aug20night P1.9", "the observation carries the GOAL, idx 10/11/12",
+      TT.O_RAY == 19,
+      "the old policy had NO concept of the goal, so when the waypoint "
+      "stream was wrong it was structurally unable to notice")
+
+check("aug20night P1.10", "the policy decides at 12.5 Hz, not 50",
+      S.POLICY_DECIM == 4 and abs(S.POLICY_DT - 0.08) < 1e-9,
+      f"POLICY_DECIM {S.POLICY_DECIM}, one decision per sensor refresh; "
+      f"3 of every 4 decisions used to see a byte-identical observation")
+
+env_src = open(os.path.join(HERE, "tank_env_v2.py")).read()
+check("aug20night P1.11", "curriculum demotes on `bumped`, not on `collision`",
+      'bumped = info["bumped"]' in env_src and "bumped[done_idx].long()" in env_src,
+      "`collision` is entered-contact-THIS-STEP, near-permanently False once "
+      "contact stopped being terminal, so mean_level was a one-way ratchet")
+check("aug20night P1.11", "promotion is capped at +1 per episode",
+      '(info["reached"][done_idx] > 0).long()' in env_src,
+      "it used to promote by the whole goal count, up to +5 against -1")
+
+check("aug20night P1.12", "the flat dither penalty is reverted",
+      not hasattr(TT, "W_DITHER_FLIP") and not hasattr(TT, "W_DITHER"),
+      "the quadratic form measured 1540x too small; the flat per-flip cost "
+      "made dithering 37% WORSE")
+
+
+# ===========================================================================
+head("P2 - the hygiene items (aug20night 5)")
+# ===========================================================================
+
+check("aug20night P2.13", "the planner has its own non-decaying grid",
+      hasattr(SG.SimOccupancyGrid, "plan_mask") and hasattr(SG, "PLAN_OCCUPIED_AT"),
+      "the observation grid forgets in 3.6 s, so the planner was routing "
+      "through walls it had already seen")
+psrc = inspect.getsource(TT.TankTask._plan_field)
+check("chnages 5", "and the plan field is built from THAT grid",
+      "plan_mask" in psrc)
+
+rsrc2 = inspect.getsource(TT.TankTask._replan)
+check("aug20night P2.14", "only replanned envs take fresh waypoints",
+      "self.wp[idx]" in rsrc2,
+      "a full-batch write made waypoints refresh at ~50 Hz in training "
+      "against 10 Hz on the robot, so WAYPOINT_EVERY was never in force")
+
+# BEHAVIOURAL, not a grep: put one obstacle hard against the left edge and
+# check nothing appears against the right edge. A text search for "roll"
+# fails on the docstring that explains the old bug, which is the kind of
+# check that looks fine and tests nothing (CLAUDE.md 13.6b).
+_t0 = TT.TankTask(1, n_cells=40, res=S.GRID_RES_M, device="cpu", seed=0)
+_occ = torch.zeros((1, 40, 40), dtype=torch.bool)
+_occ[0, 0, 20] = True                       # hard against the low-x edge
+_inf = _t0._inflate(_occ, 3.0)
+check("aug20night P2.15", "_inflate is CLIPPED at the grid edge, not rolled",
+      not bool(_inf[0, -3:, :].any()),
+      f"an obstacle on the low edge smeared onto {int(_inf[0, -3:, :].sum())} "
+      f"cells of the opposite edge (want 0); torch.roll wrapped Pac-Man "
+      f"style, benign only because every generated room has a solid ring")
+check("aug20night P2.15", "and it still dilates normally away from the edge",
+      bool(_inf[0, 3, 20]) and not bool(_inf[0, 5, 20]),
+      "a 3-cell disc reaches 3 cells and not 5")
+
+check("aug20night P2.16", "the docstring says CURRENT goal, not final",
+      "CURRENT goal" in TT.__doc__,
+      "the code always used the current goal; the comment was the bug")
+
+check("aug20night P2.17", "the rotation-centre offset is APPLIED",
+      abs(S.BODY_OFFSET_X_M) > 1e-9,
+      f"BODY_OFFSET_X_M {S.BODY_OFFSET_X_M:+.4f} m - the tank pivots about a "
+      f"point 3.25 cm ahead of its geometric centre")
+check("aug20night 2.2", "and RectFootprint actually uses it",
+      abs(FP.RectFootprint(res=0.05).body_offset_x - S.BODY_OFFSET_X_M) < 1e-12)
+check("aug20night 2.2", "so the swept radius is the real one, not the bound",
+      abs(S.SWEPT_RADIUS_M - 0.2080) < 1e-3,
+      f"{S.SWEPT_RADIUS_M:.4f} m swept vs {S.FOOTPRINT_RADIUS_M:.4f} m "
+      f"bounding circle: {(S.SWEPT_RADIUS_M - S.FOOTPRINT_RADIUS_M) * 1000:.1f}"
+      f" mm the sim used to be missing at the rear corner")
+check("aug20night 2.2", "the LiDAR sits where the tape says it does",
+      abs((FAN.SENSOR_FORWARD_OFFSET_M - S.BODY_OFFSET_X_M)
+          - S.LIDAR_AHEAD_OF_CHASSIS_CENTRE_M) < 1e-6,
+      f"{FAN.SENSOR_FORWARD_OFFSET_M:.4f} from the rotation centre "
+      f"+ {abs(S.BODY_OFFSET_X_M):.4f} = "
+      f"{FAN.SENSOR_FORWARD_OFFSET_M - S.BODY_OFFSET_X_M:.4f} m ahead of the "
+      f"chassis centre")
+# The planner inflation radius is DELIBERATELY still FOOTPRINT_RADIUS_M, on
+# both sides. It is a routing heuristic, not a collision test: widening it to
+# the swept radius would make the planner refuse gaps the tank drives
+# straight through forwards. What matters is that sim and robot agree.
+import world_planner as WP                      # noqa: E402
+check("aug20night 2.2", "sim and robot inflate the plan grid by the SAME radius",
+      abs(WP.FOOTPRINT_RADIUS_M - S.FOOTPRINT_RADIUS_M) < 1e-3,
+      f"robot {WP.FOOTPRINT_RADIUS_M:.4f} vs sim {S.FOOTPRINT_RADIUS_M:.4f}; "
+      f"deliberately the bounding circle, NOT the {S.SWEPT_RADIUS_M:.4f} m "
+      f"swept radius - routing heuristic, not a collision test")
+
+check("aug20night 2.2", "spawns leave room to PIVOT, not just to fit",
+      "SWEPT_RADIUS_M" in inspect.getsource(TT.TankTask.reset_idx),
+      "spawning against the 0.1797 m bound could drop the tank somewhere it "
+      "cannot turn without entering contact")
+
+
+# ===========================================================================
+head("chnages.md items not in the P-list, and the two it got WRONG")
+# ===========================================================================
+
+train_src = open(os.path.join(HERE, "train_v2.py")).read()
+check("chnages 3", "gamma/lam RESCALED for 80 ms policy steps",
+      '"gamma": 0.99,' in train_src and '"lam": 0.88,' in train_src,
+      "0.997/0.97 was correct at 50 Hz and is wrong at 12.5 Hz")
+gae = 1.0 / (1.0 - 0.99 * 0.88)
+check("chnages 3", "the GAE window still covers the 0.190 m stopping chain",
+      abs(gae * S.POLICY_DT * S.V_MAX - 0.190) < 0.03,
+      f"{gae:.1f} policy steps = {gae * S.POLICY_DT:.2f} s = "
+      f"{gae * S.POLICY_DT * S.V_MAX:.3f} m at V_MAX")
+
+check("aug20night 1.7", "STALE ITEM: dynamic obstacles were already slowed",
+      WG.DYN_SPEED_MS == (0.15, 0.60) and WG.DYN_SPEED_MS[1] <= 2 * S.V_MAX,
+      f"{WG.DYN_SPEED_MS} m/s brackets the tank's own {S.V_MAX:.2f}; the "
+      f"0.5-1.5 the report asked to fix had already been fixed 2026-08-18")
+
+
+# ===========================================================================
+head("CLAUDE.md section 14 - the 2026-08-20 evening changes")
+# ===========================================================================
+
+t = TT.TankTask(4, n_cells=60, res=S.GRID_RES_M, device="cpu", seed=1)
+t.reset_idx(torch.arange(4), level=torch.zeros(4, dtype=torch.long))
+t.req_flag[:] = 1.0
+t.goals[:, 0, 0] = t.dyn.x + 1.0
+t.goals[:, 0, 1] = t.dyn.y
+t.goal_i[:] = 0
+o1 = t.observations().clone()
+t.dyn.yaw += 1.1
+o2 = t.observations()
+check("CLAUDE 14.1", "obs 6/7 MOVE when the tank turns (world-frame bug gone)",
+      bool((o1[:, 6:8] - o2[:, 6:8]).abs().max() > 1e-3),
+      "they used to be an ABSOLUTE world yaw, unreadable to a policy with no "
+      "absolute-yaw input: 35% pure noise on the +10 arrival")
+t.dyn.yaw -= 1.1
+err = t._heading_error(t.dyn.x, t.dyn.y, t.dyn.yaw)
+oo = t.observations()
+check("CLAUDE 14.1", "and the observation matches the reward's own error",
+      bool(torch.allclose(oo[:, 6], torch.sin(err), atol=1e-5)))
+
+check("CLAUDE 14.2", "an arrival facing is required on EVERY leg",
+      t.heading_task_frac == 1.0,
+      f"heading_task_frac {t.heading_task_frac} (was 0.30)")
+check("CLAUDE 14.2", "the facing offset is ONE shared constant",
+      TT.ARRIVAL_FACE_OFFSET_RAD == S.ARRIVAL_FACE_OFFSET_RAD,
+      f"{S.ARRIVAL_FACE_OFFSET_RAD} rad = "
+      f"{math.degrees(S.ARRIVAL_FACE_OFFSET_RAD):.0f} deg: the goal must sit "
+      f"at this bearing in the robot frame on arrival")
+
+check("CLAUDE 14.3", "no training episode gets a boot pivot scan",
+      S.COLD_START_FRAC == 1.0,
+      "every episode now starts seeing only what is in front of it")
+check("CLAUDE 14.3", "but the pivot prefill path is KEPT for map import",
+      "pivot" in inspect.signature(SG.SimOccupancyGrid.prefill).parameters,
+      "it is the same mechanism that seeds the grid from a pre-scanned room")
+
+_, _, info = t._reward(torch.zeros((t.n, 2)))
+check("CLAUDE 14.4", "unknown_caution is gone from the reward",
+      "unknown_caution" not in info["terms"],
+      "measured at 0.16% of the reward mass, firing on 2.6% of steps")
+check("CLAUDE 14.4", "and its weight is gone from the module",
+      not hasattr(TT, "W_UNKNOWN_CAUTION"))
+
+expect = {"progress", "arrival", "waypoint", "collision", "contact",
+          "clearance", "approach", "action_rate", "time", "reverse",
+          "reverse_blind", "centering", "boot_forward"}
+got = set(info["terms"])
+check("CLAUDE 14.4", "the live reward term set is exactly what is documented",
+      got == expect,
+      f"missing {sorted(expect - got)}, unexpected {sorted(got - expect)}"
+      if got != expect else f"{len(got)} terms")
+
+check("CLAUDE 14.7", "the observation dim is DERIVED, never typed",
+      TT.OBS_DIM == 19 + 4 * FAN.N_FAN + 3 * FAN.N_REAR,
+      f"OBS_DIM {TT.OBS_DIM} = 19 + 4x{FAN.N_FAN} + 3x{FAN.N_REAR}; it read "
+      f"212 earlier the same day, which is why the FORMULA is the contract")
+import tank_runtime_v3 as RT                    # noqa: E402
+check("CLAUDE 14.7", "and the deployment runtime derives the SAME number",
+      RT.OBS_DIM == TT.OBS_DIM and RT.O_RAY == TT.O_RAY)
+
+
+# ===========================================================================
+head("STILL OPEN - not failures, but decide these BEFORE training")
+# ===========================================================================
+
+print(f"  ok    sensor_fan.SENSOR_DEAD_ZONE_M = {FAN.SENSOR_DEAD_ZONE_M}")
+print("        set to the conservative near-field value and shared by sim and")
+print("        deployment extraction. Re-measure later if needed, but do not")
+print("        train sim at 0.15 while hardware may be blind to ~0.36.")
+print("  ok    chassis length is resolved as two numbers")
+print(f"        bare body {S.BARE_BODY_LENGTH_M:.4f} m, total collision envelope "
+      f"{S.LENGTH_M:.4f} m with the LiDAR/front extension. Keep the footprint")
+print("        on the total envelope unless the extension is proven incapable")
+print("        of contacting obstacles.")
+print("  open  control_node_v3.py RAY_SPEC is still the legacy full circle")
+print("        and it imports TankPolicyV2. Post-training, but do not")
+print("        discover it on drive day.")
+
+
+print("\n" + "=" * 74)
+if FAILED:
+    print(f"FAILED: {len(FAILED)} of {N} checks")
+    for f in FAILED:
+        print(f"  - {f}")
+    sys.exit(1)
+print(f"ALL {N} CHECKS PASSED - every item in chnages.md and aug20night.md "
+      f"is applied")
+sys.exit(0)

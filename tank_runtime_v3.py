@@ -165,7 +165,7 @@ class TankPolicyV3:
 
     def build_obs(self, pose, waypoints, goal, v: float, w: float,
                   is_final: bool = False,
-                  req_heading: Optional[float] = None) -> np.ndarray:
+                  require_heading: bool = True) -> np.ndarray:
         """Assemble the OBS_DIM vector. Layout derived; see sim/tank_task.py."""
         x, y, yaw = float(pose[0]), float(pose[1]), float(pose[2])
         o = np.zeros(OBS_DIM, dtype=np.float32)
@@ -182,12 +182,6 @@ class TankPolicyV3:
             o[base + 1] = math.sin(bear)
             o[base + 2] = math.cos(bear)
 
-        if req_heading is not None:
-            o[6] = math.sin(req_heading)
-            o[7] = math.cos(req_heading)
-            o[8] = 1.0
-        o[9] = 1.0 if is_final else 0.0
-
         # the goal block: the sanity reference the v2 policy never had
         gdx = float(goal[0]) - x
         gdy = float(goal[1]) - y
@@ -195,6 +189,25 @@ class TankPolicyV3:
         o[10] = min(math.hypot(gdx, gdy) / S.RAY_MAX_M, 1.0)
         o[11] = math.sin(gbear)
         o[12] = math.cos(gbear)
+
+        # ARRIVAL FACING, idx 6-8. The error STILL TO TURN so that the goal
+        # sits at S.ARRIVAL_FACE_OFFSET_RAD in the robot frame - the same
+        # quantity sim/tank_task._heading_error() computes, derived from the
+        # goal bearing just above rather than passed in.
+        #
+        # This used to take an ABSOLUTE world yaw as `req_heading`. That was
+        # the defect: the policy has no absolute-yaw input, so it could not
+        # read it, and it was worth +/-5 on a +10 arrival. Taking a bool
+        # instead of an angle also removes the frame the caller could get
+        # wrong - there is no longer an angle to hand over.
+        if require_heading:
+            herr = gbear - S.ARRIVAL_FACE_OFFSET_RAD
+            if gdx * gdx + gdy * gdy < 1e-12:      # standing on the goal
+                herr = 0.0
+            o[6] = math.sin(herr)
+            o[7] = math.cos(herr)
+            o[8] = 1.0
+        o[9] = 1.0 if is_final else 0.0
 
         o[13] = v / S.V_MAX
         o[14] = w / S.W_MAX
@@ -222,11 +235,11 @@ class TankPolicyV3:
 
     def decide(self, pose, waypoints, goal, v: float, w: float,
                is_final: bool = False,
-               req_heading: Optional[float] = None) -> Tuple[float, float]:
+               require_heading: bool = True) -> Tuple[float, float]:
         """A POLICY decision (12.5 Hz): run the network, then one EMA tick.
         Returns the filtered (v_cmd, w_cmd)."""
         obs = self.build_obs(pose, waypoints, goal, v, w, is_final,
-                             req_heading)
+                             require_heading)
         a = self.act(obs)
         # v is asymmetric on purpose: reverse exists for extraction, not travel
         self._v_target = float(a[0] * S.V_MAX if a[0] >= 0
@@ -252,12 +265,12 @@ class TankPolicyV3:
 
     def step(self, pose, waypoints, goal, v: float, w: float,
              is_final: bool = False,
-             req_heading: Optional[float] = None) -> Tuple[float, float]:
+             require_heading: bool = True) -> Tuple[float, float]:
         """Call at 50 Hz and let the runtime decimate itself: the network
         runs once every S.POLICY_DECIM calls, the EMA advances every call."""
         if self._held >= S.POLICY_DECIM or not hasattr(self, "_v_target"):
             return self.decide(pose, waypoints, goal, v, w, is_final,
-                               req_heading)
+                               require_heading)
         return self.tick()
 
     def step_wheels(self, *args, **kwargs) -> Tuple[float, float]:

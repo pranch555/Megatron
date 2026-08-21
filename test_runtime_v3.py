@@ -126,8 +126,7 @@ def test_obs_parity():
     t.goals[:, 0, 0], t.goals[:, 0, 1] = 3.55, 2.90
     t.n_goals[:] = 1
     t.goal_i[:] = 0
-    t.req_flag[:] = 1.0
-    t.req_heading[:] = 0.83
+    t.req_flag[:] = 1.0                  # required on every leg since 08-20
     t.wp_final[:] = True
     t.wp[:, 0, 0], t.wp[:, 0, 1] = 2.10, 2.44
     t.wp[:, 1, 0], t.wp[:, 1, 1] = 2.71, 2.83
@@ -161,7 +160,7 @@ def test_obs_parity():
     goal = (float(t.goals[0, 0, 0]), float(t.goals[0, 0, 1]))
     rt_obs = rt.build_obs(pose, wps, goal, float(t.dyn.v[0]),
                           float(t.dyn.w[0]), is_final=True,
-                          req_heading=float(t.req_heading[0]))
+                          require_heading=True)
 
     diff = np.abs(rt_obs - sim_obs)
     worst = int(diff.argmax())

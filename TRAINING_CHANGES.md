@@ -68,6 +68,16 @@ For clarity, this is what stays. Do not re-litigate these:
 
 ### 1.5 Arrival headings ON, per goal leg, `heading_task_frac` 0.25 -> **0.30** - DECIDED 2026-08-18
 
+> **SUPERSEDED 2026-08-20, and the version below was BROKEN.** The
+> requirement was a random ABSOLUTE WORLD yaw handed to the policy as
+> sin/cos at obs 6, 7. The policy has no absolute-yaw input anywhere - every
+> other angle it sees has already had yaw subtracted - so it was unreadable:
+> measured byte-identical across 8 different robot yaws while the reward
+> bonus swung -4.89 to +4.89, i.e. **35% irreducible noise on the +10
+> arrival** across a third of all legs. It is now the ROBOT-FRAME error to
+> put `ARRIVAL_FACE_OFFSET_RAD` on the goal, and it is required on EVERY leg
+> (`heading_task_frac` 1.0). CLAUDE.md section 14.
+
 | | |
 |---|---|
 | **Was** | the plumbing existed (obs 6/7 sin,cos of a required arrival yaw, obs 8 flag, `W_ARRIVAL_HEADING 5.0` x cos(error) on arrival) at a default 0.25, BUT the flag and heading were drawn **once per episode** and reused for every goal in the route: one fixed absolute yaw at 3-5 different places, which teaches almost nothing |
@@ -89,6 +99,12 @@ All in `sim/tank_task.py`. Full set after the changes: progress, arrival,
 waypoint, collision, contact, clearance, approach, action_oob, action_rate,
 time, dither, reverse, reverse_blind, unknown_caution, centering,
 arrival_heading, boot_forward (decaying, section 9b).
+
+**As of 2026-08-20 that list is out of date twice over: `dither` and
+`unknown_caution` are both DELETED.** The live set is: progress, arrival
+(with the facing bonus folded in), waypoint, collision, contact, clearance,
+approach, action_oob, action_rate, time, reverse, reverse_blind, centering,
+boot_forward. `sim/tests/test_tank_task.py` group 8 pins it.
 
 ### 2.1 `W_ACTION_OOB = -0.5` - NEW
 
@@ -146,7 +162,14 @@ arrival_heading, boot_forward (decaying, section 9b).
 | **Measured** | the tank covers 6.2 mm per control step and the geodesic grid is 50 mm, so it read the same value about eight times running: **`progress` was exactly zero on 90.2% of steps.** Bilinear sampling of the same field takes that to 24%, which is genuine lateral or stationary motion |
 | **Retraction** | an earlier audit blamed over-inflation of the reward field and changed the inflation. Measured: **0.0% of the zeros came from an infinite geodesic.** The diagnosis was wrong and that change has been reverted. A symptom that looked like a map problem was a sampling problem |
 
-### 2.8 `W_UNKNOWN_CAUTION` -0.1 -> **-0.5**
+### 2.8 `W_UNKNOWN_CAUTION` -0.1 -> **-0.5** - SUPERSEDED, THE TERM IS DELETED
+
+> **2026-08-20: removed entirely.** Re-measured over real rollouts it was
+> **0.16% of the reward mass, firing on 2.6% of steps**. The -0.1 -> -0.5
+> change below was 5x on almost nothing: the weight was never the problem,
+> the quantity it multiplies by was. The forward cone reads 99.0-99.98%
+> observed at EVERY curriculum level, and still does with the boot pivot
+> scan removed, because the fan points where the tank drives.
 
 | | |
 |---|---|
@@ -170,7 +193,15 @@ arrival_heading, boot_forward (decaying, section 9b).
 
 ## 3. PPO CREDIT WINDOW, `train_v2.py`
 
-| | Was | Now |
+> **SUPERSEDED 2026-08-20 by the 12.5 Hz policy rescale.** The table below
+> is the 50 Hz reasoning and is kept because the ARGUMENT is still the one
+> that matters; the NUMBERS moved when a policy step became 80 ms instead of
+> 20 ms. Current values, in `train_v2.py`, are **gamma 0.99 and lam 0.88**,
+> giving a value horizon of 100 steps = 8 s and a GAE window of 7.8 steps =
+> 0.62 s = 0.19 m at V_MAX, which is the same physical window the row below
+> was aiming at. Do not copy 0.997 / 0.97 out of this table.
+
+| | Was (at 50 Hz) | Then (at 50 Hz) |
 |---|---|---|
 | `gamma` | 0.99 | **0.997** |
 | `lam` | 0.95 | **0.97** |
@@ -205,7 +236,7 @@ the reward was right and the mechanism carrying it backwards in time was not.
 | **Was** | short clutter existed only as `_wall_clutter`, boxes pushed against walls. The open floor, where the tank actually drives, held nothing short. Measured over 200 rooms per level: **only 17-22% of rooms held an object in the 33-70 mm trap, and every short object was wall-adjacent** |
 | **Now** | `_free_clutter`: 1-3 cell blobs (5-15 cm) placed at least 3 cells inside the walls, one at a time so each has its own height from `CLUTTER_HEIGHT_M (0.035, 0.60)`. Count per level `FREE_CLUTTER_COUNT` {2: 1-3, 3: 2-4, 4: 2-5, 5-7: 3-6}. `LOW_COUNT` also raised (2, 9) -> **(3, 12)** |
 | **Measured after** | trap-window rooms **17-22% -> 32-45%** across seeds at level 3+; **198/200** level-4 rooms have a short object touching no wall; drive-over items ~17 -> ~23 cells per room |
-| **Height mix, added later the same day** | free items no longer draw uniformly from 0.035-0.60 (that is right for furniture, wrong for floor items, and made them read as "all taller than the tank" in the viewer). `FREE_HEIGHT_BANDS` / `FREE_HEIGHT_WEIGHTS`: **30%** trap 33-70 mm, **30%** low box 7-20 cm, **25%** around tank height 20-40 cm, **15%** tall 40-60 cm. Measured at level 5: rooms with a trap object **~40% -> 80%**, half of all short cells now below the tank's 0.3302 m |
+| **Height mix, added later the same day** | free items no longer draw uniformly from 0.035-0.60 (that is right for furniture, wrong for floor items, and made them read as "all taller than the tank" in the viewer). `FREE_HEIGHT_BANDS` / `FREE_HEIGHT_WEIGHTS`: **30%** trap 33-70 mm, **30%** low box 7-20 cm, **25%** around tank height 20-40 cm, **15%** tall 40-60 cm. Measured at level 5: rooms with a trap object **~40% -> 80%**, half of all short cells now below the tank's 0.3048 m fitted height |
 | **Why** | the 08-17 failure was a bag in the middle of the floor. The world had no such thing: shoes, bags, toys, charger bricks are free-standing, and they are what the low channel exists for. Pinned by two new checks in `sim/tests/test_world_gen.py` |
 
 ### 4.1c Dynamic obstacles SLOWED, `DYN_SPEED_MS` (0.5, 1.5) -> **(0.15, 0.60)**
@@ -259,7 +290,7 @@ tell any of it apart from bare floor.
 | Change | File | Why |
 |---|---|---|
 | Floor plane fitted from the cloud EVERY SCAN | `floor_plane.py` (new), `control_node_v2.py` | replaces the hand-typed `--floor-z` and absorbs mount tilt drift together. Exact to 0.0 mm with up to 95% of the floor cluttered; absorbs a 4 deg tilt error to 0.6 mm. Works because an object on the floor can only push a return UP, so the lowest return per 0.25 m patch is unbiased |
-| `--floor-z` default 0.0 -> tracked | `control_node_v2.py` | the 0.0 default put the band 0.32 to 0.60 m above the real floor; the tank is 0.3302 m tall |
+| `--floor-z` default 0.0 -> tracked | `control_node_v2.py` | the 0.0 default put the band 0.32 to 0.60 m above the real floor; the tank is 0.3048 m tall with the LiDAR fitted |
 | Low channel extractor | `ray_extractor_v2.py` | see 1.1 |
 | `RAY_MIN_M 0.10` | `ray_extractor.py` | see 1.2 |
 | Look-through-only decay | `ray_extractor.py` | see 5.1 |
@@ -276,7 +307,7 @@ retrained policy, and two of them were open defects.
 | **`--time-scale` default 1.52 -> 1.0** | `control_node_v2.py` | HANDOFF 0.3 defect 1. The 1.52 belonged to the OLD 0.5 m/s policy. v2's V_MAX 0.31 was chosen so the whole action box is executable (RETRAIN_PLAN G.5.9), so nothing needs dilating. Worse, v2 applied k INVERTED relative to v1, which below saturation made per-step displacement 2.31x training. At k = 1.0 the inversion is the identity, so the defect is inert |
 | **Config header in the log** | `control_node_v2.py` | HANDOFF 0.3 defect 6. v2 wrote nothing about how it was launched, which is why the 08-17 drive's `--floor-z` is unknown to this day. Now logs goal, checkpoint, time_scale, max_wheel, stop/arrival radii, floor mode, scan settings, dry_run |
 | **Startup pivot scan, TWO turns in ~10 s** | `startup_scan.py` (new), `tests/test_startup_scan.py` (17 checks), `control_node_v2.py` | RETRAIN_PLAN B.2, built. Before driving, the tank pivots in place at `--scan-throttle 0.30` of `--max-wheel` (2.45 rad/s per side, 1.27 rad/s yaw, under the ~2 rad/s FAST-LIO divergence limit, 5.0 s per turn) until it has completed **`--scan-turns 2.0`** (~10 s, ~120 scans at 12 Hz) AND ray coverage reaches `--scan-coverage 0.70`, or `--scan-timeout 25` s. Two turns because the point is DENSITY: cells cross the occupied threshold only after enough hits, and a 33-70 mm object in the low channel needs repeated samples. First turn maps the room, second hardens it. Fills the grid to 70-94% instead of the 9/16 a stationary tank gets. Goes through the safety layer; a pure pivot has no forward part so the forward-arc stop lets it through nose-to-wall. `--skip-scan` disables. Steps logged with `phase: scan` / `phase: drive` |
-| **Sim warm-start seed matches the two-turn pivot** | `sim/sim_grid.py` `prefill()`, `PIVOT_HEADINGS 16`, `PIVOT_PASSES 2` | the 70% of training episodes that start "warm" are seeded with the same density the real pivot delivers: 16 headings x 2 passes instead of the old 8 x 1, so every cell is hit at least twice. The other 30% (`COLD_START_FRAC`) still start with a single forward scan, because mid-mission the tank constantly faces unswept space and the validity flags and `unknown_caution` need that signal. Deliberately KEPT: the map is never seeded from truth, only from the stored `world.map` (which lies at levels 6-7) through the raycaster, so nothing behind a wall is ever pre-filled |
+| ~~**Sim warm-start seed matches the two-turn pivot**~~ **REVERSED 2026-08-20: `COLD_START_FRAC` is now 1.0, no training episode gets a pivot prefill. The `prefill(pivot=True)` path is kept and still tested because it is the mechanism for seeding the map from a PRE-SCANNED ROOM.** | `sim/sim_grid.py` `prefill()`, `PIVOT_HEADINGS 16`, `PIVOT_PASSES 2` | the 70% of training episodes that start "warm" are seeded with the same density the real pivot delivers: 16 headings x 2 passes instead of the old 8 x 1, so every cell is hit at least twice. The other 30% (`COLD_START_FRAC`) still start with a single forward scan, because mid-mission the tank constantly faces unswept space and the validity flags and `unknown_caution` need that signal. Deliberately KEPT: the map is never seeded from truth, only from the stored `world.map` (which lies at levels 6-7) through the raycaster, so nothing behind a wall is ever pre-filled |
 | Per-step `phase` field | `step_logger` calls | so a replay can separate the scan from the drive |
 
 Still open on the deployment side: `--vel-from-wheels` (defect 5; pose
@@ -306,8 +337,13 @@ Reading the changes as capabilities rather than constants:
    turned away from is still there when it turns back.
 7. **To drive straight.** The flat per-flip dither cost is the first term
    that actually measured the weaving.
-8. **To be careful in the fog.** `unknown_caution` at -0.5 outweighs
-   progress in unmapped space.
+8. ~~**To be careful in the fog.**~~ **WITHDRAWN 2026-08-20.**
+   `unknown_caution` was measured at **0.16% of the reward mass, firing on
+   2.6% of steps**, and has been deleted. Raising it -0.1 -> -0.5 was 5x on
+   almost nothing: the forward cone reads 99.0-99.98% observed at every
+   curriculum level, because the fan points where the tank drives and fills
+   itself in. This capability will NOT be learned, by decision. See
+   CLAUDE.md section 14.
 
 ---
 

@@ -81,6 +81,7 @@ class RectFootprint:
                  origin_y: float = 0.0,
                  length: float = S.LENGTH_M,
                  width: float = S.WIDTH_M,
+                 body_offset_x: float | None = None,
                  window_m: float = 0.60,
                  margin: float | None = None,
                  device: torch.device | str = "cpu"):
@@ -89,6 +90,14 @@ class RectFootprint:
         self.origin_y = float(origin_y)
         self.half_len = 0.5 * float(length)
         self.half_wid = 0.5 * float(width)
+        # WHERE THE CHASSIS SITS RELATIVE TO THE POINT THE TANK ROTATES ABOUT.
+        # The dynamics rotate about (x, y), so (x, y) IS the centre of
+        # rotation. A tracked vehicle turns about its PRESSURE centre, which
+        # on this front-heavy tank is not the geometric middle of the box.
+        # Positive means the chassis centre is FORWARD of the rotation point.
+        # See S.BODY_OFFSET_X_M for the measurement and why it matters.
+        self.body_offset_x = (S.BODY_OFFSET_X_M if body_offset_x is None
+                              else float(body_offset_x))
         self.device = torch.device(device)
         self.margin = 0.5 * self.res if margin is None else float(margin)
 
@@ -96,8 +105,11 @@ class RectFootprint:
         # anyone asks about, or the minimum would be taken over a truncated set
         # and silently reported as "far".
         self.window_m = float(window_m)
+        # The window must reach the furthest point of the rectangle FROM
+        # (x, y), which the body offset pushes further out on one side.
         self.r_cells = int(math.ceil(
-            (self.window_m + math.hypot(self.half_len, self.half_wid))
+            (self.window_m + abs(self.body_offset_x)
+             + math.hypot(self.half_len, self.half_wid))
             / self.res))
 
         k = 2 * self.r_cells + 1
@@ -146,6 +158,7 @@ class RectFootprint:
         px, py, hit = self._window(occ, x.view(b), y.view(b))
         dx, dy = to_body_frame(px, py, x.view(b, 1), y.view(b, 1),
                                yaw.view(b, 1))
+        dx = dx - self.body_offset_x          # into the RECTANGLE's frame
         d = box_sdf(dx, dy, self.half_len + margin, self.half_wid + margin)
         far = torch.full_like(d, self.window_m)
         d = torch.where(hit, d, far)
@@ -164,7 +177,8 @@ class RectFootprint:
         return self.signed_distance(occ, x, y, yaw).clamp(min=0.0)
 
     def clearance_and_bearing(self, occ: torch.Tensor, x: torch.Tensor,
-                              y: torch.Tensor, yaw: torch.Tensor
+                              y: torch.Tensor, yaw: torch.Tensor,
+                              bearing_from_x: float | None = None
                               ) -> Tuple[torch.Tensor, torch.Tensor]:
         """(clearance >= 0, robot-frame bearing of the NEAREST obstacle).
 
@@ -174,18 +188,39 @@ class RectFootprint:
         coming). With nothing in the window the bearing is 0 and the
         clearance saturates at the window, so the deficit is 0 and nothing
         downstream reads the bearing anyway.
+
+        THE TWO ORIGINS ARE DIFFERENT ON PURPOSE, added 2026-08-20.
+
+        The CLEARANCE is measured to the rectangle, because that is what
+        collides. The BEARING must be measured from wherever the rays are
+        cast, because the only question it answers is "could the fan have
+        seen this". Those are 0.09 m apart on this tank, and at close range
+        that is not a rounding error - measured, an obstacle 0.25 m away at
+        60 deg from the chassis centre sits at 80.8 deg from the SENSOR, so
+        a +/-75 deg fan gate flips. Every combination of 0.25-0.50 m and
+        60-75 deg flips.
+
+        `bearing_from_x` is the body-frame forward offset of the point to
+        measure the bearing FROM, in the same frame as (x, y) - i.e. from
+        the centre of rotation, which is what the dynamics spin about.
+        Pass `sensor_fan.SENSOR_FORWARD_OFFSET_M` to ask the fan question.
+        None keeps the rectangle centre, which is the right answer for any
+        caller asking a geometric rather than a sensing question.
         """
         b = occ.shape[0]
         px, py, hit = self._window(occ, x.view(b), y.view(b))
-        dx, dy = to_body_frame(px, py, x.view(b, 1), y.view(b, 1),
-                               yaw.view(b, 1))
+        dx0, dy = to_body_frame(px, py, x.view(b, 1), y.view(b, 1),
+                                yaw.view(b, 1))
+        dx = dx0 - self.body_offset_x         # into the RECTANGLE's frame
         d = box_sdf(dx, dy, self.half_len, self.half_wid)
         far = torch.full_like(d, self.window_m)
         d = torch.where(hit, d, far)
         best = d.argmin(dim=1)
         rows = torch.arange(b, device=d.device)
         clr = d[rows, best].clamp(min=0.0, max=self.window_m)
-        bear = torch.atan2(dy[rows, best], dx[rows, best])
+        # bearing from the requested origin, NOT from the rectangle centre
+        bx = self.body_offset_x if bearing_from_x is None else bearing_from_x
+        bear = torch.atan2(dy[rows, best], (dx0 - bx)[rows, best])
         return clr, bear
 
     def max_height(self, hgt: torch.Tensor, x: torch.Tensor,
@@ -216,6 +251,7 @@ class RectFootprint:
         py = self.origin_y + (cy.float() + 0.5) * self.res
         dx, dy = to_body_frame(px, py, x.view(b, 1), y.view(b, 1),
                                yaw.view(b, 1))
+        dx = dx - self.body_offset_x          # into the RECTANGLE's frame
         under = (dx.abs() <= self.half_len) & (dy.abs() <= self.half_wid)
         return torch.where(under, h, torch.zeros_like(h)).max(dim=1).values
 
@@ -226,7 +262,9 @@ class RectFootprint:
         """(B, 4, 2) world-frame corners, for rendering and for tests."""
         b = x.shape[0]
         hl, hw = self.half_len, self.half_wid
-        local = torch.tensor([[hl, hw], [hl, -hw], [-hl, -hw], [-hl, hw]],
+        ox = self.body_offset_x
+        local = torch.tensor([[ox + hl, hw], [ox + hl, -hw],
+                              [ox - hl, -hw], [ox - hl, hw]],
                              dtype=torch.float32, device=x.device)
         c, s = torch.cos(yaw).view(b, 1), torch.sin(yaw).view(b, 1)
         lx = local[:, 0].view(1, 4)
@@ -249,4 +287,18 @@ class RectFootprint:
     def __repr__(self) -> str:
         return (f"RectFootprint({2 * self.half_len:.4f} x "
                 f"{2 * self.half_wid:.4f} m, margin {self.margin:.3f}, "
+                f"body_offset_x {self.body_offset_x:+.4f} m, "
+                f"swept radius {self.swept_radius():.4f} m, "
                 f"window {self.window_m:.2f} m / {self.r_cells} cells)")
+
+    def swept_radius(self) -> float:
+        """Radius of the circle the tank sweeps when it pivots in place.
+
+        This is the number the body offset actually changes, and it is the
+        one that matters when the tank is wedged and has to turn its way
+        out. With the chassis centred on the rotation point every corner is
+        the same distance out; with an offset the trailing corner swings
+        wider than any of them.
+        """
+        return math.hypot(abs(self.body_offset_x) + self.half_len,
+                          self.half_wid)

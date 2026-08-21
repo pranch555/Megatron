@@ -21,7 +21,7 @@ projected onto the same 5 cm lattice `world_gen` produces:
 
   1. keep triangles whose z span overlaps the sensing band 0.07-0.35 m
      (BAND_Z_MAX is 0.35 now, not the 0.50 the npz was built with - the tank
-     is 0.3302 m tall, see RETRAIN_PLAN D.2)
+     is 0.3048 m tall with the LiDAR fitted, see RETRAIN_PLAN D.2)
   2. sample each triangle densely enough that no 5 cm cell is missed
   3. mark those cells occupied, in the sim's occ[ix, iy] convention
   4. seal everything outside the scan footprint, so the planner cannot leak

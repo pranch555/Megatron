@@ -46,7 +46,8 @@ from sim.tank_task import (FWD_SECTORS, LOOKAHEADS_M,   # noqa: E402
                            W_ACTION_RATE, W_ARRIVAL, W_ARRIVAL_HEADING,
                            W_CENTERING, W_CLEARANCE, W_COLLISION,
                            W_PROGRESS, W_REVERSE, W_REVERSE_BLIND, W_TIME,
-                           W_UNKNOWN_CAUTION, W_WAYPOINT, CLEARANCE_TARGET_M,
+                           W_WAYPOINT, CLEARANCE_TARGET_M,
+                           ARRIVAL_FACE_OFFSET_RAD,
                            W_APPROACH, W_ACTION_OOB, to_sensor)
 from sim.sim_grid import N_SENSOR_RAYS          # noqa: E402
 import sensor_fan as FAN                        # noqa: E402
@@ -160,7 +161,7 @@ def setup(task, occ, robot_cell=(25, 20), goal_cells=((75, 20),),
     task.steps[:] = 1              # not a multiple of WAYPOINT_EVERY
     task.prev_action[:] = 0.0
     task.req_flag[:] = 0.0
-    task.req_heading[:] = 0.0
+    task.face_offset[:] = ARRIVAL_FACE_OFFSET_RAD
     task.wp_paid[:] = False
 
     task._replan()
@@ -264,8 +265,17 @@ def test_observation_contract():
           close(o[0, 1], -1.0, 1e-5) and close(o[0, 2], 0.0, 1e-5),
           f"({float(o[0, 1]):.3f}, {float(o[0, 2]):.3f})")
 
-    # -- idx 6-9, the reserved heading slots and the final flag ---------
-    t.req_heading[:] = 0.7
+    # -- idx 6-9, THE ARRIVAL FACING and the final flag ------------------
+    # REWRITTEN 2026-08-20. These used to carry sin/cos of an ABSOLUTE WORLD
+    # yaw, which the policy could not read at all because nothing in the
+    # observation tells it which way it is pointing. Measured: obs 6/7 were
+    # byte-identical across 8 different robot yaws while the reward bonus
+    # swung -4.89 to +4.89, i.e. 35% pure noise on the arrival reward. They
+    # now carry the ROBOT-FRAME error still to turn, and the check that
+    # matters is that they MOVE WITH YAW.
+    place(t, 1.0, 1.0, yaw=0.0)
+    t.goal_i[:] = 0
+    t.goals[:, 0, 0], t.goals[:, 0, 1] = 2.0, 1.0      # 1 m dead ahead
     t.req_flag[:] = 0.0
     o = t.observations()
     check("idx 6,7 are ZERO when no heading is required, cos included",
@@ -274,10 +284,27 @@ def test_observation_contract():
     check("idx 8 is the heading_required flag", close(o[0, 8], 0.0))
     t.req_flag[:] = 1.0
     o = t.observations()
-    check("with the flag set they carry sin,cos of the required heading",
-          close(o[0, 6], math.sin(0.7), 1e-6)
-          and close(o[0, 7], math.cos(0.7), 1e-6),
-          f"({float(o[0, 6]):.3f}, {float(o[0, 7]):.3f})")
+    check("goal dead ahead and the FRONT required to face it: zero error",
+          close(o[0, 6], 0.0, 1e-5) and close(o[0, 7], 1.0, 1e-5),
+          f"sin {float(o[0, 6]):.4f}, cos {float(o[0, 7]):.4f}")
+
+    # THE REGRESSION GUARD for the world-frame bug: same required facing,
+    # same goal, different robot yaw MUST give a different obs 6/7.
+    seen = []
+    for k in range(8):
+        place(t, 1.0, 1.0, yaw=-math.pi + k * (2 * math.pi / 8))
+        oo = t.observations()
+        seen.append((float(oo[0, 6]), float(oo[0, 7])))
+        # and it must equal sin/cos of (goal bearing - face offset)
+        gb = math.atan2(1.0 - 1.0, 2.0 - 1.0) - float(t.dyn.yaw[0])
+        want = gb - ARRIVAL_FACE_OFFSET_RAD
+        if not (close(oo[0, 6], math.sin(want), 1e-5)
+                and close(oo[0, 7], math.cos(want), 1e-5)):
+            seen.append(("MISMATCH", k))
+    check("obs 6,7 TRACK the robot's yaw - the world-frame bug is gone",
+          len(set(seen)) == 8,
+          f"{len(set(seen))} distinct values over 8 yaws (world-frame gave 1)")
+    place(t, 1.0, 1.0, yaw=0.0)
     t.wp_final[:] = True
     o = t.observations()
     check("idx 9 is the is_final_waypoint flag", close(o[0, 9], 1.0))
@@ -603,15 +630,22 @@ def test_settle_gate():
           f"waypoint {float(info['terms']['waypoint'][0]):+.2f}, "
           f"arrival {float(info['terms']['arrival'][0]):+.2f}")
 
-    # the reserved arrival heading
+    # THE ARRIVAL FACING, required on every leg since 2026-08-20.
+    # "The goal must sit at ARRIVAL_FACE_OFFSET_RAD in the robot frame."
+    # The tank sits just SHORT of the goal along +x, inside the radius, so
+    # the goal bearing is 0 in the world frame and yaw alone decides.
+    check("the default facing is FRONT-to-goal",
+          abs(ARRIVAL_FACE_OFFSET_RAD) < 1e-9,
+          f"ARRIVAL_FACE_OFFSET_RAD {ARRIVAL_FACE_OFFSET_RAD}")
     t.settle[:] = 0
     t.req_flag[:] = 1.0
-    t.req_heading[:] = 0.0
-    t.dyn.yaw[:] = 0.0
+    t.face_offset[:] = ARRIVAL_FACE_OFFSET_RAD
+    t.dyn.x[:] = cw(45) - 0.10                   # 0.10 m short of the goal
+    t.dyn.yaw[:] = 0.0                           # nose ON the goal
     for _ in range(S.SETTLE_STEPS - 1):
         t._reward(torch.zeros((t.n, 2)))
     _, _, info = t._reward(torch.zeros((t.n, 2)))
-    check("arriving on the required heading adds the full "
+    check("arriving with the required side facing the goal adds the full "
           f"+{W_ARRIVAL_HEADING:.0f}",
           close(info["terms"]["arrival"][0], W_ARRIVAL + W_ARRIVAL_HEADING, 1e-4),
           f"{float(info['terms']['arrival'][0]):+.2f}")
@@ -621,9 +655,22 @@ def test_settle_gate():
     for _ in range(S.SETTLE_STEPS - 1):
         t._reward(torch.zeros((t.n, 2)))
     _, _, info = t._reward(torch.zeros((t.n, 2)))
-    check("arriving backwards costs the whole heading bonus",
+    check("arriving with the wrong side facing costs the whole bonus",
           close(info["terms"]["arrival"][0], W_ARRIVAL - W_ARRIVAL_HEADING, 1e-4),
           f"{float(info['terms']['arrival'][0]):+.2f}")
+
+    # and the offset really does select a SIDE: with pi/2 required, the
+    # tank that scored -5 above must now score +5, having turned nothing.
+    t.settle[:] = 0
+    t.face_offset[:] = math.pi                   # REAR faces the goal
+    for _ in range(S.SETTLE_STEPS - 1):
+        t._reward(torch.zeros((t.n, 2)))
+    _, _, info = t._reward(torch.zeros((t.n, 2)))
+    check("changing face_offset to pi makes the SAME pose the correct one",
+          close(info["terms"]["arrival"][0], W_ARRIVAL + W_ARRIVAL_HEADING, 1e-4),
+          f"{float(info['terms']['arrival'][0]):+.2f}")
+    t.face_offset[:] = ARRIVAL_FACE_OFFSET_RAD
+    t.dyn.x[:] = cw(45)
     t.req_flag[:] = 0.0
 
 
@@ -733,24 +780,25 @@ def test_reverse_gating():
     check("nor does standing still", close(tm["reverse"][0], 0.0)
           and close(tm["reverse_blind"][0], 0.0))
 
-    # unknown-space caution is the forward-facing mirror of the same idea
-    def caution(v, fwd_valid):
-        t.dyn.v[:] = v
-        t.valid[:] = 1.0
-        t.valid[:, list(FWD_SECTORS)] = fwd_valid
-        _, _, info = t._reward(zero)
-        return float(info["terms"]["unknown_caution"][0])
-
-    c_fog = caution(0.30, 0.0)
-    c_clear = caution(0.30, 1.0)
-    check("driving fast into unobserved space is penalised",
-          close(c_fog, W_UNKNOWN_CAUTION * 0.30, 1e-6), f"{c_fog:+.4f}")
-    check("and not at all when the space ahead has been observed",
-          close(c_clear, 0.0), f"{c_clear:+.4f}")
-    check("caution is proportional to speed, so slowing down in fog removes it",
-          close(caution(0.15, 0.0), 0.5 * c_fog, 1e-6))
-    check("reversing does not trigger the FORWARD caution term",
-          close(caution(-0.10, 0.0), 0.0))
+    # THE FORWARD unknown-space term is GONE (2026-08-20, on instruction).
+    # It measured 0.16% of the reward mass and fired on 2.6% of steps; the
+    # task is now "reach the goal without hitting anything" and nothing
+    # charges for driving into unmapped space. Asserted rather than
+    # commented, because a resurrected term would silently change what the
+    # policy optimises.
+    import sim.tank_task as _tt_mod
+    t.dyn.v[:] = 0.30
+    t.valid[:] = 0.0
+    _, _, info = t._reward(zero)
+    check("the forward unknown-space caution term is gone from the reward",
+          "unknown_caution" not in info["terms"],
+          f"{sorted(info['terms'])}")
+    check("and its weight is gone from the module",
+          not hasattr(_tt_mod, "W_UNKNOWN_CAUTION"),
+          "W_UNKNOWN_CAUTION must not come back without measuring it first")
+    check("nothing else fires on forward blindness alone",
+          close(info["terms"]["reverse_blind"][0], 0.0),
+          "reverse_blind is REAR-only and the tank is driving forward")
     t.valid[:] = 1.0
 
 
@@ -975,7 +1023,7 @@ def test_term_hygiene():
 
     penalties = ["collision", "contact", "clearance", "approach",
                  "action_rate", "time", "reverse", "reverse_blind",
-                 "unknown_caution", "centering", "action_oob"]
+                 "centering", "action_oob"]
     # boot_forward: the decaying bootstrap bonus added 2026-08-18 after the
     # 200-iteration gate produced a spinner. Non-negative like the others.
     bonuses = ["arrival", "waypoint", "boot_forward"]
@@ -1172,10 +1220,13 @@ def test_sensing_signature():
     # close; and reverse_blind must actually fire on an unswept rear.
     t5 = new_task(1)
     occ5 = open_room()
-    occ5[:, 43:45] = True                  # a wall just LEFT of the corridor
-    occ5[:, 52:54] = True                  # and one just right: a corridor
+    # Keep both side walls outside the 0.36 m sensor dead zone. If the wall
+    # is closer than that, the real sensor cannot freshly distinguish left
+    # from right, so centering should not fire from the live fan.
+    occ5[:, 42:44] = True                  # a wall to the RIGHT (-y)
+    occ5[:, 60:62] = True                  # a wall to the LEFT (+y)
     apply_scene(t5, occ5)
-    place(t5, cw(45), cw(49), yaw=0.0)     # nearer the LEFT (+y) wall
+    place(t5, cw(45), cw(52), yaw=0.0)     # nearer the LEFT (+y) wall
     t5.delay[:] = 0
     t5.ray_noise_std = 0.0
     t5.grid.reset_idx(torch.arange(1))

@@ -44,8 +44,13 @@ a full retrain.
       1,2    sin, cos of bearing to waypoint 1, robot frame, CCW+
       3      dist to waypoint 2 / 3.0
       4,5    sin, cos of bearing to waypoint 2
-      6,7    sin, cos of required arrival heading (zero unless idx 8); ~30% of legs
-      8      heading_required flag
+      6,7    sin, cos of the ARRIVAL-FACING ERROR still to turn, ROBOT frame
+             (exactly zero unless idx 8). Zero error means the goal already
+             sits at ARRIVAL_FACE_OFFSET_RAD, i.e. the required side of the
+             tank faces it. Required on EVERY leg since 2026-08-20; it used
+             to be an absolute WORLD yaw on 30% of legs, which the policy
+             could not read because it has no absolute-yaw input at all.
+      8      heading_required flag (1.0 on every leg at heading_task_frac 1.0)
       9      is_final_waypoint flag
      10      dist to CURRENT GOAL / 3.0, clipped at 1.0    (added 2026-08-20)
      11,12   sin, cos of bearing to the goal, robot frame
@@ -156,8 +161,10 @@ W_ARRIVAL = 10.0
 # value horizon is ~1.5 s so the lost future must be priced explicitly". Both
 # halves of that have changed. The episode no longer ends, so the future is
 # not lost - the tank lives through it, stalled against the thing it hit, and
-# pays for that directly in lost time and in W_CONTACT. And gamma is now
-# 0.997, a 4.6 s horizon, so the value function can see that cost by itself.
+# pays for that directly in lost time and in W_CONTACT. And the value horizon
+# is now 8 s (gamma 0.99 in 80 ms POLICY steps since the 12.5 Hz rescale of
+# 2026-08-20; it read 0.997 at 50 Hz before that), so the value function can
+# see that cost by itself.
 #
 # Left at -20 it was paid on EVERY re-entry, and a random policy re-enters
 # 6.4 times an episode: measured -128 of collision penalty against about +150
@@ -321,13 +328,84 @@ BOOT_ITERS = 300
 # counter.
 W_REVERSE = -0.05
 W_REVERSE_BLIND = -0.5
-# Raised from -0.1. At -0.1 the term maxed out at -0.031 per step against
-# +0.062 of progress, so charging full speed into completely unmapped space
-# still paid +0.021 per step. It also fired on 0.10% of steps because the
-# boot pivot filled the map for 70% of episodes. At -0.5 it actually bites.
-W_UNKNOWN_CAUTION = -0.5
+# THE UNKNOWN-SPACE CAUTION TERM IS GONE, 2026-08-20, on Pranav's direct
+# instruction: "I only want to train it to drive around any room and avoid
+# obstacles as it tries to reach its goal."
+#
+# It was -0.1, then -0.5 x forward speed x (1 - fraction of the forward cone
+# already observed). Two separate reasons it is not missed:
+#
+# 1. IT NEVER MEASURED ANYTHING. Logged over real rollouts it contributed
+#    0.16% of the total reward mass and fired on 2.6% of steps, because the
+#    quantity it multiplies by was near zero almost always: with the boot
+#    pivot scan filling the map, the forward cone read 99.6-99.98% observed
+#    at EVERY curriculum level, and even at level 7 only 10.8% of steps had
+#    a single unobserved ray anywhere in the fan. Raising -0.1 to -0.5 was a
+#    5x on almost-nothing, which is still almost-nothing. That is CLAUDE.md
+#    12.3 one level up: the WEIGHT was never the problem, the thing being
+#    measured was.
+# 2. It taught a behaviour that is no longer wanted. The task is now
+#    "reach the goal without hitting anything", and hesitating at the edge
+#    of unmapped space is a separate skill that costs time on every leg.
+#
+# NOTE that with COLD_START_FRAC now 1.0 (no boot pivot in training) this
+# term would finally have had a live signal, so deleting it IS a behavioural
+# choice and not a cleanup. The tank will drive into unmapped space at full
+# speed. What still protects it there: `clearance` and `approach` (privileged
+# true clearance, all-around), `collision`, `contact`, and the fact that the
+# map fills in front of it as it goes. Do not resurrect this without first
+# logging its real contribution - that is the whole lesson above.
 W_CENTERING = -0.05
+# ARRIVAL HEADING, REWRITTEN 2026-08-20. Two changes, both on instruction.
+#
+# 1. IT IS NOW REQUIRED ON EVERY GOAL LEG (heading_task_frac 0.30 -> 1.0).
+# 2. The requirement is no longer a random absolute yaw. It is now
+#    "this side of the tank points at the goal", set by ARRIVAL_FACE_OFFSET
+#    below.
+#
+# THE BUG THIS FIXES, and it is the reason the old form could never work.
+# The requirement used to be a world-frame yaw drawn at random, handed to
+# the policy as sin/cos of that absolute angle at obs 6, 7. But the policy
+# has NO absolute-yaw input anywhere - every other angle it sees (waypoint
+# bearings, goal bearing, every ray) has already had yaw subtracted and is
+# relative to its own nose. So "face 1.0 radians in world coordinates" was
+# unreadable: measured, obs 6/7 were byte-identical across 8 different robot
+# yaws while the reward bonus swung -4.89 to +4.89. Over 143 real arrivals
+# the bonus came out mean -0.22, std 3.54 - i.e. 35% irreducible NOISE on
+# the +10 arrival, the sparsest and most valuable event in the whole reward,
+# on a third of all legs. Exactly the CLAUDE.md 12.3 failure class: charged
+# for a quantity it could not measure.
+#
+# Now the error is computed in the ROBOT FRAME on both sides - the reward
+# uses the true pose, the observation the believed one - so obs 6/7 carry
+# the actual "how much further do I need to turn" that the bonus pays on.
 W_ARRIVAL_HEADING = 5.0
+# WHICH SIDE OF THE TANK FACES THE GOAL, in radians, robot frame, CCW+.
+# This is the whole "face a certain side" setting and it is ONE number:
+#
+#     0.0        FRONT faces the goal   (the default; the LiDAR and any
+#                                        future camera are forward-facing,
+#                                        so this is the camera goal source
+#                                        case: "arrive FACING the object")
+#     +pi/2      LEFT side faces the goal
+#     -pi/2      RIGHT side faces the goal
+#     pi         REAR faces the goal    (back into a dock)
+#
+# Read it as: at arrival the goal must sit at THIS bearing in the robot
+# frame. Change it here and nowhere else - the sim reward, the sim
+# observation and tank_runtime_v3 all derive from this one constant, and
+# `sim/tests/test_tank_task.py` asserts the three of them agree.
+#
+# It is stored PER ENV (self.face_offset) even though every env currently
+# gets the same value. That costs nothing today and means a future
+# "different side per leg" variant is a change to _draw_heading alone,
+# not to the observation layout - which after training starts is frozen.
+#
+# DEFINED IN tank_spec_sim, not here, so tank_runtime_v3.py on the Jetson
+# reads the same number without importing the sim package. Re-exported
+# under the old name so `from sim.tank_task import ARRIVAL_FACE_OFFSET_RAD`
+# works either way.
+ARRIVAL_FACE_OFFSET_RAD = S.ARRIVAL_FACE_OFFSET_RAD
 
 
 # --------------------------------------------------------------------------
@@ -365,7 +443,7 @@ class TankTask:
                  device: torch.device | str = "cpu",
                  seed: int = 0,
                  episode_steps: int = S.EPISODE_STEPS,
-                 heading_task_frac: float = 0.30):
+                 heading_task_frac: float = 1.0):
         self.n = int(num_envs)
         self.device = torch.device(device)
         self.res = float(res)
@@ -466,7 +544,10 @@ class TankTask:
         self.crossing = torch.zeros(self.n, dtype=torch.bool, device=self.device)
         self.cross_sign = torch.ones(self.n, dtype=torch.float32,
                                      device=self.device)
-        self.req_heading = z()
+        # Which bearing, in the ROBOT frame, the goal must sit at on
+        # arrival. Per env so a future per-leg variant needs no observation
+        # change; every env gets ARRIVAL_FACE_OFFSET_RAD today.
+        self.face_offset = z()
         self.req_flag = z()
         self.reached = zl()
 
@@ -880,24 +961,51 @@ class TankTask:
         self.iteration = int(it)
 
     def _draw_heading(self, idx: torch.Tensor) -> None:
-        """Roll the arrival-heading requirement for the CURRENT goal leg.
+        """Set the arrival-facing requirement for the CURRENT goal leg.
 
-        ARRIVAL HEADINGS, turned on 2026-08-18 (heading_task_frac 0.30).
-        Obs 6, 7, 8 carry sin/cos of a required arrival yaw and a flag; the
-        arrival bonus pays W_ARRIVAL_HEADING x cos(error) when the flag is
-        set. Previously the flag and heading were drawn ONCE per episode and
-        reused for every goal in the route, so a required heading was one
-        fixed absolute yaw at 3-5 different places, which teaches almost
-        nothing. The camera goal source needs "arrive FACING the object", a
-        heading that depends on where the goal is. So each leg now rolls its
-        own flag and heading, called at reset and again on every goal
-        advance. About 30% of legs require one.
+        REWRITTEN 2026-08-20 - see the ARRIVAL_FACE_OFFSET_RAD note above.
+        The requirement is now "the goal must sit at face_offset in the
+        robot frame when I stop", which for the default 0.0 means the FRONT
+        of the tank faces the goal. It applies on EVERY leg
+        (heading_task_frac 1.0), not the 30% it used to.
+
+        The old version drew a random ABSOLUTE world yaw here and stored it.
+        That was unreadable to the policy, which has no absolute-yaw input:
+        measured 35% irreducible noise on the arrival reward. Nothing is
+        drawn at random any more - the requirement is derived live from the
+        goal bearing by _heading_error(), so it cannot go stale as the tank
+        moves and it cannot disagree with what the observation shows.
+
+        Still called at reset and on every goal advance, because
+        heading_task_frac and face_offset are per env and a future variant
+        may want them to differ per leg.
         """
         k = idx.numel()
         need = torch.rand(k, device=self.device) < self.heading_task_frac
         self.req_flag[idx] = need.float()
-        self.req_heading[idx] = (torch.rand(k, device=self.device)
-                                 - 0.5) * 2 * math.pi
+        self.face_offset[idx] = ARRIVAL_FACE_OFFSET_RAD
+
+    def _heading_error(self, x: torch.Tensor, y: torch.Tensor,
+                       yaw: torch.Tensor) -> torch.Tensor:
+        """Radians still to turn to satisfy the arrival facing, robot frame.
+
+        Zero means the goal already sits at face_offset, which is what the
+        bonus pays full weight for. ONE definition, used by both the reward
+        (true pose) and the observation (believed pose), so the two can
+        never drift apart - that split is what the old absolute-yaw version
+        got wrong.
+        """
+        b = torch.arange(self.n, device=self.device)
+        dx = self.goals[b, self.goal_i, 0] - x
+        dy = self.goals[b, self.goal_i, 1] - y
+        # atan2(0, 0) is 0 and would silently read as "already facing it".
+        # Arrival needs dist < 0.25 m and a near stop, so the tank is never
+        # legitimately AT the goal centre, but a reset can put it there.
+        degenerate = (dx * dx + dy * dy) < 1e-12
+        bear = torch.atan2(dy, dx) - yaw
+        err = bear - self.face_offset
+        err = torch.atan2(torch.sin(err), torch.cos(err))
+        return torch.where(degenerate, torch.zeros_like(err), err)
 
     def reset_idx(self, idx: torch.Tensor,
                   level: Optional[torch.Tensor] = None) -> None:
@@ -909,7 +1017,11 @@ class TankTask:
         self.world.generate_idx(idx, self.level[idx])
         self.grid.reset_idx(idx)
 
-        sx, sy, ok = self.world.sample_free(idx, S.FOOTPRINT_RADIUS_M + 0.05)
+        # SWEPT_RADIUS_M, not FOOTPRINT_RADIUS_M: with the chassis offset
+        # from the rotation centre the trailing corner sweeps 0.2080 m, so
+        # spawning against the old 0.1797 m bound could drop the tank
+        # somewhere it cannot turn without immediately entering contact.
+        sx, sy, ok = self.world.sample_free(idx, S.SWEPT_RADIUS_M + 0.05)
         yaw = (torch.rand(idx.numel(), device=self.device) - 0.5) * 2 * math.pi
         self.dyn.reset_idx(idx, x=sx, y=sy, yaw=yaw)
 
@@ -918,7 +1030,7 @@ class TankTask:
                            device=self.device)
         self.goal_i[idx] = 0
         for g in range(MAX_GOALS):
-            gxs, gys, _ = self.world.sample_free(idx, S.FOOTPRINT_RADIUS_M + 0.05)
+            gxs, gys, _ = self.world.sample_free(idx, S.SWEPT_RADIUS_M + 0.05)
             self.goals[idx, g, 0] = gxs
             self.goals[idx, g, 1] = gys
 
@@ -976,10 +1088,13 @@ class TankTask:
         # THE BOOT MAP (D2): the grid is seeded from world.map - the STORED
         # map, which lies at curriculum levels 6-7 - never from truth. Live
         # sensing then corrects it against reality, exactly as deployment
-        # reconciles a stale stored map with fresh scans. Most episodes get
-        # the boot pivot scan; a COLD_START_FRAC fraction start with the
-        # measured 9/16 forward-only coverage instead, so the validity flags
-        # and the unknown-space terms actually see training signal.
+        # reconciles a stale stored map with fresh scans.
+        #
+        # COLD_START_FRAC IS 1.0 SINCE 2026-08-20, so in practice every
+        # episode takes the cold branch: a few scans from the start pose and
+        # nothing else. The boot-pivot branch below is kept live and tested
+        # because it is the same code path that would seed the grid from a
+        # pre-scanned room - see the COLD_START_FRAC note in tank_spec_sim.
         cold = (torch.rand(idx.numel(), device=self.device)
                 < S.COLD_START_FRAC)
         warm_mask = torch.zeros(self.n, dtype=torch.bool, device=self.device)
@@ -1121,8 +1236,15 @@ class TankTask:
             o[:, base + 1] = torch.sin(bear)
             o[:, base + 2] = torch.cos(bear)
 
-        o[:, 6] = torch.sin(self.req_heading) * self.req_flag
-        o[:, 7] = torch.cos(self.req_heading) * self.req_flag
+        # THE FRAME FIX, 2026-08-20. sin/cos of the error STILL TO TURN, in
+        # the robot frame, judged from the BELIEVED pose like every other
+        # angle here. This used to be sin/cos of an absolute world yaw,
+        # which the policy could not use because it has no absolute-yaw
+        # input - see the W_ARRIVAL_HEADING note. Exactly zero when no
+        # heading is required, cos included.
+        herr = self._heading_error(bx, by, byaw)
+        o[:, 6] = torch.sin(herr) * self.req_flag
+        o[:, 7] = torch.cos(herr) * self.req_flag
         o[:, 8] = self.req_flag
         o[:, 9] = self.wp_final.float()
 
@@ -1331,8 +1453,17 @@ class TankTask:
         terms["contact"] = W_CONTACT * self.contact.float()
 
         # -- clearance shaping, against the RECTANGLE ----------------------
+        # BEARING FROM THE SENSOR, not from the body. `approach` gates on
+        # "could the fan have seen this", and the fan is cast from the
+        # LiDAR, 0.09 m ahead of the chassis centre. Measured: an obstacle
+        # 0.25 m away at 60 deg from the chassis centre is at 80.8 deg from
+        # the sensor, so a +/-75 deg gate flips - and 0.25 to 0.50 m near
+        # the fan edge is exactly the braking regime the term exists for.
+        # The CLEARANCE still comes from the rectangle, which is what
+        # actually collides.
         clr, near_bear = self.fp.clearance_and_bearing(
-            self.world.truth, self.dyn.x, self.dyn.y, self.dyn.yaw)
+            self.world.truth, self.dyn.x, self.dyn.y, self.dyn.yaw,
+            bearing_from_x=FAN.SENSOR_FORWARD_OFFSET_M)
         deficit = (CLEARANCE_TARGET_M - clr).clamp(min=0.0)
         # See the W_CLEARANCE note. `speed` is the fraction of V_MAX actually
         # being driven; reverse counts, since backing into something hurts
@@ -1408,14 +1539,10 @@ class TankTask:
         terms["reverse_blind"] = (W_REVERSE_BLIND * reversing
                                   * (1.0 - rear_known))
 
-        # -- caution in unmapped space -------------------------------------
-        # FWD_SECTORS is the middle third of the fan (sensor_fan), a single
-        # contiguous +/-20 deg cone dead ahead - never index literals, which
-        # is how the old slice tore into two rim clusters (aug20night 2.6).
-        fwd_known = self.valid[:, list(FWD_SECTORS)].mean(dim=1)
-        terms["unknown_caution"] = (W_UNKNOWN_CAUTION
-                                    * self.dyn.v.clamp(min=0.0)
-                                    * (1.0 - fwd_known))
+        # (the unknown-space caution term lived here; it was measured at
+        # 0.16% of the reward mass and removed on 2026-08-20 - see the note
+        # where W_UNKNOWN_CAUTION used to be defined. FWD_SECTORS is still
+        # exported and still used by expert_gate.py.)
 
         # -- corridor centering: humans centre BEFORE it gets tight --------
         # The fan's outer thirds (sensor_fan.CENTER_*): left is the higher
@@ -1440,8 +1567,11 @@ class TankTask:
                                   torch.zeros_like(self.settle))
         arrived = self.settle >= S.SETTLE_STEPS
 
-        head_err = torch.atan2(torch.sin(self.req_heading - self.dyn.yaw),
-                               torch.cos(self.req_heading - self.dyn.yaw))
+        # The SAME function the observation uses, on the TRUE pose (the
+        # reward is privileged, the observation is not). cos(err) is +1 when
+        # the required side faces the goal and -1 when it faces away, so
+        # arriving right pays +15 and arriving backwards +5.
+        head_err = self._heading_error(self.dyn.x, self.dyn.y, self.dyn.yaw)
         head_bonus = (W_ARRIVAL_HEADING * torch.cos(head_err)
                       * self.req_flag * arrived.float())
         terms["arrival"] = W_ARRIVAL * arrived.float() + head_bonus

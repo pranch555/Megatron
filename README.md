@@ -1,5 +1,30 @@
 # Megatron - Jetson deployment stack
 
+> ## THIS FILE DESCRIBES THE v1 DEPLOYMENT STACK. IT IS SUPERSEDED.
+>
+> It documents `tank_runtime.py`, a 16-ray observation and the two-checkpoint
+> architecture with a frozen Task A driver. All three are gone: the driver
+> was deleted (the motor board's own speed loop tracks to 1%), the ray fan is
+> now 50 forward plus 13 rear, and the observation is 258 dims. Nothing here
+> is wrong about the v1 stack; it is simply not what is being trained or
+> deployed now. **The contract quick reference in section 5 in particular
+> will mislead you.**
+>
+> Current, in reading order:
+>
+> | file | what it is |
+> |---|---|
+> | `CLAUDE.md` section 14 | newest state, and what is still open before training |
+> | `TRAINING_EXPLAINED.md` | how the observation, reward, PPO loop and curriculum actually work, with measured numbers |
+> | `TRAINING_CHANGES.md` | what changed for the retrain and the measurement that forced each change |
+> | `colab_setup.md` | running the training on Colab, with the three gates |
+> | `sim/tank_task.py` docstring | THE observation layout, authoritative |
+> | `tank_runtime_v3.py` docstring | THE deployment contract for the retrained policy |
+> | `sensor_fan.py` | THE ray geometry, shared by sim and robot |
+>
+> Kept as-is rather than rewritten, because the v1 hardware notes in
+> sections 3, 4 and 6 are still accurate and still useful.
+
 Everything needed to run the trained hierarchical navigator on the real tank.
 No Isaac Sim, Isaac Lab, rsl_rl or warp dependency: this tree loads the two
 rsl_rl checkpoints directly with plain torch.

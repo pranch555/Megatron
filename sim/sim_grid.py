@@ -570,8 +570,13 @@ class SimOccupancyGrid:
         # Validity: a hit is self-evidently an observation. Otherwise the
         # sensor must have swept essentially the whole ray, which is what
         # separates "genuinely clear to 3 m" from "never looked".
-        obs_along = flat_obs[e_idx, flat] & inside
-        frac = obs_along.float().mean(dim=-1)
+        # Do not count the sensor's own dead zone against validity. No beam
+        # samples that near-field disc, so those cells are neither clear nor
+        # unknown for the purpose of deciding whether the ray was swept.
+        sampleable = inside & (t.view(1, 1, -1) >= DEAD_ZONE_M)
+        obs_along = flat_obs[e_idx, flat] & sampleable
+        denom = sampleable.float().sum(dim=-1).clamp(min=1.0)
+        frac = obs_along.float().sum(dim=-1) / denom
         valid = any_hit | (frac >= OBSERVED_FRACTION)
 
         return dist.clamp(0.0, max_range), valid

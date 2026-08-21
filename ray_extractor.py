@@ -48,9 +48,9 @@ from sensor_fan import SENSOR_FORWARD_OFFSET_M
 RAY_COUNT = 16
 RAY_MAX = 3.0
 BAND_Z_MIN = 0.07     # m above floor - below this is scan noise (sim band v2)
-BAND_Z_MAX = 0.35     # m above floor - the tank is 0.3302 m tall, so anything
+BAND_Z_MAX = 0.35     # m above floor - the tank is 0.3048 m tall, so anything
                       # higher than this it can drive UNDER. The old 0.50 made
-                      # the robot believe it was 0.17 m taller than it is and
+                      # the robot believe it was about 0.20 m taller than it is and
                       # refuse gaps it fits through. 0.35 blocks any overhang
                       # leaving under ~2 cm of headroom and passes the rest.
 
