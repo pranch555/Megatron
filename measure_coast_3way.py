@@ -2,9 +2,9 @@
 
 Three instruments watch ONE stop, and a tape measure is the referee.
 
-    ENCODERS   how far the wheels rolled            (cannot be fooled by the LiDAR)
-    FAST-LIO   how far the pose says the chassis went  (the number behind FALL_TAU_S 0.4556)
-    TAPE       how far the chassis actually went    (the only one that cannot lie)
+    ENCODERS   how far the wheels rolled              (cannot be fooled by the LiDAR)
+    FAST-LIO   how far the pose says the chassis went (the number behind FALL_TAU_S 0.4556)
+    TAPE       how far the chassis actually went      (the only one that cannot lie)
 
 Why this exists. The sim's stopping distance was raised from 0.079 m (encoders)
 to 0.164 m (FAST-LIO pose) on the theory that the tank skids 2.1x as it stops.
@@ -16,49 +16,67 @@ worse. The tape decides.
 
 The test, per run:
     1. Put a tape mark on the floor at the REAR EDGE of the chassis.
-    2. The script drives forward at full speed for 1.6 s, cuts the command,
-       and records encoders + pose through the 2.5 s coast.
+    2. The script drives forward at full speed, cuts the command, and records
+       encoders + pose through the 2.5 s coast.
     3. You measure mark -> rear edge with the tape and type it in.
 
-Compared per run and averaged:
-    total distance     tape  vs  encoders  vs  pose      (whole manoeuvre)
-    coast after cut    tape* vs  encoders  vs  pose      (*tape total minus
-                                                           encoder distance
-                                                           before the cut)
+THE RUNS DRIVE DIFFERENT DISTANCES ON PURPOSE (1.2, 2.0, 2.8 s). On 2026-08-22
+the one valid run read tape 60.0 cm against encoders 56.3 cm. That 3.7 cm is
+EITHER a 6.6% encoder scale error (rolling radius a little bigger than the
+0.02743 m assumed) OR 3.7 cm of skid, and one run cannot tell them apart: a
+scale error grows with the distance driven, a skid does not. Across runs of
+different lengths the two separate by a straight-line fit,
 
-If the tape agrees with the encoders, the tracks never slipped, the 0.164 m
-was the pose, and FALL_TAU_S goes back to the encoder value. If the tape
-agrees with the pose, the skid is real and the sim is right as it stands.
+    tape_total = scale x encoder_distance_before_cut + chassis_coast
 
-Needs the motor board. FAST-LIO is optional (--no-pose skips it) but the
-whole point is to have all three, so run it with the LiDAR up:
+and the intercept is the chassis coast with the scale question removed.
+
+THE BOARD DROPS AND TRUNCATES I2C BLOCK WRITES. Seen 2026-08-22, bus to
+itself: a zero-speed write ignored outright (tank drove at full speed through
+the whole coast window), a drive write where only the FIRST byte landed (one
+track ran, the tank pivoted ~170 deg). Every speed write here is therefore
+repeated three times a few ms apart - a later complete write overrides a lost
+or partial one - and obeyed-ness is verified from the encoders. A run where
+the board still did not obey is reported INVALID and not scored.
+
+FAST-LIO DIVERGES. The same session saw it report 2,221 m of travel on a
+60 cm run. A pose with a jump over 0.5 m between messages or more than 50 m
+from the start is marked DIVERGED and left out of that run's verdict; the
+tape-vs-encoder comparison does not need it. Restart FAST-LIO if you see it.
+
+Needs the motor board and NOTHING ELSE on the I2C bus - the control node
+rewrites the same register at 50 Hz and the two fight. FAST-LIO is optional
+(--no-pose) but the point is all three, so run with the LiDAR up, started by
+hand (CLAUDE.md 11.5, LiDAR FIRST):
 
     cd /mnt/ssd/Megatron
     source /mnt/ssd/tank_ros_ws/tank_env.sh
     /mnt/ssd/tank_venv/bin/python measure_coast_3way.py
 
-The control node must NOT be running: it owns the motor board. Start the
-LiDAR and FAST-LIO by hand (CLAUDE.md 11.5, LiDAR FIRST) instead of via
-run_tank.sh, which always starts the node too.
-
-About 1.2 m of clear floor ahead. Three runs by default.
+About 1.5 m of clear floor ahead for the longest run.
 """
 
 import argparse
 import json
 import math
+import os
 import sys
 import time
 
 import numpy as np
 
-from motor_bridge import MOTOR_TYPE_JGB37_520, HiwonderEMM, load_config, open_smbus
+from motor_bridge import (MOTOR_TYPE_JGB37_520, REG_SPEED, HiwonderEMM,
+                          load_config, open_smbus)
 
 SAMPLE_HZ = 100.0
-SPIN_UP_S = 1.6          # same as measure_fall_tau.py: reaches steady speed
-COAST_S = 2.5            # the coast is over in ~1 s; the rest shows settling
-SETTLE_S = 0.5           # the "settled" pose is the mean over this final window
+SPIN_UPS_S = (1.2, 2.0, 2.8)     # cycled over runs; see the module docstring
+COAST_S = 2.5                    # the coast is over in ~1 s; the rest shows settling
+SETTLE_S = 0.5                   # the "settled" pose is the mean over this final window
 WHEEL_STOPPED_RADPS = 0.3
+WRITE_REPEATS = 3                # a dropped or truncated block is overridden by the next
+WRITE_GAP_S = 0.004
+POSE_JUMP_M = 0.5                # one message to the next: beyond this FAST-LIO has diverged
+POSE_RANGE_M = 50.0
 OUT = "tank_coast_3way.json"
 
 _integrate = getattr(np, "trapezoid", np.trapz)     # numpy 2 rename
@@ -118,7 +136,7 @@ class PoseReader:
 
 
 # ---------------------------------------------------------------------------
-# the run
+# the board
 # ---------------------------------------------------------------------------
 
 def bus_holders(bus_number):
@@ -126,10 +144,8 @@ def bus_holders(bus_number):
 
     Two writers on register 0x33 fight silently: a control node parked in
     IDLE rewrites zero at 50 Hz and the tank never starts; one that is armed
-    rewrites its own command and the cut is never obeyed. Found the hard way
-    on 2026-08-22, so this refuses to run rather than measure the fight.
+    rewrites its own command and the cut is never obeyed.
     """
-    import os
     target = f"/dev/i2c-{bus_number}"
     me = os.getpid()
     out = []
@@ -157,16 +173,25 @@ def bus_holders(bus_number):
     return out
 
 
-def wheel_radps_now(board, ch, es, cpr, dt=0.05):
-    """One short encoder difference, mean of both tracks, rad/s."""
-    e0 = board.read_encoders()
-    t0 = time.monotonic()
-    time.sleep(dt)
-    e1 = board.read_encoders()
-    d = time.monotonic() - t0
-    rad = [((e1[ch[k]] - e0[ch[k]]) * es[k] / cpr) * 2.0 * math.pi / d
-           for k in ("left", "right")]
-    return 0.5 * (rad[0] + rad[1])
+def write_speed(board, vec):
+    """set_speed, repeated. The board has been seen to drop a block write
+    outright and to apply only its first byte; a later complete write
+    overrides either. Three writes 4 ms apart cost 8 ms of timing
+    uncertainty on the cut against a 195 ms decay."""
+    for i in range(WRITE_REPEATS):
+        board.set_speed(vec)
+        if i < WRITE_REPEATS - 1:
+            time.sleep(WRITE_GAP_S)
+
+
+def read_speed_register(board):
+    """Best effort readback of register 0x33 for diagnosis; None if the
+    board does not support reading it."""
+    try:
+        raw = board._read(REG_SPEED, 4)
+        return [b - 256 if b > 127 else b for b in raw]
+    except Exception:                                          # noqa: BLE001
+        return None
 
 
 def metres_per_count(cfg):
@@ -184,7 +209,7 @@ def sample_window(board, pose, ch, es, cpr, seconds, t_ref):
     """Sample encoders at SAMPLE_HZ and poll the pose, for `seconds`.
 
     Returns (enc_rows, pose_rows):
-      enc_rows  [t, wheel_radps(mean of both), counts_left, counts_right]
+      enc_rows  [t, mean wheel rad/s, left rad/s, right rad/s]
       pose_rows [t, x, y, yaw]   one per /Odometry message
     t is seconds since t_ref.
     """
@@ -212,12 +237,16 @@ def sample_window(board, pose, ch, es, cpr, seconds, t_ref):
         rad = [((cur[ch[k]] - prev[ch[k]]) * es[k] / cpr) * 2.0 * math.pi / dt
                for k in ("left", "right")]
         enc_rows.append((0.5 * (now + tprev) - t_ref, 0.5 * (rad[0] + rad[1]),
-                         cur[ch["left"]], cur[ch["right"]]))
+                         rad[0], rad[1]))
         prev, tprev = cur, now
     return enc_rows, pose_rows
 
 
-def run_once(board, cfg, pose, cmd):
+def _mean_recent(rows, col=1, n=10):
+    return float(np.mean([r[col] for r in rows[-n:]])) if rows else 0.0
+
+
+def run_once(board, cfg, pose, cmd, spin_up_s):
     ch = {k: int(cfg["channels"][k]) for k in ("left", "right")}
     es = {k: int(cfg["encoder_signs"][k]) for k in ("left", "right")}
     sg = {k: int(cfg["signs"][k]) for k in ("left", "right")}
@@ -225,6 +254,7 @@ def run_once(board, cfg, pose, cmd):
     cmd_vec = [0, 0, 0, 0]
     cmd_vec[ch["left"]] = cmd * sg["left"]
     cmd_vec[ch["right"]] = cmd * sg["right"]
+    notes = []
 
     # settle: a second of stationary pose, averaged, is the start position
     pose_start = None
@@ -236,58 +266,66 @@ def run_once(board, cfg, pose, cmd):
                           float(rows[-1][3]))
     e_start = board.read_encoders()
     t_ref = time.monotonic()
+    bad = lambda reason: {"invalid": reason, "notes": notes, "t_cut": float("nan"),
+                          "enc": [], "pose": [], "e_start": list(e_start),
+                          "e_cut": list(e_start), "e_end": list(e_start),
+                          "pose_start": pose_start, "spin_up_s": spin_up_s}
 
-    invalid = None
-
-    # DRIVE, and check the board actually started. On 2026-08-22 the first
-    # run of the session sat still for the whole window and the script
-    # cheerfully reported a 0.0 cm coast.
-    board.set_speed(cmd_vec)
+    # DRIVE, and check BOTH tracks actually started. One track alone means a
+    # truncated block write: only the first byte (channel 0) landed.
+    write_speed(board, cmd_vec)
     enc_a, pose_a = sample_window(board, pose, ch, es, cpr, 0.5, t_ref)
-    if not enc_a or abs(np.mean([r[1] for r in enc_a[-10:]])) < 1.0:
-        board.set_motor_type(MOTOR_TYPE_JGB37_520)      # volatile, 11.2
-        board.set_speed(cmd_vec)
+    l, r = _mean_recent(enc_a, 2), _mean_recent(enc_a, 3)
+    if abs(l) < 1.0 or abs(r) < 1.0:
+        if abs(l) >= 1.0 or abs(r) >= 1.0:
+            notes.append(f"only one track started (L {l:.1f} R {r:.1f} rad/s): truncated write")
+        board.set_motor_type(MOTOR_TYPE_JGB37_520)      # volatile, CLAUDE.md 11.2
+        write_speed(board, cmd_vec)
         more, morep = sample_window(board, pose, ch, es, cpr, 0.5, t_ref)
         enc_a += more; pose_a += morep
-        if not more or abs(np.mean([r[1] for r in more[-10:]])) < 1.0:
-            board.stop()
-            invalid = (f"the board ignored the DRIVE command twice "
-                       f"(motor type reads {board.get_motor_type()}, should be 3)")
-    if invalid is None:
-        more, morep = sample_window(board, pose, ch, es, cpr, SPIN_UP_S - 0.5, t_ref)
-        enc_a += more; pose_a += morep
-
-    if invalid is not None:
-        board.stop()
-        return {"invalid": invalid, "t_cut": float("nan"), "enc": enc_a, "pose": pose_a,
-                "e_start": list(e_start), "e_cut": list(e_start), "e_end": list(e_start),
-                "pose_start": pose_start}
-
-    # CUT, and check the wheels are actually decaying. Runs 2 and 3 of the
-    # same session drove at full speed through the entire 2.5 s "coast" -
-    # the zero-speed write was not obeyed - and reported an 88 cm coast
-    # against a tape reading that was simply the total distance.
+        l, r = _mean_recent(more, 2), _mean_recent(more, 3)
+        if abs(l) < 1.0 or abs(r) < 1.0:
+            board.stop(); board.stop()
+            return bad(f"the board did not run both tracks after two drive writes "
+                       f"(L {l:.1f} R {r:.1f} rad/s, motor type reads {board.get_motor_type()})")
+    more, morep = sample_window(board, pose, ch, es, cpr, max(0.0, spin_up_s - 0.5), t_ref)
+    enc_a += more; pose_a += morep
     v0 = float(np.median([r[1] for r in enc_a[-5:]]))
-    board.set_speed([0, 0, 0, 0])                   # the coast begins here
+    v0l = float(np.median([r[2] for r in enc_a[-5:]]))
+    v0r = float(np.median([r[3] for r in enc_a[-5:]]))
+
+    # CUT. A few ms of bus silence first, then the repeated zero write, then
+    # check the wheels are actually decaying.
+    time.sleep(0.005)
+    write_speed(board, [0, 0, 0, 0])
     t_cut = time.monotonic() - t_ref
     e_cut = board.read_encoders()
+    reg = read_speed_register(board)
+    if reg is not None and any(reg):
+        notes.append(f"speed register read back {reg} right after the zero write")
     enc_b, pose_b = sample_window(board, pose, ch, es, cpr, 0.6, t_ref)
-    v_now = float(np.mean([r[1] for r in enc_b[-5:]])) if len(enc_b) >= 5 else v0
-    if abs(v_now) > 0.5 * abs(v0):
-        board.stop()                                # speed 0 AND pwm 0
-        board.stop()
-        invalid = (f"the board ignored the ZERO-SPEED command: wheels still at "
-                   f"{v_now:.2f} rad/s 0.6 s after the cut (were {v0:.2f})")
+    # PER TRACK. A truncated zero write stops channel 0 and leaves the other
+    # track running; the mean then sits at exactly half of v0 and a mean
+    # test lets a pivoting tank through as a 49 cm "coast" (caught on the
+    # simulated board, 2026-08-22).
+    l_now, r_now = _mean_recent(enc_b, 2, 5), _mean_recent(enc_b, 3, 5)
+    if abs(l_now) > 0.5 * abs(v0l) or abs(r_now) > 0.5 * abs(v0r):
+        board.stop(); board.stop()                  # speed 0 AND pwm 0, twice
         more, morep = sample_window(board, pose, ch, es, cpr, 0.6, t_ref)
-        enc_b += more; pose_b += morep
-    else:
-        more, morep = sample_window(board, pose, ch, es, cpr, COAST_S - 0.6, t_ref)
-        enc_b += more; pose_b += morep
+        board.stop()
+        which = ("both tracks" if abs(l_now) > 0.5 * abs(v0l) and abs(r_now) > 0.5 * abs(v0r)
+                 else "the LEFT track (channel 0 obeyed, the rest of the block did not)"
+                 if abs(l_now) > 0.5 * abs(v0l) else "the RIGHT track")
+        return bad(f"the board did not obey the zero-speed write on {which}: "
+                   f"L {l_now:.2f} R {r_now:.2f} rad/s 0.6 s after the cut "
+                   f"(were L {v0l:.2f} R {v0r:.2f})")
+    more, morep = sample_window(board, pose, ch, es, cpr, COAST_S - 0.6, t_ref)
+    enc_b += more; pose_b += morep
     board.stop()
     e_end = board.read_encoders()
 
     return {
-        "invalid": invalid,
+        "invalid": None, "notes": notes, "spin_up_s": spin_up_s,
         "t_cut": t_cut,
         "e_start": list(e_start), "e_cut": list(e_cut), "e_end": list(e_end),
         "enc": enc_a + enc_b,
@@ -305,7 +343,7 @@ def analyze(raw, cfg):
     es = {k: int(cfg["encoder_signs"][k]) for k in ("left", "right")}
     mpc = metres_per_count(cfg)
     t_cut = raw["t_cut"]
-    out = {}
+    out = {"spin_up_s": float(raw.get("spin_up_s", float("nan")))}
 
     # --- encoders: exact, from the raw counters --------------------------
     out["enc_before_cut_m"] = enc_metres(raw["e_start"], raw["e_cut"], ch, es, mpc)
@@ -320,7 +358,8 @@ def analyze(raw, cfg):
         if len(pre) >= 5:
             out["v0_radps"] = float(np.median(pre[-5:, 1]))
         post = enc[enc[:, 0] >= t_cut]
-        stopped = post[np.abs(post[:, 1]) < WHEEL_STOPPED_RADPS] if len(post) else post
+        slowest = np.maximum(np.abs(post[:, 2]), np.abs(post[:, 3])) if len(post) else post
+        stopped = post[slowest < WHEEL_STOPPED_RADPS] if len(post) else post
         if len(stopped):
             out["t_wheels_stopped"] = float(stopped[0, 0])
     out["v0_ms"] = out["v0_radps"] * float(cfg["wheel_radius_m"])
@@ -331,9 +370,17 @@ def analyze(raw, cfg):
               "pose_creep_after_wheels_stopped_m", "pose_sideways_m",
               "yaw_swing_after_cut_deg", "pose_msgs"):
         out[k] = float("nan")
+    out["pose_diverged"] = False
     if len(P) >= 8 and raw.get("pose_start") is not None:
         out["pose_msgs"] = float(len(P))
         x0, y0, yaw0 = raw["pose_start"]
+        jumps = np.hypot(np.diff(P[:, 1]), np.diff(P[:, 2]))
+        span = np.hypot(P[:, 1] - x0, P[:, 2] - y0)
+        if (len(jumps) and jumps.max() > POSE_JUMP_M) or span.max() > POSE_RANGE_M:
+            out["pose_diverged"] = True
+            out["pose_max_jump_m"] = float(jumps.max()) if len(jumps) else 0.0
+            out["pose_max_span_m"] = float(span.max())
+            return out
         post = P[P[:, 0] >= t_cut]
         pre = P[P[:, 0] < t_cut]
         if len(post) >= 4 and len(pre) >= 1:
@@ -365,6 +412,27 @@ def analyze(raw, cfg):
     return out
 
 
+def fit_scale_and_coast(runs):
+    """tape_total = scale x enc_before_cut + coast, least squares over runs.
+
+    Needs at least two runs with different drive lengths. Returns
+    (scale, coast_m, rms_residual_m) or None. A scale error grows with the
+    distance driven and a skid does not, so the intercept is the chassis
+    coast with the encoder scale question removed.
+    """
+    pts = [(r["enc_before_cut_m"], r["tape_total_m"]) for r in runs
+           if r["tape_total_m"] == r["tape_total_m"]]
+    if len(pts) < 2:
+        return None
+    x = np.array([p[0] for p in pts]); y = np.array([p[1] for p in pts])
+    if x.max() - x.min() < 0.15:           # not enough spread to separate them
+        return None
+    A = np.column_stack([x, np.ones_like(x)])
+    sol, *_ = np.linalg.lstsq(A, y, rcond=None)
+    resid = y - A @ sol
+    return float(sol[0]), float(sol[1]), float(np.sqrt(np.mean(resid ** 2)))
+
+
 def verdict(tape_m, enc_m, pose_m):
     """Which instrument does the tape agree with? Compare the COAST, never the
     total: 50 cm of pre-cut travel dilutes a 10 cm disagreement below any
@@ -385,6 +453,10 @@ def verdict(tape_m, enc_m, pose_m):
 
 
 # ---------------------------------------------------------------------------
+
+def _c(x):
+    return f"{100 * x:8.1f}c" if x == x else f"{'-':>9s}"
+
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
@@ -409,8 +481,10 @@ def main():
     board.set_encoder_polarity(int(cfg["encoder_polarity"]))
     time.sleep(0.2)
     mv = board.read_battery_mv()
-    print(f"battery {mv} mV = {mv / 1000.0:.2f} V")
+    print(f"battery {mv} mV = {mv / 1000.0:.2f} V" + ("   LOW - charge it; the board dropped writes at 11.36 V" if mv < 11500 else ""))
     print(f"encoders: {metres_per_count(cfg) * 1000:.4f} mm per count")
+    reg = read_speed_register(board)
+    print(f"speed register readback: {'supported, reads ' + str(reg) if reg is not None else 'not supported'}")
 
     pose = None
     if not args.no_pose:
@@ -424,31 +498,43 @@ def main():
             print(f"could not start the pose reader ({e}). Use --no-pose, or source the ROS env.")
             return 1
 
-    print(f"\n{args.runs} runs. Each: drive forward {SPIN_UP_S} s, cut, coast {COAST_S} s.")
-    print("About 1.2 m of clear floor ahead. Same surface as the drives (carpet).")
+    print(f"\n{args.runs} runs at drive lengths {SPIN_UPS_S} s, cut, coast {COAST_S} s.")
+    print("About 1.5 m of clear floor ahead. Same surface as the drives (carpet).")
+    print("Tape is ALWAYS mark -> REAR EDGE of the chassis, in cm.")
 
     runs = []
     try:
         for r in range(args.runs):
-            print(f"\n--- run {r + 1}/{args.runs}")
+            spin = SPIN_UPS_S[r % len(SPIN_UPS_S)]
+            print(f"\n--- run {r + 1}/{args.runs}   (drive {spin} s, about {100 * 0.34 * spin:.0f} cm)")
             print("  put a TAPE MARK on the floor at the REAR EDGE of the chassis,")
             print("  and do not touch the tank after this.")
             input("  press Enter to drive ")
-            raw = run_once(board, cfg, pose, args.cmd)
+            raw = run_once(board, cfg, pose, args.cmd, spin)
+            for n in raw.get("notes", []):
+                print(f"  note: {n}")
             if raw.get("invalid"):
                 print(f"  RUN INVALID: {raw['invalid']}")
-                print("  Not counted. If this repeats, something else is on the I2C bus,")
-                print("  or the board is browning out - check the battery.")
+                print("  Not counted. The board is dropping I2C writes with the bus to itself;")
+                print("  charge the battery and try again.")
                 continue
             a = analyze(raw, cfg)
             if a["t_wheels_stopped"] != a["t_wheels_stopped"]:
-                print("  RUN INVALID: the wheels never dropped below "
-                      f"{WHEEL_STOPPED_RADPS} rad/s after the cut. Not counted.")
+                print(f"  RUN INVALID: the wheels never dropped below {WHEEL_STOPPED_RADPS} rad/s "
+                      "after the cut. Not counted.")
+                continue
+            if a["enc_coast_m"] > 0.25:
+                print(f"  RUN INVALID: encoder coast {100 * a['enc_coast_m']:.0f} cm is not a coast, "
+                      "a track kept running. Not counted.")
                 continue
             print(f"  from {a['v0_radps']:.2f} rad/s = {a['v0_ms']:.3f} m/s"
                   f"   wheels stopped {a['t_wheels_stopped'] - raw['t_cut']:.2f} s after the cut")
+            if a["pose_diverged"]:
+                print(f"  POSE DIVERGED: max jump {a['pose_max_jump_m']:.1f} m between messages, "
+                      f"max span {a['pose_max_span_m']:.0f} m. FAST-LIO needs a restart.")
+                print("  Tape vs encoders is still valid for this run.")
             while True:
-                s = input("  TAPE: mark -> rear edge now, in cm: ").strip()
+                s = input("  TAPE: mark -> REAR EDGE now, in cm: ").strip().lower().replace("cm", "")
                 try:
                     tape_total = float(s) / 100.0
                     break
@@ -457,13 +543,14 @@ def main():
             a["tape_total_m"] = tape_total
             a["tape_coast_m"] = tape_total - a["enc_before_cut_m"]
             a["verdict"] = verdict(a["tape_coast_m"], a["enc_coast_m"], a["pose_coast_m"])
+            a["notes"] = raw.get("notes", [])
             runs.append(a)
 
             print(f"\n  {'':22s}{'TAPE':>9s}{'ENCODERS':>10s}{'POSE':>9s}")
-            print(f"  {'total distance':22s}{100 * a['tape_total_m']:8.1f}c"
-                  f"{100 * a['enc_total_m']:9.1f}c{100 * a['pose_total_m']:8.1f}c")
-            print(f"  {'coast after the cut':22s}{100 * a['tape_coast_m']:8.1f}c"
-                  f"{100 * a['enc_coast_m']:9.1f}c{100 * a['pose_coast_m']:8.1f}c")
+            print(f"  {'before the cut':22s}{'-':>9s}{_c(a['enc_before_cut_m']):>10s}{_c(a['pose_before_cut_m'])}")
+            print(f"  {'total distance':22s}{_c(a['tape_total_m'])}{_c(a['enc_total_m']):>10s}{_c(a['pose_total_m'])}")
+            print(f"  {'coast after the cut':22s}{_c(a['tape_coast_m'])}{_c(a['enc_coast_m']):>10s}{_c(a['pose_coast_m'])}")
+            print(f"  (tape coast assumes the encoder scale is exact; the fit below does not)")
             if a["pose_coast_m"] == a["pose_coast_m"]:
                 print(f"  pose: {100 * a['pose_sideways_m']:.1f} cm of the coast was SIDEWAYS, "
                       f"yaw swung {a['yaw_swing_after_cut_deg']:.1f} deg after the cut, "
@@ -473,38 +560,51 @@ def main():
     except KeyboardInterrupt:
         print("\ninterrupted")
     finally:
-        board.stop()
+        board.stop(); board.stop()
 
     if not runs:
         print("\nno valid runs")
         return 1
 
     def mean(k):
-        v = [x[k] for x in runs if x[k] == x[k]]
+        v = [x[k] for x in runs if isinstance(x.get(k), float) and x[k] == x[k]]
         return float(np.mean(v)) if v else float("nan")
 
     print("\n" + "=" * 68)
-    print(f"RESULT over {len(runs)} runs")
+    print(f"RESULT over {len(runs)} valid runs")
     print("=" * 68)
     print(f"  {'':22s}{'TAPE':>9s}{'ENCODERS':>10s}{'POSE':>9s}")
-    print(f"  {'total distance':22s}{100 * mean('tape_total_m'):8.1f}c"
-          f"{100 * mean('enc_total_m'):9.1f}c{100 * mean('pose_total_m'):8.1f}c")
-    print(f"  {'coast after the cut':22s}{100 * mean('tape_coast_m'):8.1f}c"
-          f"{100 * mean('enc_coast_m'):9.1f}c{100 * mean('pose_coast_m'):8.1f}c")
-    print(f"  the sim currently stops in  16.4 cm  (FALL_TAU_S 0.4556, from the pose)")
-    print(f"  the encoder value was        7.9 cm  (FALL_TAU_S_WHEELS 0.195)")
+    print(f"  {'total distance':22s}{_c(mean('tape_total_m'))}{_c(mean('enc_total_m')):>10s}{_c(mean('pose_total_m'))}")
+    print(f"  {'coast after the cut':22s}{_c(mean('tape_coast_m'))}{_c(mean('enc_coast_m')):>10s}{_c(mean('pose_coast_m'))}")
+    n_div = sum(1 for x in runs if x.get("pose_diverged"))
+    if n_div:
+        print(f"  pose diverged in {n_div} of {len(runs)} runs and is excluded there")
     print()
-    v = verdict(mean("tape_coast_m"), mean("enc_coast_m"), mean("pose_coast_m"))
-    print(f"  {v}")
+    fit = fit_scale_and_coast(runs)
+    summary = {"battery_mv": mv, "cmd": args.cmd, "runs": runs,
+               "mean": {k: mean(k) for k in runs[0] if isinstance(runs[0][k], float)}}
+    if fit is not None:
+        scale, coast, rms = fit
+        summary["fit"] = {"encoder_scale": scale, "chassis_coast_m": coast, "rms_m": rms}
+        print(f"  FIT over the different drive lengths:")
+        print(f"     encoder scale  {scale:.3f}   (tape metres per encoder metre; 1.000 = the"
+              f" {cfg['wheel_radius_m']} m virtual radius is exact)")
+        print(f"     CHASSIS COAST  {100 * coast:.1f} cm   (rms residual {100 * rms:.1f} cm)")
+        print(f"     encoder coast  {100 * mean('enc_coast_m') * scale:.1f} cm   at that scale")
+        print(f"     the sim stops in 16.4 cm (FALL_TAU_S 0.4556, from the pose); wheels 7.9 cm")
+        v = verdict(coast, mean("enc_coast_m") * scale, 0.164)
+        v = v.replace("the pose overstated the coast", "the 0.164 m was the pose, not the chassis")
+    else:
+        v = verdict(mean("tape_coast_m"), mean("enc_coast_m"), mean("pose_coast_m"))
+        print("  (fewer than two valid runs at different lengths: no scale/coast fit;")
+        print("   the verdict below assumes the encoder scale is exact)")
+    summary["verdict"] = v
+    print(f"\n  {v}")
     if "ENCODERS" in v:
-        print("  -> set FALL_TAU_S = FALL_TAU_S_WHEELS and STOPPING_DISTANCE_M to the")
-        print("     tape coast in sim/tank_spec_sim.py, re-run the gates, then train.")
+        print("  -> set FALL_TAU_S = FALL_TAU_S_WHEELS and STOPPING_DISTANCE_M to the chassis")
+        print("     coast above in sim/tank_spec_sim.py, re-run the gates, then train.")
     elif "POSE" in v:
         print("  -> the sim's 0.4556 s coast stands. Leave tank_spec_sim.py alone.")
-
-    summary = {"battery_mv": mv, "cmd": args.cmd, "runs": runs,
-               "mean": {k: mean(k) for k in runs[0] if isinstance(runs[0][k], float)},
-               "verdict": v}
     with open(OUT, "w") as f:
         json.dump(summary, f, indent=2)
     print(f"\n  wrote {OUT}")
