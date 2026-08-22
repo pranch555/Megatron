@@ -121,6 +121,54 @@ class PoseReader:
 # the run
 # ---------------------------------------------------------------------------
 
+def bus_holders(bus_number):
+    """Other processes with /dev/i2c-N open: (pid, command) pairs.
+
+    Two writers on register 0x33 fight silently: a control node parked in
+    IDLE rewrites zero at 50 Hz and the tank never starts; one that is armed
+    rewrites its own command and the cut is never obeyed. Found the hard way
+    on 2026-08-22, so this refuses to run rather than measure the fight.
+    """
+    import os
+    target = f"/dev/i2c-{bus_number}"
+    me = os.getpid()
+    out = []
+    if not os.path.isdir("/proc"):          # not Linux: nothing to check
+        return out
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == me:
+            continue
+        fd_dir = f"/proc/{pid}/fd"
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                if os.readlink(f"{fd_dir}/{fd}") == target:
+                    try:
+                        cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace").strip()
+                    except OSError:
+                        cmd = "?"
+                    out.append((int(pid), cmd[:80]))
+                    break
+            except OSError:
+                continue
+    return out
+
+
+def wheel_radps_now(board, ch, es, cpr, dt=0.05):
+    """One short encoder difference, mean of both tracks, rad/s."""
+    e0 = board.read_encoders()
+    t0 = time.monotonic()
+    time.sleep(dt)
+    e1 = board.read_encoders()
+    d = time.monotonic() - t0
+    rad = [((e1[ch[k]] - e0[ch[k]]) * es[k] / cpr) * 2.0 * math.pi / d
+           for k in ("left", "right")]
+    return 0.5 * (rad[0] + rad[1])
+
+
 def metres_per_count(cfg):
     return 2.0 * math.pi * float(cfg["wheel_radius_m"]) / float(cfg["counts_per_rev"])
 
@@ -189,17 +237,57 @@ def run_once(board, cfg, pose, cmd):
     e_start = board.read_encoders()
     t_ref = time.monotonic()
 
-    board.set_speed(cmd_vec)
-    enc_a, pose_a = sample_window(board, pose, ch, es, cpr, SPIN_UP_S, t_ref)
+    invalid = None
 
+    # DRIVE, and check the board actually started. On 2026-08-22 the first
+    # run of the session sat still for the whole window and the script
+    # cheerfully reported a 0.0 cm coast.
+    board.set_speed(cmd_vec)
+    enc_a, pose_a = sample_window(board, pose, ch, es, cpr, 0.5, t_ref)
+    if not enc_a or abs(np.mean([r[1] for r in enc_a[-10:]])) < 1.0:
+        board.set_motor_type(MOTOR_TYPE_JGB37_520)      # volatile, 11.2
+        board.set_speed(cmd_vec)
+        more, morep = sample_window(board, pose, ch, es, cpr, 0.5, t_ref)
+        enc_a += more; pose_a += morep
+        if not more or abs(np.mean([r[1] for r in more[-10:]])) < 1.0:
+            board.stop()
+            invalid = (f"the board ignored the DRIVE command twice "
+                       f"(motor type reads {board.get_motor_type()}, should be 3)")
+    if invalid is None:
+        more, morep = sample_window(board, pose, ch, es, cpr, SPIN_UP_S - 0.5, t_ref)
+        enc_a += more; pose_a += morep
+
+    if invalid is not None:
+        board.stop()
+        return {"invalid": invalid, "t_cut": float("nan"), "enc": enc_a, "pose": pose_a,
+                "e_start": list(e_start), "e_cut": list(e_start), "e_end": list(e_start),
+                "pose_start": pose_start}
+
+    # CUT, and check the wheels are actually decaying. Runs 2 and 3 of the
+    # same session drove at full speed through the entire 2.5 s "coast" -
+    # the zero-speed write was not obeyed - and reported an 88 cm coast
+    # against a tape reading that was simply the total distance.
+    v0 = float(np.median([r[1] for r in enc_a[-5:]]))
     board.set_speed([0, 0, 0, 0])                   # the coast begins here
     t_cut = time.monotonic() - t_ref
     e_cut = board.read_encoders()
-    enc_b, pose_b = sample_window(board, pose, ch, es, cpr, COAST_S, t_ref)
+    enc_b, pose_b = sample_window(board, pose, ch, es, cpr, 0.6, t_ref)
+    v_now = float(np.mean([r[1] for r in enc_b[-5:]])) if len(enc_b) >= 5 else v0
+    if abs(v_now) > 0.5 * abs(v0):
+        board.stop()                                # speed 0 AND pwm 0
+        board.stop()
+        invalid = (f"the board ignored the ZERO-SPEED command: wheels still at "
+                   f"{v_now:.2f} rad/s 0.6 s after the cut (were {v0:.2f})")
+        more, morep = sample_window(board, pose, ch, es, cpr, 0.6, t_ref)
+        enc_b += more; pose_b += morep
+    else:
+        more, morep = sample_window(board, pose, ch, es, cpr, COAST_S - 0.6, t_ref)
+        enc_b += more; pose_b += morep
     board.stop()
     e_end = board.read_encoders()
 
     return {
+        "invalid": invalid,
         "t_cut": t_cut,
         "e_start": list(e_start), "e_cut": list(e_cut), "e_end": list(e_end),
         "enc": enc_a + enc_b,
@@ -306,6 +394,15 @@ def main():
     args = ap.parse_args()
 
     cfg = load_config()
+    holders = bus_holders(int(cfg["i2c_bus"]))
+    if holders:
+        print(f"REFUSING TO RUN: /dev/i2c-{cfg['i2c_bus']} is already open by")
+        for pid, cmd in holders:
+            print(f"    pid {pid}: {cmd}")
+        print("  That process writes the same speed register this test does, and")
+        print("  the two fight. Stop run_tank.sh / control_node_v3.py, keep the")
+        print("  LiDAR and FAST-LIO up by hand (CLAUDE.md 11.5), and re-run.")
+        return 1
     bus = open_smbus(int(cfg["i2c_bus"]))
     board = HiwonderEMM(bus, int(cfg["address"]))
     board.set_motor_type(MOTOR_TYPE_JGB37_520)
@@ -338,7 +435,16 @@ def main():
             print("  and do not touch the tank after this.")
             input("  press Enter to drive ")
             raw = run_once(board, cfg, pose, args.cmd)
+            if raw.get("invalid"):
+                print(f"  RUN INVALID: {raw['invalid']}")
+                print("  Not counted. If this repeats, something else is on the I2C bus,")
+                print("  or the board is browning out - check the battery.")
+                continue
             a = analyze(raw, cfg)
+            if a["t_wheels_stopped"] != a["t_wheels_stopped"]:
+                print("  RUN INVALID: the wheels never dropped below "
+                      f"{WHEEL_STOPPED_RADPS} rad/s after the cut. Not counted.")
+                continue
             print(f"  from {a['v0_radps']:.2f} rad/s = {a['v0_ms']:.3f} m/s"
                   f"   wheels stopped {a['t_wheels_stopped'] - raw['t_cut']:.2f} s after the cut")
             while True:
@@ -370,7 +476,7 @@ def main():
         board.stop()
 
     if not runs:
-        print("no runs")
+        print("\nno valid runs")
         return 1
 
     def mean(k):
