@@ -334,9 +334,113 @@ print(f"        bare body {S.BARE_BODY_LENGTH_M:.4f} m, total collision envelope
       f"{S.LENGTH_M:.4f} m with the LiDAR/front extension. Keep the footprint")
 print("        on the total envelope unless the extension is proven incapable")
 print("        of contacting obstacles.")
-print("  open  control_node_v3.py RAY_SPEC is still the legacy full circle")
-print("        and it imports TankPolicyV2. Post-training, but do not")
-print("        discover it on drive day.")
+
+# ===========================================================================
+head("CLAUDE.md 14.8 - the deployment node is ON THE FAN (closed 2026-08-21)")
+# ===========================================================================
+# Behavioural, not a grep: import the node and ask it what it actually casts,
+# what policy class it builds and which rays its safety arc watches. A grep
+# would pass on a comment mentioning TankPolicyV2 and fail on one explaining
+# the old bug - 14.10 records both mistakes being made the first time round.
+import math as _math
+import control_node_v3 as _CN
+import tank_runtime_v3 as _RT3
+
+_ang = _CN.ray_angles()
+check("14.8", "the node casts the sensor fan, not the legacy full circle",
+      len(_ang) == FAN.N_ALL and len(_ang) != 32,
+      f"{len(_ang)} rays = {FAN.N_FAN} fan + {FAN.N_REAR} rear")
+check("14.8", "caps report the count the node really casts",
+      _CN.robot_caps()["n_rays"] == len(_ang)
+      and len(_CN.robot_caps()["ray_angles_deg"]) == len(_ang),
+      "the viewer draws these; a mismatch here is a plausible lie")
+check("14.8", "the node builds the 258-dim TankPolicyV3",
+      _CN.TankPolicyV3 is _RT3.TankPolicyV3 and _RT3.OBS_DIM == 258,
+      f"OBS_DIM {_RT3.OBS_DIM} = 19 + 4*{FAN.N_FAN} + 3*{FAN.N_REAR}")
+
+# THE SAFETY ARC. The literals both went stale; the derived set must not.
+_arc = _CN.forward_arc()
+_deg = [_math.degrees(a) for a in _ang]
+_ahead = min(range(len(_deg)), key=lambda i: abs(_deg[i]))
+check("14.8", "the safety forward arc CONTAINS dead ahead",
+      _ahead in _arc,
+      f"nearest-ahead ray idx {_ahead} at {_deg[_ahead]:.2f} deg; "
+      f"the legacy literal (0,1,2,3,4,28..31) would have missed it")
+check("14.8", "and it contains nothing behind the beam",
+      all(abs(_deg[i]) <= 90.0 for i in _arc),
+      f"{len(_arc)} rays, {min(_deg[i] for i in _arc):.1f}"
+      f"..{max(_deg[i] for i in _arc):.1f} deg")
+check("14.8", "the arc is derived, so it tracks a layout change",
+      len(_CN.forward_arc(20.0)) < len(_arc) < len(_ang),
+      f"+/-20 deg -> {len(_CN.forward_arc(20.0))} rays, "
+      f"+/-45 deg -> {len(_arc)} rays, of {len(_ang)}")
+
+
+# ===========================================================================
+head("CLAUDE.md 13.5 - the console shows BOTH maps (added 2026-08-21)")
+# ===========================================================================
+# The planner's map and the policy's observation grid disagree BY DESIGN, and
+# a viewer that draws only one makes "cannot see it yet" look identical to
+# "ignoring it". These checks run the real objects; the browser half is
+# covered by tests/test_frontend.py driving app.js under node.
+import numpy as _np
+import world_map as _WM
+from ray_extractor_v2 import (OccupancyGridV2 as _OG, BAND_Z_MIN as _BZ0,
+                              BAND_Z_MAX as _BZ1, CELL_FREE as _C_FREE,
+                              CELL_OCCUPIED as _C_OCC, CELL_LOW as _C_LOW)
+
+check("13.5", "the two layers share ONE cell code space",
+      (_WM.FREE, _WM.OCCUPIED) == (_C_FREE, _C_OCC) and _C_LOW == 3,
+      f"free={_C_FREE} occupied={_C_OCC} low={_C_LOW}; one JS decoder reads both")
+
+_w = _WM.WorldMap()
+check("13.5", "and ONE run-length encoder, not a copy each",
+      _WM.WorldMap.encode_rle(_w) == _WM.rle_encode(_w.codes()),
+      "world_map.rle_encode is module level so the obs grid reuses it")
+
+_g = _OG(z_min=_BZ0, z_max=_BZ1)
+_band = _np.array([[1.2, yy, 0.20] for yy in _np.arange(-0.5, 0.52, 0.02)])
+for _ in range(6):
+    _g.update(_band, (0.0, 0.0), 0.0)
+_codes = _g.codes()
+check("13.5", "the observation grid can report itself to the console",
+      _codes.shape == (_g.n, _g.n) and int((_codes == _C_OCC).sum()) > 0,
+      f"{int((_codes == _C_OCC).sum())} occupied cells after 6 scans")
+
+_spec = _g.grid_spec()
+check("13.5", "and its origin is the CENTRE of cell 0, like world_map's",
+      abs(_spec["origin_x"] - (_g.origin[0] + 0.5 * _g.res)) < 1e-12,
+      "a half-cell error here slides the overlay every time it recentres")
+
+_round = _WM.WorldMap.decode_rle(_WM.rle_encode(_codes), _spec["width"],
+                                 _spec["height"])
+check("13.5", "obs cells survive the wire round trip exactly",
+      bool((_round == _codes).all()))
+
+# The node must actually SERVE both, tagged, so the browser can tell them
+# apart. A single untagged layer is how this silently reverts to one map.
+class _Src:
+    pose = None
+    t_odom = t_cloud = None
+    def poll(self): pass
+    def take_cloud(self): return None
+class _Act:
+    def set_wheel_speeds(self, wl, wr): pass
+    def stop(self): pass
+
+_ctl = _CN.TankController(_Src(), _Act(), None, world=_WM.WorldMap(),
+                         log=lambda m: None)
+_ctl.grid = _g
+_ctl._obs_rev = 1
+_ctl._refresh_map_cache()
+_layers = {h["layer"]: (rev, h, b) for rev, h, b in _ctl.map_source()}
+check("13.5", "the node serves BOTH map layers, each tagged",
+      set(_layers) == {"plan", "obs"}, f"got {sorted(_layers)}")
+check("13.5", "and they are different maps, not the same blob twice",
+      _layers["plan"][2] != _layers["obs"][2]
+      or _layers["plan"][1]["width"] != _layers["obs"][1]["width"],
+      f"plan {_layers['plan'][1]['width']}^2 vs "
+      f"obs {_layers['obs'][1]['width']}^2")
 
 
 print("\n" + "=" * 74)

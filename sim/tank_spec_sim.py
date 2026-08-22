@@ -116,32 +116,48 @@ RISE_TAU_KNOTS = (
     (8.18, 0.061),              # cmd 40, the operating point
 )
 
-# Fall tau. TWO measurements disagree and the disagreement is physical:
+# Fall tau. THREE measurements, and the disagreement is physical. Resolved
+# 2026-08-21; the earlier reading of it was wrong and this is why.
 #
-#   Phase A, tracks IN THE AIR:  tau = 0.261 s
-#   Phase B, ON THE FLOOR:       reported 0.164 m from FAST-LIO pose, which
-#                                implied tau = 0.456 s. SUPERSEDED - that method
-#                                summed |delta position| over 2.0 s of 12 Hz
-#                                poses, but the tank stops in ~0.44 s, so ~19 of
-#                                the 24 samples were pure noise and added ~0.09 m
-#                                of spurious path length.
-#   measure_fall_tau.py, FLOOR:  tau 0.195 s, coast 0.079 m, 3 runs at 100 Hz
-#                                from the ENCODERS, which have no such noise
-#                                floor. Both decay models predict this coast
-#                                distance from the measured tau; neither
-#                                predicts 0.164 m.
+#   Phase A, tracks IN THE AIR:  tau = 0.261 s. Only the rotor, gearbox and
+#                                wheel inertia coast against internal friction.
+#   measure_fall_tau.py, FLOOR:  tau 0.195 s, coast 0.079 m, from the ENCODERS.
+#                                This is how far the WHEELS TURNED.
+#   Phase B, ON THE FLOOR:       coast 0.164 m from the FAST-LIO pose. This is
+#                                how far the CHASSIS WENT.
 #
-# Both are right. In the air only the rotor, gearbox and wheel inertia coast
-# against internal friction. On the floor the whole 2.8 kg robot must coast,
-# and the board sets PWM to zero rather than braking, so it takes longer.
+# The 0.164 m was previously dismissed as pose noise, because Phase B summed
+# |delta position| over 12 Hz samples and that turns jitter into travel - a
+# parked tank accrues 0.033 m/s that way. That criticism of the METHOD was
+# correct. The conclusion drawn from it was not.
 #
-# The tank drives on the floor, so the floor value is the default. The air
-# value sits inside the randomisation range, so a policy trained here is
-# covered either way. Worth one direct re-measure on the floor.
-FALL_TAU_S = 0.195              # on the floor, measured directly 2026-08-12
+# Re-measured 2026-08-21 with NET DISPLACEMENT, which cancels jitter instead of
+# accumulating it (a parked tank reads 0.012 m over 236 s). Three runs:
+# 0.132, 0.155, 0.205 m, mean 0.164 m. The same number, from a method the
+# noise argument does not touch.
+#
+# So both floor numbers are real and they measure DIFFERENT THINGS. The wheels
+# turn 0.079 m worth while the chassis travels 0.164 m: the tank SKIDS as it
+# stops, 2.1x. The board cuts PWM rather than braking, and a tracked vehicle
+# on a hard floor slides.
+#
+# THE SIM HAS NO SKID. `v = WHEEL_RADIUS_M * mean(wl, wr)` couples the chassis
+# to the wheels rigidly, so whatever tau goes here IS the chassis decay. Taking
+# it from an encoder measurement was the error: it made the simulated tank stop
+# in half the distance the real one needs, and a policy trained on that brakes
+# far too late. At W_MAX that is ~80 deg of unmodelled pivot overshoot, which is
+# what the 2026-08-21 drive logs show as +/-150 deg heading oscillation.
+#
+# 0.4556 s reproduces 0.164 m from MAX_BODY_SPEED_MS. Note this is a
+# PHENOMENOLOGICAL fit: it fakes skid by coasting the wheels longer, so the
+# simulated wheel speeds are wrong during a stop even though the trajectory is
+# right. The trajectory is what collides with things.
+FALL_TAU_S = 0.4556             # CHASSIS decay, floor, 3 runs 2026-08-21
+FALL_TAU_S_WHEELS = 0.195       # what the ENCODERS see; not what the body does
 FALL_TAU_S_AIR = 0.261          # tracks in the air, for reference
 
-STOPPING_DISTANCE_M = 0.079     # from 0.34 m/s, encoder-integrated, 3 runs
+STOPPING_DISTANCE_M = 0.164     # CHASSIS, net displacement, 3 runs 2026-08-21
+STOPPING_DISTANCE_WHEELS_M = 0.079   # encoder-integrated, the same stop
 DECEL_LINEAR_RADPS2 = 17.10     # the linear-model alternative; R^2 0.965
                                 # vs 0.946 exponential, i.e. indistinguishable
 MAX_BODY_SPEED_MS = 0.36        # at 11.65 V

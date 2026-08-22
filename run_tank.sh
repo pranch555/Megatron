@@ -25,10 +25,17 @@ set -uo pipefail
 # ---------------------------------------------------------------- paths
 # TANK_HOME, not TANK_DIR: tank_env.sh exports its own stale TANK_DIR that
 # points at an old Desktop copy, and sourcing it would clobber ours.
-TANK_HOME=/mnt/ssd/simTankJetson101
+# /mnt/ssd/Megatron, NOT /mnt/ssd/simTankJetson101. The old tree is the
+# pre-2026-08-20-evening copy and it is WRONG for the v3 policy in two silent
+# ways: SENSOR_DEAD_ZONE_M is 0.15 there against the 0.36 this model trained
+# under (CLAUDE.md 14.8), and its tank_runtime_v3.py still takes the
+# WORLD-frame req_heading that CLAUDE.md 14.1 records as the defect this
+# model was retrained to fix. Neither would raise; both would just drive
+# badly. Megatron is the tree the checkpoint was trained from.
+TANK_HOME=/mnt/ssd/Megatron
 ROS_ENV=/mnt/ssd/tank_ros_ws/tank_env.sh
 VENV_PY=/mnt/ssd/tank_venv/bin/python
-CKPT=checkpoints/2026-08-18_23-05-45/model_1999.pt
+CKPT=checkpoints/2026-08-21_05-54-06/model_1300.pt   # 258-dim v3 policy
 LIDAR_IF=enP8p1s0
 I2C_BUS=7
 FASTLIO_CFG=unilidar_l2.yaml

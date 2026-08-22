@@ -185,6 +185,38 @@ behind obstacles precisely because the grid remembers what the sensor can no
 longer see, which is the same property that makes the rear rays trustworthy
 after a mapping pass.
 
+### There are TWO map layers, and the header says which
+
+Implemented 2026-08-21. Frames are `b'TMAP' | uint32 header length | JSON
+header | RLE payload`, and the header carries **`layer`**:
+
+| `layer` | source | threshold | behaviour |
+|---|---|---|---|
+| `plan` | `world_map.WorldMap` | occupied at 2.0 | remembers the room; the wavefront routes on it |
+| `obs`  | `ray_extractor_v2.OccupancyGridV2` | occupied at 3.0 | forgets in seconds; the policy's rays read it |
+
+They disagree BY DESIGN - a new wall reaches the planner about 1.3 s after
+first sight (CLAUDE.md 13.5) - and that disagreement is the most useful thing
+the view can show, because it separates "the tank is ignoring a wall" from
+"the tank cannot see that wall yet". Drawing only one of them hides it.
+
+Rules that keep the two honest:
+
+- **One cell code space.** `0` unknown, `1` free, `2` occupied, and `3` low
+  hazard, which only the `obs` layer emits. One JS decoder reads both.
+- **One encoder**, `world_map.rle_encode`, module level for exactly that
+  reason.
+- **`obs` free space must draw TRANSPARENT.** It is an overlay; painting its
+  free cells opaque lays a second floor over the planner's map and destroys
+  the comparison. Pinned by `tests/test_frontend.py` running the real
+  `app.js` under node.
+- **`obs` rolls with the robot**, so its `origin_x`/`origin_y` move even when
+  no cell changes. Its revision is a scan counter, not a content hash, or the
+  overlay would lag the tank.
+- A sender may return one `(rev, header, blob)` or a list of them; the server
+  keys "already sent" on `layer`, so an older single-layer backend still
+  works unchanged.
+
 ---
 
 ## Coordinate frames, and clicking on the map

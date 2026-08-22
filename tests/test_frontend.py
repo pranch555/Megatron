@@ -188,18 +188,38 @@ def test_js_decoder():
     m.seed_free(2.0, 1.5)
 
     from webserver import _pack_map
-    header = dict(m.grid_spec(), rev=m.rev, encoding="rle8",
+    header = dict(m.grid_spec(), rev=m.rev, encoding="rle8", layer="plan",
                   coverage=round(m.coverage(), 4))
     packed = _pack_map(header, m.encode_rle())
     codes = m.codes()
 
+    # THE SECOND LAYER. The observation grid travels over the same channel,
+    # tagged by header.layer, and the browser has to file it separately and
+    # paint its free space TRANSPARENT - otherwise the overlay is an opaque
+    # second floor over the planner's map and the two-map comparison, which is
+    # the whole reason both are drawn, is invisible. See CLAUDE.md 13.5.
+    from ray_extractor_v2 import OccupancyGridV2, BAND_Z_MAX, BAND_Z_MIN
+    from world_map import rle_encode
+    g = OccupancyGridV2(z_min=BAND_Z_MIN, z_max=BAND_Z_MAX)
+    band = np.array([[1.2, yy, 0.20] for yy in np.arange(-0.6, 0.62, 0.02)])
+    for _ in range(6):
+        g.update(band, (0.0, 0.0), 0.0)
+    obs_codes = g.codes()
+    obs_header = dict(g.grid_spec(), rev=7, encoding="rle8", layer="obs",
+                      coverage=round(float(g.observed.mean()), 4))
+    obs_packed = _pack_map(obs_header, rle_encode(obs_codes))
+
     with tempfile.TemporaryDirectory() as d:
         pk = os.path.join(d, "packed.bin")
         ex = os.path.join(d, "cells.bin")
+        opk = os.path.join(d, "obs.bin")
+        oex = os.path.join(d, "obs_cells.bin")
         open(pk, "wb").write(packed)
         open(ex, "wb").write(codes.astype(np.uint8).tobytes())
+        open(opk, "wb").write(obs_packed)
+        open(oex, "wb").write(obs_codes.astype(np.uint8).tobytes())
         r = subprocess.run(
-            [node, os.path.join(HERE, "js_harness.mjs"), pk, ex],
+            [node, os.path.join(HERE, "js_harness.mjs"), pk, ex, opk, oex],
             capture_output=True, text=True, timeout=120)
 
     line = (r.stdout or "").strip().splitlines()[-1] if r.stdout.strip() else ""
@@ -215,6 +235,14 @@ def test_js_decoder():
         check("and it decodes the full grid",
               got["cells"] == codes.size,
               f"{got['cells']} vs {codes.size}")
+        obs = got.get("obs")
+        check("the obs layer lands in its OWN slot, not the planner's",
+              bool(obs) and obs.get("layer") == "obs",
+              str(obs))
+        check("and its free space is transparent, so both maps stay visible",
+              bool(obs) and obs.get("cells") == obs_codes.size
+              and obs.get("returns", 0) > 0,
+              f"{obs.get('returns') if obs else '-'} live returns drawn")
 
 
 # ---------------------------------------------------------------------------

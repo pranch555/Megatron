@@ -272,7 +272,13 @@ def phase_b(board, cfg, rec, spec):
     # ~19 deg of rotation inside one 12 Hz scan diverges FAST-LIO outright.
     # The policy never exceeds W_MAX 0.6 rad/s, so this range still brackets
     # everything it will actually do.
-    for diff in (4, 8, 12, 16, 20):
+    # LOW DIFFERENTIALS ADDED 2026-08-21. Three runs of the old (4, 8, 12, 16,
+    # 20) sweep all showed the yaw gain sagging at the bottom: 0.199 at diff 4
+    # against 0.273 for everything from 8 up, i.e. 27% less turn than a linear
+    # model predicts. That is the regime the policy lives in when it is holding
+    # a heading or making a small correction near a goal, so it matters, but
+    # one point is not a curve. 2, 3, 5 and 6 fill in the knee.
+    for diff in (2, 3, 4, 5, 6, 8, 12, 16, 20):
         board.stop()
         pose.settle(1.0)
         # Command first, let it reach a steady turn rate, THEN measure. The yaw
@@ -338,23 +344,57 @@ def phase_b(board, cfg, rec, spec):
     if len(S) < 8:
         print("     too few poses to measure the stop")
         return
-    # Integrate path length only AFTER the stop command, using pose timestamps.
-    # Sampling endpoints straddled the command and overstated this badly.
     keep = S[:, 0] >= t_stop
     P = S[keep]
-    if len(P) < 3:
+    if len(P) < 6:
         print("     no poses after the stop command")
         return
-    seg = np.hypot(np.diff(P[:, 1]), np.diff(P[:, 2]))
-    dist = float(seg.sum())
-    # where did it actually settle?
-    moved = np.cumsum(seg)
-    settle_t = float(P[np.searchsorted(moved, 0.98 * dist) + 1, 0] - t_stop) \
-        if dist > 1e-4 else 0.0
+
+    # NET DISPLACEMENT, never summed path length.
+    #
+    # This used to do `np.hypot(np.diff(x), np.diff(y)).sum()`, and that
+    # measures FAST-LIO's jitter as motion. Measured 2026-08-21 on a --dry-run
+    # log where the motors were never commanded at all: the summed path came
+    # to 7.843 m over 236 s while the tank actually moved 12 mm. That is
+    # 0.033 m/s of pure noise, so a 2 s stop window collected about 66 mm of
+    # invented coast - a third of the 0.218 m it reported.
+    #
+    # Net displacement is immune to it: the jitter cancels instead of
+    # accumulating. Same reason the drive logs' "distance travelled" is
+    # meaningless and the position RANGE is not.
+    x0, y0 = float(P[0, 1]), float(P[0, 2])
+    # Settled position = mean of the last 0.5 s, which averages the jitter down
+    # rather than trusting one final sample.
+    tail = P[P[:, 0] >= P[-1, 0] - 0.5]
+    xf, yf = float(np.mean(tail[:, 1])), float(np.mean(tail[:, 2]))
+    dist = float(math.hypot(xf - x0, yf - y0))
+
+    # Settling time: the first pose after which the tank never again leaves a
+    # 2 cm ball around where it finished. A distance-fraction criterion cannot
+    # work here, because noise keeps the cumulative total growing forever and
+    # pushes the answer to the end of the window every time.
+    BALL = 0.02
+    settle_t = 0.0
+    for i in range(len(P)):
+        rest = P[i:]
+        if np.all(np.hypot(rest[:, 1] - xf, rest[:, 2] - yf) <= BALL):
+            settle_t = float(P[i, 0] - t_stop)
+            break
+    else:
+        settle_t = float("nan")
+
+    noise = 0.033 * float(P[-1, 0] - P[0, 0])       # measured jitter accrual
     spec["stopping_distance_m"] = round(dist, 4)
     spec["stopping_time_s"] = round(settle_t, 3)
-    print(f"     coasted {dist:.3f} m in {settle_t:.2f} s after the command "
-          f"went to zero")
+    spec["stopping_method"] = "net displacement, settle = 2 cm ball"
+    print(f"     coasted {dist:.3f} m after the command went to zero")
+    if math.isnan(settle_t):
+        print(f"     never settled inside {BALL * 100:.0f} cm during the window"
+              f" - re-run, or FAST-LIO is drifting")
+    else:
+        print(f"     settled (inside {BALL * 100:.0f} cm) after {settle_t:.2f} s")
+    print(f"     [net displacement, not summed path: summing would have added"
+          f" ~{noise:.3f} m of pose jitter]")
 
 
 # ---------------------------------------------------------------------------

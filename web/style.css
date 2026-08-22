@@ -293,6 +293,8 @@ body {
 .sw-occ  { background: var(--matter); }
 .sw-unk  { background: #1e222c; box-shadow: inset 0 0 0 1px rgba(255,255,255,.08); }
 .sw-low  { background: var(--low); }
+/* The OBSERVATION layer: live returns drawn over the planner's map. */
+.sw-live { background: #78e7ff; }
 
 .scalebar {
   position: absolute; right: 18px; bottom: 18px; z-index: 3;

@@ -502,7 +502,11 @@ class _TankHandler(BaseHTTPRequestHandler):
         map_dt = 1.0 / MAP_HZ
         next_state = next_map = time.monotonic()
         next_ping = time.monotonic() + PING_EVERY_S
-        sent_map_rev = -1
+        # Keyed by header["layer"], because there is more than one map now:
+        # the planner's remembering WorldMap and the policy's fast-forgetting
+        # observation grid. One shared counter would make each layer's arrival
+        # suppress the other's, and the two revisions are unrelated numbers.
+        sent_map_rev: Dict[str, int] = {}
 
         # Hello first: the UI needs to know the schema and the limits before it
         # can draw anything, and it must not have to guess them.
@@ -519,12 +523,21 @@ class _TankHandler(BaseHTTPRequestHandler):
                 if tank.map_source is not None and now >= next_map:
                     next_map = max(now, next_map + map_dt)
                     got = tank.map_source()
-                    if got is not None and got[0] != sent_map_rev:
-                        rev, header, blob = got
-                        if conn.send_binary(_pack_map(header, blob)):
-                            sent_map_rev = rev
-                        else:
+                    # A bare (rev, header, blob) is still accepted: older
+                    # callers and test_web_console pass exactly that.
+                    if got is not None and not isinstance(got, list):
+                        got = [got]
+                    dead = False
+                    for rev, header, blob in (got or []):
+                        key = str(header.get("layer", "plan"))
+                        if sent_map_rev.get(key) == rev:
+                            continue
+                        if not conn.send_binary(_pack_map(header, blob)):
+                            dead = True
                             break
+                        sent_map_rev[key] = rev
+                    if dead:
+                        break
                 if now >= next_ping:
                     next_ping = now + PING_EVERY_S
                     if not conn.ping():

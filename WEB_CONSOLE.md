@@ -166,9 +166,48 @@ the map file. This is the main containment for testing.
 | green line | the planned route |
 | two cyan dots | the waypoints the policy is actually chasing |
 | pink ring | the goal |
+| bright cyan cells | the **live map**: what the policy can see right now |
+| dashed circle at the nose | the near-field blind disc, 0.36 m |
+| fat dim wedges behind | the 13 **rear sectors**, each 16.2 deg wide |
 
 The "never looked at" colour matters more than it sounds. Drawing unobserved
 space as clear is how an operator sends the tank into a wall it has not seen.
+
+### Two maps, and why you want both on screen
+
+The **Show** panel has a "Live map" toggle because there are genuinely two
+maps and they legitimately disagree.
+
+- The **planner map** is the amber-and-slate one. It remembers the room and it
+  is what the route is computed on.
+- The **live map** is the cyan overlay. It forgets in seconds and it is what
+  the policy's rays actually read.
+
+A new obstacle appears on the live map about **1.3 s before** it reaches the
+route (CLAUDE.md 13.5). So when the tank appears to be driving at something:
+
+- **cyan present, route unchanged** - it can see it, the planner has not
+  caught up yet. Normal, and it will re-route shortly.
+- **no cyan** - it genuinely cannot see it. That is a sensing problem: check
+  the band, the floor plane, or whether the thing is inside the 0.36 m blind
+  disc where nothing can be freshly seen.
+- **amber with no cyan over it** - remembered, not currently visible. Expected
+  for anything behind the tank or outside the 150 deg fan.
+
+Turning the overlay off leaves the old single-map view.
+
+### The ray fan is drawn as what it is
+
+50 fine rays across the front 150 deg, then **13 coarse sectors** covering the
+rest. The rear entries are drawn as WEDGES rather than lines on purpose: each
+one reports the nearest thing anywhere in a 16.2 deg slice, about five times a
+fan ray's spacing, and a hairline would claim a bearing the sensor never
+measured. The fan is also drawn from the **sensor**, 5.75 cm ahead of the
+point the tank pivots about, because that is where the backend casts from.
+
+Index 0 is **-73.5 deg, the right edge of the fan**, not dead ahead. Dead
+ahead is about index 24. Anyone bench-testing from older notes will trip on
+that once.
 
 ---
 

@@ -10,6 +10,14 @@
  * the cells it decodes against the cells Python encoded.
  *
  *     node tests/js_harness.mjs <packed-map.bin> <expected-cells.bin>
+ *                                 [<packed-obs.bin> <expected-obs-cells.bin>]
+ *
+ * The optional third and fourth arguments check the SECOND map layer. There
+ * are two maps (CLAUDE.md 13.5) and they travel over one channel tagged by
+ * header.layer, so the two failure modes worth pinning are the frame landing
+ * in the wrong slot and the overlay painting its own free space opaque -
+ * which would quietly hide the planner's map underneath it and defeat the
+ * entire point of drawing both.
  *
  * Prints JSON on stdout: {"ok": bool, "reason": str, ...}
  */
@@ -17,7 +25,7 @@
 import { readFileSync } from 'node:fs';
 import { createContext, runInContext } from 'node:vm';
 
-const [packedPath, expectedPath] = process.argv.slice(2);
+const [packedPath, expectedPath, obsPath, obsCellsPath] = process.argv.slice(2);
 const appSrc = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
 
 /* -- the smallest DOM that lets app.js finish loading -------------------- */
@@ -96,7 +104,7 @@ sandbox.globalThis = sandbox;
 const ctx = createContext(sandbox);
 // Expose what the test needs. app.js declares these as function statements and
 // `S` as a const, so the const has to be handed out explicitly.
-runInContext(appSrc + '\n;globalThis.__t = { onMapFrame, S, COLOR };', ctx,
+runInContext(appSrc + '\n;globalThis.__t = { onMapFrame, S, COLOR, OBS_COLOR };', ctx,
              { filename: 'app.js' });
 
 /* -- the actual check ---------------------------------------------------- */
@@ -149,8 +157,55 @@ try {
   }
   if (flip !== 'ok') out({ ok: false, reason: 'image row order: ' + flip });
 
+  /* -- the SECOND layer, if the caller supplied one --------------------- */
+  let obs = null;
+  if (obsPath && obsCellsPath) {
+    const op = readFileSync(obsPath);
+    const oc = readFileSync(obsCellsPath);
+    sandbox.__t.onMapFrame(op.buffer.slice(op.byteOffset,
+                                           op.byteOffset + op.byteLength));
+    const om = sandbox.__t.S.obsMap;
+    if (!om) out({ ok: false, reason: 'the obs layer decoded into nothing' });
+    // ROUTING: an obs frame must not land in the planner's slot.
+    if (sandbox.__t.S.map.header.layer === 'obs') {
+      out({ ok: false, reason: 'an obs frame overwrote the planner map' });
+    }
+    if (om.cells.length !== oc.length) {
+      out({ ok: false, reason: `obs decoded ${om.cells.length}, python wrote ${oc.length}` });
+    }
+    for (let i = 0; i < om.cells.length; i++) {
+      if (om.cells[i] !== oc[i]) {
+        out({ ok: false, reason: `obs cell ${i}: js ${om.cells[i]} vs python ${oc[i]}` });
+      }
+    }
+    // TRANSPARENCY: unknown and free must be fully transparent on this layer,
+    // and a return must not be. Otherwise the overlay is an opaque second
+    // floor and the comparison the two maps exist for is invisible.
+    const oimg = om.canvas.getContext('2d')._img;
+    if (!oimg) out({ ok: false, reason: 'the obs layer produced no image' });
+    const ow = om.header.width, oh = om.header.height;
+    let alphaBad = null, opaqueSeen = 0;
+    for (let gy = 0; gy < oh && !alphaBad; gy++) {
+      for (let gx = 0; gx < ow; gx++) {
+        const v = oc[gy * ow + gx];
+        const a = oimg.data[((oh - 1 - gy) * ow + gx) * 4 + 3];
+        if ((v === 0 || v === 1) && a !== 0) {
+          alphaBad = `cell code ${v} at (${gx}, ${gy}) has alpha ${a}, must be 0`;
+          break;
+        }
+        if ((v === 2 || v === 3)) {
+          if (a === 0) { alphaBad = `a live return at (${gx}, ${gy}) is invisible`; break; }
+          opaqueSeen++;
+        }
+      }
+    }
+    if (alphaBad) out({ ok: false, reason: 'obs overlay alpha: ' + alphaBad });
+    if (!opaqueSeen) out({ ok: false, reason: 'the obs fixture had no returns to check' });
+    obs = { cells: om.cells.length, returns: opaqueSeen, layer: om.header.layer };
+  }
+
   out({ ok: true, cells: got.length, width: w, height: h,
-        header: map.header.rev });
+        header: map.header.rev, obs });
 } catch (err) {
   out({ ok: false, reason: `${err.name}: ${err.message}` });
 }

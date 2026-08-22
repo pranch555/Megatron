@@ -89,6 +89,41 @@ def _dilate4(a: np.ndarray) -> np.ndarray:
     return out
 
 
+def rle_encode(cells: np.ndarray) -> bytes:
+    """Run-length encode a (h, w) uint8 cell array for the wire.
+
+    A room map is overwhelmingly long runs of one value, so this beats sending
+    160 kB of raw cells by one to two orders of magnitude, needs no compression
+    library at either end, and decodes in ten lines of JS.
+
+    MODULE LEVEL, not a WorldMap method, because the OBSERVATION grid
+    (ray_extractor_v2.OccupancyGridV2) now travels over the same channel in the
+    same format: the console draws both maps, and the entire point of showing
+    them together is that they legitimately disagree. One encoder, so the two
+    layers cannot drift into two formats.
+
+    Layout, little-endian, row-major from cell (0, 0):
+        repeat: uint8 value, uint16 count      count is never 0
+    """
+    flat = np.asarray(cells, dtype=np.uint8).ravel()
+    if flat.size == 0:
+        return b""
+    # Boundaries where the value changes.
+    idx = np.flatnonzero(np.diff(flat)) + 1
+    starts = np.concatenate(([0], idx))
+    lengths = np.diff(np.concatenate((starts, [flat.size])))
+    values = flat[starts]
+
+    # uint16 counts: split any run longer than 65535.
+    out = bytearray()
+    for val, run in zip(values.tolist(), lengths.tolist()):
+        while run > 0:
+            chunk = min(run, 65535)
+            out += struct.pack("<BH", val, chunk)
+            run -= chunk
+    return bytes(out)
+
+
 class WorldMap:
     """A growable dock-frame occupancy map that remembers everything."""
 
@@ -413,32 +448,8 @@ class WorldMap:
     # -- transport ----------------------------------------------------------
 
     def encode_rle(self) -> bytes:
-        """Run-length encode `codes()` for the wire.
-
-        A room map is overwhelmingly long runs of one value, so this beats
-        sending 160 kB of raw cells by one to two orders of magnitude, needs no
-        compression library at either end, and decodes in ten lines of JS.
-
-        Layout, little-endian, row-major from cell (0, 0):
-            repeat: uint8 value, uint16 count      count is never 0
-        """
-        flat = self.codes().ravel()
-        if flat.size == 0:
-            return b""
-        # Boundaries where the value changes.
-        idx = np.flatnonzero(np.diff(flat)) + 1
-        starts = np.concatenate(([0], idx))
-        lengths = np.diff(np.concatenate((starts, [flat.size])))
-        values = flat[starts]
-
-        # uint16 counts: split any run longer than 65535.
-        out = bytearray()
-        for val, run in zip(values.tolist(), lengths.tolist()):
-            while run > 0:
-                chunk = min(run, 65535)
-                out += struct.pack("<BH", val, chunk)
-                run -= chunk
-        return bytes(out)
+        """Run-length encode `codes()` for the wire. Format: `rle_encode`."""
+        return rle_encode(self.codes())
 
     @staticmethod
     def decode_rle(blob: bytes, width: int, height: int) -> np.ndarray:

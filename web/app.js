@@ -27,7 +27,7 @@
 /* ------------------------------------------------------------------ 1 */
 
 const $ = (id) => document.getElementById(id);
-const CELL = { UNKNOWN: 0, FREE: 1, OCCUPIED: 2 };
+const CELL = { UNKNOWN: 0, FREE: 1, OCCUPIED: 2, LOW: 3 };
 
 // The plate. Unknown is very nearly the page ground, so unlooked-at space
 // reads as absence rather than as a dark floor; free is lifted and cool, so
@@ -42,6 +42,24 @@ const COLOR = {
   occupied: [217, 180, 137, 255],
 };
 
+/* THE SECOND MAP. There are genuinely two (CLAUDE.md 13.5): the PLANNER's
+ * map remembers the room and is what the route is computed on, and the
+ * OBSERVATION grid forgets in seconds and is what the policy's rays actually
+ * read. They disagree by design - a new wall takes about 1.3 s to reach the
+ * planner - and that disagreement is the single most useful thing this view
+ * can show, because it is the difference between "the tank is ignoring a
+ * wall" and "the tank cannot see that wall yet".
+ *
+ * So the observation layer draws ONLY its returns, over the planner's map,
+ * with everything else fully transparent. Painting its free space too would
+ * just cover the room with a second floor and hide the comparison. */
+const OBS_COLOR = {
+  0: [0, 0, 0, 0],                  // unknown: show the planner's map through
+  1: [0, 0, 0, 0],                  // free: ditto
+  2: [120, 231, 255, 235],          // live return, in the sensing band
+  3: [255, 176, 76, 225],           // live return BELOW the band: low hazard
+};
+
 const S = {
   ws: null,
   url: '',
@@ -51,12 +69,13 @@ const S = {
   hello: null,
   caps: {},
   state: null,
-  map: null,            // {header, cells, canvas}
+  map: null,            // {header, cells, canvas} - the PLANNER's map
+  obsMap: null,         // the same, for the fast-decaying OBSERVATION grid
   pending: null,        // a clicked goal, awaiting GO
   fence: null,          // {mode:'circle'|'polygon', ...} while drawing
   cmdId: 1,
   acks: new Map(),
-  show: { rays: true, low: true, path: true, fence: true },
+  show: { rays: true, low: true, path: true, fence: true, obs: true },
 };
 
 const view = { cx: 0, cy: 0, ppm: 60, follow: true };
@@ -213,16 +232,40 @@ function onMapFrame(buf) {
     if (v !== 0) cells.fill(v, out, out + run);
     out += run;
   }
-  S.map = { header, cells, canvas: buildMapCanvas(header, cells) };
+  // Which map is this? Frames carry header.layer; a backend that predates
+  // the split sends none, and that one is the planner's.
+  const layer = header.layer || 'plan';
+  const entry = { header, cells, canvas: buildMapCanvas(header, cells, layer) };
+  if (layer === 'obs') { S.obsMap = entry; updateMapHint(); return; }
+
+  S.map = entry;
   $('hud-cov').textContent = header.coverage !== undefined
     ? Math.round(header.coverage * 100) + '%' : '-';
-  $('map-hint').textContent =
-    `${header.width} x ${header.height} cells at ${header.res * 100} cm, ` +
-    `${(header.coverage * 100).toFixed(0)}% observed (revision ${header.rev})`;
+  updateMapHint();
 }
 
-function buildMapCanvas(header, cells) {
+function updateMapHint() {
+  const m = S.map, o = S.obsMap;
+  const parts = [];
+  if (m) {
+    parts.push(`planner ${m.header.width} x ${m.header.height} cells at ` +
+               `${m.header.res * 100} cm, ` +
+               `${(m.header.coverage * 100).toFixed(0)}% observed ` +
+               `(revision ${m.header.rev})`);
+  }
+  if (o) {
+    // The observation window is fixed and rolls with the tank, so its size is
+    // a property of the sensor, not of how much room has been explored.
+    const span = (o.header.width * o.header.res).toFixed(1);
+    parts.push(`live ${span} x ${span} m window, ` +
+               `${(o.header.coverage * 100).toFixed(0)}% currently observed`);
+  }
+  $('map-hint').textContent = parts.join(' | ') || '-';
+}
+
+function buildMapCanvas(header, cells, layer) {
   const { width: w, height: h } = header;
+  const obs = layer === 'obs';
   const c = document.createElement('canvas');
   c.width = w; c.height = h;
   const img = c.getContext('2d').createImageData(w, h);
@@ -233,8 +276,10 @@ function buildMapCanvas(header, cells) {
     const row = (h - 1 - gy) * w;
     for (let gx = 0; gx < w; gx++) {
       const v = cells[gy * w + gx];
-      const col = v === CELL.OCCUPIED ? COLOR.occupied
-                : v === CELL.FREE ? COLOR.free : COLOR.unknown;
+      const col = obs
+        ? (OBS_COLOR[v] || OBS_COLOR[0])
+        : (v === CELL.OCCUPIED ? COLOR.occupied
+          : v === CELL.FREE ? COLOR.free : COLOR.unknown);
       const o = (row + gx) * 4;
       px[o] = col[0]; px[o + 1] = col[1]; px[o + 2] = col[2]; px[o + 3] = col[3];
     }
@@ -321,6 +366,7 @@ function draw() {
   ctx.fillRect(0, 0, W, H);
 
   drawMap();
+  if (S.show.obs) drawObsMap();
   drawGrid();
   if (S.show.fence) drawFence();
   const st = S.state;
@@ -356,6 +402,19 @@ function drawMap() {
   if (!m) return;
   const { width: w, height: h, res, origin_x, origin_y } = m.header;
   // origin_x is the CENTRE of cell 0, so the image corner is half a cell out.
+  const x0 = origin_x - res / 2;
+  const y1 = origin_y - res / 2 + h * res;
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(m.canvas, X(x0), Y(y1), w * res * view.ppm, h * res * view.ppm);
+}
+
+/* The observation grid, over the planner's map. Same projection, its own
+ * origin: it is a window that ROLLS with the tank, so its origin moves every
+ * few centimetres even when no cell changes. */
+function drawObsMap() {
+  const m = S.obsMap;
+  if (!m) return;
+  const { width: w, height: h, res, origin_x, origin_y } = m.header;
   const x0 = origin_x - res / 2;
   const y1 = origin_y - res / 2 + h * res;
   ctx.imageSmoothingEnabled = false;
@@ -501,9 +560,21 @@ function drawRays(st) {
   if (!n) return;
   const max = (S.caps.ray_max_m || 3.0);
   const lowMax = (S.caps.low_ray_max_m || 1.5);
-  const px = X(st.pose.x), py = Y(st.pose.y);
+
+  // RAYS ORIGINATE AT THE SENSOR, NOT AT THE POSE. The pose is the point the
+  // tank rotates about; the LiDAR sits ahead of it, and the backend casts
+  // from there (CLAUDE.md 14.9). Drawing from the pose slides the entire fan
+  // backwards by that offset, which is most of a grid cell and is worst
+  // exactly where it matters, close in.
+  const off = (S.caps.sensor_forward_offset_m || 0);
+  const px = X(st.pose.x + off * Math.cos(st.pose.yaw));
+  const py = Y(st.pose.y + off * Math.sin(st.pose.yaw));
+
+  const nFan = S.caps.n_fan || n;
+  const sectorDeg = S.caps.rear_sector_deg || 0;
 
   ctx.save();
+  drawDeadZone(px, py);
   ctx.lineWidth = 1.5;
   const angs = rayAngles(n);
   for (let i = 0; i < n; i++) {
@@ -513,6 +584,15 @@ function drawRays(st) {
     const hit = r < max - 0.05;
     const len = r * view.ppm;
     const ex = px + dx * len, ey = py + dy * len;
+
+    // A REAR ENTRY IS A SECTOR, NOT A RAY. It reports the nearest thing
+    // anywhere in a wedge about five times wider than a fan ray's spacing.
+    // Drawn as a hairline it claims a precision the sensor does not have, so
+    // it is drawn as the wedge it actually is.
+    if (i >= nFan && sectorDeg > 0) {
+      drawRearSector(px, py, a, sectorDeg, r, max, valid[i], hit);
+      continue;
+    }
 
     const t = Math.min(1, Math.max(0, r / max));
 
@@ -573,6 +653,53 @@ function drawRays(st) {
     }
   }
   ctx.setLineDash([]);
+  ctx.restore();
+}
+
+/* Nothing can be freshly seen inside this disc, so a ray reading short here
+ * is memory, not a live return. Worth seeing, because "the tank stopped for
+ * something it can no longer confirm" looks identical to a live obstacle. */
+function drawDeadZone(px, py) {
+  const dz = S.caps.sensor_dead_zone_m || 0;
+  if (!dz) return;
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255,255,255,0.13)';
+  ctx.setLineDash([2, 4]);
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.arc(px, py, dz * view.ppm, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.restore();
+}
+
+/* One coarse rear sector: a filled wedge out to whatever it reported. */
+function drawRearSector(px, py, a, sectorDeg, r, max, isValid, hit) {
+  const half = (sectorDeg * Math.PI) / 180 / 2;
+  const len = r * view.ppm;
+  // Canvas angles run clockwise because screen y points down, so the world
+  // angle negates and the sweep direction with it.
+  const a0 = -a - half, a1 = -a + half;
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(px, py);
+  ctx.arc(px, py, len, a0, a1);
+  ctx.closePath();
+  if (!isValid) {
+    // Never swept. The rear arc starts every drive like this and it is the
+    // reason reversing blind is penalised in training.
+    ctx.fillStyle = 'rgba(255,255,255,0.05)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+    ctx.setLineDash([3, 5]);
+    ctx.stroke();
+  } else {
+    const t = Math.min(1, Math.max(0, r / max));
+    ctx.fillStyle = rayColor(t, hit ? 0.17 : 0.07);
+    ctx.fill();
+    ctx.strokeStyle = rayColor(t, hit ? 0.55 : 0.16);
+    ctx.setLineDash([]);
+    ctx.stroke();
+  }
   ctx.restore();
 }
 
@@ -668,19 +795,49 @@ function drawRadar() {
     rctx.stroke();
   }
 
+  // The near-field blind disc, and the arc the emergency stop is watching.
+  const dz = (S.caps.sensor_dead_zone_m || 0) * scale;
+  if (dz > 0) {
+    rctx.strokeStyle = 'rgba(255,255,255,0.16)';
+    rctx.setLineDash([2, 3]);
+    rctx.beginPath();
+    rctx.arc(cx, cy, dz, 0, Math.PI * 2);
+    rctx.stroke();
+    rctx.setLineDash([]);
+  }
+  const arc = S.caps.forward_arc_idx;
+
   if (st && st.rays) {
     const n = st.rays.length;
     const angs = rayAngles(n);                 // the cast table, not a guess
+    const nFan = S.caps.n_fan || n;
+    const inArc = new Set(Array.isArray(arc) ? arc : []);
     for (let i = 0; i < n; i++) {
       const a = angs[i];                       // 0 = nose, CCW
       const dx = -Math.sin(a), dy = -Math.cos(a);
       const r = Math.min(st.rays[i], max) * scale;
       const ok = st.ray_valid && st.ray_valid[i];
-      rctx.strokeStyle = ok ? 'rgba(214,228,255,0.85)' : 'rgba(255,255,255,0.14)';
+      // Rear entries are COARSE SECTORS, about five fan-spacings wide each.
+      // A fat dim stroke says "somewhere in here" where a hairline would
+      // claim a bearing the sensor never measured.
+      const rear = i >= nFan;
+      rctx.lineWidth = rear ? 5 : 1;
+      rctx.strokeStyle = ok
+        ? (rear ? 'rgba(214,228,255,0.30)' : 'rgba(214,228,255,0.85)')
+        : (rear ? 'rgba(255,255,255,0.07)' : 'rgba(255,255,255,0.14)');
       rctx.beginPath();
       rctx.moveTo(cx, cy);
       rctx.lineTo(cx + dx * r, cy + dy * r);
       rctx.stroke();
+      rctx.lineWidth = 1;
+      // The safety arc, so it is visible WHICH rays can trigger the stop.
+      if (inArc.has(i)) {
+        rctx.strokeStyle = 'rgba(255,196,120,0.5)';
+        rctx.beginPath();
+        rctx.arc(cx, cy, Math.min(max, 0.999 * max) * scale,
+                 Math.atan2(dy, dx) - 0.02, Math.atan2(dy, dx) + 0.02);
+        rctx.stroke();
+      }
       if (S.show.low && st.ray_low && st.ray_low[i] < (S.caps.low_ray_max_m || 1.5) - 0.05) {
         const l = st.ray_low[i] * scale;
         rctx.fillStyle = '#e89a6b';
@@ -1103,7 +1260,7 @@ function pushConfig() {
 });
 $('unknown').addEventListener('change', () => { controlsTouched = performance.now(); pushConfig(); });
 
-['rays', 'low', 'path', 'fence'].forEach((k) => {
+['rays', 'low', 'path', 'fence', 'obs'].forEach((k) => {
   $('show-' + k).addEventListener('change', (e) => { S.show[k] = e.target.checked; });
 });
 

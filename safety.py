@@ -48,7 +48,13 @@ STATE_DIVERGED = "diverged"
 
 @dataclass
 class SafetyConfig:
-    stop_distance: float = 0.25      # m, ROBOT_RADIUS 0.18 plus a 7 cm margin
+    # m. Was 0.25, "ROBOT_RADIUS 0.18 plus a 7 cm margin", which priced the
+    # footprint and forgot the coast. The chassis takes 0.132 to 0.205 m to
+    # stop after the command goes to zero (net displacement, 3 runs
+    # 2026-08-21), so 0.25 left 45 mm at the worst measured stop. 0.30 leaves
+    # 95 mm. Still inside SENSOR_DEAD_ZONE_M 0.36, so this fires on remembered
+    # map cells either way and the semantics do not change.
+    stop_distance: float = 0.30
     forward_arc: tuple = FORWARD_ARC
     max_wheel_radps: float = 18.0    # lower this hard for the first drives
     odom_max_age: float = 0.15       # s, FAST-LIO2 runs well above 50 Hz
@@ -62,6 +68,27 @@ class SafetyConfig:
     # because a diverged estimator does not recover on its own.
     max_plausible_speed: float = 1.2      # m/s; the tank tops out near 0.36
     max_plausible_jump: float = 0.30      # m between consecutive poses
+    # HOW MANY CONSECUTIVE over-speed samples before the SPEED test latches.
+    #
+    # The jump test latches on one sample and always should: a real divergence
+    # is enormous. The speed test cannot, because its `dt` is the gap between
+    # message ARRIVALS, not between the measurements themselves, and that gap
+    # is wildly irregular - measured over two real drives on 2026-08-21 it ran
+    # from 21 ms to 410 ms around a median of 80 ms. A normal 2 to 3 cm of
+    # motion reported after an unusually short gap divides out at 1.3 to
+    # 2.0 m/s and trips a check meant for teleportation.
+    #
+    # That is not hypothetical. Over those two drives it fired 14 times, every
+    # one on a tank moving 2 to 3 cm while averaging 0.085 to 0.124 m/s, and
+    # each one latched and needed a human to clear the estop.
+    #
+    # A genuinely diverged estimator does not produce ONE bad sample, it
+    # produces nothing but bad samples, so the discriminator is persistence.
+    # Measured on the same two drives the longest run of consecutive
+    # over-speed samples was 1, so anything above 1 removes all 14 false
+    # trips. 3 is that with margin, and still latches within about a quarter
+    # of a second of a real blow-up.
+    max_plausible_speed_run: int = 3
     stop_persistence: int = 1        # consecutive blocked samples before acting
     log_transitions: bool = True
 
@@ -91,6 +118,7 @@ class SafetyLayer:
         self._last_pose = None
         self._diverged = False
         self._diverge_reason = ""
+        self._fast_run = 0
         self._have_goal = not self.cfg.require_goal
         self._blocked_count = 0
         self._last_state = STATE_OK
@@ -116,14 +144,35 @@ class SafetyLayer:
             return True
         jump = math.hypot(x - prev[0], y - prev[1])
         speed = jump / dt
-        if jump > self.cfg.max_plausible_jump or \
-                speed > self.cfg.max_plausible_speed:
+
+        # A JUMP latches immediately, on one sample. This is the half that
+        # catches the real failure: the recorded divergence reported 9791 m
+        # and moved about 600 m between samples, so 0.30 m is nowhere near
+        # marginal. Over the two 2026-08-21 drives the largest genuine step
+        # was 8 cm, so this half has never false-fired.
+        if jump > self.cfg.max_plausible_jump:
+            self._fast_run = 0
             self._diverged = True
             self._diverge_reason = (
-                f"pose jumped {jump:.2f} m in {dt * 1000:.0f} ms "
-                f"({speed:.1f} m/s); the tank cannot exceed "
+                f"pose jumped {jump:.2f} m between samples; the tank moves "
+                f"{self.cfg.max_plausible_jump:.2f} m per sample at most. "
+                f"Localisation has diverged - restart FAST-LIO.")
+            return False
+
+        # SPEED has to PERSIST. See max_plausible_speed_run: dt is an arrival
+        # gap, so one short gap inflates an ordinary step into an impossible
+        # velocity. Sustained nonsense is the signal; one sample is not.
+        if speed > self.cfg.max_plausible_speed:
+            self._fast_run += 1
+        else:
+            self._fast_run = 0
+        if self._fast_run >= self.cfg.max_plausible_speed_run:
+            self._diverge_reason = (
+                f"pose implied {speed:.1f} m/s for {self._fast_run} "
+                f"consecutive samples; the tank cannot exceed "
                 f"{self.cfg.max_plausible_speed:.1f} m/s. Localisation has "
                 f"diverged - restart FAST-LIO.")
+            self._diverged = True
             return False
         return True
 
@@ -141,6 +190,7 @@ class SafetyLayer:
         """Clear a latched divergence. Only after restarting FAST-LIO."""
         self._diverged = False
         self._diverge_reason = ""
+        self._fast_run = 0
         self._last_pose = None
 
     def clear_estop(self) -> None:

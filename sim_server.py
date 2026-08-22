@@ -40,11 +40,11 @@ from typing import Optional, Tuple
 
 import numpy as np
 
-from control_node_v3 import (MAP_DIR, V2_FORWARD_ARC, TankController,
+from control_node_v3 import (MAP_DIR, TankController, forward_arc,
                              robot_caps)
 from ray_extractor_v2 import BAND_Z_MAX, BAND_Z_MIN
 from tank_api import RuntimeConfig
-from tank_runtime_v2 import TankPolicyV2
+from tank_runtime_v3 import N_ALL, TankPolicyV3
 from webserver import TankServer
 from world_map import WorldMap
 
@@ -90,12 +90,13 @@ class StubPilot:
     def reset(self) -> None:
         self.cmd_v = 0.0
         self.cmd_w = 0.0
-        self.rays = np.full(32, 3.0, dtype=np.float32)
+        self.rays = np.full(N_ALL, 3.0, dtype=np.float32)
 
     def push_scan(self, rays_m, valid, low_m=None) -> None:
         self.rays = np.asarray(rays_m, dtype=np.float32)
 
-    def step(self, pose, waypoints, v, w, is_final=False, req_heading=None):
+    def step(self, pose, waypoints, goal, v, w, is_final=False,
+             require_heading=True):
         x, y, yaw = pose
         wx, wy = waypoints[0]
         bear = math.atan2(wy - y, wx - x) - yaw
@@ -105,7 +106,7 @@ class StubPilot:
         # Slow for the turn, then brake on the forward arc. Crude on purpose:
         # the learned policy is what is supposed to be good at this.
         v_t = S.V_MAX * float(np.clip(1.0 - abs(bear) / 0.9, 0.0, 1.0))
-        front = float(self.rays[list(V2_FORWARD_ARC)].min())
+        front = float(self.rays[list(forward_arc())].min())
         if front < 0.9:
             v_t *= float(np.clip((front - 0.30) / 0.60, 0.0, 1.0))
         if is_final:
@@ -124,13 +125,14 @@ def load_pilot(path: str, allow_stub: bool = True):
             return None, "none", f"{path} not found - MANUAL driving only"
         return StubPilot(), "stub", f"{path} not found - using the STUB pilot"
     try:
-        return TankPolicyV2(path), "policy", f"policy: {path}"
+        return TankPolicyV3(path), "policy", f"policy: {path}"
     except Exception as exc:                                   # noqa: BLE001
         msg = str(exc)
-        if "size mismatch" in msg and "112" in msg:
-            msg = (f"{os.path.basename(path)} is a 112-dim observation model; "
-                   "tank_runtime_v2 is the 144-dim runtime (CLAUDE.md 12.5). "
-                   "It needs the retrain output.")
+        if "size mismatch" in msg or "Missing key" in msg:
+            msg = (f"{os.path.basename(path)} does not match the v3 "
+                   "observation contract; tank_runtime_v3 is the 258-dim "
+                   "runtime (CLAUDE.md 13.3). A v2 (112/144-dim) checkpoint "
+                   "cannot drive this node.")
         if not allow_stub:
             return None, "none", f"could not load {path}: {msg}"
         return StubPilot(), "stub", f"could not load {path}: {msg}"
@@ -378,7 +380,8 @@ class SimActuator:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="the tank console, on a fake tank")
-    ap.add_argument("--checkpoint", default="checkpoints/v2b_model_3999_FINAL.pt")
+    ap.add_argument("--checkpoint",
+                    default="checkpoints/2026-08-21_05-54-06/model_1300.pt")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--token", default="")
@@ -427,6 +430,9 @@ def main() -> int:
     ctl = TankController(src, act, policy, config=cfg, world=world,
                          vel_from_wheels=True,
                          scan_on_start=not (a.no_scan or a.prefilled),
+                         # SimSource stamps odom with the tank's own clock, so
+                         # the safety layer has to age it on that clock too.
+                         clock=lambda: tank.t,
                          log=lambda m: print(f"  {m}", flush=True))
 
     server = TankServer(ctl.snapshots, ctl.commands, map_source=ctl.map_source,

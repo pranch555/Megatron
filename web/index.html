@@ -86,6 +86,7 @@
       <span><i class="sw sw-occ"></i>obstacle</span>
       <span><i class="sw sw-unk"></i>not seen</span>
       <span><i class="sw sw-low"></i>low hazard</span>
+      <span><i class="sw sw-live"></i>live return</span>
     </div>
 
     <div id="scalebar" class="scalebar" aria-hidden="true"><span></span><b>1 m</b></div>
@@ -195,8 +196,16 @@
       <h2>Show</h2>
       <label class="check"><input id="show-rays" type="checkbox" checked><span>Ray fan</span></label>
       <label class="check"><input id="show-low" type="checkbox" checked><span>Low hazards</span></label>
+      <label class="check"><input id="show-obs" type="checkbox" checked><span>Live map (what the policy sees)</span></label>
       <label class="check"><input id="show-path" type="checkbox" checked><span>Planned route</span></label>
       <label class="check"><input id="show-fence" type="checkbox" checked><span>Fence</span></label>
+      <p class="hint">
+        There are two maps. The <b>planner</b> map remembers the room and is
+        what the route is computed on. The <b>live</b> map forgets in seconds
+        and is what the policy's rays actually read, so a new obstacle shows
+        up there about a second before it reaches the route. When the tank
+        seems to ignore something, check whether it is on the live map yet.
+      </p>
       <p class="hint" id="build-hint"></p>
     </section>
 

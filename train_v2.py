@@ -250,6 +250,14 @@ def main():
 
     runner = OnPolicyRunner(env, make_train_cfg(args.max_iterations),
                             log_dir=log_dir, device=args.device)
+    # RECORD THIS REPO'S GIT STATE WITH THE RUN. rsl_rl's default
+    # git_status_repos is [rsl_rl.__file__], i.e. its own pip-installed
+    # package, which has no .git - so every run so far wrote an EMPTY git/
+    # directory and the 2026-08-21 checkpoint had to be tied to a commit by
+    # counting its reward tags (CLAUDE.md 15.1). Pointing it at this file
+    # stores the commit hash and the full uncommitted diff next to the
+    # checkpoints, which is the only way to know what a model was trained on.
+    runner.add_git_repo_to_log(os.path.abspath(__file__))
     if args.resume_ckpt:
         runner.load(args.resume_ckpt.replace("\\", "/"), load_optimizer=True)
         print(f"[tank_v2] resumed policy + optimizer from: {args.resume_ckpt}")

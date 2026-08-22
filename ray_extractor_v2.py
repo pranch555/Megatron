@@ -57,6 +57,14 @@ import numpy as np
 from ray_extractor import (BAND_Z_MAX, BAND_Z_MIN, DECAY, HIT_INCREMENT,
                            HIT_MAX, OCCUPIED_AT, RAY_MIN_M, RESOLUTION,
                            SELF_RADIUS, WINDOW_M, OccupancyGrid)
+# The cell codes the console decodes. UNKNOWN/FREE/OCCUPIED are world_map's
+# values and must stay identical to them; LOW is this layer's own, because the
+# planner map has no low-obstacle channel to report.
+CELL_UNKNOWN = 0
+CELL_FREE = 1
+CELL_OCCUPIED = 2
+CELL_LOW = 3
+
 from sensor_fan import (SENSOR_DEAD_ZONE_M, SENSOR_FORWARD_OFFSET_M,
                         all_angles_rad)
 
@@ -256,6 +264,39 @@ class OccupancyGridV2(OccupancyGrid):
 
     # -- extraction ---------------------------------------------------------
 
+    # -- what the console draws ---------------------------------------------
+
+    def codes(self) -> np.ndarray:
+        """(n, n) uint8 of UNKNOWN / FREE / OCCUPIED / LOW, for the wire.
+
+        Deliberately the SAME code space world_map.codes() uses, plus LOW,
+        so the console can decode both layers with one decoder. This is the
+        OBSERVATION map: it decays in seconds and it is what the policy's
+        rays actually read. The planner's map is world_map.WorldMap and it
+        remembers - CLAUDE.md 13.5. Drawing only one of them hides the lag
+        between them, which is exactly the thing worth watching on a drive.
+        """
+        out = np.zeros((self.n, self.n), dtype=np.uint8)
+        out[self.observed] = CELL_FREE
+        # LOW under OCCUPIED: a cell with both is a solid obstacle first.
+        out[self.low >= OCCUPIED_AT] = CELL_LOW
+        out[self.occupied_mask()] = CELL_OCCUPIED
+        return out
+
+    def grid_spec(self) -> dict:
+        """The lattice, in the same shape world_map.grid_spec() returns.
+
+        `origin_x` is the CENTRE of cell 0, because that is what the frontend
+        and wavefront.GridSpec both mean by origin. Mixing that up with the
+        corner is a half-cell drift, and on a rolling window it would slide
+        the whole overlay half a cell every time the map recentres.
+        """
+        ox, oy = self.origin
+        return {"res": self.res,
+                "origin_x": ox + 0.5 * self.res,
+                "origin_y": oy + 0.5 * self.res,
+                "width": self.n, "height": self.n}
+
     @staticmethod
     def _offsets(rays_spec) -> np.ndarray:
         """Robot-frame ray directions: an int means a legacy full circle
@@ -338,6 +379,7 @@ class OccupancyGridV2(OccupancyGrid):
 
 
 __all__ = ["OccupancyGridV2", "N_RAYS", "RAY_MAX", "OBSERVED_FRACTION",
+           "CELL_UNKNOWN", "CELL_FREE", "CELL_OCCUPIED", "CELL_LOW",
            "SENSOR_FORWARD_OFFSET_M", "BAND_Z_MIN", "BAND_Z_MAX", "LOW_RAY_MAX",
            "RESOLUTION", "WINDOW_M", "OCCUPIED_AT", "SELF_RADIUS", "RAY_MIN_M",
            "HIT_INCREMENT", "HIT_MAX", "DECAY"]

@@ -46,6 +46,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import numpy as np
 
 import world_planner as wp
+import sensor_fan as FAN
 from ray_extractor_v2 import (BAND_Z_MAX, BAND_Z_MIN, N_RAYS, RAY_MAX,
                               OccupancyGridV2)
 from safety import SafetyConfig, SafetyLayer
@@ -54,18 +55,33 @@ from step_logger import StepLogger
 from tank_api import (MODE_AUTO, MODE_ESTOP, MODE_EXPLORE, MODE_IDLE,
                       MODE_MANUAL, Ack, CommandQueue, Geofence, ModeArbiter,
                       RuntimeConfig, SnapshotBuffer, build_snapshot)
-from tank_runtime_v2 import LOOKAHEADS_M, TankPolicyV2, cmd_to_wheels
-from world_map import WorldMap, read_cloud
+from tank_runtime_v3 import (LOOKAHEADS_M, N_ALL, TankPolicyV3,
+                             cmd_to_wheels)
+from world_map import WorldMap, read_cloud, rle_encode
 
 import sys                                                        # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "sim"))
 import tank_spec_sim as S                                         # noqa: E402
 
-DEFAULT_CKPT = "checkpoints/v2b_model_3999_FINAL.pt"
+DEFAULT_CKPT = "checkpoints/2026-08-21_05-54-06/model_1300.pt"
 
-# +/-45 deg on a 32-ray fan. safety.FORWARD_ARC is the SIXTEEN-ray version;
-# handed 32 rays those indices point almost backwards. Same value as v2.
-V2_FORWARD_ARC = (0, 1, 2, 3, 4, 28, 29, 30, 31)
+# THE SAFETY FORWARD ARC, AND WHY IT IS NO LONGER TYPED.
+#
+# safety.FORWARD_ARC is (0, 1, 2, 14, 15), the SIXTEEN-ray version: handed 32
+# rays those indices point almost backwards. V2_FORWARD_ARC below is the
+# 32-ray correction, kept because control_node_v2.py and sim_server.py still
+# run the 32-ray full circle.
+#
+# Both are index literals, and an index literal is only correct for the exact
+# layout it was typed against. Under the 63-entry fan (50 front + 13 rear)
+# V2_FORWARD_ARC would watch -73.5..-61.5 deg and +10.5..+19.5 deg and MISS
+# DEAD AHEAD ENTIRELY - the emergency stop would be staring at the right flank
+# while the tank drove into a wall. So the v3 arc is DERIVED from the ray
+# angles at call time, which is CLAUDE.md 13.2's rule ("derive sector groups
+# from ANGLES, never index literals") applied to the last line of defence.
+V2_FORWARD_ARC = (0, 1, 2, 3, 4, 28, 29, 30, 31)   # legacy 32-ray full circle
+
+FORWARD_ARC_HALF_DEG = 45.0        # +/-45 deg, the same span both literals meant
 
 WAYPOINT_EVERY = 5          # replan at 10 Hz, matches sim/tank_task.py
 PUBLISH_HZ = 10.0
@@ -90,13 +106,14 @@ class TankController:
                velocity-from-wheels possible.
     """
 
-    def __init__(self, source, actuator, policy: Optional[TankPolicyV2], *,
+    def __init__(self, source, actuator, policy: Optional[TankPolicyV3], *,
                  config: Optional[RuntimeConfig] = None,
                  world: Optional[WorldMap] = None,
                  logger: Optional[StepLogger] = None,
                  vel_from_wheels: bool = True,
                  scan_on_start: bool = False,
                  scan_kw: Optional[Dict[str, Any]] = None,
+                 clock: Callable[[], float] = time.monotonic,
                  log: Optional[Callable[[str], None]] = None):
         self.src = source
         self.act = actuator
@@ -113,9 +130,16 @@ class TankController:
         self.arbiter = ModeArbiter()
         self.grid = OccupancyGridV2(z_min=BAND_Z_MIN, z_max=BAND_Z_MAX)
         c = self.cfg.snapshot()
+        # THE SAFETY LAYER MUST AGE TIMESTAMPS ON THE SAME CLOCK THAT MADE
+        # THEM. On the robot both are wall time and the default is right. In
+        # the simulator the source stamps odom with the SIM clock, so ageing
+        # it against wall time measures the loop's real-time deficit rather
+        # than the sensor's silence: any host that cannot hold 50 Hz latches
+        # watchdog_odom permanently, because that gap only ever grows. It
+        # looks exactly like a dead sensor and it is not one.
         self.safety = SafetyLayer(SafetyConfig(
-            stop_distance=c["stop_distance"], forward_arc=V2_FORWARD_ARC,
-            max_wheel_radps=c["max_wheel_radps"]))
+            stop_distance=c["stop_distance"], forward_arc=forward_arc(),
+            max_wheel_radps=c["max_wheel_radps"]), clock=clock)
 
         self.goal: Optional[Tuple[float, float]] = None
         self.plan = wp.Plan()
@@ -132,27 +156,56 @@ class TankController:
 
         # Map cache, so the server thread never touches a mutating array.
         self._map_lock = threading.Lock()
-        self._map_cache: Optional[Tuple[int, Dict[str, Any], bytes]] = None
+        # TWO MAP LAYERS, because there are genuinely two maps (CLAUDE.md
+        # 13.5). "plan" is world_map.WorldMap, which remembers the room and is
+        # what the wavefront routes on. "obs" is the rolling OccupancyGridV2,
+        # which forgets in seconds and is what the policy's rays actually read.
+        # The console draws both: the lag between them is real, about 1.3 s for
+        # a new wall, and a viewer showing only the planner's map makes the
+        # policy look like it is ignoring something it genuinely cannot see yet.
+        self._map_cache: Dict[str, Tuple[int, Dict[str, Any], bytes]] = {}
         self._map_cached_rev = -1
+        self._obs_rev = 0
+        self._obs_cached_rev = -1
 
         os.makedirs(MAP_DIR, exist_ok=True)
 
     # -- what the web server reads ------------------------------------------
 
-    def map_source(self) -> Optional[Tuple[int, Dict[str, Any], bytes]]:
+    def map_source(self) -> List[Tuple[int, Dict[str, Any], bytes]]:
+        """Every map layer that has something new, newest revision each.
+
+        A LIST, not the single tuple this used to return. webserver.py accepts
+        either and keys its "already sent" bookkeeping on header["layer"], so
+        an older caller passing a bare tuple still works.
+        """
         with self._map_lock:
-            return self._map_cache
+            return list(self._map_cache.values())
 
     def _refresh_map_cache(self) -> None:
-        if self.world.rev == self._map_cached_rev:
-            return
-        spec = self.world.grid_spec()
-        blob = self.world.encode_rle()
-        header = dict(spec, rev=self.world.rev, encoding="rle8",
-                      coverage=round(self.world.coverage(), 4))
-        with self._map_lock:
-            self._map_cache = (self.world.rev, header, blob)
-        self._map_cached_rev = self.world.rev
+        if self.world.rev != self._map_cached_rev:
+            spec = self.world.grid_spec()
+            header = dict(spec, rev=self.world.rev, encoding="rle8",
+                          layer="plan",
+                          coverage=round(self.world.coverage(), 4))
+            entry = (self.world.rev, header, self.world.encode_rle())
+            with self._map_lock:
+                self._map_cache["plan"] = entry
+            self._map_cached_rev = self.world.rev
+
+        # The observation grid rolls with the robot, so its ORIGIN moves even
+        # when no cell changes. Revision is a scan counter rather than a
+        # content hash for that reason: a pure recentre still has to be sent
+        # or the overlay lags behind the tank.
+        if self._obs_rev != self._obs_cached_rev:
+            cells = self.grid.codes()
+            header = dict(self.grid.grid_spec(), rev=self._obs_rev,
+                          encoding="rle8", layer="obs",
+                          coverage=round(float(self.grid.observed.mean()), 4))
+            entry = (self._obs_rev, header, rle_encode(cells))
+            with self._map_lock:
+                self._map_cache["obs"] = entry
+            self._obs_cached_rev = self._obs_rev
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -171,9 +224,9 @@ class TankController:
         prev_yaw = 0.0
         last_odom_t = None
         v = w = 0.0
-        rays = np.full(N_RAYS, RAY_MAX, dtype=np.float32)
-        valid = np.zeros(N_RAYS, dtype=np.float32)
-        low = np.full(N_RAYS, S.LOW_RAY_MAX_M, dtype=np.float32)
+        rays = np.full(N_ALL, RAY_MAX, dtype=np.float32)
+        valid = np.zeros(N_ALL, dtype=np.float32)
+        low = np.full(N_ALL, S.LOW_RAY_MAX_M, dtype=np.float32)
 
         if self._scan_on_start:
             self._begin_scan()
@@ -213,6 +266,7 @@ class TankController:
                 cloud = self.src.take_cloud()
                 if cloud is not None:
                     self.grid.update(cloud, (x, y), yaw)
+                    self._obs_rev += 1
                     rays, vb = self.grid.extract_rays_v2((x, y), yaw,
                                                          RAY_SPEC)
                     valid = vb.astype(np.float32)
@@ -409,7 +463,14 @@ class TankController:
             return 0.0, 0.0, "no_route"
 
         self.safety.set_goal_valid(True)
-        cv, cw = self.policy.step((x, y, yaw), self.plan.waypoints, v * k, w * k,
+        # The v3 policy reads the goal directly (obs 10-12) and derives the
+        # arrival-facing error from it (obs 6-8), so the goal is part of the
+        # contract now, not just something the planner consumed. `self.goal`
+        # is never None here: _replan() leaves plan.ok False without one and
+        # the no_route branch above has already returned.
+        goal = self.goal if self.goal is not None else self.plan.waypoints[-1]
+        cv, cw = self.policy.step((x, y, yaw), self.plan.waypoints, goal,
+                                  v * k, w * k,
                                   is_final=(self.plan.geodesic_m < LOOKAHEADS_M[1]))
         wl, wr = cmd_to_wheels(cv / k, cw / k, wheel_max=c["max_wheel_radps"])
         return wl, wr, mode.lower()
@@ -697,15 +758,14 @@ def _body_forward(vx: float, vy: float, yaw: float) -> float:
 # THE RAY SPEC THIS NODE CASTS - one definition, read by both the extractor
 # calls and the caps the viewer draws from.
 #
-# The node currently runs the v2 policy, whose contract is a 32-ray FULL
-# CIRCLE, so that is what it casts and that is what the viewer must draw.
-# When the retrained v3 policy lands, this becomes
-# `sensor_fan.all_angles_rad()` - the front fan plus the rear sectors -
-# and extraction, the observation and the viewer all follow from this one
-# line. Never let them drift apart: a viewer drawing angles the node did not
-# cast is a plausible lie, and this console exists to diagnose exactly the
-# failures such a lie would hide.
-RAY_SPEC = N_RAYS
+# The node runs the v3 policy, whose contract is the SENSOR FAN: N_FAN rays
+# across the front FAN_DEG, then N_REAR coarse sectors tiling the arc behind
+# it. `sensor_fan` is the one definition, shared with the sim, the extractor
+# and the runtime, so extraction, the observation, the safety arc and the
+# viewer all follow from this one line. Never let them drift apart: a viewer
+# drawing angles the node did not cast is a plausible lie, and this console
+# exists to diagnose exactly the failures such a lie would hide.
+RAY_SPEC = tuple(FAN.all_angles_rad())
 
 
 def ray_angles() -> List[float]:
@@ -713,6 +773,22 @@ def ray_angles() -> List[float]:
     if isinstance(RAY_SPEC, int):
         return [i * 2.0 * math.pi / RAY_SPEC for i in range(RAY_SPEC)]
     return [float(a) for a in RAY_SPEC]
+
+
+def forward_arc(half_deg: float = FORWARD_ARC_HALF_DEG) -> Tuple[int, ...]:
+    """Indices of the rays within +/-half_deg of dead ahead, DERIVED.
+
+    Derived from `ray_angles()` rather than typed, so it cannot go stale the
+    next time the ray layout moves - which is exactly how safety.FORWARD_ARC
+    and V2_FORWARD_ARC both went stale. Returns 30 of the 63 fan entries at
+    the current geometry, spanning -43.5..+43.5 deg and INCLUDING dead ahead.
+    """
+    idx = tuple(i for i, a in enumerate(ray_angles())
+                if abs(math.degrees(math.atan2(math.sin(a), math.cos(a))))
+                <= half_deg)
+    if not idx:
+        raise ValueError(f"no rays within +/-{half_deg} deg of dead ahead")
+    return idx
 
 
 def robot_caps() -> Dict[str, Any]:
@@ -727,7 +803,7 @@ def robot_caps() -> Dict[str, Any]:
     return {
         "v_max": S.V_MAX, "v_min": S.V_MIN, "w_max": S.W_MAX,
         "control_hz": S.CONTROL_HZ,
-        "n_rays": N_RAYS, "ray_max_m": RAY_MAX,
+        "n_rays": len(ray_angles()), "ray_max_m": RAY_MAX,
         # THE RAY DIRECTIONS THE NODE ACTUALLY CASTS, in degrees, robot
         # frame, CCW+. The viewer draws these instead of assuming an even
         # full circle: with the retrained fan (a narrow front fan plus
@@ -736,6 +812,24 @@ def robot_caps() -> Dict[str, Any]:
         # rule as the rest of this dict - never type a measured table twice.
         "ray_angles_deg": [round(math.degrees(a), 4) for a in ray_angles()],
         "low_ray_max_m": S.LOW_RAY_MAX_M,
+        # THE FAN'S OWN SHAPE. The viewer needs these to draw the fan as what
+        # it is: `n_fan` fine rays across the front, then `n_rear` COARSE
+        # sectors, each covering a whole wedge rather than a direction. Drawn
+        # identically they read as one 63-ray sensor, which overstates the
+        # rear resolution by a factor of five. Same rule as ray_angles_deg -
+        # ship the real table, never let the frontend assume one.
+        "n_fan": FAN.N_FAN, "n_rear": FAN.N_REAR,
+        # The rear sectors tile whatever the fan does not cover, evenly.
+        "fan_deg": FAN.FAN_DEG,
+        "rear_sector_deg": round((360.0 - FAN.FAN_DEG) / FAN.N_REAR, 4),
+        # Rays are cast from the SENSOR, which sits ahead of the point the
+        # tank rotates about, so drawing them from the pose puts the whole fan
+        # 9 cm behind where it was measured (CLAUDE.md 14.9).
+        "sensor_forward_offset_m": FAN.SENSOR_FORWARD_OFFSET_M,
+        # Nothing can be freshly seen inside this disc. Rays still READ
+        # remembered cells there, which is what the accumulated map is for.
+        "sensor_dead_zone_m": FAN.SENSOR_DEAD_ZONE_M,
+        "forward_arc_idx": list(forward_arc()),
         "band_z": [BAND_Z_MIN, BAND_Z_MAX],
         "chassis": {"length_m": S.LENGTH_M, "width_m": S.WIDTH_M,
                     "height_m": S.HEIGHT_M,
@@ -912,7 +1006,7 @@ def main() -> int:
         log(f"NO POLICY : {a.checkpoint} not found - MANUAL driving only")
     else:
         try:
-            policy = TankPolicyV2(a.checkpoint)
+            policy = TankPolicyV3(a.checkpoint)
             policy_kind = "policy"
             log(f"policy    : {a.checkpoint}")
         except Exception as exc:                               # noqa: BLE001

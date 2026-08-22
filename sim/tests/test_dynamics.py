@@ -5,8 +5,8 @@ every test here checks the simulator against a number that was measured on the
 real tank, not against another piece of code.
 
   1. the actuator step responses, against the measured time constants
-  2. the yaw response curve, against all five rows of tank_spec.json
-  3. stopping distance, against the measured 0.079 m
+  2. the yaw response curve, against every measured row of tank_spec.json
+  3. stopping distance, against the measured CHASSIS coast (S.STOPPING_DISTANCE_M)
   4. the arc integrator, against a 200x finer Euler reference
   5. saturation preserves the differential ratio (the bring-up failure)
   6. int8 quantisation granularity
@@ -122,11 +122,11 @@ def test_step_response():
 
 
 # --------------------------------------------------------------------------
-# 2. the measured yaw response curve, all five rows
+# 2. the measured yaw response curve, every row characterize.py wrote
 # --------------------------------------------------------------------------
 
 def test_yaw_curve():
-    print("\n2. yaw response vs all five measured rows of tank_spec.json")
+    print("\n2. yaw response vs every measured row of tank_spec.json")
     # (wheel differential rad/s, measured yaw rate rad/s) from characterize.py B1
     measured = [
         (2.480, 0.6566),
@@ -161,7 +161,7 @@ def test_yaw_curve():
 # --------------------------------------------------------------------------
 
 def test_stopping_distance():
-    print("\n3. stopping distance vs the measured 0.079 m")
+    print(f"\n3. stopping distance vs the measured {S.STOPPING_DISTANCE_M} m (chassis)")
     d = fresh()
     top = S.MAX_BODY_SPEED_MS / S.WHEEL_RADIUS_M
     drive_open_loop(d, top, top, 1200)             # settle at full speed

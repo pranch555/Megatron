@@ -200,6 +200,83 @@ def main() -> int:
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
+    # -- 15. the divergence check: real ones latch, jitter does not ----------
+    #
+    # The speed half of feed_pose divides by the gap between message ARRIVALS,
+    # which on the real robot ran from 21 ms to 410 ms around a median of 80.
+    # A short gap turns an ordinary 2 cm step into an impossible velocity, and
+    # the check used to latch on one sample. Over two real drives on
+    # 2026-08-21 that fired 14 times on a tank averaging 0.1 m/s, and every
+    # trip needed a human to clear the estop. So the speed half now needs a
+    # RUN; the jump half still latches instantly, and it is the half that
+    # catches an actual blow-up.
+    print("\n-- 15. divergence: real blow-ups latch, arrival jitter does not")
+
+    s = SafetyLayer(SafetyConfig(log_transitions=False), clock=FakeClock())
+    caught = None
+    for i, x in enumerate([0.0, 600.0, 1200.0, 1800.0]):
+        if not s.feed_pose(x, 0.0, 0.08 * i):
+            caught = i
+            break
+    check("the recorded real divergence (600 m per sample) latches at once",
+          caught == 1, f"caught at sample {caught}")
+
+    s = SafetyLayer(SafetyConfig(log_transitions=False), clock=FakeClock())
+    caught = None
+    for i in range(8):                      # 11 cm per 80 ms = 1.37 m/s
+        if not s.feed_pose(0.11 * i, 0.0, 0.08 * i):
+            caught = i
+            break
+    check("a SUSTAINED over-speed still latches, even with small steps",
+          caught == 3, f"caught at sample {caught}, want 3 (about 240 ms)")
+
+    # Ordinary driving, with one arrival gap of 21 ms among 80 ms ones. This
+    # is the exact shape that produced all 14 false trips.
+    s = SafetyLayer(SafetyConfig(log_transitions=False), clock=FakeClock())
+    seq = [(0.000, 0.0, 0.000), (0.020, 0.0, 0.080), (0.045, 0.0, 0.101),
+           (0.065, 0.0, 0.180), (0.090, 0.0, 0.260)]
+    check("one jittery arrival gap during normal driving does NOT latch",
+          all(s.feed_pose(x, y, t) for x, y, t in seq),
+          s._diverge_reason or "no trip")
+
+    # And replay the real logs if they are still here. Pinning this to the
+    # actual drives is worth more than any synthetic case: it is the evidence
+    # the threshold was chosen from.
+    import glob
+    import json as _json
+    import math as _math
+    logs = sorted(glob.glob(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "logs",
+                                         "drive_v3_2026-08-21_*.jsonl")))
+    if not logs:
+        print("      (the 2026-08-21 drive logs are not here; replay skipped)")
+    for path in logs:
+        st = []
+        for ln in open(path, encoding="utf-8"):
+            try:
+                d = _json.loads(ln)
+            except ValueError:
+                continue
+            if d.get("type") == "step":
+                st.append(d)
+        if len(st) < 100:
+            continue
+        upd = [st[0]]
+        for a, b in zip(st, st[1:]):
+            if (b["x"], b["y"]) != (a["x"], a["y"]):
+                upd.append(b)
+        trips = 0
+        lay = SafetyLayer(SafetyConfig(log_transitions=False), clock=FakeClock())
+        for p_ in upd:
+            if not lay.feed_pose(p_["x"], p_["y"], p_["t"]):
+                trips += 1
+                lay.clear_diverged()
+        biggest = max(_math.hypot(b["x"] - a["x"], b["y"] - a["y"])
+                      for a, b in zip(upd, upd[1:]))
+        check(f"no false divergence replaying {os.path.basename(path)[:28]}",
+              trips == 0,
+              f"{trips} trips over {len(upd)} pose updates; "
+              f"largest genuine step {biggest * 100:.1f} cm")
+
     print("\n" + ("ALL TESTS PASSED" if all(results)
                   else f"{results.count(False)} of {len(results)} TESTS FAILED"))
     return 0 if all(results) else 1

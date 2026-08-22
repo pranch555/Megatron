@@ -1140,9 +1140,10 @@ deployment handoff below is still open.
   observations. Do not train at 0.15 while hardware may be blind to about
   0.36 m. Re-measure later if needed, but treat 0.36 as settled for this
   retrain.
-- **`control_node_v3.py` is not yet on the fan.** `RAY_SPEC = N_RAYS` is
-  still the legacy full circle and it imports `TankPolicyV2`. Post-training
-  work, but do not discover it on drive day.
+- ~~**`control_node_v3.py` is not yet on the fan.**~~ **CLOSED 2026-08-21**,
+  see section 15. It now casts `sensor_fan.all_angles_rad()` (63 entries),
+  builds `TankPolicyV3`, and derives its safety arc from the ray ANGLES.
+  Pinned by six behavioural checks in `verify_fixlists.py`.
 
 **Length settled 2026-08-20:** the bare body is about **27 cm** long, and
 the LiDAR/front extension brings the total physical envelope to **1 ft**.
@@ -1277,3 +1278,569 @@ edge. **A grep tests the prose; only running the code tests the code.**
 
 It also prints the still-open items at the end, so they cannot quietly drop
 off the list.
+
+
+---
+
+## 15. THE 2026-08-21 DEPLOYMENT SWITCH - the node runs the v3 policy
+
+A 258-dim policy was trained (`checkpoints/2026-08-21_05-54-06`) and the
+deployment path was switched onto it. Section 14.8's last open item is closed.
+**Nothing here has been run against hardware** - the tank was disconnected.
+
+### 15.1 The checkpoint
+
+`checkpoints/2026-08-21_05-54-06/model_1300.pt`, `actor.0.weight` (128, **258**).
+
+**The run stopped at iteration 1319 without writing its final checkpoint.**
+The event file logs steps 0..1319; checkpoints land every 100, so `model_1300`
+is the newest and it is 19 iterations shy of where the run ended. The Colab
+target was 2000, so this is about 65% of the planned run. There is no
+`model_1319.pt` and no `git/` metadata (that directory exists but is empty).
+
+**It was trained from THIS tree, and that is provable.** The event file has 14
+`Reward /` tags and no `unknown_caution`. Only the Megatron tree deletes that
+term (14.4); `/mnt/ssd/simTankJetson101` still has it. The 14 tags match
+`sim/tank_task.py`'s term set exactly.
+
+Training curve, averaged over windows - flattening, not collapsed:
+
+```
+  window     mean_level  success  bump   goals  reward  noise_std
+   0-99          0.57      11.3%  13.4%   1.15  -15.7     0.36
+ 300-499         4.84      22.1%  61.6%   1.75  -41.9     0.15
+ 700-899         6.25      47.6%  78.0%   2.47  -23.9     0.15
+1100-1199        6.51      55.9%  77.4%   2.66   -5.1     0.15
+1200-1319        6.54      57.2%  77.0%   2.67   -6.2     0.15
+```
+
+Noise std sits ON the 0.15 floor from iteration ~300, which is the floor doing
+its job (section 5, run 1). `mean_level` gained 0.03 over the last 200
+iterations, so the curriculum is at its frontier.
+
+**Bump rate 77% at mean_level 6.5 looks alarming and is not, quite.** Compare
+the expert gate at fixed level 6 (14.9): 68.8% bump, 45.8% success. The policy
+is at 57.2% success against a 50.2% baseline while bumping ~8 points more.
+It beats the reflex on the metric the curriculum promotes on and does not yet
+beat it on contact. Levels 5-7 are where dynamic obstacles run at full speed
+and 13.6 names them as the case a reflex cannot express - so this is the gap
+the remaining ~700 iterations were meant to close.
+
+### 15.2 Measured in sim, which is the real quality evidence
+
+`play_v2.py --level 3 --episodes 40 --num_envs 32`, on CPU:
+
+```
+  success (settled at final goal)      85.0%
+  goals : contacts                 11.91 : 1      bar: D3 >= 3.0
+  episodes that touched anything      12.5%       bar: under 10%
+  path length ratio          median 1.016x   mean 1.286x
+  yaw sign changes                3.11 per metre
+  min clearance              p5 0.009   p50 0.212 m
+```
+
+Comfortably over the section 10 judgment bar. Contact episodes are 12.5%
+against a "under 10%" bar - the one number that misses, and it is the same
+contact gap the training curve shows.
+
+### 15.3 What changed in the deployment path
+
+`control_node_v3.py`, `sim_server.py`, `run_tank.sh`, `verify_fixlists.py`.
+
+1. **`RAY_SPEC = tuple(FAN.all_angles_rad())`** - 63 entries, 50 fan +
+   13 rear, replacing the 32-ray full circle. `ray_extractor_v2` already
+   accepted an angle list, and `web/app.js` already drew `caps.ray_angles_deg`
+   (13.7 item 4), so both followed from this one line.
+2. **`TankPolicyV3`** replaces `TankPolicyV2`, and `policy.step()` now passes
+   the **goal** - the v3 observation carries it at indices 10-12 and derives
+   the arrival-facing error at 6-8 from it (14.1, 14.2). `step()`
+   self-decimates to 12.5 Hz, so the 50 Hz call site is unchanged.
+3. **THE SAFETY FORWARD ARC IS NOW DERIVED FROM ANGLES.** This is the one
+   that would have hurt. `safety.FORWARD_ARC` is `(0,1,2,14,15)`, a SIXTEEN-ray
+   literal; `V2_FORWARD_ARC` is `(0,1,2,3,4,28,29,30,31)`, the 32-ray
+   correction. Under the 63-entry fan that second literal watches
+   **-73.5..-61.5 deg and +10.5..+19.5 deg, and MISSES DEAD AHEAD ENTIRELY**:
+
+   ```
+   dead-ahead ray is index 24, at -1.50 deg   -> not in the literal
+   derived +/-45 deg set: 30 rays, idx 10..39, -43.5..+43.5 deg
+   ```
+
+   The emergency stop would have been staring at the right flank while the
+   tank drove into a wall, and every suite would still have passed, because
+   `test_safety.py` asserts on indices and never on directions. This is
+   13.2's rule ("derive sector groups from ANGLES, never index literals") and
+   14.1's rule ("a unit-circle assertion does not test a FRAME") arriving
+   together in the last line of defence. `forward_arc()` derives it at call
+   time; `V2_FORWARD_ARC` stays for `control_node_v2.py`.
+4. **`run_tank.sh` pointed at the WRONG TREE.** `TANK_HOME` was
+   `/mnt/ssd/simTankJetson101`, the pre-08-20-evening copy, which differs in
+   two silent ways: `SENSOR_DEAD_ZONE_M` is **0.15** there against the 0.36
+   this model trained under (14.8), and its `tank_runtime_v3.py` still takes
+   the **world-frame `req_heading`** that 14.1 records as the defect. Neither
+   raises. Both just drive badly. Now `/mnt/ssd/Megatron`, and `CKPT` is the
+   new checkpoint.
+
+### 15.4 A SIXTH SILENT KILLER, and this one is in the simulator
+
+`sim_server.py`'s `SimSource` stamps odom with the tank's **sim** clock
+(`tank.t`), while `SafetyLayer` ages timestamps against the **wall** clock.
+The difference is not sensor silence, it is the loop's real-time deficit -
+and that only ever grows. On a host that cannot hold 50 Hz the watchdog
+latches `watchdog_odom` permanently and never recovers.
+
+It presents exactly as a dead sensor. Measured here: goal 1 arrived normally
+(loop held 50 Hz); goal 2 froze at (3.70, 2.16) for 56 s with `plan.ok=True`,
+`mode=AUTO`, a valid route and zero contacts, while the loop kept stepping.
+Every plausible explanation - planner, policy, goal handling - was wrong.
+
+`TankController` now takes a `clock` argument and passes it to `SafetyLayer`;
+`sim_server` passes `lambda: tank.t`. On the robot both clocks are wall time
+and the default is unchanged. With it matched, both goals arrive:
+
+```
+  goto (4.3, 3.4)   ARRIVED  1008 steps  0 contacts
+  goto (1.2, 1.2)   ARRIVED   958 steps  0 contacts   (back through the doorway)
+```
+
+This is 12.2's rule again, one turn further out: it is not enough for a
+constant to be measured from the data, **two clocks that get compared have to
+be the same clock**, and nothing in either module said which one it was.
+
+### 15.5 Verified here, and what is NOT
+
+Green after the changes: `run_all_tests.py` 8/8, all 5 `sim/tests` suites,
+`verify_fixlists.py` **57/57** (six new behavioural checks pin the fan, the
+caps, the policy class and the derived arc), `test_runtime_v3`,
+`test_runtime_v2` 26/26, `test_retrain_fixes`, `test_map_hygiene`,
+`test_floor_plane`. Plus the two-goal closed-loop drive above, through the
+real grid, planner, policy, safety layer and control loop.
+
+**NOT verified - nothing was connected:**
+
+- no I2C, no LiDAR, no FAST-LIO. Every hardware claim is untested.
+- **the bench ladder in section 8 still applies and has not been walked.**
+  Start at tracks-in-air sign checks: spin CCW -> w > 0, hand in front ->
+  the ray near index 24 shrinks, **not index 0** - index 0 is now -73.5 deg,
+  the right flank. That single change will trip anyone reading old notes.
+- `startup_scan.py` still pivots at boot, so the robot's first step has a
+  better map than any training episode had (14.3). Safe direction; launch
+  with `--no-scan` for an exact match.
+- **`--time-scale` / `speed` must stay 1.0** (13.1). V_MAX 0.3096 is
+  executable; dilation is for the old 0.5 m/s policy and would rescale
+  per-step displacement away from training.
+- `--max-wheel` stays at or below **8.18** (11.5): above it the bridge clips
+  each wheel independently and destroys the steering differential.
+
+### 15.6 The judgment call left open
+
+`model_1300` is a 65%-complete run whose curriculum was still inching up. It
+clears the sim bar at level 3 and it is honestly worse than the scripted
+expert on CONTACT at levels 5-7. **Finishing the run to 2000 iterations is
+the cheapest way to close that**, and it costs nothing but Colab time, since
+`train_v2.py --resume_ckpt` exists and the noise floor removes the
+collapsed-std resume hazard (section 5). Driving `model_1300` first is a
+reasonable way to shake out the hardware path - it is a real, working policy -
+but do not read a contact on carpet as a hardware fault before checking
+whether it is the 77% bump rate showing up.
+
+### 15.7 THE CONSOLE NOW SHOWS BOTH MAPS, AND THE REAL FAN
+
+Switching the node to the fan (15.3) left the viewer honest but incomplete: it
+drew the right ray angles onto a single map, and the single map was the
+PLANNER's. That hides the one comparison worth having.
+
+**Two map layers on one channel.** `TMAP` frames now carry `layer` in the
+header: `plan` is `world_map.WorldMap`, `obs` is the rolling
+`ray_extractor_v2.OccupancyGridV2`. The console draws the observation grid as
+a cyan overlay ON TOP of the planner's map, with a "Live map" toggle.
+
+Why it earns its place: the two maps disagree by design, about 1.3 s for a new
+wall (13.5), and without both on screen "the tank is ignoring that wall" and
+"the tank cannot see that wall yet" look identical. With both, it is one
+glance:
+
+```
+cyan present, route unchanged   it sees it, planner catching up   -> normal
+no cyan                         it genuinely cannot see it        -> sensing
+amber, no cyan over it          remembered, not currently visible -> expected
+```
+
+Rules that keep the two from drifting, all pinned by tests:
+
+- **One cell code space.** 0 unknown, 1 free, 2 occupied, 3 low hazard, the
+  last emitted only by `obs`. One JS decoder reads both layers.
+- **One encoder.** `world_map.rle_encode` was pulled out to module level so
+  the observation grid reuses it rather than growing a second copy of the
+  format. `WorldMap.encode_rle` now delegates to it.
+- **`obs` free space draws TRANSPARENT.** An overlay that paints its own free
+  cells opaque is a second floor over the planner's map, and the comparison
+  is gone. This is the one that would look fine and be useless, so
+  `tests/test_frontend.py` runs the real `app.js` under node and asserts
+  alpha 0 on codes 0 and 1 and nonzero on 2 and 3.
+- **`obs` rolls with the robot**, so its origin moves even when no cell
+  changes. Its revision is a SCAN COUNTER, not a content hash, or the overlay
+  lags the tank across the floor.
+- `map_source()` may return one `(rev, header, blob)` or a list; the server
+  keys its "already sent" bookkeeping on `layer`. A single shared counter
+  would have made each layer's arrival suppress the other's.
+
+**The fan is now drawn as what it is.** Three fixes, all the same shape as
+13.7 item 4 - a viewer that looks normal while lying:
+
+1. **Rays originate at the SENSOR**, not at the pose. The pose is the rotation
+   centre and the LiDAR sits ahead of it (14.9); drawing from the pose slid
+   the whole fan backwards by that offset, worst exactly where it matters.
+2. **The 13 rear entries are drawn as WEDGES**, not lines. Each covers 16.2
+   deg, about five fan spacings. A hairline claims a bearing the sensor never
+   measured, and drawn identically to fan rays it overstates rear resolution
+   about fivefold.
+3. **The 0.36 m blind disc is drawn**, because a short reading inside it is
+   memory rather than a live return, and the radar marks which rays are in the
+   safety arc.
+
+`caps` gained `n_fan`, `n_rear`, `fan_deg`, `rear_sector_deg`,
+`sensor_forward_offset_m`, `sensor_dead_zone_m` and `forward_arc_idx` - all
+derived, never typed, same rule as `ray_angles_deg`.
+
+**Verified:** `run_all_tests.py` 8/8 including `test_frontend` and
+`test_web_console`, `verify_fixlists.py` **64/64** (seven new checks on the
+two-layer path), all 5 `sim/tests`, and a browser stand-in connected over a
+real websocket to `sim_server` confirming both layers arrive tagged, decode to
+100% of their grids and match the node's own `codes()`.
+
+**Still not verified against hardware.** Nothing was connected.
+
+### 15.8 A SEVENTH SILENT KILLER: the divergence check was firing on jitter
+
+Found 2026-08-21 by reading the two real drive logs in `logs/`, both of which
+ran `model_1300` on the 63-ray fan. It is the same shape as the other six.
+
+`SafetyLayer.feed_pose` rejected any pose implying more than 1.2 m/s and
+LATCHED on a single sample. Its `dt` is the gap between message ARRIVALS
+(`Ros2SourceV2` sets `t_odom = time.monotonic()` in the callback), not between
+the measurements. Measured over those drives that gap ran **21 ms to 410 ms
+around a median of 80 ms**. An ordinary 2 to 3 cm step reported after a short
+gap divides out at 1.3 to 2.0 m/s and trips a check meant for teleportation.
+
+```
+                          drive 11:55     drive 13:11
+  false divergence trips        9               5
+  tank's actual average     0.124 m/s      0.085 m/s     (max 0.36)
+  largest genuine step        6.2 cm         8.1 cm      (jump limit 30 cm)
+  longest run of bad samples     1              1
+```
+
+Every trip latched and needed a human to clear the estop, which is most of why
+those drives are 84% and 19% ESTOP with only 4.6% and 27.2% in AUTO. For
+contrast the OBSTACLE stop (`blocked`) fired on 0.27% and 0.6% of steps: the
+tank was almost never stopped by something it could see.
+
+**The fix is persistence, not a looser limit.** A diverged estimator does not
+emit one bad sample, it emits nothing but bad samples, and the measured
+longest run of consecutive over-speed samples was 1. So:
+
+- the JUMP test (0.30 m) still latches on ONE sample, and it is the half that
+  catches the real thing: the recorded failure moved about 600 m per sample.
+- the SPEED test now needs `max_plausible_speed_run` (3) consecutive samples,
+  which still latches within about 240 ms of a genuine blow-up.
+
+Replaying both logs through the real `SafetyLayer`: **14 trips -> 0**, while a
+sustained 1.37 m/s with only 11 cm steps is still caught at sample 3.
+`tests/test_safety.py` groups 15 to 19 pin all of it, including the log replay
+itself, so the threshold is tied to measured data rather than to an argument.
+
+> **The rule, again: a rate is only as good as the clock under it. `dt` from
+> message ARRIVAL is not `dt` from measurement, and dividing by it turns
+> scheduling jitter into physics.**
+
+Note the loop timing this exposed and did not fix: median 19.7 ms, but 9.3% of
+steps take over 40 ms (p95 112 ms, max 262 ms), mostly replans. That is worth
+attention on its own.
+
+### 15.9 THE OVERSHOOT DIAGNOSED: the sim stops in half the distance the tank does
+
+The 2026-08-21 armed drive oscillated +/-150 deg in heading while advancing
+1.8 m in 34 s. Three hypotheses fell in sequence, each killed by a controlled
+measurement after a log inference had pointed the wrong way:
+
+1. **"Right track weak in reverse" - FALSE.** `motor_symmetry_test.py` (new,
+   bench, tracks in air): both tracks 0.98-1.02 of command, both directions,
+   0.01 rad/s mismatch. The log's apparent 27%-in-reverse was ENCODER
+   QUANTISATION: at a 1.7 ms loop step a wheel at 4 rad/s accrues 3.4 integer
+   counts, and 28% of driving steps read exactly zero.
+2. **"Yaw gain is 2x off" - FALSE.** `characterize.py` phase B, 3 runs:
+   yaw gain 0.261-0.273 at diff >= 8 vs 0.2583 assumed (1-6%), effective
+   track width 0.157-0.162 vs 0.168. The 0.10-0.12 estimate came from
+   regressing the lagged command model against pose during the oscillation
+   itself - r 0.49, slope attenuated to meaninglessness.
+3. **The real gap: the CHASSIS coasts 0.164 m; the sim coasts 0.060 m.**
+
+The third one had been measured before and DISMISSED. `tank_spec_sim.py`'s
+fall-tau note recorded phase B's 0.164 m, correctly identified that the method
+(summed |delta pose|) turns FAST-LIO jitter into distance - a parked tank
+accrues 0.033 m/s of fake path, 7.8 m over a 236 s dry-run log - and then
+drew the wrong conclusion: it kept the ENCODER number (0.079 m, tau 0.195)
+instead. Re-measured with NET displacement (jitter cancels; parked tank reads
+12 mm): 0.132 / 0.155 / 0.205 m over three runs, mean 0.164 m. The same
+number, from a method the noise argument does not touch.
+
+**Both measurements are real. The wheels turn 0.079 m worth while the chassis
+travels 0.164 m: the tank SKIDS 2.1x as it stops.** The sim couples chassis to
+wheels rigidly (`v = r * mean(wl, wr)`), so feeding it the encoder tau halves
+the stopping distance and the policy learns to brake a factor of two late. At
+W_MAX that is ~80 deg of unmodelled pivot overshoot - the oscillation, exactly.
+
+Applied (nothing trained yet):
+
+- `FALL_TAU_S` 0.195 -> **0.4556** (reproduces the chassis coast;
+  phenomenological - it fakes skid by coasting the wheels longer).
+  `FALL_TAU_S_WHEELS = 0.195` and both stopping distances recorded separately.
+- `SafetyConfig.stop_distance` 0.25 -> **0.30**: worst measured coast is
+  0.205 m; 0.25 left 45 mm.
+- `characterize.py` B2 rewritten to NET displacement + 2 cm settle ball
+  (validated on synthetic data: old method +33% error and 0.132 m on a tank
+  that never moved; new -7% and 0.006 m).
+- B1 sweep gains diffs 2, 3, 5, 6: three runs showed the yaw gain sagging 27%
+  at diff 4 (0.199 vs 0.273) - the small-correction regime - and one point is
+  not a curve. Re-run before deciding whether the sim needs the knee.
+- `test_dynamics` stopping-distance check now tracks S.STOPPING_DISTANCE_M.
+
+> **The rule this time: two instruments measuring different things do not
+> disagree. Encoders measure the wheels; the pose measures the chassis; the
+> difference IS the skid, and it was the signal, not the noise.**
+
+Suites all green after the change. **Expert gate re-run in full on the new
+coast dynamics (FALL_TAU_S 0.4556), 64 envs, 64 episodes per level, on the
+Orin GPU (15.10). GATE PASSED.**
+
+```
+lv  eps  success  ratio  flips/m  minclr   bump  stuck  tmout  goals   secs
+ 0   64   100.0%  0.878     0.99   0.434   0.0%   0.0%   0.0%   3.47    305
+ 1   65    98.5%  0.882     1.36   0.255   1.5%   1.5%   0.0%   3.48    354
+ 2   72    54.2%  0.881     3.56   0.208   6.9%   5.6%  40.3%   2.51    395
+ 3   71    67.6%  0.888     4.74   0.263   5.6%   2.8%  29.6%   2.58    373
+ 4   75    68.0%  0.875     2.95   0.195   5.3%   4.0%  28.0%   2.84    389
+ 5   66    37.9%  0.903     4.95   0.036  72.7%   6.1%  56.1%   2.15    369
+ 6   67    37.3%  0.898     4.56   0.039  73.1%   4.5%  58.2%   2.07    360
+ 7   66    50.0%  0.908     3.99   0.031  72.7%   3.0%  47.0%   2.47    378
+```
+
+Against the last pre-change table (14.9, coast 0.060 m): levels 0-1 identical
+within noise (100/96.9 -> 100/98.5), path ratio still 0.875-0.908 everywhere
+so the waypoint stream is untouched, and the failure MODES are unchanged:
+levels 2-4 on the clock, 5-7 on contact. The one consistent shift is bumps
+at levels 2-4: 3.1/2.1/7.3% -> 6.9/5.6/5.3%. A driver tuned for a 6 cm coast
+now meets clutter with 16 cm of coast, and that is the gap a retrained policy
+is expected to close by braking earlier. Level 5-6 success dipped 44/46 ->
+38/37% at 64 episodes; sampling noise at this count is about +/-6 points, so
+it is suggestive, not established.
+
+**A 64-env sanity run (200 iterations) is the remaining gate before training.**
+Its dependencies are now in the GPU venv (15.10 trap 4 for how):
+`rsl-rl-lib 3.0.1`, `tensordict 0.12.4`, `tensorboard 2.21.0`, GitPython,
+with torch verified still at 2.11.0 afterwards and `rsl_rl.runners`,
+`rsl_rl.algorithms`, `tensordict` and `tensorboard` all importing.
+torchvision was NOT needed at import and was not installed; the jp6/cu126
+index carries 0.26.0 for torch 2.11 if a future rsl_rl version demands it.
+The run itself: `./gpu_python.sh train_v2.py --num_envs 64 --max_iterations 200`.
+
+**64-env sanity run on the new coast dynamics: PASSED, 2026-08-22.** 200
+iterations in 38 min on the Orin (10-12 s/iteration, collection-bound),
+checkpoints in `logs/tank_v2/2026-08-22_16-27-05/` (`model_199.pt`).
+Against the 13.8 criteria, the reference being the last passing sanity run
+on the 0.060 m coast:
+
+```
+                              reference (13.8)      this run
+  action_oob, final            about -0.01           -0.001
+  progress                     positive throughout   NEGATIVE for 40 iters, then +0.04..0.07
+  arrival nonzero from iter    50                    ~50 (0.003 at 40-59, 0.030 at 60-79)
+  goals per episode, final     1.33                  1.67
+  mean_level, final            2.72                  2.92
+  noise std, final             0.28 (floor 0.15)     0.31
+  mean episode length, final   706                   731
+  mean reward                  -141 -> -7            -83 -> +6
+  NaN                          none                  none
+  parked (12.4 failure)        no                    no: bump 33%, goals reached
+```
+
+Every criterion holds and most land slightly ahead of the reference. **The
+one visible effect of the 2.7x longer coast is the start:** progress sat
+negative for the first 40 iterations where the reference was positive from
+the beginning, and `action_oob` took twice as long to decay. A random policy
+now overshoots everything, so the first thing it has to learn is to brake.
+It learned it.
+
+Flagged, not failed: `success_rate` is 0.000 and `timeout_rate` 1.000 at the
+end, while goals per episode is 1.67 and `arrival` pays out. Success means
+settled at the FINAL goal; at 200 iterations x 64 envs the policy collects
+respawning goals but has not learned to finish the last one. The real run
+at 4096 envs had 11% success in its first 100 iterations, so watch that
+this climbs there rather than assuming it.
+
+**Both gates are green. The retrain is cleared.** It is a Colab job: at the
+benchmarked 890 env-steps/s the Orin would need about 2.5 days for
+4096 envs x 2000 iterations, against 15-30 h on a Colab T4 (14.5).
+
+### 15.11 Two small things fixed before the run that matters
+
+**Every run's `git/` directory was empty, and now it will not be.** The
+sanity run above wrote an empty `git/` exactly as the 2026-08-21 run did.
+Cause: rsl_rl's `OnPolicyRunner` defaults `git_status_repos` to
+`[rsl_rl.__file__]`, its own pip-installed package, which has no `.git`.
+`train_v2.py` now calls `runner.add_git_repo_to_log(os.path.abspath(__file__))`
+right after building the runner, so each run stores this repo's commit hash
+and full uncommitted diff beside its checkpoints. 15.1 had to prove the
+checkpoint's provenance by counting reward tags; that should never be
+necessary again.
+
+**`tank_spec.json` is a record of the LAST `characterize.py` run, not the
+source of truth.** After the three Phase B runs it holds the final run only:
+`stopping_distance_m 0.2052`, five `turn_response` rows (diffs 4-20), and
+no `fall_tau_s` / `rise_tau_s` keys (they were never written by this
+version). The sim reads NONE of that: `FALL_TAU_S` and `STOPPING_DISTANCE_M`
+in `tank_spec_sim.py` carry the 3-run means and are what training uses. The
+only consumer is `sim/tests/test_dynamics.py` group 2, which checks the
+sim's yaw curve against whatever `turn_response` rows exist - its loop is
+generic, so the upgraded B1 sweep (9 rows) will not break it; only its
+"all five rows" wording was stale and is fixed.
+
+**Committed 2026-08-22 as `9b8a31b`** on `main`, on instruction: 54 files,
+every change in sections 15.3 to 15.11, the `checkpoints/2026-08-21_05-54-06`
+run, and the five 2026-08-21 drive logs with their FAST-LIO and LiDAR logs.
+**NOT pushed** - that was not asked. Colab trains from GitHub, so the push
+has to happen before the retrain or it trains on the old 0.195 s coast.
+
+Two machine-side things that had to be done to make that commit honest,
+both reversible, neither global:
+
+- **`git-lfs` was not installed**, while `.gitattributes` routes every
+  `logs/*.jsonl` and `logs/*.log` through LFS and HEAD stores the old logs
+  as 128-byte pointers (the old logs on disk here ARE pointers; their
+  content was never fetched to this machine). Without the binary, `git add`
+  would have committed 125 MB of raw JSON, a 77 MB blob among it, into
+  history forever. Installed the official v3.7.1 linux-arm64 build into
+  `~/.local/bin` (on PATH; sha256 verified against the release manifest)
+  and ran `git lfs install --local`, so the filter is configured for THIS
+  repo only. The commit was guarded: every staged log was checked to be a
+  pointer before committing, and all 15 were. 126 MB sits in `.git/lfs`
+  waiting for the push; with the ~280 MB already on GitHub that is well
+  inside the 1 GB free LFS quota.
+- **No git identity was configured.** Set `user.name`/`user.email`
+  repo-locally to the identity on the two existing commits.
+
+`logs/tank_v2/` (the sanity run) stays out by `.gitignore`, deliberately.
+
+### 15.10 GPU venv for the sim, separate from the deployment venv
+
+`/mnt/ssd/tank_venv` carries `torch 2.13.0+cpu` - the generic pip wheel, which
+cannot see the Orin's GPU. The JetPack 6 (L4T R36.4.7, CUDA 12.6) CUDA build
+comes from NVIDIA's own index, `https://pypi.jetson-ai-lab.io/jp6/cu126`.
+
+Installed into a SEPARATE venv, `/mnt/ssd/tank_venv_gpu`, on purpose: the
+deployment venv is what the robot drives on and swapping its torch is not a
+change to make on a drive day. Use the GPU venv for `expert_gate.py`,
+`play_v2.py` and any sim work; keep `run_tank.sh` on `tank_venv`.
+
+**Two traps hit on the way, both logged so they are not re-hit:**
+
+1. `python3 -m venv` fails here: `ensurepip` is not installed and adding it
+   needs `sudo apt install python3.10-venv`. No-root workaround that works:
+   `python3 -m venv --without-pip`, then drive installs with the deployment
+   venv's pip pointed at the new interpreter,
+   `/mnt/ssd/tank_venv/bin/python -m pip --python /mnt/ssd/tank_venv_gpu/bin/python install ...`.
+2. **Do NOT add pypi.org as an extra index when installing torch.** pip takes
+   the highest version across all indexes, and pypi now ships aarch64 CUDA
+   wheels, so it chose `torch 2.13.0+cu130` over the JetPack builds. That
+   wheel imports fine and then reports `cuda: False` with "NVIDIA driver too
+   old (found 12060)" - the Orin driver is CUDA 12.6 and cannot run a CUDA
+   13 build. The jp6/cu126 index offers exactly 2.11.0, 2.10.0, 2.9.1 and
+   2.8.0; install the pin from that index ONLY with `--no-deps`, then fetch
+   the pure-Python deps (filelock, sympy, networkx, jinja2,
+   typing_extensions, fsspec, numpy) from pypi in a second step.
+3. **The JetPack torch wheel links `libcudss.so.0` and does not declare it**,
+   so `--no-deps` leaves `import torch` failing with that name. The index has
+   `nvidia-cudss-cu12 0.8.0.10`. But that package's RPATH is
+   `$ORIGIN:$ORIGIN/../../cublas/lib` and it NEEDs `libcublas.so.12`, so
+   installing it drags in pip's `nvidia-cublas-cu12 12.9` and torch then
+   LOADS cuBLAS 12.9 instead of the system 12.6 - `cudaMalloc` of 2 GB
+   works, elementwise ops work, and every matmul dies with
+   `CUBLAS_STATUS_ALLOC_FAILED when calling cublasCreate`. The tell was
+   `CUBLAS_LOGINFO_DBG=1 CUBLAS_LOGDEST_DBG=stderr`, which printed
+   `cuBLAS (v12.9.2)` while `ldd` swore torch linked 12.6.1.4 - both were in
+   the process and the 12.9 symbols won. **Fix:** uninstall
+   `nvidia-cublas-cu12 nvidia-cuda-nvrtc-cu12 cuda-toolkit` from the venv and
+   expose ONLY cuDSS through a directory holding a single symlink,
+   `/mnt/ssd/tank_venv_gpu/cudss_only/libcudss.so.0`, on `LD_LIBRARY_PATH`.
+   Every other CUDA library then resolves to the system's 12.6 copy.
+
+**The working recipe is wrapped in `gpu_python.sh`** so the `LD_LIBRARY_PATH`
+requirement cannot be forgotten:
+
+```
+./gpu_python.sh expert_gate.py --num_envs 64 --episodes 64
+./gpu_python.sh play_v2.py --checkpoint checkpoints/2026-08-21_05-54-06/model_1300.pt --level 3
+```
+
+4. **`pip install rsl-rl-lib` would silently REPLACE the CUDA torch.**
+   `rsl-rl-lib 3.0.1` declares `torchvision>=0.5.0`; pypi has no torchvision
+   for an aarch64 CUDA-12.6 torch, so the resolver picks torchvision 0.28,
+   which pins torch 2.13.0 (CUDA 13), and a `--dry-run` showed it would
+   install `torch-2.13.0` plus the entire cu13 library set over the working
+   2.11.0. Caught by `pip install --dry-run` before it ran. Install the
+   training deps with `--no-deps` (`rsl-rl-lib==3.0.1`, `tensordict==0.12.*`
+   which is the pairing for torch 2.11) and fetch their pure-Python deps
+   (tensorboard, GitPython, cloudpickle, packaging, orjson, pyvers)
+   separately. **Always `--dry-run` first in this venv**; pip's resolver will
+   take any excuse to "upgrade" torch off the JetPack build.
+
+Verified: `torch 2.11.0`, built against CUDA 12.6, `cuda: True`, device
+`Orin`, 1024x1024 matmul correct, 2 GB device allocation succeeds. The
+`NvMapMemAllocInternalTagged: error 12` lines printed at CUDA init are benign
+(a pinned-memory probe that falls back) and are filtered by the wrapper's
+callers where they would clutter a table.
+
+Expectation, stated before measuring: at 64 envs the sim is kernel-launch
+bound, not FLOP bound, so the Orin's 1024-core GPU may not beat its 6 CPU
+cores by much. The GPU earns its keep at 4096 envs, which is the training
+size.
+
+**Measured, expert gate level 0, 64 envs x 64 episodes, same seed:**
+
+```
+                 success  ratio  goals   secs
+  CPU (tank_venv)  100.0%  0.871   3.34    325
+  GPU (Orin)       100.0%  0.878   3.47    305     6% faster, i.e. not faster
+```
+
+During the GPU run the worker thread sat at 94% of one CPU core while GR3D
+swung 16-89%: the CPU issuing kernel launches is the bottleneck, and the GPU
+is waiting on it. **At 64 envs, run the gate wherever is convenient; the
+device does not matter.**
+
+**Throughput of the bare `TankTask.step()` vs batch size**, built and stepped
+exactly as `expert_gate.run_level` does, level 2, 30 timed steps. Measured
+WHILE the GPU gate was running, so both columns are contended and the
+absolute numbers are pessimistic; the ratios are what matter:
+
+```
+                   64 envs            512 envs
+  CPU               75 env-steps/s     229 env-steps/s
+  GPU (Orin)       187 env-steps/s     890 env-steps/s
+  GPU / CPU         2.5x               3.9x
+  GPU 512 / GPU 64                     4.8x per env-step
+```
+
+Two conclusions:
+
+- The GPU gate was only 6% faster than the CPU gate at 64 envs while the
+  bare step is 2.5x faster there, so the gate's time is NOT in the sim: it is
+  in the scripted driver's per-step CPU work around it. A bigger batch does
+  not shrink that, which is why the gate saw no gain.
+- The GPU's advantage grows with batch (4.8x more env-steps per second at
+  512 than at 64), so for anything that is sim-bound - `play_v2.py`, the
+  64-env sanity run, any future training on this box - use the GPU venv and
+  the largest batch memory allows. For the GATE, if more statistical power is
+  wanted, raise `--num_envs` and `--episodes` together (e.g. 256/256) rather
+  than expecting the same 64 episodes to finish sooner.
