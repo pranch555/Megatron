@@ -122,6 +122,13 @@ def test_torch():
 
     c = 0.5 * nc * 0.05
     t.dyn.x[:], t.dyn.y[:], t.dyn.yaw[:] = c + 0.013, c - 0.017, 0.0
+    # This group is pure GEOMETRY: given a pose, where do the waypoints
+    # land. The 2026-08-23 pose lag would feed the descent a pose from up
+    # to 400 ms ago - realistic on the robot, and exactly what makes this
+    # measurement meaningless. Pinned off; the lag has its own group in
+    # sim/tests/test_tank_task.py.
+    t.set_pose_lag(False)
+    t.set_vel_lag(False)
     for d in (t.drift_x, t.drift_y, t.drift_yaw):
         d[:] = 0.0
 

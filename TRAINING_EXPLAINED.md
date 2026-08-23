@@ -2,6 +2,24 @@
 
 Written 2026-08-20, after the changes in CLAUDE.md section 14.
 
+> **STALE IN THREE PLACES SINCE 2026-08-23. Read CLAUDE.md section 17 with
+> this file.** Everything here about the shape of the problem, the PPO loop
+> and the curriculum still holds. Three things it describes have changed:
+>
+> - **obs 0-12 are LATE.** The believed pose is now delivered 40 to 400 ms
+>   behind the true one, because FAST-LIO's is (17.2). This file describes
+>   it as the true pose plus a drift walk, which is what it was.
+> - **obs 13/14 are LATE AND LOW.** The tank's sense of its own velocity is
+>   now delivered 100 to 240 ms late at a gain of 0.79 to 1.01, because the
+>   robot's encoders are (17.3). This file describes them as exact.
+> - **There is a fifteenth reward term, `yaw_rate`**, the `|dw/dt|`
+>   smoothness penalty at -0.15, measured at 1.80% of the expert's reward
+>   mass (17.4).
+>
+> The reward-mass tables below therefore predate the new term and the two
+> delays. The method for re-measuring them is unchanged and is the point of
+> this file.
+
 `TRAINING_CHANGES.md` is the list of WHAT was changed and why. This file is
 the other half: how the whole thing actually works, so that when a training
 run misbehaves you can reason about it instead of guessing. Every number in

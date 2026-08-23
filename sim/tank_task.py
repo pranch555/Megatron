@@ -285,6 +285,35 @@ CROSS_YAW_KICK = 2.5        # rad/s of yaw disturbance per metre of item height
 CLIMB_V_MIN = 0.08          # m/s below which a near-clearance item stops it
 CLIMB_FREE_H = 0.012        # anything under this crosses at any speed
 W_ACTION_RATE = -0.02
+
+# YAW SMOOTHNESS, added 2026-08-23. The weight below is MEASURED, not
+# chosen; see the calibration note under `yaw_rate` in _reward().
+#
+# WHY THIS TERM AND NOT ANOTHER. CLAUDE.md 13.4 deleted the dither penalty
+# and left a standing instruction: "If wobble survives, penalise |dw/dt|,
+# NEVER a count of zero crossings." Wobble survived - model_1999 measures
+# 4.55 yaw sign changes per metre against model_1300's 3.11 - and the two
+# previous attempts failed in ways that name the form this one must take:
+#   - the QUADRATIC form measured 1540x too small to decide anything, so
+#     this is LINEAR in |dw|, which keeps a gradient where the motion is
+#     small, which is exactly where wobble lives
+#   - the FLAT PER-FLIP cost made dithering 37% worse, so this prices the
+#     total variation of the yaw rate, which is a continuous quantity a
+#     policy can reduce by degrees rather than a threshold it can game
+#
+# AND WHY IT IS |dw|, NOT |w|. A penalty on the yaw rate itself would make
+# turning expensive, and CLAUDE.md 13.1 records what that costs: W_MAX was
+# 0.6 precisely because turning was priced as a nuisance, the tank could not
+# curve into its own arrival circle, and it orbited. A penalty on the
+# CHANGE is free for a steady turn of any size and only bites on shaking.
+# A necessary 180 costs 2 x w_peak of it, once.
+#
+# Charged on the ACHIEVED yaw rate, not on the action. The action delta is
+# already priced by W_ACTION_RATE, and what the tank is actually being
+# asked to stop doing is physically shaking - which is downstream of the
+# EMA, the saturation, the quantiser and the deadband, none of which the
+# action can see.
+W_YAW_RATE = -0.15              # per (|dw| / W_MAX) per body step; MEASURED
 W_WAYPOINT = 2.0
 W_TIME = -0.01
 # BOOTSTRAP FORWARD BONUS, added 2026-08-18 after the 200-iteration gate.
@@ -530,6 +559,45 @@ class TankTask:
         self.drift_x, self.drift_y, self.drift_yaw = z(), z(), z()
         self.drift_rate_xy = z()
         self.drift_rate_yaw = z()
+
+        # POSE LAG (2026-08-23). Drift alone made the believed pose noisy but
+        # never LATE, and late is the half that makes a heading loop
+        # overshoot. A ring of past true poses, delivered `pose_lag` body
+        # steps behind. Yaw is stored as sin/cos so the ring can be averaged
+        # or interpolated later without wrap bugs, and so a reset cannot
+        # leave a discontinuity in it.
+        d = S.POSE_LAG_DEPTH
+        self.pose_ring_x = torch.zeros((self.n, d), dtype=torch.float32,
+                                       device=self.device)
+        self.pose_ring_y = torch.zeros_like(self.pose_ring_x)
+        self.pose_ring_s = torch.zeros_like(self.pose_ring_x)
+        self.pose_ring_c = torch.ones_like(self.pose_ring_x)
+        self.pose_lag = torch.full((self.n,), S.POSE_LAG_STEPS_NOMINAL,
+                                   dtype=torch.long, device=self.device)
+        self._pose_head = 0
+        # Tests and deterministic evaluation can zero this to get the old
+        # exact-pose behaviour back; see set_pose_lag().
+        self._pose_lag_enabled = True
+
+        # Yaw rate one body step ago, for the W_YAW_RATE smoothness term.
+        # Body state, not action state: it must follow the ACHIEVED rate.
+        self.prev_w = z()
+
+        # PROPRIOCEPTION LAG (2026-08-23). obs 13/14 used to be the exact
+        # instantaneous true velocities - the only two channels in the
+        # whole vector with neither delay nor noise - while the robot
+        # supplies an estimate that is late and low. See
+        # S.VEL_LAG_STEPS_RANGE for the measurement.
+        dv = S.VEL_LAG_DEPTH
+        self.vel_ring_v = torch.zeros((self.n, dv), dtype=torch.float32,
+                                      device=self.device)
+        self.vel_ring_w = torch.zeros_like(self.vel_ring_v)
+        self.vel_lag = torch.full((self.n,), S.VEL_LAG_STEPS_NOMINAL,
+                                  dtype=torch.long, device=self.device)
+        self.vel_obs_gain = torch.ones(self.n, dtype=torch.float32,
+                                       device=self.device)
+        self._vel_head = 0
+        self._vel_lag_enabled = True
 
         self.settle = zl()
         self.steps = zl()
@@ -1075,6 +1143,7 @@ class TankTask:
             -torch.ones(idx.numel(), device=self.device),
             torch.ones(idx.numel(), device=self.device))
         self.prev_action[idx] = 0.0
+        self.prev_w[idx] = 0.0
         self.wp_paid[idx] = False
 
         # latency and pose drift, rolled per episode (plan D 3.4, K 4.1, M)
@@ -1086,6 +1155,25 @@ class TankTask:
         self.drift_x[idx] = 0.0
         self.drift_y[idx] = 0.0
         self.drift_yaw[idx] = 0.0
+        self.prime_pose_ring(idx)
+        self.prime_vel_ring(idx)
+        if self._vel_lag_enabled:
+            lo, hi = S.VEL_LAG_STEPS_RANGE
+            self.vel_lag[idx] = torch.randint(
+                lo, hi + 1, (idx.numel(),), device=self.device)
+            g0, g1 = S.RAND_VEL_OBS_GAIN
+            self.vel_obs_gain[idx] = (torch.rand(idx.numel(),
+                                                 device=self.device)
+                                      * (g1 - g0) + g0)
+        else:
+            self.vel_lag[idx] = 0
+            self.vel_obs_gain[idx] = 1.0
+        if self._pose_lag_enabled:
+            lo, hi = S.POSE_LAG_STEPS_RANGE
+            self.pose_lag[idx] = torch.randint(
+                lo, hi + 1, (idx.numel(),), device=self.device)
+        else:
+            self.pose_lag[idx] = 0
         self.drift_rate_xy[idx] = (torch.rand(idx.numel(), device=self.device)
                                    * S.RAND_POSE_DRIFT_XY)
         self.drift_rate_yaw[idx] = (torch.rand(idx.numel(), device=self.device)
@@ -1131,12 +1219,132 @@ class TankTask:
     # --------------------------------------------------------------- sensing
 
     def believed_pose(self) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """The pose the robot THINKS it has: true pose plus the drift walk.
+        """The pose the robot THINKS it has: a LATE true pose, plus drift.
+
         Observations and waypoint descent use this; reward, collision and
-        the sensor's physical origin use the true pose."""
-        return (self.dyn.x + self.drift_x,
-                self.dyn.y + self.drift_y,
-                self.dyn.yaw + self.drift_yaw)
+        the sensor's physical origin use the true pose.
+
+        The lag is the important half and it is new. FAST-LIO's estimate
+        runs about 300 ms behind the chassis (S.POSE_LAG_STEPS_RANGE), and a
+        heading estimate that old under-reads a turn by `w * lag` - 34 deg
+        at W_MAX against a 300 ms lag. Without it the policy learns a
+        tighter heading loop than the robot can run, and closing a loop that
+        tight on a delayed measurement is what oscillates.
+        """
+        # Disabled bypasses the ring entirely rather than reading it at
+        # lag 0. Reading at lag 0 still returns the last PUSH, so a test
+        # that writes the pose directly and reads the observation without
+        # stepping would silently get the previous value - which is a
+        # footgun, and the kind that reads as a scene bug.
+        if not self._pose_lag_enabled:
+            return (self.dyn.x + self.drift_x,
+                    self.dyn.y + self.drift_y,
+                    self.dyn.yaw + self.drift_yaw)
+        b = torch.arange(self.n, device=self.device)
+        i = (self._pose_head - self.pose_lag) % S.POSE_LAG_DEPTH
+        yaw = torch.atan2(self.pose_ring_s[b, i], self.pose_ring_c[b, i])
+        return (self.pose_ring_x[b, i] + self.drift_x,
+                self.pose_ring_y[b, i] + self.drift_y,
+                yaw + self.drift_yaw)
+
+    def believed_vel(self) -> Tuple[torch.Tensor, torch.Tensor]:
+        """The body velocities the robot THINKS it has, for obs 13/14.
+
+        Late and slightly low, because that is what an encoder-derived
+        estimate is: measured gain 0.79-1.01 against the chassis at
+        110-214 ms of lag (S.VEL_LAG_STEPS_RANGE). Reward, collision and
+        the dynamics always use the true `dyn.v` / `dyn.w`.
+        """
+        if not self._vel_lag_enabled:
+            return self.dyn.v, self.dyn.w        # bypass, do not read a ring
+        b = torch.arange(self.n, device=self.device)
+        i = (self._vel_head - self.vel_lag) % S.VEL_LAG_DEPTH
+        return (self.vel_ring_v[b, i] * self.vel_obs_gain,
+                self.vel_ring_w[b, i] * self.vel_obs_gain)
+
+    def set_vel_lag(self, enabled: bool) -> None:
+        """Turn the proprioception delay and gain error off, for tests and
+        for any before/after against the pre-2026-08-23 behaviour."""
+        self._vel_lag_enabled = bool(enabled)
+        # As with set_pose_lag: re-enabling restores the nominal rather than
+        # leaving the zeros behind.
+        self.vel_lag[:] = (S.VEL_LAG_STEPS_NOMINAL if enabled else 0)
+        if not enabled:
+            self.vel_obs_gain[:] = 1.0
+
+    def _push_vel(self) -> None:
+        """Record the TRUE body velocities into the lag ring."""
+        self._vel_head = (self._vel_head + 1) % S.VEL_LAG_DEPTH
+        h = self._vel_head
+        self.vel_ring_v[:, h] = self.dyn.v
+        self.vel_ring_w[:, h] = self.dyn.w
+
+    def prime_vel_ring(self, idx: Optional[torch.Tensor] = None) -> None:
+        """Flood the velocity ring with the current true velocities."""
+        if idx is None:
+            idx = torch.arange(self.n, device=self.device)
+        if idx.numel() == 0:
+            return
+        self.vel_ring_v[idx] = self.dyn.v[idx].unsqueeze(1)
+        self.vel_ring_w[idx] = self.dyn.w[idx].unsqueeze(1)
+
+    def prime_pose_ring(self, idx: Optional[torch.Tensor] = None) -> None:
+        """Flood the pose lag ring with the CURRENT true pose.
+
+        Call after any teleport. Without it a reset env spends its first
+        `pose_lag` steps believing it is still wherever it was before the
+        teleport, which is not a lag - it is a different room, and it would
+        read as a catastrophic localisation failure the robot never has.
+        """
+        if idx is None:
+            idx = torch.arange(self.n, device=self.device)
+        if idx.numel() == 0:
+            return
+        self.pose_ring_x[idx] = self.dyn.x[idx].unsqueeze(1)
+        self.pose_ring_y[idx] = self.dyn.y[idx].unsqueeze(1)
+        self.pose_ring_s[idx] = torch.sin(self.dyn.yaw[idx]).unsqueeze(1)
+        self.pose_ring_c[idx] = torch.cos(self.dyn.yaw[idx]).unsqueeze(1)
+
+    def set_nominal(self) -> None:
+        """Pin the TASK-level randomisation to its measured centre, and the
+        dynamics with it. For deterministic grading (`play_v2 --nominal`).
+
+        This pins the two observation delays to their NOMINAL values rather
+        than switching them off. They are real properties of the robot, not
+        noise: grading with them off would grade a machine that does not
+        exist, and would flatter any policy that had learned to lead them.
+        `set_pose_lag(False)` / `set_vel_lag(False)` are the switches, and
+        they are for tests that need an exact scene.
+        """
+        self.pose_lag[:] = S.POSE_LAG_STEPS_NOMINAL
+        self.vel_lag[:] = S.VEL_LAG_STEPS_NOMINAL
+        self.vel_obs_gain[:] = 1.0
+        self.dyn.set_nominal()
+
+    def set_pose_lag(self, enabled: bool) -> None:
+        """Turn the pose transport delay on or off for every environment.
+
+        Off means `believed_pose()` reads the current true pose again, which
+        is what the scene-exact tests and any before/after comparison
+        against the pre-2026-08-23 behaviour need. The drift walk is
+        unaffected either way.
+        """
+        self._pose_lag_enabled = bool(enabled)
+        # Re-enabling restores the NOMINAL lag rather than leaving the zeros
+        # the disable wrote. Otherwise a task could sit "enabled" with a lag
+        # of zero until its next reset, which is a state that reads as the
+        # model being off while every check says it is on.
+        self.pose_lag[:] = (S.POSE_LAG_STEPS_NOMINAL if enabled else 0)
+
+    def _push_pose(self) -> None:
+        """Record the current TRUE pose into the lag ring. Called once per
+        body step, before the observation is built."""
+        self._pose_head = (self._pose_head + 1) % S.POSE_LAG_DEPTH
+        h = self._pose_head
+        self.pose_ring_x[:, h] = self.dyn.x
+        self.pose_ring_y[:, h] = self.dyn.y
+        self.pose_ring_s[:, h] = torch.sin(self.dyn.yaw)
+        self.pose_ring_c[:, h] = torch.cos(self.dyn.yaw)
 
     def _scan(self) -> Tuple[torch.Tensor, torch.Tensor]:
         """March the accumulated grid into a fresh (rays, valid) frame, with
@@ -1269,8 +1477,12 @@ class TankTask:
         o[:, 11] = torch.sin(gbear)
         o[:, 12] = torch.cos(gbear)
 
-        o[:, 13] = self.dyn.v / S.V_MAX
-        o[:, 14] = self.dyn.w / S.W_MAX
+        # The tank's sense of its own motion is LATE and slightly LOW, as
+        # an encoder-derived estimate is. It used to be exact truth here
+        # and a fiction on the robot; see believed_vel().
+        bv, bw = self.believed_vel()
+        o[:, 13] = bv / S.V_MAX
+        o[:, 14] = bw / S.W_MAX
         o[:, 15] = self.dyn.cmd_v / S.V_MAX
         o[:, 16] = self.dyn.cmd_w / S.W_MAX
         o[:, 17:19] = self.prev_action
@@ -1397,6 +1609,13 @@ class TankTask:
         self.steps += 1
         self._tick += 1
 
+        # The TRUE pose enters the lag ring every body step; believed_pose()
+        # reads it back `pose_lag` steps later. Pushed BEFORE the drift walk
+        # advances so the two error sources compose in the documented order:
+        # a late pose, then a walk on top of it.
+        self._push_pose()
+        self._push_vel()
+
         # the believed pose walks away from the true one (plan K 4.1)
         k = self.n
         self.drift_x += torch.randn(k, device=self.device) * self.drift_rate_xy
@@ -1415,6 +1634,8 @@ class TankTask:
             self._refresh()
 
         rew, done, info = self._reward(a, a_raw)
+        # AFTER the reward, or the term reads zero on every step.
+        self.prev_w = self.dyn.w.clone()
 
         # The rotating replan (plan B.1: every ~2 s per env). The plan field
         # comes from the ACCUMULATED grid, which changes as the robot sweeps,
@@ -1509,6 +1730,43 @@ class TankTask:
         # -- action rate ----------------------------------------------------
         da = a - self.prev_action
         terms["action_rate"] = W_ACTION_RATE * (da * da).sum(dim=1)
+
+        # -- yaw smoothness, the |dw/dt| term CLAUDE.md 13.4 prescribes -----
+        #
+        # CALIBRATION, so this number can be CHECKED and not merely trusted
+        # (13.6b). dt is fixed, so |dw|/dt and |dw| differ by a constant and
+        # the constant is folded into the weight; |dw| is normalised by
+        # W_MAX so the weight reads as "cost of swinging the yaw rate
+        # through its whole range once".
+        #
+        # MEASURED 2026-08-23, 64 envs spread over all 8 levels, 200 policy
+        # steps each, at the W_YAW_RATE below - not chosen, and not
+        # inherited from either failed attempt:
+        #
+        #                    per policy step   share of |reward mass|
+        #   expert driver        -0.00719              1.80%
+        #   random policy        -0.01342              4.71%
+        #
+        # Three things that table has to show, and does:
+        #   1. NOT INERT. `action_rate` sits at 0.14% and CLAUDE.md 12.3
+        #      calls that class of term "not behaving, not measuring".
+        #      1.80% is 13x it.
+        #   2. IT DISCRIMINATES. 2.6x heavier for a policy that shakes
+        #      (37.2 yaw sign changes per metre) than for one that does not
+        #      (4.03), which is the whole job.
+        #   3. IT DOES NOT RE-RANK GOOD DRIVING. The expert's net reward is
+        #      +0.177 per step with this term and +0.175 without it, and
+        #      `progress` still leads at 34%. A term that changed the
+        #      ordering would be a new task, not a smoothness nudge - see
+        #      CLAUDE.md 16.13 for what that costs.
+        #
+        # A full 180 at W_MAX pays it twice, spin up and spin down, for
+        # about -0.29 against the +10 arrival it is on the way to. Turning
+        # stays clearly worth it. If wobble survives the next run, raise
+        # this before inventing a fourth form: -0.25 was measured at 2.96%
+        # expert / 7.61% random and was left on the table deliberately.
+        dw = (self.dyn.w - self.prev_w).abs() / S.W_MAX
+        terms["yaw_rate"] = W_YAW_RATE * dw
 
         # -- raw action outside the box, see the W_ACTION_OOB note ----------
         if a_raw is not None:

@@ -57,7 +57,25 @@ class SafetyConfig:
     stop_distance: float = 0.30
     forward_arc: tuple = FORWARD_ARC
     max_wheel_radps: float = 18.0    # lower this hard for the first drives
-    odom_max_age: float = 0.15       # s, FAST-LIO2 runs well above 50 Hz
+    # ODOM AGE. Was 0.15 s, justified as "FAST-LIO2 runs well above 50 Hz".
+    # It does not. Measured over the 2026-08-21/22 drive logs, the interval
+    # between DISTINCT poses is median 80.1 ms - 12.5 Hz, matching the L2's
+    # own cloud rate - with p90 100-168 ms and a maximum of 410 ms.
+    #
+    # So the old threshold sat below the p90 of the normal publish interval
+    # and fired constantly on a perfectly healthy estimator. Measured
+    # consequence, `state == "watchdog_odom"` with both wheels zeroed:
+    # 660 steps in one drive, 105 in another, and 800 of 4582 - 17.5% - in
+    # a third. That is not a watchdog, it is a stutter, and it is the same
+    # failure shape as CLAUDE.md 15.8: a threshold set from a BELIEVED rate
+    # rather than a measured one.
+    #
+    # 0.45 s is three median publish intervals and sits above the measured
+    # maximum gap of 0.41 s, so a healthy estimator never trips it, while a
+    # genuinely dead one is caught in under half a second. The divergence
+    # test (below) is what catches a LYING estimator; this one only has to
+    # catch a SILENT one, and those two jobs want different numbers.
+    odom_max_age: float = 0.45       # s; measured median gap 80 ms, max 410
     scan_max_age: float = 0.50       # s, extractor runs at ~10 Hz
     require_goal: bool = True
     # Localisation plausibility. FAST-LIO can diverge outright - after fast

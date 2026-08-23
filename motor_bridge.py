@@ -34,6 +34,7 @@ a simulated board (see tests/test_motor_bridge.py).
 
 from __future__ import annotations
 
+import collections
 import json
 import math
 import time
@@ -249,6 +250,11 @@ class MotorBridge:
         self.write_errors = 0           # the bus raised
         self.max_counts = int(cfg.get("max_speed_counts", 100))
         self.ema = float(cfg.get("speed_ema", 0.0))
+        # windowed encoder differentiation, see read_wheel_speeds_windowed
+        self._hist: "collections.deque" = collections.deque(maxlen=256)
+        self._wjl = 0.0
+        self._wjr = 0.0
+        self.speed_window_ok = False
 
         # The channels dict decides the chassis layout: four named wheels for a
         # 4-motor chassis, or plain left/right for a 2-motor differential one.
@@ -442,6 +448,62 @@ class MotorBridge:
 
     # -- sensing ------------------------------------------------------------
 
+    # THE WINDOW, and why the per-tick read was rejected in 2026-08-19.
+    #
+    # `read_wheel_speeds` differences the cumulative counts over ONE control
+    # tick. At 20 ms and 4 rad/s a wheel accrues 3.4 integer counts, and the
+    # board batches its registers, so individual ticks read zero and then
+    # burst. Measured over the 2026-08-21 drive logs: during a boot pivot
+    # that demonstrably delivered 96% of its commanded rotation, 17.3% of
+    # ticks read BOTH tracks as stopped. That is what "the encoders are
+    # garbage" meant, and per tick it is true.
+    #
+    # Integrated over a window it is not true at all. The same logs, with a
+    # +-150 ms window, give an encoder-derived yaw rate that tracks the
+    # FAST-LIO chassis yaw at slope 0.79-1.01 with r >= 0.94 and only
+    # 110-214 ms of lag - by a distance the best proprioception this robot
+    # has. The batching averages out because over 150 ms every count the
+    # board withheld has arrived.
+    #
+    # The price is a group delay of about half the window, which is why the
+    # window is no longer than it has to be.
+    SPEED_WINDOW_S = 0.15
+
+    def read_wheel_speeds_windowed(self, window_s: float = SPEED_WINDOW_S
+                                   ) -> tuple[float, float]:
+        """(jl, jr) in rad/s, differenced over `window_s` rather than one
+        tick. Returns (0.0, 0.0) until the history spans the window.
+
+        `self.speed_window_ok` records whether the last call had a real
+        window under it, so a caller can fall back rather than feed a
+        confident zero to a policy - CLAUDE.md 11.3 defect 2 is what a
+        confident zero does.
+        """
+        counts = self.board.read_encoders()
+        now = self._clock()
+        self._hist.append((now, tuple(counts)))
+        while len(self._hist) > 2 and now - self._hist[1][0] >= window_s:
+            self._hist.popleft()
+        t0, c0 = self._hist[0]
+        dt = now - t0
+        if dt < window_s * 0.5:
+            self.speed_window_ok = False
+            return self._wjl, self._wjr
+        radps = {}
+        for name in self.wheel_keys:
+            ch = self.channels[name]
+            d = counts[ch] - c0[ch]
+            if d > (1 << 31):
+                d -= INT32_SPAN
+            elif d < -(1 << 31):
+                d += INT32_SPAN
+            revs = (d * self.enc_signs[name]) / self.counts_per_rev
+            radps[name] = revs * 2.0 * math.pi / dt
+        self._wjl = sum(radps[n] for n in self.left_keys) / len(self.left_keys)
+        self._wjr = sum(radps[n] for n in self.right_keys) / len(self.right_keys)
+        self.speed_window_ok = True
+        return self._wjl, self._wjr
+
     def read_wheel_speeds(self) -> tuple[float, float]:
         """(jl, jr) in rad/s, the mean of each side's two wheels.
 
@@ -489,6 +551,10 @@ class MotorBridge:
         self._last_t = None
         self._jl = 0.0
         self._jr = 0.0
+        self._hist.clear()
+        self._wjl = 0.0
+        self._wjr = 0.0
+        self.speed_window_ok = False
 
     # -- lifecycle ----------------------------------------------------------
 

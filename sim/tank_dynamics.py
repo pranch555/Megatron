@@ -95,6 +95,12 @@ class TankDynamics:
         # wheel-speed bias was smaller than the int8 quantisation step, so it
         # rounded away to nothing or a full count - see tank_spec_sim.
         self.yaw_pull = z()              # rad of yaw per metre, + is leftward
+        # Motor stiction: a small commanded wheel speed does not fully
+        # execute. Measured, and previously not modelled at all - see
+        # tank_spec_sim.STICTION_KNEE_RADPS for the table and why the two
+        # parameters are randomised rather than pinned.
+        self.stiction_knee = o(S.STICTION_KNEE_RADPS)
+        self.stiction_frac = o(S.STICTION_FRAC)
 
         self._rise_x = tuple(k[0] for k in S.RISE_TAU_KNOTS)
         self._rise_y = tuple(k[1] for k in S.RISE_TAU_KNOTS)
@@ -132,6 +138,8 @@ class TankDynamics:
         self.tau_scale[idx] = u(*S.RAND_TAU_SCALE)
         self.wheel_max[idx] = S.WHEEL_MAX_RADPS * u(*S.RAND_BATTERY)
         self.yaw_pull[idx] = u(*S.RAND_YAW_PULL)
+        self.stiction_knee[idx] = u(*S.RAND_STICTION_KNEE)
+        self.stiction_frac[idx] = u(*S.RAND_STICTION_FRAC)
 
     def set_nominal(self) -> None:
         """Pin every randomised parameter to its measured value. Used by the
@@ -141,6 +149,8 @@ class TankDynamics:
         self.tau_scale[:] = 1.0
         self.wheel_max[:] = S.WHEEL_MAX_RADPS
         self.yaw_pull[:] = 0.0
+        self.stiction_knee[:] = S.STICTION_KNEE_RADPS
+        self.stiction_frac[:] = S.STICTION_FRAC
 
     # ------------------------------------------------------------ conversion
 
@@ -170,6 +180,32 @@ class TankDynamics:
         counts = torch.round(omega * S.COUNTS_PER_RADPS)
         counts = counts.clamp(-S.MAX_SPEED_COUNTS, S.MAX_SPEED_COUNTS)
         return counts / S.COUNTS_PER_RADPS
+
+    def _stiction(self, target: torch.Tensor) -> torch.Tensor:
+        """Small wheel commands fall short. Measured; see tank_spec_sim.
+
+        `characterize.py` pivoted the tank at a commanded +-2 counts per
+        wheel (0.409 rad/s) and the wheels reached 0.113 - 28% of command -
+        while +-3 counts and everything above it tracked to 1%. That is
+        start-up stiction, and the SIGN of the effect is what matters here:
+        the fine steering corrections a policy learns to hold a heading with
+        are exactly the commands that do not execute on the real tank.
+
+        The gain is `stiction_frac` at and below STICTION_FLOOR_RADPS (the
+        2-count command that was measured), ramps linearly to 1.0 at
+        `stiction_knee` (the 3-count command that tracked to 1%), and is
+        exactly 1.0 above it. That reproduces BOTH measured points instead
+        of splitting the difference between them. The ramp is continuous
+        everywhere, so no gradient sees a cliff; the shape BETWEEN the two
+        points is a choice, not a measurement, which is why both parameters
+        are randomised per episode.
+        """
+        a = target.abs()
+        floor = S.STICTION_FLOOR_RADPS
+        span = (self.stiction_knee - floor).clamp(min=1e-6)
+        t = ((a - floor) / span).clamp(min=0.0, max=1.0)
+        gain = self.stiction_frac + (1.0 - self.stiction_frac) * t
+        return target * gain
 
     def _lag(self, current: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         """Asymmetric first-order lag.
@@ -217,8 +253,12 @@ class TankDynamics:
         self.cmd_w = S.CMD_EMA * self.cmd_w + (1.0 - S.CMD_EMA) * action_w
 
         tl, tr = self.cmd_to_wheels(self.cmd_v, self.cmd_w)
-        tl = self._quantise(tl)
-        tr = self._quantise(tr)
+        # Order matters and is physical: the board receives an integer count
+        # (quantise), and the MOTOR then falls short of small counts
+        # (stiction). Applying stiction first would let a command the board
+        # cannot even express be rescued by rounding.
+        tl = self._stiction(self._quantise(tl))
+        tr = self._stiction(self._quantise(tr))
 
         self.wl = self._lag(self.wl, tl)
         self.wr = self._lag(self.wr, tr)

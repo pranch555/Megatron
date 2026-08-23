@@ -248,7 +248,7 @@ def main():
     idx_all = torch.arange(n, device=dev)
     task.reset_idx(idx_all, level=lv)
     if args.nominal:
-        task.dyn.set_nominal()
+        task.set_nominal()      # dynamics AND the two obs delays
 
     room = None
     if args.room:
@@ -398,7 +398,7 @@ def main():
             if room is not None:
                 install_room(di)
             if args.nominal:
-                task.dyn.set_nominal()
+                task.set_nominal()
             m.reset_idx(di, task.dyn.x, task.dyn.y)
             if len(rows) % 50 == 0:
                 print(f"  ... {len(rows)}/{args.episodes} episodes",

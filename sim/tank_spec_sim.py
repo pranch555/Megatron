@@ -187,6 +187,69 @@ DECEL_LINEAR_RADPS2 = 17.10     # the linear-model alternative; R^2 0.965
                                 # vs 0.946 exponential, i.e. indistinguishable
 MAX_BODY_SPEED_MS = 0.36        # at 11.65 V
 
+# ---------------------------------------------------------------------------
+# MOTOR DEADBAND (stiction) - measured, and previously NOT modelled at all
+# ---------------------------------------------------------------------------
+# `characterize.py` phase B1 pivots the tank at a commanded differential of
+# +-N board counts per wheel and records what the WHEELS actually did. From
+# `tank_spec.json`, with COUNTS_PER_RADPS 4.8886 so N counts is
+# N / 4.8886 rad/s per wheel:
+#
+#   counts   commanded diff   measured diff   achieved
+#      2         0.818            0.226        0.28      <- the deadband
+#      3         1.227            1.376        1.12
+#      4         1.636            1.645        1.01
+#      5..20     2.046..8.182     2.028..8.143 0.99-1.00
+#
+# So a wheel commanded to about 0.41 rad/s from rest reaches about 0.11, and
+# from roughly 0.6 rad/s upward the board tracks to 1%. That is start-up
+# stiction / a minimum useful PWM, not a skid-steer knee: CLAUDE.md 16.7
+# established it by noting the WHEELS, not just the yaw, fell short.
+#
+# WHY THIS MATTERS MORE THAN ITS SIZE SUGGESTS. Steering commands map to
+# counts as  counts = w / (2 * YAW_GAIN) * COUNTS_PER_RADPS = 9.46 * w, so:
+#
+#   w < 0.053 rad/s   quantises to zero counts     - nothing happens at all
+#   w < ~0.32 rad/s   under 3 counts               - heavily attenuated
+#   w > ~0.32 rad/s   3 counts or more             - executes as commanded
+#
+# The bottom 16% of the W_MAX 2.0 steering range is therefore dead or badly
+# attenuated on the real tank, and the simulator modelled all of it as
+# perfectly linear. That is the fine-correction regime: a policy that holds a
+# heading with small continuous corrections in sim finds, on hardware, that
+# those corrections do not execute, so heading error accumulates until it
+# commands something above the knee - which then over-corrects. Bang-bang
+# control of a system that also has ~300 ms of pose lag oscillates.
+#
+# ONE MEASURED POINT IS NOT A CURVE. There is exactly one sample inside the
+# deadband (2 counts) and one just outside it (3 counts); the shape between
+# them is unmeasured, and CLAUDE.md 15.9 records the cost of reading a curve
+# off one point. So the knee and the depth are RANDOMISED wide enough to
+# contain the measurement and the uncertainty around it, on the same argument
+# as the coast constants above: the ambiguity is smaller than the
+# randomisation, so it cannot change what the policy learns.
+# `measure_steering_response.py` measures the real curve in about ten
+# minutes; narrow these once it has been run.
+# The model is a two-point fit, because there are exactly two relevant
+# measurements and it reproduces BOTH of them rather than splitting them:
+#
+#   |cmd| <= STICTION_FLOOR_RADPS   gain = STICTION_FRAC   (2 counts, 0.28)
+#   floor .. knee                   gain ramps linearly
+#   |cmd| >= STICTION_KNEE_RADPS    gain = 1.0             (3 counts, ~1.0)
+#
+# Below the floor there is NO measurement: 1 count is 0.205 rad/s and was
+# never commanded, and under 0.5 counts the board quantises to zero anyway,
+# so the sim already stops there. Holding the gain flat at STICTION_FRAC
+# across 1 count is an interpolation, not a fact. A real motor more likely
+# does nothing at all down there, which is HARSHER than modelled - so this
+# choice is the optimistic one, and RAND_STICTION_FRAC reaching 0.15 is what
+# covers the pessimistic reading.
+STICTION_FLOOR_RADPS = 2 / COUNTS_PER_RADPS      # 0.4091, the measured point
+STICTION_KNEE_RADPS = 3 / COUNTS_PER_RADPS       # 0.6137, first clean command
+STICTION_FRAC = 0.28            # achieved / commanded at 2 counts, measured
+RAND_STICTION_FRAC = (0.15, 0.70)   # achieved fraction at/below the floor
+RAND_STICTION_KNEE = (0.80, 1.60)   # x STICTION_KNEE_RADPS, per episode
+
 MECH_PULL_DEG_PER_M = 1.9       # leftward, both wheels commanded equally
 
 # ---------------------------------------------------------------------------
@@ -435,6 +498,87 @@ RAND_YAW_PULL = (-0.06, 0.06)   # rad of yaw per metre travelled, per episode
 # BELIEVED pose only - the reward and collision always use the true pose.
 RAND_POSE_DRIFT_XY = 0.001      # m / sqrt(step), max; per-episode U(0, max)
 RAND_POSE_DRIFT_YAW = 0.0002    # rad / sqrt(step), max
+
+# ---------------------------------------------------------------------------
+# POSE LAG - the channel the sim did not delay at all until 2026-08-23
+# ---------------------------------------------------------------------------
+# The ray block has carried a modelled age since the fan landed
+# (LATENCY_MS_RANGE), but `believed_pose()` returned the TRUE pose plus a
+# drift walk - a walk worth 0.63 deg of yaw over a whole 3000-step episode.
+# So in simulation the robot knew its heading essentially perfectly and
+# instantaneously, and the policy could close a heading loop as tightly as
+# it liked.
+#
+# On the robot it cannot. Measured end to end (CLAUDE.md 16.1, and the
+# 2026-08-21/22 drive logs):
+#
+#   FAST-LIO estimator lag        ~218 ms   7.2-7.8 cm short at 0.345 m/s
+#   yaw still catching up after a cut  3.89 / 3.91 / 4.78 deg
+#   /Odometry publish interval    median 80 ms, p90 100-168, max 410
+#   loop sampling quantisation    0 to one publish interval
+#   -> pose age at the policy     ~45 ms best, ~300 ms typical, ~800 ms worst
+#
+# WHY IT MATTERS FOR TURNING, in one line: a heading estimate `tau` seconds
+# old under-reads a turn by `w * tau`, so at W_MAX 2.0 rad/s a 300 ms lag is
+# 34 deg of rotation the policy cannot see until it has already happened.
+# That is an overshoot the sim never charged for and never taught it to
+# lead. It compounds, because the faster it turns the more it under-reads.
+#
+# Modelled as a pure transport delay in BODY steps, drawn per episode and
+# fixed for the episode - the same shape as the ray `delay`. The measured
+# distribution is wide and skewed, so the range is wide: 2 steps is 40 ms
+# (a good scan, sampled immediately) and 20 steps is 400 ms (a late scan
+# during a replan stall). Nominal evaluation pins POSE_LAG_STEPS_NOMINAL.
+POSE_LAG_STEPS_RANGE = (2, 20)        # body steps at 50 Hz, i.e. 40 to 400 ms
+
+# ---------------------------------------------------------------------------
+# PROPRIOCEPTION LAG - obs 13/14, and the largest measured sim-to-real gap
+# ---------------------------------------------------------------------------
+# In simulation obs[13] and obs[14] are `dyn.v` and `dyn.w`: the exact,
+# instantaneous, noise-free true body velocities, the same tensors the
+# integrator uses. They were the only two channels in the whole 258-dim
+# vector with neither delay nor noise.
+#
+# On the robot they are neither exact nor instantaneous nor measured.
+# `control_node_v3.BridgeActuator.wheel_speeds()` returns `self._est`, a
+# first-order lag applied to the last COMMANDED wheel speeds, and the
+# encoder read sitting beside it is labelled "telemetry only, never fed
+# forward". Measured over the 2026-08-21/22 drive logs, on driving steps
+# commanding more than 1.0 rad/s:
+#
+#     commanded    what the policy is TOLD    what the chassis DID
+#       1.46              1.32                      0.25
+#       1.52              1.41                      0.51
+#       1.63              1.46                      0.52
+#       1.41              1.36                      1.05
+#
+# and by cross-correlation the modelled signal LEADS the chassis by
+# 263-386 ms. So the policy believes it is turning at 1.3-1.5 rad/s while
+# the tank turns at 0.25-1.05, and believes it a third of a second early.
+# Combined with a pose that lags ~150 ms, the heading loop is closed on
+# about 450 ms of phase error. That is what a 25-50 deg median overshoot
+# (p90 85-165 deg, worst measured 214 deg) is made of.
+#
+# THE FIX IS ON BOTH SIDES, and the robot side is the important half:
+# the ENCODERS, unused, track the chassis at gain 0.79-1.01 with r >= 0.94
+# and only 110-214 ms of lag once smoothed over +-150 ms. They were
+# dismissed on 2026-08-19 for reading garbage per tick, and they do - the
+# board batches its registers, so 17-31% of individual ticks read a track
+# as stopped even during a pivot that delivered 96% of its commanded
+# rotation. Per tick they are unusable; integrated over 150 ms they are the
+# best proprioception this robot has. See `--vel-source encoder`.
+#
+# So the sim now models what a FIXED robot supplies - an encoder-derived
+# estimate, late and slightly low - rather than either the truth it used to
+# hand over or the fiction the robot currently computes.
+VEL_LAG_STEPS_RANGE = (5, 12)         # 100 to 240 ms, the measured band
+VEL_LAG_STEPS_NOMINAL = 8             # 160 ms
+VEL_LAG_DEPTH = VEL_LAG_STEPS_RANGE[1] + 1
+RAND_VEL_OBS_GAIN = (0.79, 1.01)      # measured encoder-vs-chassis slope
+VEL_OBS_LEAD_MS_MODELLED = 300.0      # what the CURRENT robot does instead
+POSE_LAG_STEPS_NOMINAL = 8            # 160 ms, near the measured median
+POSE_LAG_DEPTH = POSE_LAG_STEPS_RANGE[1] + 1
+POSE_LAG_MEASURED_MS = 300.0          # typical, for the record
 
 # Planner replan cadence (plan B.1: "cheap enough to replan every ~2 s").
 REPLAN_PERIOD_S = 2.0

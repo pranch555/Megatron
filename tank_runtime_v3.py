@@ -124,6 +124,7 @@ class TankPolicyV3:
         self.reset()
 
     def reset(self) -> None:
+        self._held_s = 0.0
         self.cmd_v = 0.0
         self.cmd_w = 0.0
         self.prev_action = np.zeros(2, dtype=np.float32)
@@ -235,7 +236,8 @@ class TankPolicyV3:
 
     def decide(self, pose, waypoints, goal, v: float, w: float,
                is_final: bool = False,
-               require_heading: bool = True) -> Tuple[float, float]:
+               require_heading: bool = True,
+               dt: Optional[float] = None) -> Tuple[float, float]:
         """A POLICY decision (12.5 Hz): run the network, then one EMA tick.
         Returns the filtered (v_cmd, w_cmd)."""
         obs = self.build_obs(pose, waypoints, goal, v, w, is_final,
@@ -247,31 +249,75 @@ class TankPolicyV3:
         self._w_target = float(a[1] * S.W_MAX)
         self.prev_action = a
         self._held = 0
-        return self.tick()
+        self._held_s = 0.0
+        return self.tick(dt)
 
-    def tick(self) -> Tuple[float, float]:
-        """One 50 Hz BODY step under the current decision: advance the EMA.
+    def tick(self, dt: Optional[float] = None) -> Tuple[float, float]:
+        """One BODY step under the current decision: advance the EMA.
 
         The simulator filters per body step while the action is held, so the
         deployed loop must too - the EMA is observation state, and a
         mismatch here is a sim-to-real gap in the one filter the policy can
-        see itself through."""
-        self.cmd_v = S.CMD_EMA * self.cmd_v + (1.0 - S.CMD_EMA) * \
-            getattr(self, "_v_target", 0.0)
-        self.cmd_w = S.CMD_EMA * self.cmd_w + (1.0 - S.CMD_EMA) * \
-            getattr(self, "_w_target", 0.0)
+        see itself through.
+
+        `dt` MAKES THAT TRUE WHEN THE LOOP IS LATE, and it was not before
+        2026-08-23. CMD_EMA 0.8 applied once per CALL is a 90 ms filter
+        only if the calls really are 20 ms apart. Measured on the real
+        loop they are not: median 20 ms, but p95 41-122 ms and max 233-363
+        ms across the 2026-08-21/22 drives, which turns the filter the
+        policy sees itself through into a 180-1600 ms one without anything
+        saying so. Passing the real dt rescales the coefficient to the
+        elapsed time - `alpha_dt = 1 - (1 - alpha)^(dt/CONTROL_DT)` - so
+        the command follows the same TRAJECTORY IN TIME whatever the loop
+        does. At exactly CONTROL_DT it reduces to the old arithmetic
+        identically, so nothing changes on a loop that is keeping up.
+        """
+        v_t = getattr(self, "_v_target", 0.0)
+        w_t = getattr(self, "_w_target", 0.0)
+        keep = S.CMD_EMA
+        if dt is not None and dt > 0.0:
+            # clamp: a 2 s stall must not snap the command straight to
+            # target, it must be visible as a stall and handled upstream
+            n = min(max(dt / S.CONTROL_DT, 0.0), 8.0)
+            keep = S.CMD_EMA ** n
+        self.cmd_v = keep * self.cmd_v + (1.0 - keep) * v_t
+        self.cmd_w = keep * self.cmd_w + (1.0 - keep) * w_t
         self._held += 1
+        self._held_s += float(dt) if dt else S.CONTROL_DT
         return self.cmd_v, self.cmd_w
 
     def step(self, pose, waypoints, goal, v: float, w: float,
              is_final: bool = False,
-             require_heading: bool = True) -> Tuple[float, float]:
-        """Call at 50 Hz and let the runtime decimate itself: the network
-        runs once every S.POLICY_DECIM calls, the EMA advances every call."""
-        if self._held >= S.POLICY_DECIM or not hasattr(self, "_v_target"):
+             require_heading: bool = True,
+             dt: Optional[float] = None) -> Tuple[float, float]:
+        """Call every body step and let the runtime decimate itself.
+
+        WITHOUT `dt` this decimates by CALL COUNT, which is what it did
+        before 2026-08-23 and what training assumes: one decision per
+        S.POLICY_DECIM calls, i.e. per 80 ms, provided the calls are 20 ms
+        apart. Measured on the robot they are not, and the consequence is
+        not subtle: 4 late calls hold one decision for 160-450 ms instead
+        of 80, and in the worst logs 19.5% of decisions were held past
+        160 ms. At the yaw rates the policy actually commands, a decision
+        held 450 ms is over 30 deg of rotation on one unchanged action,
+        with no feedback in between - the board holds its last command
+        forever, so nothing stops during a stall.
+
+        WITH `dt` it decimates by TIME: a new decision once S.POLICY_DT of
+        wall clock has passed. A late loop then gets FEWER, correctly
+        spaced decisions rather than the same count stretched, and the EMA
+        (see tick) advances by elapsed time rather than by call. That is
+        the behaviour the training contract actually describes.
+        """
+        if not hasattr(self, "_v_target"):
             return self.decide(pose, waypoints, goal, v, w, is_final,
-                               require_heading)
-        return self.tick()
+                               require_heading, dt)
+        due = (self._held_s >= S.POLICY_DT - 1e-9 if dt is not None
+               else self._held >= S.POLICY_DECIM)
+        if due:
+            return self.decide(pose, waypoints, goal, v, w, is_final,
+                               require_heading, dt)
+        return self.tick(dt)
 
     def step_wheels(self, *args, **kwargs) -> Tuple[float, float]:
         """`step()` then the wheel arithmetic. Returns (left, right) rad/s."""

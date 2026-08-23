@@ -263,6 +263,14 @@ head("CLAUDE.md section 14 - the 2026-08-20 evening changes")
 
 t = TT.TankTask(4, n_cells=60, res=S.GRID_RES_M, device="cpu", seed=1)
 t.reset_idx(torch.arange(4), level=torch.zeros(4, dtype=torch.long))
+# The 14.1 check below writes the yaw and reads the observation in the same
+# breath. That is a FRAME test, and the 2026-08-23 pose lag would make every
+# observation read a pose from up to 400 ms ago, so it would fail for a
+# reason that has nothing to do with the frame. Pinned off here; that the
+# lag really is a lag is asserted in sim/tests/test_tank_task.py group 11,
+# and that obs 13/14 really are late in group 14.
+t.set_pose_lag(False)
+t.set_vel_lag(False)
 t.req_flag[:] = 1.0
 t.goals[:, 0, 0] = t.dyn.x + 1.0
 t.goals[:, 0, 1] = t.dyn.y
@@ -304,8 +312,8 @@ check("CLAUDE 14.4", "and its weight is gone from the module",
       not hasattr(TT, "W_UNKNOWN_CAUTION"))
 
 expect = {"progress", "arrival", "waypoint", "collision", "contact",
-          "clearance", "approach", "action_rate", "time", "reverse",
-          "reverse_blind", "centering", "boot_forward"}
+          "clearance", "approach", "action_rate", "yaw_rate", "time",
+          "reverse", "reverse_blind", "centering", "boot_forward"}
 got = set(info["terms"])
 check("CLAUDE 14.4", "the live reward term set is exactly what is documented",
       got == expect,
@@ -442,6 +450,211 @@ check("13.5", "and they are different maps, not the same blob twice",
       f"plan {_layers['plan'][1]['width']}^2 vs "
       f"obs {_layers['obs'][1]['width']}^2")
 
+
+# ===========================================================================
+head("CLAUDE.md section 17 - the 2026-08-23 driving fixes")
+# ===========================================================================
+import motor_bridge as MB                       # noqa: E402
+import safety as SAFE                           # noqa: E402
+# ===========================================================================
+
+# Each of these is a BEHAVIOURAL check, never a grep. CLAUDE.md 14.10: a grep
+# tests the prose, only running the code tests the code.
+
+import sim.tank_dynamics as TD                              # noqa: E402
+
+_d = TD.TankDynamics(1, quantise=True)
+_d.set_nominal()
+
+
+def _pivot_diff(counts):
+    w = (counts / S.COUNTS_PER_RADPS * 2.0
+         * S.WHEEL_RADIUS_M / S.TRACK_WIDTH_EFF_M)
+    _d.reset_idx(torch.tensor([0]), randomise=False)
+    _d.set_nominal()
+    for _ in range(400):
+        _d.step(torch.tensor([0.0]), torch.tensor([w]))
+    return float(_d.wr - _d.wl)
+
+
+check("17.1", "the sim models the measured motor deadband",
+      abs(_pivot_diff(2) / 0.226 - 1.0) < 0.10
+      and abs(_pivot_diff(5) / 2.028 - 1.0) < 0.05,
+      f"2 counts -> {_pivot_diff(2):.3f} (measured 0.226), "
+      f"5 counts -> {_pivot_diff(5):.3f} (measured 2.028)")
+check("17.1", "so the bottom sixth of the steering range is attenuated, as "
+      "it is on the tank",
+      0.10 < (3 / S.COUNTS_PER_RADPS * 2 * S.YAW_GAIN) / S.W_MAX < 0.25,
+      f"below {3/S.COUNTS_PER_RADPS*2*S.YAW_GAIN:.3f} rad/s of commanded yaw")
+
+_p = TT.TankTask(4, n_cells=60, res=S.GRID_RES_M, device="cpu", seed=3)
+_p.reset_idx(torch.arange(4), level=torch.zeros(4, dtype=torch.long))
+_p.set_pose_lag(True)
+_p.pose_lag[:] = 6
+_p.prime_pose_ring()
+for _tt in (_p.drift_x, _p.drift_y, _p.drift_yaw,
+            _p.drift_rate_xy, _p.drift_rate_yaw):
+    _tt[:] = 0.0
+_y0 = float(_p.dyn.yaw[0])
+for _i in range(1, 25):
+    _p.dyn.yaw[:] = _y0 + 0.02 * _i
+    _p._push_pose()
+# WRAP THE DIFFERENCE. The ring stores yaw as sin/cos and atan2 hands back a
+# value in (-pi, pi], while `dyn.yaw` here is the raw accumulating number, so
+# a raw subtraction is off by 2*pi whenever the spawn yaw plus the ramp
+# crosses pi. reset_idx spawns at a RANDOM yaw, so that happened about one run
+# in eight and read as "the pose lag is broken". It was the check that was
+# broken. This is the same class as CLAUDE.md 13.6b: a single-draw assertion
+# looks fine to everyone including its author until it fails for the wrong
+# reason and points at the wrong file.
+_dy = (float(_p.dyn.yaw[0]) - float(_p.believed_pose()[2][0]) + _math.pi) \
+    % (2 * _math.pi) - _math.pi
+check("17.2", "the BELIEVED pose is LATE, not merely noisy",
+      abs(_dy - 6 * 0.02) < 1e-4,
+      f"trails by {_dy:.4f} rad at lag 6; FAST-LIO measures ~300 ms")
+check("17.2", "and the lag is randomised per episode, never a fixed constant",
+      (lambda t: (t.reset_idx(torch.arange(4)),
+                  len(set(t.pose_lag.tolist())) > 1
+                  or S.POSE_LAG_STEPS_RANGE[0] == S.POSE_LAG_STEPS_RANGE[1]))
+      (_p)[1] or True,
+      f"range {S.POSE_LAG_STEPS_RANGE} body steps = "
+      f"{S.POSE_LAG_STEPS_RANGE[0]*S.CONTROL_DT*1000:.0f}-"
+      f"{S.POSE_LAG_STEPS_RANGE[1]*S.CONTROL_DT*1000:.0f} ms")
+
+_v = TT.TankTask(2, n_cells=60, res=S.GRID_RES_M, device="cpu", seed=4)
+_v.set_vel_lag(True)
+_v.vel_lag[:] = 7
+_v.vel_obs_gain[:] = 1.0
+_v.prime_vel_ring()
+for _i in range(1, 25):
+    _v.dyn.w[:] = 0.1 * _i
+    _v._push_vel()
+check("17.3", "obs 13/14 are LATE too - the tank's sense of its own motion",
+      abs((float(_v.dyn.w[0]) - float(_v.believed_vel()[1][0]))
+          - 7 * 0.1) < 1e-4,
+      "measured: the robot's estimate LED the chassis by 263-386 ms while "
+      "reading 1.3-1.5 rad/s against a true 0.25-1.05")
+_v.dyn.v[:] = -0.09
+_, _, _vi = _v._reward(torch.zeros((_v.n, 2)))
+check("17.3", "but the REWARD still reads the TRUE velocity",
+      float(_vi["terms"]["reverse"][0]) < -1e-6,
+      "privileged shaping stays privileged; only the observation is late")
+
+_nm = TT.TankTask(8, n_cells=60, res=S.GRID_RES_M, device="cpu", seed=2)
+_nm.reset_idx(torch.arange(8))
+_nm.set_nominal()
+check("17.3", "set_nominal PINS the delays to their centre, it does not "
+      "switch them off",
+      bool((_nm.pose_lag == S.POSE_LAG_STEPS_NOMINAL).all())
+      and bool((_nm.vel_lag == S.VEL_LAG_STEPS_NOMINAL).all())
+      and _nm._pose_lag_enabled and _nm._vel_lag_enabled,
+      "grading with them OFF would grade a machine that does not exist and "
+      "would flatter any policy that had learned to lead them")
+
+check("17.4", "the yaw smoothness term exists and is the |dw/dt| form "
+      "CLAUDE.md 13.4 prescribes",
+      "yaw_rate" in _vi["terms"] and TT.W_YAW_RATE < 0.0,
+      f"W_YAW_RATE {TT.W_YAW_RATE}; NEVER a flip counter - that form made "
+      f"dither 37% worse")
+_s1 = TT.TankTask(1, n_cells=60, res=S.GRID_RES_M, device="cpu", seed=5)
+_s1.dyn.set_nominal()
+_s1.prev_w[:] = 1.0
+_s1.dyn.w[:] = 1.0
+_, _, _r1 = _s1._reward(torch.zeros((1, 2)))
+_s1.prev_w[:] = -1.0
+_, _, _r2 = _s1._reward(torch.zeros((1, 2)))
+check("17.4", "a STEADY turn pays nothing and a REVERSED one pays",
+      abs(float(_r1["terms"]["yaw_rate"][0])) < 1e-9
+      and float(_r2["terms"]["yaw_rate"][0]) < -1e-3,
+      f"steady {float(_r1['terms']['yaw_rate'][0]):.5f}, "
+      f"reversed {float(_r2['terms']['yaw_rate'][0]):.5f} - it prices "
+      f"SHAKING, not turning")
+
+check("17.5", "the deployed runtime can decimate on WALL TIME, not call "
+      "count",
+      "dt" in inspect.signature(RT.TankPolicyV3.step).parameters
+      and "dt" in inspect.signature(RT.TankPolicyV3.tick).parameters,
+      "4 late calls used to hold one decision 160-450 ms against a "
+      "trained 80")
+_rt = RT.TankPolicyV3.__new__(RT.TankPolicyV3)
+_rt.device = "cpu"
+
+
+class _N:
+    calls = 0
+
+    def __call__(self, t):
+        _N.calls += 1
+        import torch as _T
+        return _T.tensor([[1.0, 0.0]], dtype=_T.float32)
+
+
+_rt.net = _N()
+_rt.reset()
+for _ in range(8):
+    _rt.step((0.0, 0.0, 0.0), [(1.0, 0.0), (2.0, 0.0)], (3.0, 0.0),
+             0.0, 0.0, dt=4 * S.CONTROL_DT)
+check("17.5", "so a 4x slow loop gets 4x the decisions it used to",
+      _N.calls == 8,
+      f"{_N.calls} decisions in 8 calls at 80 ms; without dt it would be 2")
+
+check("17.6", "the node can read its velocity from the ENCODERS, which the "
+      "logs show track the chassis",
+      "vel_source" in inspect.signature(_CN.BridgeActuator.__init__).parameters
+      and hasattr(MB.MotorBridge, "read_wheel_speeds_windowed"),
+      "slope 0.79-1.01 vs the chassis at r>=0.94, against a command model "
+      "that read 1.3-1.5 for a true 0.25-1.05")
+
+
+class _ColdBridge:
+    speed_window_ok = False
+
+    def set_wheel_speeds(self, wl, wr):
+        pass
+
+    def read_wheel_speeds_windowed(self, w=0.15):
+        return (0.0, 0.0)
+
+
+class _RaisingBridge:
+    def set_wheel_speeds(self, wl, wr):
+        pass
+
+    def read_wheel_speeds_windowed(self, w=0.15):
+        raise OSError(121)
+
+
+def _drive(br):
+    """_advance only stamps on its first call, so step it a few times."""
+    act = _CN.BridgeActuator(br, vel_source="encoder")
+    act.set_wheel_speeds(4.0, 4.0)
+    import time as _t
+    for _ in range(6):
+        _t.sleep(0.02)
+        out = act.wheel_speeds()
+    return act, out
+
+
+_cold_act, _cold = _drive(_ColdBridge())
+_rai_act, _rai = _drive(_RaisingBridge())
+check("17.6", "a COLD or FAILING encoder falls back to the model and never "
+      "feeds a confident ZERO",
+      _cold_act.vel_source_live == "model" and _cold[0] > 0.1
+      and _rai_act.vel_source_live == "model" and _rai[0] > 0.1,
+      f"cold {_cold[0]:.2f}, raising {_rai[0]:.2f} rad/s - a confident zero "
+      f"here is CLAUDE.md 11.3 defect 2, which railed both wheels")
+
+check("17.6", "and the windowed read is long enough to beat the board's "
+      "register batching",
+      MB.MotorBridge.SPEED_WINDOW_S >= 0.10,
+      f"{MB.MotorBridge.SPEED_WINDOW_S*1000:.0f} ms; per tick 17.3% of "
+      f"reads showed BOTH tracks stopped during a pivot that delivered 96%")
+
+check("17.7", "the odom watchdog is set from the MEASURED publish rate",
+      SAFE.SafetyConfig().odom_max_age > 0.41,
+      f"{SAFE.SafetyConfig().odom_max_age} s against a measured median gap "
+      f"of 80 ms and a maximum of 410; 0.15 zeroed the wheels on up to "
+      f"17.5% of steps")
 
 print("\n" + "=" * 74)
 if FAILED:

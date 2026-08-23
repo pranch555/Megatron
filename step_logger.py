@@ -15,6 +15,16 @@ Usage in the loop:
         log.step(dist=d, bearing=b, v=v, w=w, jl=jl, jr=jr, rays=rays,
                  wl=wl, wr=wr, safety=status.state, pose=(x, y, yaw))
 
+FIELDS THAT DIAGNOSE THINGS, added as they were needed. A drive log that
+cannot answer a question is a drive that has to be repeated:
+
+    vsrc    where obs 13/14 came from this step, "encoder" or "model".
+            Added 2026-08-23. Until then the log could not say, and a
+            proprioception model that read 1.3-1.5 rad/s while the chassis
+            turned at 0.25-1.05 survived four months because of it.
+    i2c     {retry, trunc, fail, err} write-health counters
+    enc     the raw encoder read, per side, rad/s
+
 Replay afterwards:
 
     from step_logger import read_log, summarize

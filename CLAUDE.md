@@ -3,12 +3,19 @@
 Autonomous tracked tank: LiDAR navigation via hierarchical RL trained in Isaac Lab,
 deploying to a Jetson Orin Nano.
 
-> **START A NEW SESSION BY READING `HANDOFF.md`, THEN SECTION 14 OF THIS
-> FILE.** Section 14 (2026-08-20 evening) is the newest state: it records a
-> real observation defect that was found and fixed, four deliberate task
-> changes, and the one gate still outstanding. `TRAINING_EXPLAINED.md` is
-> the companion walk-through of how the reward and the training loop
-> actually work, with measured numbers.
+> **START A NEW SESSION BY READING SECTION 17 OF THIS FILE**, then 16, then
+> `HANDOFF.md`. Section 17 (2026-08-23) is the newest state and it is the
+> one that matters: `model_1999` drove, avoided obstacles well, and could
+> not hold a heading. Four defects were measured, three of which had never
+> been modelled in the simulator at all, and the largest of them is that
+> the policy's own yaw rate on the robot is a model of its own COMMAND
+> rather than a measurement. Section 17.14 is the ordered next-action list,
+> and the first three items are BENCH work, not training.
+>
+> Section 14 (2026-08-20 evening) is still the reference for the
+> observation contract and the arrival-facing task.
+> `TRAINING_EXPLAINED.md` is the companion walk-through of how the reward
+> and the training loop actually work, with measured numbers.
 >
 > **2026-08-12: the robot now drives autonomously on real hardware.** Section 11
 > at the end corrects several things this file says about the ROBOT (two motors
@@ -2358,3 +2365,584 @@ a goal. Symmetric progress telescopes to net displacement and cannot be
 farmed. Note also that geodesic progress already PAYS about +3.0 for a 30 cm
 exit from a dead end, because the path out is the shortest path to the goal -
 retreat in the Euclidean sense is already approach in the geodesic one.
+
+---
+
+## 17. THE 2026-08-23 DRIVING SESSION - the loop was the fault, not the reward
+
+Pranav drove `model_1999` and reported: obstacle avoidance and the map are
+good and need no changes; the DRIVING is unchanged. The tank moves a few
+inches and then rotates, a lot. A goal 1 to 2 ft straight ahead works
+perfectly. Put an obstacle in front of it, or ask for a 180, and it
+overshoots, goes the wrong way, and never recovers. "It thinks its turning a
+certain amount but it ends up being more than it has to." And: the tank drawn
+on the web page lags behind where the real tank is pointing.
+
+He asked for a reward change and a policy-output change. **The reward was not
+the main fault and the output parameterisation was not the fault at all.**
+Both were investigated and the reward defect that IS real has been fixed; the
+output question is answered in 17.8 and the answer is "do not change it, and
+here is the arithmetic".
+
+Everything below is measured, from the code and from the 17 drive logs in
+`logs/`, not inferred.
+
+### 17.0 THE SHORT VERSION
+
+The tank overshoots because it is flying on a **fiction plus a delay**:
+
+| | what the sim gave the policy | what the robot gives it |
+|---|---|---|
+| `obs[14]`, its own yaw rate | the TRUE instantaneous value | a model of its own COMMAND |
+| pose / goal bearing | the TRUE instantaneous value | FAST-LIO, ~300 ms late |
+| fine steering | perfectly linear | bottom 16% dead or at 30% |
+| one policy decision | exactly 80 ms | 80 ms median, 160-450 ms tail |
+
+Measured across the drive logs, on steps commanding more than 1.0 rad/s:
+
+```
+   commanded    what the policy is TOLD    what the chassis DID
+     1.46             1.32                       0.25
+     1.52             1.41                       0.51
+     1.63             1.46                       0.52
+     1.41             1.36                       1.05
+```
+
+and the told-value LEADS the chassis by **263 to 386 ms**. So the policy
+believes it is turning 1.3 to 1.5 rad/s while the tank turns at a quarter to
+two thirds of that, and believes it a third of a second early, while the only
+channel carrying reality - the pose - arrives 150 ms late. That is roughly
+**450 ms of phase error around a heading loop**, and a heading loop closed on
+450 ms of phase with no real rate feedback does exactly one thing.
+
+The consequences, measured:
+
+```
+  overshoot at a command reversal    median 25-50 deg, p90 85-165, worst 214
+  goal bearing between zero crossings  median PEAK 145-180 deg
+  rotation per metre of path          131 to 494 deg
+  net displacement per drive          0.19 to 1.07 m after 35-212 s
+```
+
+That last row is Pranav's description in numbers: **the tank rotates in place
+and translates as a by-product.**
+
+And it explains the thing that looked like a contradiction. A goal 1 to 2 ft
+straight ahead needs almost no yaw, so none of the four defects bite and it
+drives perfectly. A 180, or an obstacle, needs large yaw, and every one of
+them scales with yaw rate. It cannot recover because the faster it turns the
+worse its own estimate of the turn gets.
+
+### 17.1 THE MOTOR DEADBAND - measured months ago, never modelled
+
+`tank_spec.json`, from Pranav's own `characterize.py` run, records what the
+wheels do for a commanded pivot of +-N board counts. Reading it against the
+ideal `2N / COUNTS_PER_RADPS`:
+
+```
+   counts   commanded diff   measured   achieved
+      2         0.818          0.226      0.28     <- the deadband
+      3         1.227          1.376      1.12
+      4         1.636          1.645      1.01
+      5..20     2.046..8.182   ..8.143    0.99-1.00
+```
+
+CLAUDE.md 16.7 already identified this correctly ("a MOTOR DEADBAND, not a
+skid-steer knee") and then filed it as "recorded, not blocking". **It is
+blocking.** Steering maps to counts as `counts = 9.46 * w_cmd`, so:
+
+```
+   w_cmd < 0.053 rad/s    quantises to zero counts - nothing happens at all
+   w_cmd < 0.32  rad/s    under 3 counts - delivered at about 30%
+   w_cmd > 0.32  rad/s    executes as commanded
+```
+
+**The bottom 16% of the W_MAX 2.0 steering range is dead or badly attenuated,
+and the simulator modelled every bit of it as perfectly linear.**
+
+**WHERE IT BITES, precisely, because this matters and the obvious reading is
+wrong.** Stiction is a per-motor effect on that motor's own speed, and it was
+measured in a PIVOT, so it is modelled on ABSOLUTE wheel speed. Measured out
+of the new sim, achieved-over-commanded yaw:
+
+```
+   w_cmd     v=0.00   v=0.05   v=0.10   v=0.20   v=0.30
+    0.05      0.00     1.06     1.06     1.06     1.06
+    0.10      0.30     0.53     1.06     1.06     1.06
+    0.20      0.30     0.79     1.06     1.06     1.06
+    0.50      1.06     1.03     1.06     0.95     0.95
+```
+
+So once the tank is ROLLING above about 0.10 m/s both tracks are well clear of
+the knee and fine steering executes normally. **The deadband is a pivot and
+near-stationary effect.** That is not a let-off, it is the whole reported
+failure: "moves a couple of inches and then starts rotating", a 180 that
+overshoots, and an inability to recover are all manoeuvres that begin from a
+near stop.
+
+**And it lands squarely on the arrival task.** Arrival requires
+`|v| < SETTLE_V = 0.05` and `|w| < SETTLE_W = 0.2` with the FRONT facing the
+goal (`ARRIVAL_FACE_OFFSET_RAD = 0.0`, worth +5). At `v < 0.05` the mean wheel
+speed is under 1.14 rad/s and the knee is 0.614, so **the final heading
+correction the facing bonus pays for happens entirely inside the deadband.**
+The policy is asked to be precise in the one regime where the drivetrain
+cannot be.
+
+A policy that learns to hold a heading with small continuous corrections
+discovers on hardware that those corrections do not execute, so the error
+grows until it commands something above the knee, which then over-corrects.
+Bang-bang control of a system that also has 450 ms of phase error oscillates,
+and this is why every steady-state bench test came back clean:
+`motor_symmetry_test.py` runs at 2, 4 and 6 rad/s, and `characterize.py` phase
+B1 at diff 3 and up. **The deadband was never in the test set.**
+
+Applied: `TankDynamics._stiction()`, a two-point fit that reproduces BOTH
+measured rows rather than splitting them, applied after quantisation because
+that is the physical order (the board receives an integer count, then the
+motor falls short of small counts). `sim/tests/test_tank_task.py` group 12
+checks the whole measured pivot table to within 11%, the 2-count row to
+within 5%, and that the response stays monotone.
+
+**One measured point is not a curve.** There is exactly one sample inside the
+deadband. The floor and the knee are randomised - `RAND_STICTION_FRAC`
+(0.15, 0.70), `RAND_STICTION_KNEE` (0.80, 1.60) - wide enough to contain the
+measurement and the uncertainty around it, on the same argument 16.3 used for
+the coast constants. `measure_steering_response.py` phase A measures the real
+curve in about ten minutes; narrow them once it has been run.
+
+### 17.2 THE POSE WAS NEVER LATE IN SIMULATION
+
+`believed_pose()` returned the true pose plus a drift walk worth **0.63 deg
+of yaw over a whole 3000-step episode**. Noisy, never late. The ray block has
+carried a modelled age since the fan landed (`LATENCY_MS_RANGE`), so this was
+the one obviously-delayed channel that had been done and the obviously-delayed
+channel that had not.
+
+On the robot, measured: FAST-LIO estimator lag ~218 ms (7.2-7.8 cm short at
+0.345 m/s, `tank_coast_3way.json`), `/Odometry` publishing at a median 80 ms
+with p90 100-168 and a maximum of 410, plus up to one loop period of sampling
+quantisation. **Pose age at the policy: ~45 ms best, ~300 ms typical, ~800 ms
+worst.** The yaw half has its own signature in the same file:
+`yaw_swing_after_cut_deg` is 3.89 / 3.91 / 4.78 deg, the estimator still
+catching up after the wheels stopped.
+
+Why it matters in one line: **a heading estimate `tau` seconds old under-reads
+a turn by `w * tau`**, so at W_MAX a 300 ms lag is 34 deg of rotation the
+policy cannot see until it has already happened. It compounds, because the
+faster it turns the more it under-reads.
+
+**A SIMPLIFICATION THAT IS DELIBERATE, so it is not mistaken for a defect.**
+The rays are still cast from the TRUE pose and then delivered late, which is
+what the LiDAR physically does - it scanned from where the tank actually was.
+The waypoints and the goal bearing come from the BELIEVED pose. On the robot
+both are downstream of the same FAST-LIO estimate, so a registration error
+would shift the map and the pose TOGETHER, and here they are independent
+draws. The dominant effect - a heading loop closing on a late pose - is
+modelled; the second-order coupling between map and pose error is not. Do not
+"fix" it without a measurement showing it matters.
+
+Applied: a ring of past true poses, delivered `pose_lag` body steps late,
+drawn per episode from `POSE_LAG_STEPS_RANGE` (2, 20) = 40 to 400 ms. Yaw is
+stored as sin/cos so the ring cannot have a wrap bug. `prime_pose_ring()` is
+called on every reset, because **a teleport is not a lag** - without it a
+fresh env spends its first `pose_lag` steps believing it is still in the
+previous room, which would read as a catastrophic localisation failure the
+robot never has.
+
+### 17.3 THE HEADLINE: obs 13 and 14 are a fiction on the robot
+
+`control_node_v3.BridgeActuator.wheel_speeds()` returns `self._est`, a
+first-order lag applied to the last **commanded** wheel speeds. The encoder
+read sits on the next line, labelled *"telemetry only, never fed forward"*.
+Then `v = 0.5(wl+wr) * R` and `w = YAW_GAIN * (wr - wl)`.
+
+Note `YAW_GAIN * TRACK_WIDTH_EFF_M / WHEEL_RADIUS_M = 0.986`. **The policy's
+sense of its own rotation is a 0.986x echo of its own command, by
+construction.** It cannot disagree with the command about anything: not a
+slipping track, not a stalled one, not a wrong surface gain, not a dropped
+write.
+
+In the simulator the same two slots were the exact, instantaneous, noise-free
+true body velocities - the only two channels in the whole 258-dim vector with
+neither delay nor noise. **So the policy trained with perfect proprioception
+and deploys with none.**
+
+The 2026-08-19 decision that put the model there was correct about its
+evidence and wrong about its conclusion. The encoders differenced over one
+20 ms tick really are garbage: the board batches its registers, and during a
+boot pivot that demonstrably delivered **96% of its commanded rotation**,
+17.3% of individual ticks read BOTH tracks as stopped. Differenced over
+**150 ms** instead, the same data tracks the chassis at **slope 0.79-1.01,
+r >= 0.94, lag 110-214 ms**. They were not garbage, they were read too often.
+
+The defence written into that docstring - that `RAND_YAW_GAIN` (0.8, 1.25)
+covers the error - does not hold. Randomising the TRUE gain trains a policy to
+cope with a gain it can still observe, because in sim `obs[14]` is the truth.
+It does not train it to cope with an observation that lies. This is
+CLAUDE.md 12.3 and 14.1 arriving together for the third time: **charged for,
+or acting on, a quantity it cannot measure.**
+
+Applied, on both sides:
+
+- **Robot:** `MotorBridge.read_wheel_speeds_windowed()` and
+  `--vel-source encoder` (now the default), with a fallback to the model
+  whenever the window is not yet full or the read raises. The fallback is not
+  politeness: a confident ZERO here is CLAUDE.md 11.3 defect 2, which railed
+  both wheels because the policy believed the tank never moved.
+  `vel_source_live` is logged every step as `vsrc`, so a drive log can say
+  where its proprioception came from. **A log that cannot say that is how the
+  model survived four months.**
+- **Sim:** `believed_vel()` delivers `VEL_LAG_STEPS_RANGE` (5, 12) = 100 to
+  240 ms late, scaled by `RAND_VEL_OBS_GAIN` (0.79, 1.01) - the measured
+  encoder-versus-chassis slope. The REWARD still reads the true velocity;
+  only the observation is late. `sim/tests/test_tank_task.py` group 14
+  asserts exactly that split.
+
+### 17.4 THE REWARD DEFECT THAT IS REAL
+
+`action_rate` measured **0.14% of the reward mass** for the expert driver at
+the end of the 2000-iteration run. That is the CLAUDE.md 12.3 signature: a
+term that reads -0.0000 is not behaving, it is not measuring. It was the only
+term in the whole set with any smoothness pressure in it, and `model_1999`
+came out WORSE than `model_1300` on yaw sign changes, 3.11 to 4.55 per metre.
+
+Added `W_YAW_RATE`, the `|dw/dt|` form CLAUDE.md 13.4 prescribes and has been
+waiting for. Both previous attempts are on the record and they name the shape
+this one had to take:
+
+- the QUADRATIC form measured 1540x too small to decide anything, so this is
+  **linear** in `|dw|`, which keeps a gradient where wobble actually lives
+- the FLAT PER-FLIP cost made dithering 37% WORSE, so this prices the total
+  variation of the yaw rate, a continuous quantity that reduces by degrees,
+  never a threshold that can be gamed
+
+And it is `|dw|`, **not `|w|`**. A penalty on the yaw rate itself makes
+turning expensive, and 13.1 records what that cost: W_MAX was 0.6 precisely
+because turning was priced as a nuisance, the tank could not curve into its
+own arrival circle, and it orbited. A penalty on the CHANGE is free for a
+steady turn of any size and bites only on shaking.
+
+**The weight was measured, not chosen.** 64 envs over all 8 levels, 200
+policy steps:
+
+```
+                     per policy step    share of |reward mass|
+   expert driver         -0.00719              1.80%
+   random policy         -0.01342              4.71%
+```
+
+Three things that table has to show, and does: it is **not inert** (13x
+`action_rate`); it **discriminates** (2.6x heavier for a policy at 37.2 yaw
+sign changes per metre than one at 4.03); and it **does not re-rank good
+driving** (the expert's net reward is +0.177 with it and +0.175 without, and
+`progress` still leads at 34%). A full 180 at W_MAX pays it twice, spin up and
+spin down, about -0.29 against the +10 arrival it is on the way to.
+
+If wobble survives the next run, **raise this before inventing a fourth
+form**: -0.25 was measured at 2.96% expert / 7.61% random and left on the
+table deliberately.
+
+### 17.5 THE RUNTIME WAS WALL-CLOCK BLIND
+
+`TankPolicyV3.step()` decimated by CALL COUNT and `tick()` applied
+`CMD_EMA = 0.8` once per CALL. Both are correct only if the calls really are
+20 ms apart. Measured, they are not: median 20 ms but p95 41-122 ms and max
+233-363 ms across the drives. Consequences, neither of them subtle:
+
+- **one decision held 160-450 ms instead of 80.** In the worst logs 19.5% of
+  decisions were held past 160 ms. At the rates the policy commands, a
+  decision held 450 ms is over 30 deg of rotation on one unchanged action
+  with no feedback in between, and the board holds its last command forever
+  (16.12), so nothing stops during a stall.
+- **the command filter the policy sees itself through became a 180 to 1600 ms
+  filter** instead of the 90 ms one it trained against, with nothing saying so.
+
+Applied: `step(..., dt=)` and `tick(dt)`. With `dt` the policy decides once
+per `S.POLICY_DT` of WALL time and the EMA coefficient is rescaled to the
+elapsed time, `keep = CMD_EMA ** (dt / CONTROL_DT)`, clamped at 8 steps so a
+pathological stall cannot snap the command straight to target. **At exactly
+`CONTROL_DT` it reduces to the old arithmetic bit for bit**, and without `dt`
+the old behaviour is unchanged, so this is a late-loop fix and not a silent
+behaviour edit. `test_runtime_v3.py` group 5 asserts both halves.
+
+### 17.6 THE ODOM WATCHDOG WAS SET FROM A BELIEVED RATE
+
+`safety.py` had `odom_max_age = 0.15  # s, FAST-LIO2 runs well above 50 Hz`.
+It runs at **12.5 Hz**, median gap 80.1 ms, p90 100-168 ms, max 410 ms. So
+the threshold sat below the p90 of a perfectly healthy publish interval.
+Measured consequence, wheels zeroed with `state == "watchdog_odom"`: 660
+steps in one drive, 105 in another, and **800 of 4582 - 17.5% - in a third.**
+That is not a watchdog, it is a stutter.
+
+Now 0.45 s: three median intervals, above the measured maximum gap, so a
+healthy estimator never trips it while a genuinely silent one is caught in
+under half a second. The divergence test catches a LYING estimator; this one
+only has to catch a SILENT one, and those two jobs want different numbers.
+
+This is CLAUDE.md 15.8 for the second time, and the rule is unchanged:
+**a threshold set from a believed rate is a bug waiting for a log to be read.**
+
+### 17.7 WHAT WAS MEASURED AND CAME BACK CLEAN
+
+Three hypotheses were tested against the logs and REJECTED. Recording them so
+nobody re-chases them:
+
+- **There is no yaw-gain mismatch.** The boot pivot is a constant command held
+  for ~10 s, so the gain needs no differentiation at all: commanded angle
+  versus unwrapped pose angle over five drives gives **0.92, 0.96, 0.96, 0.97,
+  0.98**. The tank delivers what it is told, when it is told it steadily.
+  Independent confirmation of the bench result in 16.7.
+- **Replans do NOT cause the loop stalls.** CLAUDE.md 15.8 attributes the long
+  steps to replans. In every log, replan steps are FASTER than non-replan
+  steps (p95 39-40 ms against 108-130 ms), and they are only 4-11% of the long
+  steps against the 20% chance alone would give. **The real stalls recur at
+  ~6 Hz, last ~115 ms and consume 36-45% of wall time**, which points at the
+  5 Hz map cache or the 10 Hz cloud path. The logs record no per-stage timing,
+  so this **cannot be settled from them** - it needs one instrumented run, and
+  it is the top open item.
+- **The logs show no I2C write truncation.** 16.12c's story predicts an
+  ASYMMETRIC failure, byte 0 being the RIGHT track. Measured, the one-sided
+  dead reads are symmetric (left 2.2-5.4%, right 2.4-3.9%) and the two-sided
+  ones are 22-33%, which is the board batching its registers - proven by the
+  boot pivot control above, where 17.3% of ticks read both tracks stopped
+  during a rotation that delivered 96%. Note these drives PREDATE the
+  read-back-and-retry fix and carry no `i2c` counters, so truncation is not
+  ruled out, only unsupported. The next drive log will have the counters.
+
+### 17.8 THE POLICY OUTPUT: the honest answer is DO NOT CHANGE IT
+
+Asked for: more controls, so the model can manipulate the tank exactly how it
+wants. Three things are true, in order of how much they matter:
+
+**1. A two-motor tank has exactly two controls.** Left track and right track.
+Any action space is a re-parameterisation of those two numbers; there is no
+third to add, and outputting per-track speeds instead of (v, w) is a change of
+basis, not more authority.
+
+**2. The change of basis would make it WORSE, and here is the arithmetic.**
+The policy is a diagonal Gaussian with the noise floor at 0.15. Put the same
+noise through both bases:
+
+```
+                              (v, w) basis     per-track
+   heading noise, std           0.300 rad/s     0.447 rad/s     1.49x
+   to command a straight line   a1 = 0          a0 = a1
+                                one coordinate  a DIAGONAL
+```
+
+In `(v, w)` the action axes line up with the task's natural modes, translate
+and rotate, so exploration in one does not corrupt the other, and "drive
+straight" is one coordinate being zero. In wheel space "drive straight" is a
+diagonal constraint that a diagonal Gaussian **cannot express** - it has to
+correlate two independent outputs - and the same exploration noise lands 1.49x
+more heading disturbance on the tank.
+
+**3. The reason the tank does not do what the policy asks is none of this.**
+It is the deadband (17.1), the pose lag (17.2), the fictional proprioception
+(17.3) and the stretched decisions (17.5). All four are now measured, and
+three of the four had never been modelled at all.
+
+If more authority over the tank is genuinely wanted later, the lever is the
+**decision rate**, not the number of outputs: at 12.5 Hz with a 4-step hold
+the policy cannot correct anything inside 80 ms. That is a real constraint and
+a real thing to change. The output count is not.
+
+### 17.9 THE CONSOLE LAG PRANAV SAW IS REAL, AND MOSTLY NOT COSMETIC
+
+He reported the drawn tank lagging the real one. It does, and the split
+matters:
+
+```
+   FAST-LIO estimator lag ~218 ms         console YES   policy YES
+   odom sampling, 0-410 ms (median 40)    console YES   policy YES
+   PUBLISH_HZ 10 quantisation, 0-100 ms   console YES   policy no
+   STATE_HZ 10, unsynchronised, 0-100 ms  console YES   policy no
+   network + rAF, 5-20 ms                 console YES   policy no
+   -------------------------------------------------------------
+   total pose age            console ~420-830 ms    policy ~300 ms
+```
+
+**About 70 to 75% of what he saw on the screen is lag the policy is also
+flying on.** Making the display faster would remove ~120 ms and leave the
+300 ms that actually causes the overshoot. So the answer to "is the lag making
+it rotate more than it has to" is **yes, and the console was showing you the
+real thing.**
+
+Separately: commit `a379a40` ("console map redraw 2 -> 5 Hz") **never took
+effect.** It changed `MAP_CACHE_HZ` in `control_node_v3.py`, but the wire rate
+is gated by `MAP_HZ = 2.0` in `webserver.py`, which the node never passes.
+Both map layers still ship at 2 Hz; the only thing the change bought was 2.5x
+the RLE encoding cost on the control thread. Not fixed here, flagged.
+
+### 17.10 NEW FILE
+
+`measure_steering_response.py` - the bench measurement this session's
+diagnosis rests on, so it stops being an argument. Phase A sweeps the deadband
+curve at 1 to 8 counts, both directions, and prints whether the measured floor
+and knee sit inside the randomisation the sim now trains over. Phase B
+commands a clean yaw square wave and cross-correlates command, encoders and
+FAST-LIO pose to split the delay into its stages. Phase A needs the floor and
+the board; phase B also needs the LiDAR node and FAST-LIO, in that start order.
+
+**Phase A wants the tracks ON THE FLOOR.** Stiction is a property of the motor
+under load, and measuring it in the air measures a different machine.
+
+### 17.11 THE EXPERT GATE ON THE NEW DYNAMICS - PASSED, and it VALIDATES
+
+Re-run in full after all four changes, 64 envs, 64 episodes per level, Mac
+CPU. **GATE PASSED.**
+
+```
+lv  eps  success  ratio  flips/m  minclr   bump  stuck  tmout  goals   secs
+ 0   64   100.0%  0.886     2.47   0.426   0.0%   0.0%   0.0%   3.53     79
+ 1   64   100.0%  0.887     2.67   0.254   4.7%   0.0%   0.0%   3.47     78
+ 2   68    54.4%  0.901     3.09   0.201  13.2%   2.9%  42.6%   2.56     73
+ 3   66    66.7%  0.917     3.60   0.261   9.1%   1.5%  31.8%   2.59     80
+ 4   67    61.2%  0.897     3.59   0.179  22.4%   3.0%  35.8%   2.84     81
+ 5   65    38.5%  0.936     4.69   0.033  80.0%  12.3%  49.2%   2.23     80
+ 6   65    32.3%  0.937     4.87   0.031  73.8%   1.5%  66.2%   1.88     89
+ 7   65    43.1%  0.931     4.09   0.027  83.1%   3.1%  53.8%   2.22     97
+```
+
+**Path ratio never leaves 0.886 to 0.937**, against 0.875 to 0.908 in the last
+full table (15.9) and 0.861 to 0.905 in the 16.8 re-run, so the WAYPOINT
+STREAM is sound at every level - which is the thing
+this gate exists to prove, and it is the thing that must not break. Levels 0
+and 1 are at 100%, against 100% and 98.4%. Levels 5 and 6 come in at 38.5%
+and 32.3% against 29.7% and 30.8%. Nothing got harder in a way that matters.
+
+**And the degradation that DID appear is the one the changes predict, which
+is the point:**
+
+```
+                    before      after            (before = the 15.9 table,
+   flips/m, level 0   0.99       2.47      2.5x    the last one with a
+   flips/m, level 1   1.36       2.67      2.0x    flips column in it)
+   bump, level 2      6.9%      13.2%
+   bump, level 4      5.3%      22.4%
+```
+
+The scripted pure-pursuit follower now WOBBLES, in a simulator that did not
+make it wobble yesterday, because its heading feedback is late, its rate
+feedback is late and low, and its fine corrections do not execute. **That is
+the hardware behaviour, reproduced.** A hand-tuned reflex meeting these four
+defects for the first time behaves exactly like the tank Pranav drove.
+
+Read the honest caveat with it: the expert's constants were tuned against the
+old dynamics, so part of that degradation is its own tuning rather than the
+task. The gate's load-bearing claim is the path ratio, and that improved.
+
+The trained policy has something the expert does not: `W_YAW_RATE` pays it to
+stop doing this. Beating 2.47 flips per metre at level 0 is now a thing the
+policy can be measured against.
+
+### 17.12 THE 64-ENV SANITY RUN - PASSED
+
+200 iterations, 64 envs, Mac CPU, run after every change in this section.
+Graded against the CLAUDE.md 13.8 criteria, reference being the two most
+recent passing sanity runs (15.9 and 16.8):
+
+```
+  criterion                       this run   reference
+  ----------------------------------------------------------------
+  action_oob, final                -0.0065   about -0.01
+    decayed below 0.05 by          iter 12   20 to 40
+  progress first positive           iter 0   2 to 40
+  progress, final                  +0.0791   positive and rising
+  arrival nonzero from             iter 14   10 to 50
+  goals/episode, final                1.66   1.33 to 1.67
+  mean_level, final                   2.11   2.72 to 2.92
+  noise std, final                    0.20   above the 0.15 floor
+  episode length, final                688   706 to 731
+  mean reward, final                 +16.3   -7 to +6
+  bump rate, final                    0.16   not parked (12.4)
+  yaw_rate term, final            -0.00536   NEW this session
+  NaN                                     0   none
+```
+
+**Neither 12.4 failure came back:** the policy is not parked (bump rate 0.16,
+goals reached), and collision is a small share of the signal. `action_oob`
+decayed FASTER than the reference and `mean reward` finished at +16.3 against
+a reference band of -7 to +6, so the reward landscape is if anything easier to
+climb than before, not harder.
+
+**One number lands below reference and it is the one that should:**
+`mean_level` 2.11 against 2.72 to 2.92. The curriculum promotes on reaching a
+goal and demotes on any contact, and the tank is now harder to steer, so it
+sits at a lower level for the same skill. It was still rising linearly at the
+cutoff (1.49 at 170, 1.72 at 180, 1.99 at 190), which is the shape of a
+curriculum that has not plateaued rather than one that has stalled. Watch it
+at 4096 envs; the concern would be a FLAT mean_level, not a lower one.
+
+The new `yaw_rate` term reads -0.00536 per policy step on a learning policy,
+between the -0.00719 measured for the expert and the -0.01342 for a random
+one. It is doing work and it is not dominating anything.
+
+### 17.13 VERIFIED HERE, AND WHAT IS NOT
+
+**The additions cost nothing.** Measured at 512 envs, the two lag rings, the
+stiction model and the extra `believed_*` reads together come to **0.32 ms
+against a 473 ms env.step(), 0.1% of it.** The Colab wall-clock estimate in
+`colab_setup.md` is unchanged. Worth stating because four new per-body-step
+tensor operations at 4096 envs is exactly the kind of change that quietly
+adds a day to a training run, and this one does not.
+
+Green after every change: all 5 `sim/tests` suites, `run_all_tests.py` 9/9,
+`verify_fixlists.py` **77/77** (13 new behavioural checks on this section),
+`test_runtime_v3` including the new time-aware group, `test_runtime_v2` 26/26,
+`test_retrain_fixes`, `test_map_hygiene`, `test_floor_plane`,
+`test_waypoint_bearing`.
+
+The runtime parity contract MOVED, deliberately, and this is the thing to
+understand before touching it: `test_runtime_v3` now feeds the deployment twin
+`believed_pose()` and `believed_vel()` rather than the sim's truth. **The
+runtime applies no delay of its own, because on the robot the delay is
+physical**; the simulator has ground truth, so it has to manufacture the same
+lateness. Comparing the runtime against the sim's true pose would be comparing
+it against something the robot never sees.
+
+Several exact-scene tests now pin the two new delays OFF, the same way they
+already pinned ray latency and pose drift off. Every one of them is a
+geometry or frame test, and each is commented with why. The delays have their
+own dedicated groups: `test_tank_task` 11 (pose lag), 12 (deadband), 13 (yaw
+smoothness), 14 (proprioception), and `test_runtime_v3` 5 (time-aware loop).
+**A lag that is not asserted to be LATE is not tested** - that is 14.1's rule
+one level out, and every check in those groups is about lateness, never about
+mere difference.
+
+NOT verified, and it is the whole hardware side:
+
+- **NOTHING HAS BEEN RUN ON THE TANK.** `--vel-source encoder` is now the
+  default and has never touched hardware. Walk it on the bench first: tracks
+  in the air, spin by hand, confirm `vsrc` reads `encoder` in the log and that
+  `w` follows the wheels.
+- **NOTHING HAS BEEN TRAINED.** The sim is four changes different from the one
+  `model_1999` came out of, so `model_1999` is not comparable and the retrain
+  is required.
+- The ~6 Hz / 115 ms loop stall (17.7) is **undiagnosed** and needs one
+  instrumented run.
+
+### 17.14 WHAT TO DO NEXT, in order
+
+1. **`measure_steering_response.py`, phase A, on the floor.** Ten minutes, no
+   ROS. It either confirms the deadband model or narrows it, and the whole
+   17.1 story rests on two data points until it is run.
+2. **Bench step 2 with `--vel-source encoder`.** Confirm `vsrc` says
+   `encoder`, and that `w` in the log tracks the wheels when you turn the
+   tank by hand. This is the change most likely to fix the driving on its own,
+   and it needs no retrain: `model_1999` was trained on TRUE `w`, and the
+   encoders are far closer to true than the command model is.
+3. **A short armed drive, same goals as before.** Send the log. It will carry
+   `vsrc` and `i2c` for the first time.
+4. **Then retrain.** **BOTH GATES ARE ALREADY GREEN** (17.11, 17.12), so this
+   is the full 4096-env, 2000-iteration Colab run and nothing stands in front
+   of it. The sim now models the deadband, the pose lag, the proprioception
+   lag and the yaw-smoothness cost. **Push to GitHub first** - Colab trains
+   from the repo, and without the push it trains on yesterday's simulator.
+5. Instrument the loop to find the ~6 Hz stall.
+
+**Do 1 to 3 before 4.** The retrain is 15 to 30 hours of Colab, and three of
+the four defects above are fixed on the ROBOT, not in the policy. If the
+driving comes good at step 2 or 3, the retrain is still worth doing - the sim
+was lying to the policy in four separate ways - but it stops being urgent, and
+you will know which fix did it.

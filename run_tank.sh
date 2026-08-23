@@ -5,6 +5,14 @@
 #   ./run_tank.sh              live map on the console, motors DISABLED
 #   ./run_tank.sh --drive      the same, with the motors armed
 #
+# 2026-08-23: obs 13/14 now come from the ENCODERS by default, differenced
+# over 150 ms. Until this change the policy's sense of its own rotation was a
+# model of its own COMMAND, which the drive logs measured reading 1.3-1.5
+# rad/s while the chassis turned at 0.25-1.05. Pass --vel-source model to get
+# the old behaviour back for an A/B. Check the drive log's `vsrc` field to see
+# which one actually ran; it falls back to the model whenever the encoder
+# window is cold or the read fails. See CLAUDE.md 17.3.
+#
 # Starts the three things that must run, in the one order that works, and
 # waits for each to be genuinely ready before starting the next:
 #
@@ -70,10 +78,10 @@ while [ $# -gt 0 ]; do
         --checkpoint)  CKPT="$2"; shift 2 ;;
         --port)        PORT="$2"; PASSTHRU+=(--port "$2"); shift 2 ;;
         -h|--help)
-            sed -n '3,21p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '3,30p' "$0" | sed 's/^# \{0,1\}//'
             echo
             echo "Anything not listed above is forwarded to control_node_v3.py,"
-            echo "for example --speed 0.5, --token secret, --map lab, --scan."
+            echo "for example --speed 0.5, --token secret, --map lab, --scan,\n--vel-source model."
             exit 0 ;;
         *)             PASSTHRU+=("$1"); shift ;;
     esac

@@ -241,6 +241,7 @@ class TankController:
         prev_t: Optional[float] = None
         prev_yaw = 0.0
         last_odom_t = None
+        _prev_loop_t = None
         v = w = 0.0
         rays = np.full(N_ALL, RAY_MAX, dtype=np.float32)
         valid = np.zeros(N_ALL, dtype=np.float32)
@@ -258,6 +259,16 @@ class TankController:
 
                 k = self.cfg.time_scale
                 dt = k / S.CONTROL_HZ
+                # REAL elapsed time since the last iteration, which is not
+                # dt whenever the loop is late - measured p95 41-122 ms
+                # against a nominal 20. The policy needs it so its EMA and
+                # its decision cadence run on wall time instead of on call
+                # count; see TankPolicyV3.step. First iteration has no
+                # previous stamp, so it uses the nominal.
+                real_dt = dt if _prev_loop_t is None else min(
+                    max(now - _prev_loop_t, 1e-4), 0.5)
+                _prev_loop_t = now
+                self._real_dt = real_dt
 
                 self._apply_commands()
                 self.src.poll()
@@ -332,6 +343,13 @@ class TankController:
                                      geo=self.plan.geodesic_m,
                                      wl=st.wl, wr=st.wr, state=st.state,
                                      enc=getattr(self.act, "enc", None),
+                                     # WHICH source produced obs 13/14 this
+                                     # step. A drive log that cannot say
+                                     # where its proprioception came from
+                                     # cannot be used to judge it - which is
+                                     # how the model survived four months.
+                                     vsrc=getattr(self.act, "vel_source_live",
+                                                  None),
                                      i2c=self._i2c_health())
 
                 now = time.monotonic()
@@ -518,7 +536,8 @@ class TankController:
         goal = self.goal if self.goal is not None else self.plan.waypoints[-1]
         cv, cw = self.policy.step((x, y, yaw), self.plan.waypoints, goal,
                                   v * k, w * k,
-                                  is_final=(self.plan.geodesic_m < LOOKAHEADS_M[1]))
+                                  is_final=(self.plan.geodesic_m < LOOKAHEADS_M[1]),
+                                  dt=getattr(self, "_real_dt", None))
         wl, wr = cmd_to_wheels(cv / k, cw / k, wheel_max=c["max_wheel_radps"])
         return wl, wr, mode.lower()
 
@@ -927,14 +946,66 @@ class BridgeActuator:
     The encoder read is kept as TELEMETRY (self.enc, logged every step) so
     drive logs can validate the model against the pose and the encoder path
     can be rehabilitated on a bench later.
+
+    ================================================================
+    2026-08-23: THE DRIVE LOGS WERE READ, AND THE MODEL IS THE FAULT.
+    ================================================================
+    The paragraph above invited exactly that check, and it fails.
+    Measured across the 2026-08-21/22 logs, on driving steps commanding
+    more than 1.0 rad/s:
+
+        commanded   what this MODEL says   what the chassis DID
+          1.46            1.32                   0.25
+          1.52            1.41                   0.51
+          1.63            1.46                   0.52
+          1.41            1.36                   1.05
+
+    and by cross-correlation the model LEADS the chassis by 263-386 ms.
+    So the policy is told it is turning at 1.3-1.5 rad/s while the tank
+    turns at a quarter to two thirds of that, and told it a third of a
+    second early. Overshoot at command reversals measures 25-50 deg
+    median, 85-165 deg at p90, 214 deg worst; the goal bearing swings to
+    a median PEAK of 145-180 deg between zero crossings; the tank turns
+    131-494 deg per metre of path.
+
+    The defence above does not hold up. RAND_YAW_GAIN (0.8, 1.25) covers
+    a wrong GAIN. It does not cover an observation that cannot disagree
+    with the command - and note `YAW_GAIN * TRACK_WIDTH_EFF_M /
+    WHEEL_RADIUS_M = 0.986`, so this estimate is a 0.986x echo of the
+    command by construction, carrying no information about the tank at
+    all. In the simulator obs 13/14 are the TRUE body velocities, so the
+    policy trained with perfect proprioception and deploys with none.
+
+    THE ENCODERS ARE FINE, THEY WERE JUST READ TOO OFTEN. Per tick they
+    are garbage for the reason the 2026-08-19 note gives, and the same
+    logs show why: during a boot pivot that delivered 96% of its
+    commanded rotation, 17.3% of ticks read BOTH tracks stopped, because
+    the board batches its registers. Differenced over 150 ms instead of
+    20 ms, the same data tracks the chassis at slope 0.79-1.01 with
+    r >= 0.94 and 110-214 ms of lag. See
+    MotorBridge.read_wheel_speeds_windowed.
+
+    So `vel_source` selects:
+      "encoder"  windowed encoders, falling back to the model whenever the
+                 window is not yet full or the read fails  <- the default
+      "model"    the 2026-08-19 behaviour, kept for A/B on the bench
+
+    The fallback is not optional politeness. A confident ZERO fed to this
+    observation is CLAUDE.md 11.3 defect 2, which railed both wheels
+    because the policy believed the tank never moved. `vel_source_live`
+    records which source actually produced the last value, and it is
+    logged every step.
     """
 
-    def __init__(self, bridge):
+    def __init__(self, bridge, vel_source: str = "encoder"):
         self.bridge = bridge
+        self.vel_source = str(vel_source)
+        self.vel_source_live = "model"     # what the LAST call actually used
+        self.enc_fallbacks = 0
         self._last = (0.0, 0.0)
         self._est = [0.0, 0.0]
         self._est_t = None
-        self.enc = None                    # last raw encoder read, log only
+        self.enc = None                    # last raw encoder read
 
     def set_wheel_speeds(self, wl: float, wr: float) -> None:
         self._last = (wl, wr)
@@ -958,13 +1029,36 @@ class BridgeActuator:
 
     def wheel_speeds(self) -> Tuple[float, float]:
         self._advance(time.monotonic())
-        fn = getattr(self.bridge, "read_wheel_speeds", None)
-        if fn is not None:
-            try:
-                self.enc = fn()            # telemetry only, never fed forward
-            except Exception:              # noqa: BLE001
-                self.enc = None
-        return float(self._est[0]), float(self._est[1])
+        model = (float(self._est[0]), float(self._est[1]))
+
+        fn = getattr(self.bridge, "read_wheel_speeds_windowed", None)
+        if self.vel_source != "encoder" or fn is None:
+            # keep the raw per-tick read as telemetry in model mode
+            raw = getattr(self.bridge, "read_wheel_speeds", None)
+            if raw is not None:
+                try:
+                    self.enc = raw()
+                except Exception:          # noqa: BLE001
+                    self.enc = None
+            self.vel_source_live = "model"
+            return model
+
+        try:
+            jl, jr = fn()
+        except Exception:                  # noqa: BLE001
+            self.enc = None
+            self.enc_fallbacks += 1
+            self.vel_source_live = "model"
+            return model
+        self.enc = (jl, jr)
+        if not getattr(self.bridge, "speed_window_ok", False):
+            # The window is not full yet - at startup, or after a reset.
+            # Reporting the encoders here would report a confident zero.
+            self.enc_fallbacks += 1
+            self.vel_source_live = "model"
+            return model
+        self.vel_source_live = "encoder"
+        return float(jl), float(jr)
 
     def stop(self) -> None:
         """Stop, and say so loudly if the board did not obey.
@@ -1023,6 +1117,16 @@ def main() -> int:
     ap.add_argument("--speed", type=float, default=1.0,
                     help="initial speed scale 0.2..1.0; the console changes it live")
     ap.add_argument("--max-wheel", type=float, default=8.18)
+    ap.add_argument("--vel-source", default="encoder",
+                    choices=("encoder", "model"),
+                    help="where obs 13/14 come from. 'encoder' differences "
+                         "the board counts over 150 ms and is what the "
+                         "2026-08-21 logs show tracks the chassis (slope "
+                         "0.79-1.01, r>=0.94). 'model' is the 2026-08-19 "
+                         "open-loop estimate of the COMMAND, which those "
+                         "same logs show reading 1.3-1.5 rad/s while the "
+                         "tank turned at 0.25-1.05. Keep 'model' only to "
+                         "reproduce an old drive.")
     # THE STARTUP PIVOT IS OFF BY DEFAULT, 2026-08-20 (Pranav's call).
     # It rotated the tank twice in place at 30% throttle for ~10 s before
     # the first drive. What it bought was map DENSITY: standing still the
@@ -1094,7 +1198,7 @@ def main() -> int:
         # Register 0x14 is VOLATILE: it resets to 0 ("no motor") on every power
         # cycle, and with type 0 the board silently refuses to drive.
         bridge.configure_board()
-        actuator = BridgeActuator(bridge)
+        actuator = BridgeActuator(bridge, vel_source=a.vel_source)
         log(f"motors    : battery {board.read_battery_v():.2f} V")
     else:
         log("DRY RUN   : no motor commands")

@@ -420,6 +420,14 @@ from sim.tank_task import (TankTask, W_ARRIVAL_HEADING,   # noqa: E402
 _t = TankTask(256, n_cells=160, res=S.GRID_RES_M, device="cpu", seed=9,
               episode_steps=S.EPISODE_STEPS)
 _t.reset_idx(torch.arange(256), level=torch.zeros(256, dtype=torch.long))
+# The regression guard below writes the yaw and reads the observation in the
+# same breath, so it is a FRAME test. The 2026-08-23 pose lag would hand it a
+# pose from up to 400 ms ago and it would fail for a reason that has nothing
+# to do with frames - which would read as the world-frame bug returning, and
+# send the next reader to entirely the wrong place. Pinned off here. That the
+# lag is real is asserted in sim/tests/test_tank_task.py group 11.
+_t.set_pose_lag(False)
+_t.set_vel_lag(False)
 _o = _t.observations()
 frac = float(_o[:, 8].mean())
 check("EVERY leg requires a facing now, not 30%",

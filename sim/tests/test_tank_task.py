@@ -44,6 +44,7 @@ from sim.tank_task import (FWD_SECTORS, LOOKAHEADS_M,   # noqa: E402
                            O_RAY, O_VALID, O_PREV, O_LOW,
                            O_REAR, O_REAR_VALID, O_REAR_LOW, TankTask,
                            W_ACTION_RATE, W_ARRIVAL, W_ARRIVAL_HEADING,
+                           W_YAW_RATE,
                            W_CENTERING, W_CLEARANCE, W_COLLISION,
                            W_PROGRESS, W_REVERSE, W_REVERSE_BLIND, W_TIME,
                            W_WAYPOINT, CLEARANCE_TARGET_M,
@@ -124,6 +125,10 @@ def place(task, x, y, yaw=0.0):
     for t in (task.dyn.v, task.dyn.w, task.dyn.wl, task.dyn.wr,
               task.dyn.cmd_v, task.dyn.cmd_w):
         t[:] = 0.0
+    # A teleport is not a lag. Re-prime the rings or the believed pose
+    # spends POSE_LAG_STEPS believing it is still at the previous scene.
+    task.prime_pose_ring()
+    task.prime_vel_ring()
 
 
 def setup(task, occ, robot_cell=(25, 20), goal_cells=((75, 20),),
@@ -131,14 +136,16 @@ def setup(task, occ, robot_cell=(25, 20), goal_cells=((75, 20),),
     """Install a scene, a pose and a goal list, then plan against them.
 
     Pins every stochastic knob so scene checks are exact: no ray noise, no
-    latency delay, no pose drift, nominal dynamics. Dedicated tests turn
-    each back on deliberately.
+    ray latency, no POSE LAG, no pose drift, nominal dynamics. Dedicated
+    tests turn each back on deliberately - group 14 for the pose lag.
     """
     apply_scene(task, occ)
     place(task, cw(robot_cell[0]), cw(robot_cell[1]), yaw)
 
     task.ray_noise_std = 0.0
     task.delay[:] = 0
+    task.set_pose_lag(False)          # scene checks read the pose they set
+    task.set_vel_lag(False)           # and the velocities they set
     for t in (task.drift_x, task.drift_y, task.drift_yaw,
               task.drift_rate_xy, task.drift_rate_yaw):
         t[:] = 0.0
@@ -199,6 +206,12 @@ def new_task(n_envs=2, seed=0):
 def test_observation_contract():
     print("\n1. the observation matches the v3 contract, field by field")
     t = new_task(2)
+    # This group is the LAYOUT contract: which index carries what. The two
+    # observation delays would make every field read a value from several
+    # steps ago, which tests nothing about layout. They have their own
+    # groups, 11 and 14, and those assert the delay is really there.
+    t.set_pose_lag(False)
+    t.set_vel_lag(False)
     check("OBS_DIM and every block boundary DERIVE from sensor_fan",
           OBS_DIM == 19 + 4 * N_FAN + 3 * N_REAR
           and O_RAY == 19 and O_VALID == O_RAY + N_FAN
@@ -1022,8 +1035,8 @@ def test_term_hygiene():
     t.reset_idx(torch.arange(n), level=levels)
 
     penalties = ["collision", "contact", "clearance", "approach",
-                 "action_rate", "time", "reverse", "reverse_blind",
-                 "centering", "action_oob"]
+                 "action_rate", "yaw_rate", "time", "reverse",
+                 "reverse_blind", "centering", "action_oob"]
     # boot_forward: the decaying bootstrap bonus added 2026-08-18 after the
     # 200-iteration gate produced a spinner. Non-negative like the others.
     bonuses = ["arrival", "waypoint", "boot_forward"]
@@ -1505,6 +1518,382 @@ def test_audit_fixes():
     check("and changes NOTHING in the reward, which stays privileged", same)
 
 
+
+
+# --------------------------------------------------------------------------
+# 11. THE POSE LAG - it must be LATE, not merely noisy
+# --------------------------------------------------------------------------
+
+def test_pose_lag():
+    print("\n11. the believed pose is LATE, and that is what makes turns "
+          "overshoot")
+
+    # CLAUDE.md 14.1's rule, one level out: a unit-circle assertion does not
+    # test a FRAME, and a NOISE assertion does not test a DELAY. Drift alone
+    # would pass "the believed pose differs from the true pose" while being
+    # perfectly current. Every check here is about being LATE.
+
+    t = new_task(4)
+    t.set_pose_lag(True)
+    t.pose_lag[:] = 6                       # 120 ms at 50 Hz
+    place(t, 1.0, 1.0, 0.0)
+    for tt in (t.drift_x, t.drift_y, t.drift_yaw,
+               t.drift_rate_xy, t.drift_rate_yaw):
+        tt[:] = 0.0
+
+    # drive a pure yaw ramp by hand, recording true and believed yaw
+    true_yaw, bel_yaw = [], []
+    for i in range(40):
+        t.dyn.yaw[:] = 0.02 * i             # 1 rad/s at 50 Hz
+        t._push_pose()
+        true_yaw.append(float(t.dyn.yaw[0]))
+        bel_yaw.append(float(t.believed_pose()[2][0]))
+
+    # after the ring has filled, the believed yaw is exactly 6 steps behind
+    lags = [true_yaw[i] - bel_yaw[i] for i in range(10, 40)]
+    check("the believed yaw trails the true yaw by exactly pose_lag steps",
+          all(close(l, 6 * 0.02, 1e-5) for l in lags),
+          f"mean trail {sum(lags)/len(lags):.4f} rad, expected {6*0.02:.4f}")
+
+    # and the size of the error scales with how fast it is turning, which is
+    # the whole mechanism: w * lag
+    t2 = new_task(1)
+    t2.set_pose_lag(True)
+    t2.pose_lag[:] = 6
+    place(t2, 1.0, 1.0, 0.0)
+    for tt in (t2.drift_x, t2.drift_y, t2.drift_yaw,
+               t2.drift_rate_xy, t2.drift_rate_yaw):
+        tt[:] = 0.0
+    errs = {}
+    for w in (0.5, 1.0, 2.0):
+        place(t2, 1.0, 1.0, 0.0)
+        for i in range(40):
+            t2.dyn.yaw[:] = w * S.CONTROL_DT * i
+            t2._push_pose()
+        errs[w] = float(t2.dyn.yaw[0]) - float(t2.believed_pose()[2][0])
+    check("the heading error grows in proportion to the yaw RATE",
+          close(errs[1.0] / errs[0.5], 2.0, 1e-3)
+          and close(errs[2.0] / errs[0.5], 4.0, 1e-3),
+          f"0.5,1,2 rad/s -> {errs[0.5]:.3f}, {errs[1.0]:.3f}, "
+          f"{errs[2.0]:.3f} rad")
+    check("at W_MAX and the measured typical lag the tank under-reads its "
+          "own turn by tens of degrees",
+          math.degrees(S.W_MAX * S.POSE_LAG_MEASURED_MS / 1000.0) > 25.0,
+          f"{math.degrees(S.W_MAX * S.POSE_LAG_MEASURED_MS/1000.0):.1f} deg "
+          f"at {S.POSE_LAG_MEASURED_MS:.0f} ms")
+
+    # yaw is stored as sin/cos, so the ring must survive a wrap
+    t3 = new_task(1)
+    t3.set_pose_lag(True)
+    t3.pose_lag[:] = 3
+    place(t3, 1.0, 1.0, 3.0)
+    for i in range(20):
+        t3.dyn.yaw[:] = math.atan2(math.sin(3.0 + 0.05 * i),
+                                   math.cos(3.0 + 0.05 * i))
+        t3._push_pose()
+    want = math.atan2(math.sin(3.0 + 0.05 * 16), math.cos(3.0 + 0.05 * 16))
+    check("the ring survives a +-pi yaw wrap",
+          close(float(t3.believed_pose()[2][0]), want, 1e-5),
+          f"{float(t3.believed_pose()[2][0]):.4f} vs {want:.4f}")
+
+    # a teleport must not read as a localisation failure
+    t5 = new_task(2)
+    t5.set_pose_lag(True)
+    t5.pose_lag[:] = 12
+    place(t5, 0.5, 0.5, 0.0)
+    t5.dyn.x[:] = 4.0                       # teleport with no priming
+    t5.dyn.y[:] = 4.0
+    stale = float(t5.believed_pose()[0][0])
+    t5.prime_pose_ring()
+    check("prime_pose_ring makes a teleport current instead of reading as a "
+          "3.5 m localisation jump",
+          abs(stale - 4.0) > 3.0 and close(float(t5.believed_pose()[0][0]),
+                                           4.0, 1e-6),
+          f"before {stale:.2f} m, after {float(t5.believed_pose()[0][0]):.2f} m")
+
+    # the switch really is a switch
+    t6 = new_task(1)
+    t6.set_pose_lag(False)
+    place(t6, 1.0, 1.0, 0.0)
+    for i in range(20):
+        t6.dyn.yaw[:] = 0.05 * i
+        t6._push_pose()
+    check("set_pose_lag(False) restores the exact current pose",
+          close(float(t6.believed_pose()[2][0]), float(t6.dyn.yaw[0]), 1e-9))
+
+    # and reset draws a lag inside the stated range
+    t7 = new_task(64)
+    t7.set_pose_lag(True)
+    t7.reset_idx(torch.arange(64))
+    lo, hi = S.POSE_LAG_STEPS_RANGE
+    lags7 = t7.pose_lag.tolist()
+    check("reset draws the per-episode lag inside POSE_LAG_STEPS_RANGE",
+          all(lo <= v <= hi for v in lags7) and len(set(lags7)) > 4,
+          f"{min(lags7)}..{max(lags7)} steps over 64 envs, "
+          f"{len(set(lags7))} distinct")
+
+
+# --------------------------------------------------------------------------
+# 12. THE MOTOR DEADBAND - measured, and it eats the fine-steering range
+# --------------------------------------------------------------------------
+
+def test_stiction():
+    print("\n12. small wheel commands fall short, as the bench measured")
+
+    from sim.tank_dynamics import TankDynamics
+
+    d = TankDynamics(1, quantise=True)
+    d.set_nominal()
+
+    def pivot_diff(counts):
+        """Steady-state wheel differential for a commanded +-counts pivot."""
+        w = (counts / S.COUNTS_PER_RADPS * 2.0
+             * S.WHEEL_RADIUS_M / S.TRACK_WIDTH_EFF_M)
+        d.reset_idx(torch.tensor([0]), randomise=False)
+        d.set_nominal()
+        for _ in range(400):
+            d.step(torch.tensor([0.0]), torch.tensor([w]))
+        return float(d.wr - d.wl)
+
+    # tank_spec.json, characterize.py phase B1, 2026-08-22
+    measured = {2: 0.226, 3: 1.376, 4: 1.645, 5: 2.028, 6: 2.427,
+                8: 3.232, 12: 4.868, 16: 6.505, 20: 8.143}
+    worst_k, worst_r = None, 0.0
+    for c, m in measured.items():
+        r = abs(pivot_diff(c) / m - 1.0)
+        if r > worst_r:
+            worst_k, worst_r = c, r
+    check("the sim reproduces the whole measured pivot table",
+          worst_r < 0.12,
+          f"worst row is {worst_k} counts at {worst_r*100:.0f}%")
+    check("and the 2-count deadband row specifically, which is the one the "
+          "old linear model got 2.8x wrong",
+          abs(pivot_diff(2) / 0.226 - 1.0) < 0.05,
+          f"{pivot_diff(2):.3f} rad/s vs 0.226 measured")
+
+    # the part that matters for driving: what happens to fine steering
+    def achieved_w(wc):
+        d.reset_idx(torch.tensor([0]), randomise=False)
+        d.set_nominal()
+        for _ in range(400):
+            d.step(torch.tensor([0.0]), torch.tensor([wc]))
+        return float(d.w)
+
+    check("a 0.05 rad/s steering command does nothing at all",
+          abs(achieved_w(0.05)) < 1e-6,
+          "it quantises below one board count")
+    check("a 0.2 rad/s steering command executes at about a third",
+          0.15 < achieved_w(0.2) / 0.2 < 0.55,
+          f"{achieved_w(0.2)/0.2:.2f} of command")
+    check("a 0.5 rad/s steering command executes in full",
+          achieved_w(0.5) / 0.5 > 0.95,
+          f"{achieved_w(0.5)/0.5:.2f} of command")
+    frac_dead = 0.32 / S.W_MAX
+    check("so the bottom sixth of the steering range is dead or attenuated",
+          0.10 < frac_dead < 0.25,
+          f"{frac_dead*100:.0f}% of W_MAX {S.W_MAX}")
+
+    # monotone, because a non-monotone actuator would be unlearnable
+    ws = [achieved_w(x) for x in (0.1, 0.2, 0.3, 0.5, 0.8, 1.2, 1.6, 2.0)]
+    check("the response stays monotone in the command",
+          all(b >= a - 1e-6 for a, b in zip(ws, ws[1:])),
+          " ".join(f"{x:.2f}" for x in ws))
+
+    # randomisation must actually spread it, or it is a pinned constant
+    d2 = TankDynamics(256, quantise=True)
+    d2.randomise_idx(torch.arange(256))
+    lo_f, hi_f = S.RAND_STICTION_FRAC
+    check("randomisation spreads the deadband depth over its stated range",
+          float(d2.stiction_frac.min()) >= lo_f - 1e-6
+          and float(d2.stiction_frac.max()) <= hi_f + 1e-6
+          and float(d2.stiction_frac.std()) > 0.05,
+          f"{float(d2.stiction_frac.min()):.2f}.."
+          f"{float(d2.stiction_frac.max()):.2f}")
+    check("and the knee, which is the unmeasured half",
+          float(d2.stiction_knee.std()) > 0.02,
+          f"{float(d2.stiction_knee.min()):.2f}.."
+          f"{float(d2.stiction_knee.max()):.2f} rad/s")
+    check("set_nominal pins both back to the measured values",
+          (d2.set_nominal() or close(float(d2.stiction_frac[0]),
+                                     S.STICTION_FRAC))
+          and close(float(d2.stiction_knee[0]), S.STICTION_KNEE_RADPS))
+
+
+
+
+# --------------------------------------------------------------------------
+# 13. THE YAW SMOOTHNESS TERM - it must price shaking, not turning
+# --------------------------------------------------------------------------
+
+def test_yaw_smoothness():
+    print("\n13. the |dw/dt| term prices SHAKING, and leaves turning alone")
+
+    # The two previous attempts at this both failed, and they failed in
+    # opposite directions (CLAUDE.md 13.4): the quadratic form was too small
+    # to decide anything, and the per-flip form made dithering worse. These
+    # checks pin the properties that distinguish the surviving form.
+
+    t = new_task(2)
+    t.dyn.set_nominal()
+
+    def run(seq):
+        """Drive a sequence of (v, w) commands, return summed yaw_rate cost."""
+        place(t, 1.0, 1.0, 0.0)
+        t.prev_w[:] = 0.0
+        total = 0.0
+        for v, w in seq:
+            t.dyn.step(torch.full((t.n,), float(v)),
+                       torch.full((t.n,), float(w)))
+            dw = (t.dyn.w - t.prev_w).abs() / S.W_MAX
+            total += float((W_YAW_RATE * dw)[0])
+            t.prev_w = t.dyn.w.clone()
+        return total
+
+    # THE FREQUENCY MATTERS, and getting it wrong is how the first version
+    # of this test failed. Wobbling the command every 4 body steps (80 ms)
+    # costs almost nothing, and correctly so: CMD_EMA has a 90 ms time
+    # constant and the wheels another 60-260 ms behind that, so the tank
+    # physically cannot shake at 12.5 Hz. The oscillation actually observed
+    # is far slower - 4.55 yaw sign changes per metre at ~0.3 m/s is a
+    # period near 1.4 s - and that is where this term has to bite. Period
+    # 70 body steps = 1.4 s below.
+    settle = 40
+    steady = run([(0.0, 1.0)] * (settle + 100))
+    steady_tail = steady - run([(0.0, 1.0)] * settle)
+    wobble = [(0.0, 1.0 if (i // 35) % 2 == 0 else -1.0)
+              for i in range(settle + 100)]
+    shaking = run(wobble)
+    check("a steady turn is nearly free ONCE ESTABLISHED - the spin-up is "
+          "what costs, and it costs once",
+          abs(steady_tail) < 0.01,
+          f"{steady_tail:.5f} over the 100 steps after settling, "
+          f"{steady:.4f} including the ramp")
+    check("the same turn rate oscillated at the period the tank really "
+          "wobbles at costs far more",
+          abs(shaking) > 4 * abs(steady),
+          f"shaking {shaking:.4f} vs steady {steady:.4f}, "
+          f"{abs(shaking/steady):.1f}x")
+
+    # the failure mode that killed the last attempt: it must not be so
+    # cheap it cannot decide, nor so dear that turning stops being worth it
+    turn180 = run([(0.0, 2.0)] * 40 + [(0.0, 0.0)] * 40)
+    check("a necessary 180 costs far less than the +10 arrival it earns",
+          abs(turn180) < 1.0,
+          f"{turn180:.3f} for a full spin-up and spin-down")
+    check("but it is not 1540x too small to decide anything, which is how "
+          "the quadratic form failed",
+          abs(turn180) > 0.02, f"{turn180:.3f}")
+
+    # it is LINEAR, so it keeps a gradient where wobble actually lives
+    small = run([(0.0, 0.4 if (i // 35) % 2 == 0 else -0.4)
+                 for i in range(140)])
+    big = run([(0.0, 0.8 if (i // 35) % 2 == 0 else -0.8)
+               for i in range(140)])
+    ratio = abs(big / small) if small else 0.0
+    check("doubling the wobble amplitude roughly doubles the cost (linear, "
+          "not quadratic - the quadratic form is how attempt one failed)",
+          1.6 < ratio < 2.6, f"2x amplitude -> {ratio:.2f}x cost")
+
+    # and it must not become a "never turn" tax
+    check("the term is zero for a tank that is not changing its yaw rate",
+          abs(run([(0.2, 0.0)] * 60)) < 1e-6,
+          "driving straight pays nothing")
+
+
+
+
+# --------------------------------------------------------------------------
+# 14. PROPRIOCEPTION - obs 13/14 are late and low, as the encoders are
+# --------------------------------------------------------------------------
+
+def test_vel_lag():
+    print("\n14. the tank's sense of its own motion is LATE and LOW")
+
+    # These two were the only channels in the whole 258-dim vector with
+    # neither delay nor noise, while the robot supplies an estimate
+    # measured at gain 0.79-1.01 and 110-214 ms of lag. Every check here
+    # is about the observation being LATE or LOW, never merely different.
+
+    t = new_task(2)
+    t.set_vel_lag(True)
+    t.vel_lag[:] = 7
+    t.vel_obs_gain[:] = 1.0
+    t.prime_vel_ring()
+
+    seen = []
+    for i in range(30):
+        t.dyn.w[:] = 0.1 * i
+        t._push_vel()
+        seen.append(float(t.believed_vel()[1][0]))
+    trail = [0.1 * i - seen[i] for i in range(12, 30)]
+    check("the believed yaw rate trails the true one by exactly vel_lag "
+          "steps",
+          all(close(x, 7 * 0.1, 1e-5) for x in trail),
+          f"mean trail {sum(trail)/len(trail):.4f} rad/s, "
+          f"expected {7*0.1:.4f}")
+
+    # LOW as well as late, and the gain must be a gain
+    t.vel_obs_gain[:] = 0.85
+    check("and it is scaled by the measured encoder gain",
+          close(float(t.believed_vel()[1][0]), seen[-1] * 0.85, 1e-5),
+          f"{float(t.believed_vel()[1][0]):.4f} vs {seen[-1]*0.85:.4f}")
+
+    # the size of the error at the rates the tank actually drives at
+    err = S.W_MAX * 0.5 * (S.VEL_LAG_STEPS_NOMINAL * S.CONTROL_DT)
+    check("at half of W_MAX the nominal lag hides several degrees of turn "
+          "per decision",
+          math.degrees(err) > 5.0,
+          f"{math.degrees(err):.1f} deg at "
+          f"{S.VEL_LAG_STEPS_NOMINAL * S.CONTROL_DT * 1000:.0f} ms")
+
+    # the switch
+    t2 = new_task(1)
+    t2.set_vel_lag(False)
+    t2.dyn.v[:] = 0.2
+    t2.dyn.w[:] = 1.1
+    check("set_vel_lag(False) restores the exact current velocities without "
+          "needing the ring primed",
+          close(float(t2.believed_vel()[0][0]), 0.2, 1e-6)
+          and close(float(t2.believed_vel()[1][0]), 1.1, 1e-6),
+          "tolerance is 1e-6, not 1e-9: these are float32")
+
+    # per-episode draws inside the stated ranges
+    t3 = new_task(64)
+    t3.set_vel_lag(True)
+    t3.reset_idx(torch.arange(64))
+    lo, hi = S.VEL_LAG_STEPS_RANGE
+    g0, g1 = S.RAND_VEL_OBS_GAIN
+    lags = t3.vel_lag.tolist()
+    check("reset draws the lag inside VEL_LAG_STEPS_RANGE",
+          all(lo <= v <= hi for v in lags) and len(set(lags)) > 3,
+          f"{min(lags)}..{max(lags)} over 64 envs")
+    check("and the observation gain inside RAND_VEL_OBS_GAIN, which is the "
+          "measured encoder-vs-chassis slope",
+          float(t3.vel_obs_gain.min()) >= g0 - 1e-6
+          and float(t3.vel_obs_gain.max()) <= g1 + 1e-6
+          and float(t3.vel_obs_gain.std()) > 0.01,
+          f"{float(t3.vel_obs_gain.min()):.3f}.."
+          f"{float(t3.vel_obs_gain.max()):.3f}")
+
+    # and the whole point: the REWARD must still see the truth
+    t4 = new_task(2)
+    t4.set_vel_lag(True)
+    t4.vel_lag[:] = 10
+    t4.vel_obs_gain[:] = 0.8
+    t4.dyn.v[:] = 0.25
+    t4.prime_vel_ring()                      # believed: driving forward
+    t4.dyn.v[:] = -0.09                      # truly reversing, right now
+    t4._push_vel()
+    _, _, info = t4._reward(torch.zeros((t4.n, 2)))
+    check("the REWARD reads the true velocity, not the believed one - a "
+          "tank reversing right now is charged for it even though obs 13 "
+          "still shows it driving forward",
+          float(info["terms"]["reverse"][0]) < -1e-6
+          and float(t4.believed_vel()[0][0]) > 0.0,
+          f"reverse {float(info['terms']['reverse'][0]):.4f} while obs 13 "
+          f"reads {float(t4.believed_vel()[0][0]):.3f} m/s")
+
+
 # --------------------------------------------------------------------------
 
 def main():
@@ -1522,6 +1911,10 @@ def main():
     test_term_hygiene()
     test_sensing_signature()
     test_audit_fixes()
+    test_pose_lag()
+    test_stiction()
+    test_yaw_smoothness()
+    test_vel_lag()
     print("\n" + "=" * 74)
     if FAILED:
         print(f"FAILED: {len(FAILED)} check(s)")

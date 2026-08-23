@@ -154,12 +154,22 @@ def test_obs_parity():
                  t.valid[0].numpy(),
                  (t.low[0] * S.LOW_RAY_MAX_M).numpy())
 
-    pose = (float(t.dyn.x[0]), float(t.dyn.y[0]), float(t.dyn.yaw[0]))
+    # THE PARITY CONTRACT, and it moved on 2026-08-23. The deployment
+    # runtime is handed whatever the robot's sensors report and builds the
+    # vector from that - it applies no delay of its own, because on the
+    # robot the delay is physical: FAST-LIO's pose is late and the encoder
+    # velocities are late. The SIMULATOR has ground truth, so it has to
+    # manufacture the same lateness, which is what believed_pose() and
+    # believed_vel() are. Comparing the runtime against the sim's TRUE
+    # pose would be comparing it against something the robot never sees.
+    bx, by, byaw = t.believed_pose()
+    bv, bw = t.believed_vel()
+    pose = (float(bx[0]), float(by[0]), float(byaw[0]))
     wps = [(float(t.wp[0, 0, 0]), float(t.wp[0, 0, 1])),
            (float(t.wp[0, 1, 0]), float(t.wp[0, 1, 1]))]
     goal = (float(t.goals[0, 0, 0]), float(t.goals[0, 0, 1]))
-    rt_obs = rt.build_obs(pose, wps, goal, float(t.dyn.v[0]),
-                          float(t.dyn.w[0]), is_final=True,
+    rt_obs = rt.build_obs(pose, wps, goal, float(bv[0]),
+                          float(bw[0]), is_final=True,
                           require_heading=True)
 
     diff = np.abs(rt_obs - sim_obs)
@@ -257,6 +267,88 @@ def test_v2_ckpt_rejected():
         os.remove(path)
 
 
+# --------------------------------------------------------------------------
+# 5. TIME-AWARE decimation: what a LATE loop does
+# --------------------------------------------------------------------------
+
+def test_time_aware():
+    print("\n5. a late loop gets fewer decisions, not stretched ones")
+
+    def fresh():
+        rt = RT.TankPolicyV3.__new__(RT.TankPolicyV3)
+        rt.device = "cpu"
+        rt.net = _CountingNet()
+        rt.reset()
+        return rt
+
+    pose, wps, goal = (0.0, 0.0, 0.0), [(1.0, 0.0), (2.0, 0.0)], (3.0, 0.0)
+
+    # 1. WITHOUT dt nothing changes. This is the compatibility guarantee:
+    #    every existing caller keeps the count-based behaviour it had.
+    a = fresh()
+    for _ in range(S.POLICY_DECIM * 5):
+        a.step(pose, wps, goal, 0.0, 0.0)
+    check("with no dt the decimation is still by call count, unchanged",
+          a.net.calls == 5, f"{a.net.calls} calls in {S.POLICY_DECIM*5} steps")
+
+    # 2. At exactly CONTROL_DT the two paths must agree to the bit, or the
+    #    change is a silent behaviour edit rather than a late-loop fix.
+    b, c = fresh(), fresh()
+    for _ in range(S.POLICY_DECIM * 5):
+        b.step(pose, wps, goal, 0.0, 0.0)
+        c.step(pose, wps, goal, 0.0, 0.0, dt=S.CONTROL_DT)
+    check("at exactly CONTROL_DT the timed path reproduces the counted one",
+          b.net.calls == c.net.calls
+          and abs(b.cmd_v - c.cmd_v) < 1e-9
+          and abs(b.cmd_w - c.cmd_w) < 1e-9,
+          f"{b.net.calls} vs {c.net.calls} calls, "
+          f"cmd_v {b.cmd_v:.9f} vs {c.cmd_v:.9f}")
+
+    # 3. THE POINT. A loop running at a quarter speed must not hold one
+    #    decision four times as long. Measured on the robot, 4 late calls
+    #    held a decision 160-450 ms against a trained 80.
+    slow_dt = 4 * S.CONTROL_DT                       # 80 ms per call
+    d = fresh()
+    for _ in range(8):
+        d.step(pose, wps, goal, 0.0, 0.0, dt=slow_dt)
+    check("a 4x slow loop decides every 80 ms of WALL time, not every 4 "
+          "calls",
+          d.net.calls == 8,
+          f"{d.net.calls} decisions in 8 calls at {slow_dt*1000:.0f} ms each")
+
+    e = fresh()
+    for _ in range(8):
+        e.step(pose, wps, goal, 0.0, 0.0)             # same calls, no dt
+    check("the same 8 calls WITHOUT dt would have held only 2 decisions "
+          "over 640 ms - that is the bug",
+          e.net.calls == 2, f"{e.net.calls} decisions")
+
+    # 4. The EMA must follow the same trajectory in TIME regardless of how
+    #    the loop is chopped up. Two runs over the same 400 ms.
+    f = fresh()
+    for _ in range(20):
+        f.step(pose, wps, goal, 0.0, 0.0, dt=S.CONTROL_DT)      # 20 x 20 ms
+    g = fresh()
+    for _ in range(5):
+        g.step(pose, wps, goal, 0.0, 0.0, dt=4 * S.CONTROL_DT)  # 5 x 80 ms
+    check("400 ms of command filtering lands in the same place whether the "
+          "loop ran 20 steps or 5",
+          abs(f.cmd_v - g.cmd_v) < 0.02,
+          f"{f.cmd_v:.4f} vs {g.cmd_v:.4f} m/s")
+
+    # 5. A pathological stall must not snap the command straight to target.
+    h = fresh()
+    h.step(pose, wps, goal, 0.0, 0.0, dt=S.CONTROL_DT)
+    before = h.cmd_v
+    h.step(pose, wps, goal, 0.0, 0.0, dt=5.0)        # a 5 second stall
+    check("a 5 s stall is clamped, not snapped straight to the target",
+          h.cmd_v < S.V_MAX * 0.9999 and h.cmd_v > before,
+          f"cmd_v {before:.4f} -> {h.cmd_v:.4f}, target {S.V_MAX:.4f}")
+    check("and the clamp is bounded, so the filter cannot run backwards on "
+          "a negative or zero dt",
+          fresh().step(pose, wps, goal, 0.0, 0.0, dt=-1.0)[0] >= 0.0)
+
+
 def main():
     print("=" * 74)
     print("tank_runtime_v3 - deployed observation vs the simulator's")
@@ -265,6 +357,7 @@ def main():
     test_obs_parity()
     test_decimation()
     test_v2_ckpt_rejected()
+    test_time_aware()
     print("\n" + "=" * 74)
     if FAILED:
         print(f"FAILED: {len(FAILED)} check(s)")

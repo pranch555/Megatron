@@ -7,6 +7,25 @@ in it". Read `TANK_SPEC.md` alongside this for the measured numbers.
 Impact ratings: **HIGH** = the policy will misbehave on hardware without it.
 **MED** = measurable degradation. **LOW** = polish.
 
+> **2026-08-23: FOUR MORE HIGH ITEMS were found, and they are the ones that
+> were actually making the tank drive badly. See CLAUDE.md section 17.**
+> Everything in this plan is about what the policy is asked to LEARN. These
+> four are about what the simulator TOLD it, and three of them had never been
+> modelled at all:
+>
+> - **obs 13/14, the tank's own velocities, were exact truth in sim and an
+>   open-loop model of the COMMAND on the robot.** Measured reading 1.3-1.5
+>   rad/s while the chassis turned at 0.25-1.05, leading it by 263-386 ms.
+> - **the believed POSE was never late in sim**, only noisy. On the robot it
+>   is ~300 ms late.
+> - **the motor deadband was measured and never modelled.** Commanded yaw
+>   under 0.32 rad/s is delivered at about 30% near a standstill.
+> - **the runtime decimated by CALL COUNT**, so a late loop held one decision
+>   160-450 ms against a trained 80.
+>
+> All four are fixed, both gates are re-run, and the ordered next-action list
+> is 17.13. The first three items on it are BENCH work, not training.
+
 > **2026-08-17/18: section R at the end supersedes parts of C, D, E, F, G, M, N
 > and O.** The observation is **144 dims, not 112**; the clearance, collision
 > and throttle terms are rebuilt; gamma and lam moved; obstacles have heights.
