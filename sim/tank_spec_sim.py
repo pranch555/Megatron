@@ -116,48 +116,73 @@ RISE_TAU_KNOTS = (
     (8.18, 0.061),              # cmd 40, the operating point
 )
 
-# Fall tau. THREE measurements, and the disagreement is physical. Resolved
-# 2026-08-21; the earlier reading of it was wrong and this is why.
+# Fall tau. FOUR measurements on TWO surfaces, resolved 2026-08-22 by tape.
+# The 2026-08-21 reading of this was wrong; this records why, because the
+# error it made is the one this project keeps making.
 #
-#   Phase A, tracks IN THE AIR:  tau = 0.261 s. Only the rotor, gearbox and
-#                                wheel inertia coast against internal friction.
+#   Phase A, tracks IN THE AIR:  tau = 0.261 s. Rotor, gearbox and wheel
+#                                inertia against internal friction only.
 #   measure_fall_tau.py, FLOOR:  tau 0.195 s, coast 0.079 m, from the ENCODERS.
-#                                This is how far the WHEELS TURNED.
-#   Phase B, ON THE FLOOR:       coast 0.164 m from the FAST-LIO pose. This is
-#                                how far the CHASSIS WENT.
+#                                How far the WHEELS TURNED.
+#   Phase B, ON THE FLOOR:       coast 0.164 m from the FAST-LIO pose. Taken
+#                                to be how far the CHASSIS WENT. It is not.
 #
-# The 0.164 m was previously dismissed as pose noise, because Phase B summed
-# |delta position| over 12 Hz samples and that turns jitter into travel - a
-# parked tank accrues 0.033 m/s that way. That criticism of the METHOD was
-# correct. The conclusion drawn from it was not.
+# THE 0.164 m WAS THE ESTIMATOR, NOT THE TANK. measure_coast_3way.py,
+# 2026-08-22, wood, 3 runs with FAST-LIO healthy, against a tape measure:
 #
-# Re-measured 2026-08-21 with NET DISPLACEMENT, which cancels jitter instead of
-# accumulating it (a parked tank reads 0.012 m over 236 s). Three runs:
-# 0.132, 0.155, 0.205 m, mean 0.164 m. The same number, from a method the
-# noise argument does not touch.
+#     pose reads SHORT during the drive   7.2 / 7.8 / 7.8 cm
+#     pose reads LONG  during the coast   6.7 / 5.8 / 4.8 cm
+#     pose error over the whole run       -1.8 cm
 #
-# So both floor numbers are real and they measure DIFFERENT THINGS. The wheels
-# turn 0.079 m worth while the chassis travels 0.164 m: the tank SKIDS as it
-# stops, 2.1x. The board cuts PWM rather than braking, and a tracked vehicle
-# on a hard floor slides.
+# FAST-LIO lags while the tank accelerates and unwinds that lag after it
+# stops. Its total for a run is nearly right; the SPLIT between "driving" and
+# "coasting" is what is wrong, and a coast measurement lands entirely on the
+# wrong side of that split. Phase B was measuring the estimator relaxing.
+#
+# The 2026-08-21 note reasoned that the 0.164 could not be pose noise because
+# a parked tank reads 12 mm over 236 s. That is true and it answers the wrong
+# question: it measures STATIC jitter, while the error here is a TRANSIENT at
+# the jerk. Same shape as CLAUDE.md 12.2 and 15.8 - a number that is real but
+# is not measuring the thing it is being asked about.
+#
+# What a tape measure says, over six runs at 0.343 m/s, wood, and two clean
+# stops recovered from the 2026-08-21 CARPET drive logs (normalised to the
+# same speed; both columns are wheel-rolled distance so the encoder scale
+# cancels and only the surface differs):
+#
+#     carpet, wheels                       6.8 cm
+#     wood,   wheels                       8.0 cm     (6 runs, spread 7.9-8.3)
+#     wood,   chassis by tape          8.4-11.1 cm
+#
+# Wood coasts 17% further than carpet, so the two surfaces are close, not a
+# gulf. The wood chassis figure is a RANGE because a tape cannot separate a
+# few per cent of encoder scale error from a few cm of per-stop skid: a scale
+# error grows with the distance driven and a skid does not, and over 40-100 cm
+# runs with +-1 cm of tape noise the two models sit 2.6 cm apart. Combined
+# 6-run fit: scale 1.015 +/- 0.015, chassis coast 10.2 +/- 1.1 cm. Skid is the
+# more likely half on WOOD (low grip) and the less likely half on carpet.
+#
+# Rescaled to MAX_BODY_SPEED_MS, those four numbers span 7.1 to 11.7 cm.
+# FALL_TAU_S is set to the midpoint, and RAND_TAU_SCALE (0.7, 1.4) about it
+# spans 6.6 to 13.2 cm - which CONTAINS every measurement on both surfaces
+# under both models. So the unresolved scale-vs-skid question is smaller than
+# the randomisation already applied and cannot change what the policy learns.
+# That is why it was not worth more bench time.
 #
 # THE SIM HAS NO SKID. `v = WHEEL_RADIUS_M * mean(wl, wr)` couples the chassis
-# to the wheels rigidly, so whatever tau goes here IS the chassis decay. Taking
-# it from an encoder measurement was the error: it made the simulated tank stop
-# in half the distance the real one needs, and a policy trained on that brakes
-# far too late. At W_MAX that is ~80 deg of unmodelled pivot overshoot, which is
-# what the 2026-08-21 drive logs show as +/-150 deg heading oscillation.
-#
-# 0.4556 s reproduces 0.164 m from MAX_BODY_SPEED_MS. Note this is a
-# PHENOMENOLOGICAL fit: it fakes skid by coasting the wheels longer, so the
-# simulated wheel speeds are wrong during a stop even though the trajectory is
-# right. The trajectory is what collides with things.
-FALL_TAU_S = 0.4556             # CHASSIS decay, floor, 3 runs 2026-08-21
+# to the wheels rigidly, so whatever tau goes here IS the chassis decay. It is
+# a PHENOMENOLOGICAL fit: it reproduces the trajectory by coasting the wheels
+# longer, so simulated wheel speeds are wrong during a stop even though the
+# path is right. The path is what collides with things.
+FALL_TAU_S = 0.2609             # CHASSIS, midpoint of carpet-to-wood, 2026-08-22
 FALL_TAU_S_WHEELS = 0.195       # what the ENCODERS see; not what the body does
 FALL_TAU_S_AIR = 0.261          # tracks in the air, for reference
+FALL_TAU_S_POSE_2026_08_21 = 0.4556   # SUPERSEDED: FAST-LIO lag, not the chassis
 
-STOPPING_DISTANCE_M = 0.164     # CHASSIS, net displacement, 3 runs 2026-08-21
-STOPPING_DISTANCE_WHEELS_M = 0.079   # encoder-integrated, the same stop
+STOPPING_DISTANCE_M = 0.0939    # CHASSIS, midpoint of the range above
+STOPPING_DISTANCE_CARPET_M = 0.071    # wheels, 2 stops, 2026-08-21 drive logs
+STOPPING_DISTANCE_WOOD_M = 0.088      # wood, tape, no-skid reading of the fit
+STOPPING_DISTANCE_WHEELS_M = 0.079    # encoder-integrated, measure_fall_tau.py
 DECEL_LINEAR_RADPS2 = 17.10     # the linear-model alternative; R^2 0.965
                                 # vs 0.946 exponential, i.e. indistinguishable
 MAX_BODY_SPEED_MS = 0.36        # at 11.65 V

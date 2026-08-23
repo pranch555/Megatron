@@ -1844,3 +1844,140 @@ Two conclusions:
   the largest batch memory allows. For the GATE, if more statistical power is
   wanted, raise `--num_envs` and `--episodes` together (e.g. 256/256) rather
   than expecting the same 64 episodes to finish sooner.
+
+---
+
+## 16. THE COAST WAS THE ESTIMATOR, NOT THE TANK (2026-08-22)
+
+Section 15.9 raised `FALL_TAU_S` 0.195 -> 0.4556 on the finding that "the
+chassis coasts 0.164 m while the sim coasts 0.060 m: the tank SKIDS 2.1x".
+**That was wrong, and the retrain was nearly launched on it.** Pranav
+questioned it on physical grounds - the 2026-08-21 drives were on CARPET, and
+a tracked vehicle does not slide on carpet - and he was right.
+
+### 16.1 What 0.164 m actually was
+
+`measure_coast_3way.py` (new) watches ONE stop with three instruments -
+encoders, FAST-LIO, and a TAPE MEASURE - and the tape is the referee. Six
+runs, 2026-08-22. With FAST-LIO healthy:
+
+```
+   pose reads SHORT during the drive    7.2 / 7.8 / 7.8 cm
+   pose reads LONG  during the coast    6.7 / 5.8 / 4.8 cm
+   pose error over the whole run                  -1.8 cm
+```
+
+**FAST-LIO lags while the tank accelerates and unwinds that lag after it
+stops.** Its total for a run is nearly right; the SPLIT between "driving" and
+"coasting" is wrong, and a coast measurement lands entirely on the wrong side
+of it. Phase B was measuring the estimator relaxing.
+
+The 2026-08-21 defence was that 0.164 could not be pose noise because a
+parked tank reads 12 mm over 236 s. That is true and it answers the wrong
+question: it measures STATIC jitter, while this error is a TRANSIENT at the
+jerk. Same shape as 12.2 and 15.8.
+
+> **A noise figure only bounds the error under the conditions it was
+> measured in. Quiet when parked says nothing about honest under a jerk.**
+
+### 16.2 What the tape says, on two surfaces
+
+Both columns are wheel-rolled distance, so encoder scale cancels and only the
+surface differs. Carpet is 2 clean stops recovered from the 2026-08-21 drive
+logs, normalised to the same speed:
+
+```
+   carpet, wheels                       6.8 cm
+   wood,   wheels                       8.0 cm    (6 runs, spread 7.9-8.3)
+   wood,   chassis by tape          8.4-11.1 cm
+   the sim, before this                16.4 cm
+```
+
+**Wood coasts only 17% further than carpet.** The two surfaces are close, not
+a gulf, so the wood measurement is a fair proxy.
+
+The wood chassis figure is a RANGE because a tape cannot separate a few per
+cent of ENCODER SCALE error from a few cm of per-stop SKID: a scale error
+grows with distance driven, a skid does not, and over 40-100 cm runs with
++-1 cm of tape noise the two models sit 2.6 cm apart. Combined 6-run fit:
+scale 1.015 +/- 0.015, chassis coast **10.2 +/- 1.1 cm**.
+
+**A trap worth recording:** the first version fitted each session separately
+and got 8.4 cm and 11.4 cm from the same rig. Not the tank being
+inconsistent - the fit extrapolates from runs at 35-90 cm back to zero, so a
+4.6% slope wobble swings the intercept 3 cm. Do not read an intercept off a
+short lever arm and call it a measurement.
+
+### 16.3 Applied, and why the ambiguity does not matter
+
+Rescaled to `MAX_BODY_SPEED_MS`, the four measurements span **7.1 to 11.7 cm**.
+
+```
+FALL_TAU_S        0.4556 -> 0.2609     midpoint of that span
+STOPPING_DISTANCE_M 0.164 -> 0.0939
+```
+
+`RAND_TAU_SCALE` (0.7, 1.4) about the new centre spans **6.6 to 13.2 cm**,
+which CONTAINS every measurement on both surfaces under both models. So the
+unresolved scale-vs-skid question is **smaller than the domain randomisation
+already applied** and cannot change what the policy learns. That is why it
+did not get more bench time. Carpet, wood, wheels and the two tape readings
+are all recorded as named constants beside `FALL_TAU_S`.
+
+All suites green after the change: 8/8 repo, all 5 `sim/tests`,
+`verify_fixlists.py` 64/64.
+
+**The expert gate and the 64-env sanity run must be re-run before training** -
+15.9's green gates were measured on the 0.4556 coast.
+
+### 16.4 The motor board drops and truncates I2C writes
+
+Found while getting the above. Bus to itself, battery 11.35-11.36 V:
+
+| what happened | how it showed |
+|---|---|
+| zero-speed write lost | tank drove at full speed through the whole 2.5 s coast window |
+| drive write lost | tank never started |
+| drive write TRUNCATED to its first byte | only channel 0 (RIGHT track) ran; the tank pivoted ~170 deg |
+
+`smbus2` raised nothing - the board ACKed and did not apply. Three failures
+in six attempts.
+
+**Why this never bit before:** the control node rewrites its command every
+20 ms, so a lost write self-heals before anyone notices. Single-shot bench
+scripts are fully exposed.
+
+> **OPEN, AND IT IS A SAFETY ITEM: `MotorBridge.stop()` and the node's
+> `finally: self.act.stop()` are single-shot writes on a board that
+> demonstrably drops them.** The board's speed controller holds its last
+> command forever - no timeout, no deadman - so a dropped stop write at
+> shutdown leaves the tank driving with every piece of software that could
+> correct it already exited. Harden `stop()` (repeat, then verify from the
+> encoders that the wheels are decaying) before the next armed drive.
+
+`measure_coast_3way.py` shows the pattern: every speed write repeated 3x
+4 ms apart, obeyed-ness verified PER TRACK from the encoders. A mean test is
+not enough - a truncated zero write leaves one track running and the mean
+sits at exactly half of v0, which scored as a 49 cm "coast" until the
+per-track check caught it.
+
+Charge the battery first if it recurs; the clean 2026-08-21 session was at
+11.58 V.
+
+### 16.5 Two things that will trip a bench session
+
+- **The tank cannot be pushed by hand with the board powered.** A
+  closed-loop speed controller commanded to zero does not coast, it actively
+  holds. `measure_encoder_scale.py` sets motor type 0 ("no motor") to release
+  it and restores type 3 on exit.
+- **Do NOT lift the tank and roll the tracks by hand to calibrate distance.**
+  That measures the belt's own perimeter travel, not what the track does
+  against the floor, and the difference between those two is exactly the
+  quantity in question.
+
+### 16.6 New files
+
+- `measure_coast_3way.py` - the three-instrument coast test
+- `measure_encoder_scale.py` - hand-push scale test, motors released
+- `COAST_HANDOFF.md` - the bench procedure, both failed attempts and why,
+  the decision table, and a multi-stop fallback that needs no pushing
