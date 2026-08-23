@@ -1965,8 +1965,32 @@ not enough - a truncated zero write leaves one track running and the mean
 sits at exactly half of v0, which scored as a 49 cm "coast" until the
 per-track check caught it.
 
-Charge the battery first if it recurs; the clean 2026-08-21 session was at
-11.58 V.
+**IT IS NOT THE BATTERY - THAT GUESS WAS TESTED AND FAILED.** The obvious
+reading was a supply sagging under load, since the clean 2026-08-21 session
+ran at 11.58 V and the failures clustered at 11.35. Then on 2026-08-22
+`motor_symmetry_test.py` died with `OSError 121` (the board not acknowledging
+at all) at **11.31 V**, and on an immediate retry ran perfectly at **11.30 V**.
+Lower voltage, clean run. Voltage does not separate the cases.
+
+**The evidence fits an INTERMITTENT CONNECTION on the I2C harness**, and the
+truncated write is the tell:
+
+| symptom | what it implies |
+|---|---|
+| whole block write silently ignored | the transfer was lost |
+| **only the FIRST BYTE of a 4-byte block applied** | contact lost PARTWAY THROUGH a transfer |
+| total NAK, then fine on retry | contact absent, then present |
+
+A sagging supply tends to fail a transaction outright or corrupt it broadly.
+Losing SDA or SCL mid-block is what applies byte one and drops the rest. That
+is mechanical, and it is consistent with the other loose thing on this robot
+(the LiDAR mount, 12.2) and with the board having been seen to shut down with
+the tank still running.
+
+**Before the next armed drive: reseat and mechanically secure the four IIC
+wires** (SCL, SDA, GND, and confirm the shared ground), then wiggle-test them
+with `i2cdetect -y -r 7` in a loop. `i2c_continuity.py` and `wiretest.py` were
+written for exactly this during the 2026-08-17 bring-up.
 
 ### 16.5 Two things that will trip a bench session
 
@@ -2192,6 +2216,23 @@ has no authority there. The tank needs a **hardware kill** - an inline switch
 or relay on the motor supply, reachable without chasing it. Until that exists,
 `stop()` returning False is a request for a human to pull power, and the drive
 should be treated as needing one.
+
+### 16.12b BENCH LADDER STEP 1 PASSED, 2026-08-22
+
+`motor_symmetry_test.py`, tracks in the air, 11.30 V: both tracks track
+command to **0.98-1.02 in both directions at 2, 4 and 6 rad/s**, largest
+left/right mismatch **0.02 rad/s (1%)**. The drivetrain is not a suspect in
+anything. Re-confirms 11.2 for the third time.
+
+Note the script's closing line still says "the next suspect is the policy and
+how it was trained". That text predates the elimination of four separate
+oscillation hypotheses (16.7, 16.11) and should not be read as a live
+diagnosis.
+
+Steps 2 to 5 of the section 8 ladder are still unwalked, and step 2 - the
+sensing dry run - is the one that matters: nothing in the sensing chain has
+been checked against the physical robot since the fan went from 32 rays to
+63. **Dead ahead is ray 24, not ray 0.**
 
 ### 16.13 A FAILED EXPERIMENT: waiving the reverse penalties during an escape
 
