@@ -49,11 +49,37 @@ is not the same as what the track does against carpet, and the difference is
 exactly the quantity in question. Use the multi-stop test in COAST_HANDOFF.md
 section 7, which needs no pushing at all.
 
+SLIP IS ONE-SIDED, SO THE ESTIMATOR IS THE MINIMUM, NOT THE MEAN. A slipping
+track turns LESS than the ground it covers, so the encoder always under-reads
+and `scale = pushed / encoder` always reads HIGH. It can never read low.
+Therefore the least-slipped leg is the smallest scale, and the true value is
+bracketed: 1.0 <= scale <= min(observed). Averaging legs would bias the answer
+upward by however much the worst leg slipped, which is why the summary reports
+the minimum and calls the mean what it is.
+
+FORWARD AND BACK ARE SCORED SEPARATELY. Measured 2026-08-22 on carpet: the
+forward leg read MORE than the return leg in all three reps (+11.4, +4.9,
++11.7 cm). Random slip would be symmetric; that is systematic, so the return
+leg is the contaminated one - pushing from the front unloads the tracks, and
+the direction reversal also eats gearbox backlash. An earlier version marked a
+whole rep unusable when the round trip failed to close, which threw away a
+clean forward leg (tracks agreeing to 0.46 cm) along with the bad return. Now
+each leg stands or falls on its own and the round-trip figure is reported as
+evidence rather than used as a veto.
+
+IF PUSHING KEEPS SLIPPING, DRIVE INSTEAD. Slip is a hand-pushing artefact, not
+a property of the drivetrain. Drive slowly under power and tape the result:
+at speed register 10 the tank does about 0.09 m/s, so the coast is only about
+2 cm (it scales with v0), and over a 2 m run that is 1% - small enough that
+scale dominates. Both instruments then measure the same undisturbed motion:
+
+    scale = tape_total / encoder_total
+
 HOW TO PUSH. Along a wall or a straightedge so it tracks straight. Slowly and
 steadily - a shove can make the tracks slip on the carpet, which is the one
 thing that would corrupt this. Do not lift it. Push from the CHASSIS, not the
-tracks. The reverse leg checks itself: pushing back the same distance must
-return the encoders to zero.
+tracks, and push from BEHIND on both legs if you can, so the return leg is
+loaded the same way as the forward one.
 
     cd /mnt/ssd/Megatron
     /mnt/ssd/tank_venv/bin/python measure_encoder_scale.py
@@ -174,9 +200,11 @@ def main():
                 print(f"     back {100 * abs(back):6.2f} cm -> scale {rep['scale_back']:.4f}"
                       f"   net after the round trip {100 * net:+.2f} cm")
                 if abs(net) > RETURN_TOL_CM / 100.0:
-                    print(f"     WARNING: the round trip did not close to {RETURN_TOL_CM:.0f} cm."
-                          " A track slipped while pushing; this rep is unreliable.")
-                    rep["suspect"] = True
+                    print(f"     NOTE: the round trip did not close to {RETURN_TOL_CM:.0f} cm"
+                          f" ({100 * net:+.1f}). A track slipped on one of the legs.")
+                    print(f"     Both legs are still recorded; slip only makes a scale read"
+                          " HIGH, so the lowest one is the least contaminated.")
+                    rep["round_trip_open_m"] = net
             reps.append(rep)
     except KeyboardInterrupt:
         print("\ninterrupted")
@@ -185,27 +213,42 @@ def main():
         board.stop()
         print(f"\n  motors restored: type {board.get_motor_type()}")
 
-    good = [r for r in reps if not r.get("suspect")]
-    if not good:
-        print("\nno usable reps")
+    fwd = [r["scale_forward"] for r in reps if r.get("scale_forward") == r.get("scale_forward")]
+    bak = [r["scale_back"] for r in reps
+           if r.get("scale_back") == r.get("scale_back") and "scale_back" in r]
+    scales = fwd + bak
+    if not scales:
+        print("\nno usable legs")
         return 1
 
-    scales = [r["scale_forward"] for r in good if r["scale_forward"] == r["scale_forward"]]
-    scales += [r["scale_back"] for r in good
-               if r.get("scale_back") == r.get("scale_back") and "scale_back" in r]
-    s = float(np.mean(scales))
-    sd = float(np.std(scales))
+    s = min(scales)
     print("\n" + "=" * 68)
-    print(f"ENCODER SCALE over {len(scales)} legs: {s:.4f} +/- {sd:.4f}")
+    print(f"ENCODER SCALE: 1.000 <= scale <= {s:.4f}")
     print("=" * 68)
-    print(f"  one encoder metre is {s:.4f} real metres")
-    print(f"  implied rolling radius {float(cfg['wheel_radius_m']) * s:.5f} m virtual"
-          f"  =  {0.02743 * s:.5f} m physical   (recorded: 0.02743)")
+    print(f"  {len(fwd)} forward legs {[f'{x:.4f}' for x in fwd]}")
+    if bak:
+        print(f"  {len(bak)} return  legs {[f'{x:.4f}' for x in bak]}")
+        if fwd and np.mean(bak) > np.mean(fwd) + 0.02:
+            print("  the return legs read consistently higher, i.e. they slipped more."
+                  " Trust the forward ones.")
+    print(f"\n  Slip only ever makes a scale read HIGH, so the LOWEST leg is the")
+    print(f"  least contaminated and is an upper bound: {s:.4f}.")
+    print(f"  (mean {np.mean(scales):.4f}, but the mean of a one-sided error is not"
+          " an estimate)")
+    print(f"\n  at scale 1.000: rolling radius 0.02743 m, MAX_BODY_SPEED 0.360 m/s")
+    print(f"  at scale {s:.3f}: rolling radius {0.02743 * s:.5f} m, "
+          f"MAX_BODY_SPEED {0.36 * s:.3f} m/s")
+    print(f"\n  measure_coast_3way's independent 6-run fit gave 1.015 +/- 0.015.")
+    print(f"  If that sits inside this bracket the two agree and nothing needs changing;")
+    print(f"  RAND_BATTERY (0.85, 1.0) already scales speed by more than this spread.")
+    print(f"\n  To pin it properly, DRIVE 2 m at speed register 10 and tape it -")
+    print(f"  no hand-push slip, and the coast is about 1% of the distance.")
+    sd = float(np.std(scales))
 
     # finish the coast question with the 2026-08-22 numbers
     ENC_COAST_M = 0.0805        # six runs, measure_coast_3way, spread 7.9-8.3 cm
     TAPE_COAST_M = 0.111        # tape total minus encoder pre-cut distance, both sessions
-    chassis = s * ENC_COAST_M
+    chassis = s * ENC_COAST_M          # s is the UPPER bound, so this is too
     skid = TAPE_COAST_M - chassis
     print(f"\n  APPLIED TO THE COAST (encoder coast {100 * ENC_COAST_M:.1f} cm, tape {100 * TAPE_COAST_M:.1f} cm):")
     print(f"     wheels rolled          {100 * chassis:5.1f} cm of real ground")
