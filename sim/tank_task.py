@@ -536,6 +536,9 @@ class TankTask:
         # contact bookkeeping, see the W_CONTACT note
         self.contact = torch.zeros(self.n, dtype=torch.bool, device=self.device)
         self.contact_steps = zl()
+        # Systematic per-episode range-scale error, see S.RAND_RANGE_SCALE.
+        self.range_scale = torch.ones(self.n, dtype=torch.float32,
+                                      device=self.device)
         # "entered contact at least once THIS EPISODE" - what the curriculum
         # demotes on. The old demotion flag was entered-contact-on-the-final-
         # step, which is near-permanently False once contact stopped being
@@ -1062,6 +1065,9 @@ class TankTask:
         self.reached[idx] = 0
         self.contact[idx] = False
         self.contact_steps[idx] = 0
+        self.range_scale[idx] = (torch.rand(idx.numel(), device=self.device)
+                                 * (S.RAND_RANGE_SCALE[1] - S.RAND_RANGE_SCALE[0])
+                                 + S.RAND_RANGE_SCALE[0])
         self.bumped[idx] = False
         self.crossing[idx] = False
         self.cross_sign[idx] = torch.where(
@@ -1138,10 +1144,15 @@ class TankTask:
         wide: the sensor_fan table, fan block then rear block."""
         r, v = self.grid.rays(self.dyn.x, self.dyn.y, self.dyn.yaw,
                               self._angles)
-        r = (r / S.RAY_MAX_M).clamp(0.0, 1.0)
+        # The L2 reads LONG (S.RAND_RANGE_SCALE). Applied to the raw metres,
+        # so it is a SYSTEMATIC per-episode stretch, distinct from the
+        # per-sample cloud noise added below. A ray that hit nothing is
+        # already at max range and simply re-clips.
+        rs = self.range_scale.unsqueeze(1)
+        r = (r * rs / S.RAY_MAX_M).clamp(0.0, 1.0)
         lo = self.grid.low_rays(self.dyn.x, self.dyn.y, self.dyn.yaw,
                                 self._angles)
-        lo = (lo / S.LOW_RAY_MAX_M).clamp(0.0, 1.0)
+        lo = (lo * rs / S.LOW_RAY_MAX_M).clamp(0.0, 1.0)
         if self.ray_noise_std > 0.0:
             noise = torch.randn_like(r) * (self.ray_noise_std / S.RAY_MAX_M)
             r = torch.where(r < 1.0, (r + noise).clamp(0.0, 1.0), r)

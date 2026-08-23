@@ -392,6 +392,33 @@ RAND_TRACK_WIDTH = (0.95, 1.05)
 RAND_YAW_GAIN = (0.8, 1.25)     # carpet versus hard floor
 RAND_BATTERY = (0.85, 1.0)      # scales the wheel speed ceiling
 
+# THE L2 READS LONG. Measured 2026-08-17, tank_range_accuracy.json, against a
+# tape: `range_scale` 1.0649 (a 4.31 m tape span read as 4.58 m), with the
+# file's own verdict recorded as FAIL. TANK_SPEC.md carries the same 1.065 to
+# 1.070. The sim casts exact rays, so until 2026-08-22 the policy trained
+# believing ranges were true and would deploy on ranges 6.5% long - at the
+# 3.0 m clip that is 20 cm of phantom extra room, and it is one-sided: every
+# obstacle looks FURTHER than it is, so a policy tuned on exact ranges brakes
+# late on every one of them.
+#
+# Randomised rather than corrected, deliberately. Setting the sim to 1.065
+# would only move the error, and would bake in a constant that was measured
+# once on one surface at one temperature - CLAUDE.md 12.2's rule. Spanning
+# 1.00 to 1.10 brackets both a perfect sensor and one rather worse than the
+# one measurement, so the policy cannot depend on any particular value and
+# has to keep margin that survives all of them.
+#
+# WHAT THIS MODELS AND WHAT IT DOES NOT. It scales the ranges the POLICY
+# READS. On the robot the same long returns also fill the map, so the planner
+# sees a room 6.5% too big - but FAST-LIO's odometry comes from that same
+# LiDAR and is scaled with it, so the map is close to a uniformly scaled copy
+# of reality and stays self-consistent for planning. What does NOT scale is
+# the tank itself: its footprint and stopping distance are in true metres. So
+# the residual error is exactly "obstacles and gaps look further and wider
+# than they are", which is what scaling the ray read reproduces. Collision
+# and clearance stay on TRUE geometry, as privileged shaping should.
+RAND_RANGE_SCALE = (1.00, 1.10)
+
 # Mechanical pull, modelled as a YAW-RATE bias proportional to body speed:
 #     w = yaw_gain x (wr - wl)  +  yaw_pull x v
 # The earlier wheel-speed-bias model (+-0.04 rad/s added before quantisation)
