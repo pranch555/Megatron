@@ -2128,10 +2128,27 @@ Colab run late.
    step is three decisions missed while the tank keeps rolling - about 8 cm
    at V_MAX. The fix is to move planning off the control thread, or cap the
    work per replan.
-3. **The A\* waypoint layer and breadcrumb stuck-escape** (11.8). Still the
-   one structural gap: the 550-step trap stall from 2026-08-08 is topology,
-   and section 3 says plainly that PPO cannot solve topology. Neither needs a
-   GPU and they may be worth more than the retrain.
+3. **Stall detection on the ROBOT** - the small remaining half of 11.8.
+   **11.8's "A\* waypoint layer" is BUILT and section 13 superseded that
+   entry; do not go and write an A\*.** `wavefront.py` is a wavefront on
+   purpose (its own docstring argues the case): A\* gives one path from one
+   start, a wavefront gives the geodesic distance from EVERY cell, which is
+   what the reward needs and what parallelises across 4096 environments.
+   It is Dijkstra on an 8-connected grid, so the route is the same one A\*
+   would find. The 550-step trap is fixed at its actual cause - Euclidean
+   distance made driving around a wall score as NEGATIVE progress, and the
+   geodesic does not. Expert gate path ratio 0.86-0.91 at every level.
+
+   What is missing is only the ESCAPE half, and only on the robot. The sim
+   already treats getting unstuck as a manoeuvre (`tank_task.py`: back off,
+   turn, go around, `CONTACT_LIMIT_STEPS`, staying wedged costs -75).
+   `control_node_v3.py` has NO stuck handling - no `stuck`, `escape` or
+   `recover` anywhere in it. It computes `plan.geodesic_m`, logs it every
+   step and ships it to the console, but **nothing watches whether it is
+   falling**, so the one signal the wavefront was built to provide is
+   measured and then ignored. Watch it; if it has not dropped in N seconds
+   while the tank is commanded to move, declare a stall and reverse a fixed
+   distance or hand over to EXPLORE. About an hour, no GPU.
 4. **THE OSCILLATION IS UNDIAGNOSED.** Four candidate causes have now been
    measured and eliminated: weak track (bench), yaw gain 2x (15.9), coast 2x
    (16.1), surface yaw gain (16.7). Nothing measured connects the retrain to
