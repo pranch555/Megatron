@@ -331,7 +331,8 @@ class TankController:
                                      wps=[list(p) for p in self.plan.waypoints],
                                      geo=self.plan.geodesic_m,
                                      wl=st.wl, wr=st.wr, state=st.state,
-                                     enc=getattr(self.act, "enc", None))
+                                     enc=getattr(self.act, "enc", None),
+                                     i2c=self._i2c_health())
 
                 now = time.monotonic()
                 if now >= next_pub:
@@ -376,6 +377,20 @@ class TankController:
             if self.logger:
                 self.logger.event("stopped", reason=reason, steps=self.step)
         return reason
+
+    def _i2c_health(self):
+        """Write-verification counters, or None if not driving a real board.
+
+        set_speed is one 4-byte block [right, left, 0, 0]; a write that loses
+        contact after byte 0 commands the RIGHT track and leaves the LEFT
+        holding zero. Logged so a drive can be read for how often the harness
+        actually glitched, rather than inferring it from the tank's motion.
+        """
+        br = getattr(getattr(self, "act", None), "bridge", None)
+        if br is None:
+            return None
+        return {"retry": br.write_retries, "trunc": br.write_truncated,
+                "fail": br.write_failures, "err": br.write_errors}
 
     # -- velocity -----------------------------------------------------------
 

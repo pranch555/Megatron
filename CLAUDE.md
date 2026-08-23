@@ -2234,6 +2234,63 @@ sensing dry run - is the one that matters: nothing in the sensing chain has
 been checked against the physical robot since the fan went from 32 rays to
 63. **Dead ahead is ray 24, not ray 0.**
 
+### 16.12c THE TRUNCATED WRITE HAS A DIRECTION, AND IT EXPLAINS THE DRIVE
+
+Pranav, 2026-08-22, after running the current policy: *"the right track always
+starts first and left is either slow or barely moving at all."*
+
+`set_speed` is ONE 4-byte block to register 0x33, ordered by the channel map.
+`tank_hw_config.json` has **right = ch0, left = ch1**, so the block is
+**`[right, left, 0, 0]`** and **byte 0 is the RIGHT track**. A write that loses
+contact partway through applies byte 0 and drops the rest: the right track
+gets its command, the left holds whatever it had - zero, at the start of a
+drive. Once rolling, the 50 Hz loop rewrites, so the left gets intermittent
+commands and looks SLOW rather than dead.
+
+That is exactly the reported symptom, and exactly the failure measured earlier
+the same day (16.4), where a truncated write pivoted the tank ~170 deg about
+its stationary left track.
+
+**THIS IS THE FIRST CANDIDATE THAT FITS THE 2026-08-21 OSCILLATION.** Four
+causes had been measured and eliminated (weak track, yaw gain 2x, coast 2x,
+surface yaw gain - 16.11). A random fraction of writes truncating makes the
+tank veer RIGHT whenever the left track misses its command; the policy
+corrects; the next truncation veers it again. That is the wandering-and-
+overcorrecting in those logs.
+
+It also explains why every steady-state bench measurement came back clean.
+`motor_symmetry_test.py` passed at 0.98-1.02 both directions because during
+that test the writes happened to land. **The fault is intermittent and only
+appears under a continuous command stream** - which is why a bench test could
+never find it and a drive log could never isolate it.
+
+And it explains the asymmetry nobody could pin down: there is a STRUCTURAL
+reason for right to be favoured over left. It is not a weak motor, it is byte
+ordering.
+
+**Fixed in software, but the real repair is mechanical.** The board echoes the
+applied command back from 0x33, so `MotorBridge.set_wheel_speeds` now writes,
+reads back, and retries until both bytes read correct (`WRITE_ATTEMPTS` 4).
+Cost is about 1% of the 20 ms control period at 400 kHz. Bounded, so a dead
+bus degrades to write-and-carry-on rather than stalling the loop; a board that
+cannot echo 0x33 is detected once and never polled again. Counters
+(`write_retries`, `write_truncated`, `write_failures`, `write_errors`) are
+logged every step as `i2c` in the drive log, so a run can be read for how
+often the harness actually glitched instead of inferring it from motion.
+
+`tests/test_motor_bridge.py` group 14 pins all of it, including that byte 0 is
+the right track, against boards that truncate, drop, permanently fail, and
+cannot echo.
+
+> **Note both wheels were ALWAYS commanded together - it is a single I2C
+> transaction and there is no per-wheel ordering to fix. What was missing was
+> any check that the transaction LANDED. "Send it to both at once" was already
+> true; "make sure both got it" was not.**
+
+**STILL DO THE MECHANICAL REPAIR.** Retrying compensates for a harness that
+glitches; it does not fix one. Reseat and secure the four IIC wires and
+wiggle-test with `i2cdetect -y -r 7` in a loop before the next armed drive.
+
 ### 16.13 A FAILED EXPERIMENT: waiving the reverse penalties during an escape
 
 Tried and REVERTED 2026-08-22. Recorded so nobody retries it, and because the

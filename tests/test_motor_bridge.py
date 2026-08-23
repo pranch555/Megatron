@@ -378,6 +378,93 @@ def main() -> int:
     bridge_for(bd).stop(confirm=False)
     check("confirm=False still writes", bd.writes >= 1)
 
+    # -- 14. speed writes are VERIFIED and retried ---------------------------
+    # set_speed is one 4-byte block [right, left, 0, 0] on this channel map.
+    # A write that loses contact after byte 0 commands the RIGHT track and
+    # leaves the LEFT holding zero - observed on hardware 2026-08-22 as "the
+    # right track always starts first and the left barely moves".
+    class TruncBoard:
+        """Applies only byte 0 on the first `n_trunc` writes, then all of it."""
+
+        def __init__(self, n_trunc=0, n_drop=0, echo=True):
+            self.applied = [0, 0, 0, 0]
+            self.n_trunc, self.n_drop, self.echo = n_trunc, n_drop, echo
+            self.writes = 0
+
+        def set_speed(self, v):
+            self.writes += 1
+            if self.n_drop > 0:
+                self.n_drop -= 1
+                return                                  # whole block lost
+            if self.n_trunc > 0:
+                self.n_trunc -= 1
+                self.applied[0] = _to_int8(v[0])        # byte 0 only
+                return
+            self.applied = [_to_int8(x) for x in v]
+
+        def read_speed(self):
+            if not self.echo:
+                raise OSError("register not readable")
+            return list(self.applied)
+
+        def set_pwm(self, v):
+            pass
+
+        def stop(self):
+            self.set_speed([0, 0, 0, 0])
+
+        def read_encoders(self):
+            return [0, 0, 0, 0]
+
+    # THE REAL ROBOT'S 2-MOTOR MAP, not the 4-wheel CFG above: this failure is
+    # specific to it. tank_hw_config.json has right=ch0 and left=ch1, so the
+    # block is [right, left, 0, 0] and byte 0 is the RIGHT track.
+    CFG2 = dict(CFG)
+    CFG2["channels"] = {"left": 1, "right": 0}
+    CFG2["signs"] = {"left": 1, "right": 1}
+    CFG2["encoder_signs"] = {"left": 1, "right": 1}
+    ch_l, ch_r = CFG2["channels"]["left"], CFG2["channels"]["right"]
+    check("byte 0 of the speed block is the RIGHT track (why truncation "
+          "favours it)", ch_r == 0 and ch_l == 1)
+
+    bd = TruncBoard(n_trunc=0)
+    br = MotorBridge(bd, dict(CFG2))
+    out = br.set_wheel_speeds(3.0, 3.0)
+    check("a clean board takes the block first time",
+          bd.applied == [_to_int8(x) for x in out] and br.write_retries == 0)
+
+    bd = TruncBoard(n_trunc=2)
+    br = MotorBridge(bd, dict(CFG2))
+    out = br.set_wheel_speeds(3.0, 3.0)
+    check("a TRUNCATED write is detected and retried until both tracks land",
+          bd.applied[ch_l] == _to_int8(out[ch_l])
+          and bd.applied[ch_r] == _to_int8(out[ch_r]),
+          f"{bd.writes} writes, {br.write_truncated} truncations seen")
+    check("and the truncation is counted for the drive log",
+          br.write_truncated == 2 and br.write_failures == 0)
+
+    bd = TruncBoard(n_drop=3)
+    br = MotorBridge(bd, dict(CFG2))
+    out = br.set_wheel_speeds(3.0, 3.0)
+    check("a dropped block is also retried through",
+          bd.applied[ch_l] == _to_int8(out[ch_l]) and br.write_failures == 0)
+
+    bd = TruncBoard(n_trunc=99)
+    br = MotorBridge(bd, dict(CFG2))
+    br.set_wheel_speeds(3.0, 3.0)
+    check("a permanently truncating board gives up after WRITE_ATTEMPTS "
+          "rather than stalling the control loop",
+          bd.writes == MotorBridge.WRITE_ATTEMPTS and br.write_failures == 1,
+          f"{bd.writes} writes then gave up")
+
+    bd = TruncBoard(n_trunc=99, echo=False)
+    br = MotorBridge(bd, dict(CFG2))
+    br.set_wheel_speeds(3.0, 3.0)
+    br.set_wheel_speeds(3.0, 3.0)
+    check("a board that cannot echo 0x33 stops being polled, no loop cost",
+          br.verify_writes is False and bd.writes <= MotorBridge.WRITE_ATTEMPTS + 1,
+          "degrades to write-and-carry-on")
+
     print("\n" + ("ALL TESTS PASSED" if all(results)
                   else f"{results.count(False)} of {len(results)} TESTS FAILED"))
     return 0 if all(results) else 1

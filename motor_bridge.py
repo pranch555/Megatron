@@ -131,6 +131,16 @@ class HiwonderEMM:
             raise ValueError("set_speed expects exactly 4 channel values")
         self._write(REG_SPEED, [_to_int8(s) for s in speeds])
 
+    def read_speed(self) -> list[int]:
+        """Read register 0x33 back as four signed values.
+
+        The board echoes the last speed command it actually APPLIED, which is
+        what makes a truncated block write detectable: a write that lost
+        contact after byte 0 reads back with byte 0 changed and the rest
+        stale. Confirmed supported on this board 2026-08-22.
+        """
+        return [b - 256 if b > 127 else b for b in self._read(REG_SPEED, 4)]
+
     def set_pwm(self, pwms: Sequence[int]) -> None:
         """OPEN LOOP duty for all 4 channels. Calibration only, never the loop."""
         if len(pwms) != 4:
@@ -231,6 +241,12 @@ class MotorBridge:
         self.counts_per_rev = cpr
         self.counts_per_radps = cprs
         self.stop_confirmed = None      # set by stop(): True/False, None = never called
+        # I2C write health, for the drive log. See _write_speed_verified.
+        self.verify_writes = True       # cleared if the board cannot echo 0x33
+        self.write_retries = 0          # writes that needed a second go
+        self.write_truncated = 0        # byte 0 landed, the rest did not
+        self.write_failures = 0         # still wrong after WRITE_ATTEMPTS
+        self.write_errors = 0           # the bus raised
         self.max_counts = int(cfg.get("max_speed_counts", 100))
         self.ema = float(cfg.get("speed_ema", 0.0))
 
@@ -282,6 +298,58 @@ class MotorBridge:
     def radps_to_counts(self, radps: float) -> int:
         return int(round(radps * self.counts_per_radps))
 
+    # WRITE THE WHOLE BLOCK, AND CHECK IT ARRIVED.
+    #
+    # set_speed is ONE 4-byte block to register 0x33, laid out by the channel
+    # map. On this robot that is [right, left, 0, 0] - so a write that loses
+    # contact partway through applies byte 0 and drops the rest, commanding
+    # the RIGHT track and leaving the LEFT holding whatever it had. Observed
+    # on hardware 2026-08-22: a truncated write pivoted the tank ~170 deg
+    # about its stationary left track, and on a real drive the right track
+    # consistently started first while the left lagged or barely moved.
+    #
+    # Both wheels are inherently commanded together - it is one transaction,
+    # there is no per-wheel ordering to fix. What was missing was any check
+    # that the transaction LANDED. The board echoes the applied command back
+    # from 0x33, so the write is now verified and retried until both bytes
+    # read correct.
+    #
+    # Cost: at 400 kHz a 4-byte block is about 100 us and the readback
+    # similar, against a 20 ms control period. Verifying every command is
+    # roughly 1% of the budget. Attempts are bounded so a dead bus degrades
+    # to "write and carry on" rather than stalling the control loop.
+    WRITE_ATTEMPTS = 4
+
+    def _write_speed_verified(self, out: list[int]) -> bool:
+        """Write the speed block and confirm the board applied all of it."""
+        want = [_to_int8(v) for v in out]
+        for attempt in range(self.WRITE_ATTEMPTS):
+            try:
+                self.board.set_speed(out)
+            except Exception:                          # noqa: BLE001
+                self.write_errors += 1
+                continue
+            if not self.verify_writes:
+                return True
+            try:
+                back = [_to_int8(v) for v in self.board.read_speed()]
+            except Exception:                          # noqa: BLE001
+                # Board cannot echo the register. Stop paying for a readback
+                # that will never tell us anything, and say so once.
+                self.verify_writes = False
+                return True
+            if back == want:
+                if attempt:
+                    self.write_retries += attempt
+                return True
+            # Which bytes made it? A partial block is the signature we care
+            # about; anything else is a plain corrupt or ignored write.
+            landed = [i for i in range(4) if back[i] == want[i]]
+            if 0 in landed and len(landed) < 4:
+                self.write_truncated += 1
+        self.write_failures += 1
+        return False
+
     def set_wheel_speeds(self, wl: float, wr: float) -> list[int]:
         """Command left and right wheel pairs in rad/s. Returns the board units."""
         per_wheel = {name: wl for name in self.left_keys}
@@ -295,7 +363,7 @@ class MotorBridge:
                 counts = self.max_counts if counts > 0 else -self.max_counts
                 sat = True
             out[self.channels[name]] = counts
-        self.board.set_speed(out)
+        self._write_speed_verified(out)
         self.last_counts_cmd = out
         self.saturated = sat
         return out
