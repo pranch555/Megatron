@@ -35,7 +35,15 @@ set -uo pipefail
 TANK_HOME=/mnt/ssd/Megatron
 ROS_ENV=/mnt/ssd/tank_ros_ws/tank_env.sh
 VENV_PY=/mnt/ssd/tank_venv/bin/python
-CKPT=checkpoints/2026-08-21_05-54-06/model_1300.pt   # 258-dim v3 policy
+# 258-dim v3 policy. model_1999 is the FULL 2000-iteration run (2026-08-23),
+# trained on the corrected coast (FALL_TAU_S 0.2609, CLAUDE.md 16.1) and with
+# the L2's 6.5% long range modelled (RAND_RANGE_SCALE, 16.x). Graded frozen at
+# level 3 over 200 episodes: goals:contacts 17.9:1 against a 3.0 bar, 8.0% of
+# episodes touching anything against a 10% bar - the first checkpoint to meet
+# the contact bar. Level 4: 6.0:1 against 2.5, but 20.5% touching, so THIN
+# obstacles (chair and table legs) are its weak point.
+# Superseded: checkpoints/2026-08-21_05-54-06/model_1300.pt, a 65%-complete run.
+CKPT=checkpoints/2026-08-23_04-00-45/model_1999.pt
 LIDAR_IF=enP8p1s0
 I2C_BUS=7
 FASTLIO_CFG=unilidar_l2.yaml
