@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 import os
+import time
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -287,6 +288,95 @@ def main() -> int:
 
     # -- 12. every transaction used the configured address ------------------
     check("all I2C transactions used address 0x34", sim.bad_address_calls == 0)
+
+    # -- 13. stop() must be CONFIRMED, not merely written -------------------
+    # CLAUDE.md 16.4. Measured 2026-08-22 at 11.35 V: the board ignored a
+    # zero-speed block write outright, and separately applied only its first
+    # byte. During driving that self-heals (the loop rewrites every 20 ms); at
+    # SHUTDOWN there is no next write and the board holds its last command
+    # with no timeout, so the tank drives away with nothing left to correct it.
+    class FlakyBoard:
+        """Obeys 1 write in `every`; wheels decay once actually commanded 0."""
+
+        def __init__(self, every=1, never=False, throws=False):
+            self.every, self.never, self.throws = every, never, throws
+            self.n = self.writes = 0
+            self.cmd, self.speed = 40.0, 8.0
+
+        def stop(self):
+            self.writes += 1
+            self.n += 1
+            if self.throws:
+                raise OSError("i2c bus error")
+            if not self.never and self.n % self.every == 0:
+                self.cmd = 0.0
+
+        def read_encoders(self):
+            return [0, 0, 0, 0]
+
+        def tick(self):
+            """One poll interval of real coast: tau 0.195 s, poll 0.05 s."""
+            if self.cmd == 0.0:
+                self.speed *= math.exp(-0.05 / 0.195)
+
+        def set_speed(self, v):
+            pass
+
+        def set_pwm(self, v):
+            pass
+
+    def bridge_for(board):
+        b = MotorBridge(board, dict(CFG))
+
+        def rws():
+            board.tick()
+            return (board.speed, board.speed)
+
+        b.read_wheel_speeds = rws
+        return b
+
+    bd = FlakyBoard(every=1)
+    check("a board that obeys the first write confirms immediately",
+          bridge_for(bd).stop() is True)
+
+    bd = FlakyBoard(every=3)
+    ok = bridge_for(bd).stop()
+    check("a board ignoring 2 of every 3 writes is still stopped, because "
+          "stop() REPEATS", ok and bd.writes >= 3, f"{bd.writes} writes")
+
+    bd = FlakyBoard(never=True)
+    br = bridge_for(bd)
+    t0 = time.monotonic()
+    ok = br.stop(deadline_s=0.4)
+    t1 = time.monotonic()
+    check("a board that NEVER obeys returns False rather than claiming success",
+          ok is False and br.stop_confirmed is False)
+    check("and it gives up on the deadline instead of hanging a shutdown path",
+          (t1 - t0) < 1.0, f"returned in {t1 - t0:.2f} s")
+
+    # The deadline must outlast a REAL coast or every clean shutdown screams.
+    bd = FlakyBoard(every=1)
+    t0 = time.monotonic()
+    ok = bridge_for(bd).stop()
+    t1 = time.monotonic()
+    dwell = 0.195 * math.log(8.0 / MotorBridge.STOP_CONFIRM_RADPS)
+    check("an obedient board is confirmed even though the coast takes ~0.55 s",
+          ok is True and (t1 - t0) > 0.3,
+          f"confirmed in {t1 - t0:.2f} s; a real coast to "
+          f"{MotorBridge.STOP_CONFIRM_RADPS} rad/s needs {dwell:.2f} s")
+
+    bd = FlakyBoard(throws=True)
+    try:
+        bridge_for(bd).stop(deadline_s=0.3)
+        threw = False
+    except Exception:                                      # noqa: BLE001
+        threw = True
+    check("a throwing board does not propagate out of stop()", not threw,
+          "stop() runs in shutdown paths; raising there is worse than failing")
+
+    bd = FlakyBoard(every=1)
+    bridge_for(bd).stop(confirm=False)
+    check("confirm=False still writes", bd.writes >= 1)
 
     print("\n" + ("ALL TESTS PASSED" if all(results)
                   else f"{results.count(False)} of {len(results)} TESTS FAILED"))

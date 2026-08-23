@@ -338,7 +338,21 @@ class TankController:
             reason = "interrupted"
         finally:
             try:
-                self.act.stop()
+                ok = self.act.stop()
+                if ok is False:
+                    # The board took the command and the wheels kept turning.
+                    # Nothing else runs after this, so the only remaining
+                    # remedy is physical. Say so where a human will see it.
+                    msg = ("STOP NOT CONFIRMED - the wheels were still turning "
+                           "after repeated stop commands. CUT POWER TO THE "
+                           "MOTORS NOW. (CLAUDE.md 16.4: this board drops I2C "
+                           "writes, and it holds its last speed command with "
+                           "no timeout.)")
+                    self.log(msg)
+                    print("\n" + "!" * 70 + f"\n{msg}\n" + "!" * 70,
+                          flush=True)
+                    if self.logger:
+                        self.logger.event("stop_unconfirmed")
             except Exception:                          # noqa: BLE001
                 self.log("actuator refused to stop cleanly")
             if self.logger:
@@ -920,8 +934,16 @@ class BridgeActuator:
         return float(self._est[0]), float(self._est[1])
 
     def stop(self) -> None:
+        """Stop, and say so loudly if the board did not obey.
+
+        The bridge writes repeatedly and confirms from the encoders; a False
+        return means software has done everything it can and the wheels were
+        still turning. See motor_bridge.MotorBridge.stop and CLAUDE.md 16.4.
+        """
         self._last = (0.0, 0.0)
-        self.bridge.stop()
+        ok = self.bridge.stop()
+        self.stop_confirmed = ok
+        return ok
 
     def battery_mv(self) -> int:
         return int(self.bridge.board.read_battery_v() * 1000.0)

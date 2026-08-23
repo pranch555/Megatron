@@ -91,7 +91,10 @@ navigator structurally cannot solve. Do not try to fix topology with more PPO.
   - build() the obs BEFORE push()ing the new action into history.
 - Driver output: channel 0 = left, 1 = right; clip [-1,1]; scale by 18 rad/s.
 - Known footnote: spin LEFT tracking err ~0.05 vs RIGHT ~0.016 (watch on hardware).
-- **OPEN ITEM**: tank_obstacle_env.py BLOCK 1 contains GUESSED physics values
+- ~~**OPEN ITEM**~~ **SUPERSEDED 2026-08-22, not an open item.** This is the
+  Isaac stack that section 11.7 retired; `tank_obstacle_env.py` is not in the
+  training path and nothing reads these values. Left in place only so the
+  history reads straight. Original text: tank_obstacle_env.py BLOCK 1 contains GUESSED physics values
   (SIM_DT 1/200, DECIMATION 4, SPAWN_Z 0.05, WHEEL_DAMPING 5.0, WHEEL_EFFORT_LIMIT
   1.0) that were supposed to be merged from tank_goal_env.py. Pranav never
   confirmed doing the merge. Everything trained and evaluated consistently within
@@ -207,9 +210,10 @@ rsl_rl PPO, per train_obstacle.py / train_room.py:
 - Zero-shot gap cause: the box-world training distribution had NO enclosing
   walls or concave corners. Any future generalist training must include
   perimeter walls, partition walls with doorways, and wall-adjacent clutter.
-- **OPEN ITEM (asked ~5 times, never done): tape-measure one wall-to-wall span.**
-  Mesh predicts 4.53 m across / 6.20 m along. ROOM_SCALE in tank_room_env.py is
-  1.0 and unverified. Hardware (FAST-LIO2 true meters) will expose any error.
+- ~~**OPEN ITEM (asked ~5 times, never done): tape-measure one wall-to-wall
+  span.**~~ **SUPERSEDED 2026-08-22, not an open item.** `ROOM_SCALE` lives in
+  `tank_room_env.py`, part of the Isaac room stage retired by 11.7. Nothing in
+  the current stack reads it. Do not go and measure this; it buys nothing.
 - Branch discipline: any future ANY-ROOM generalist trains from **model_2999**,
   never from model_3798, so the scanned room stays a clean held-out benchmark.
 
@@ -2091,13 +2095,83 @@ Colab run late.
       python3 read_events.py logs/tank_v2/<timestamp> --list
       python3 read_events.py logs/tank_v2/<timestamp> --every 20
 
-### 16.11 What is still open
+### 16.11 What is still open, triaged 2026-08-22
 
-- **THE OSCILLATION IS UNDIAGNOSED.** 15.9's explanation (coast 2x) is dead,
-  and so are its other two candidates and the yaw-gain hypothesis above. Do
-  not expect the retrain to fix the 2026-08-21 drive; nothing measured since
-  connects the two. The strongest remaining hardware fact is 16.4.
-- **`MotorBridge.stop()` is a single-shot write on a board that drops them**
-  (16.4). Safety item, unfixed.
-- The scale-vs-skid ambiguity in the wood coast is unresolved and deliberately
-  so - it is smaller than `RAND_TAU_SCALE` (16.3).
+**CLOSED this session:**
+
+- `MotorBridge.stop()` is now REPEAT-AND-CONFIRM (16.12).
+- Two long-standing "open items" above are SUPERSEDED, not open: the
+  `tank_obstacle_env.py` BLOCK 1 physics and the room tape measurement. Both
+  belong to the Isaac stack 11.7 retired. They are struck through in place.
+  Neither should ever be worked on.
+- 15.9's low-differential yaw-gain question: resolved, and misdiagnosed
+  (16.7).
+
+**DECIDED, so do not reopen without meaning to:**
+
+- `ARRIVAL_FACE_OFFSET_RAD = 0.0` - the FRONT faces the goal. Confirmed by
+  Pranav 2026-08-22. Changing it after training means retraining.
+- The retrain is FROM SCRATCH, not resumed from `model_1300`, so the policy
+  does not carry habits learned against the 6 cm coast.
+
+**STILL OPEN, in the order they are worth doing:**
+
+1. **THE BENCH LADDER HAS NEVER BEEN WALKED ON THE v3 FAN** (15.5). The
+   largest untested gap in the stack: no sign check has been done since the
+   sensor geometry changed. Tracks in air, spin CCW -> `w > 0`; hand in front
+   shrinks **ray 24**, NOT ray 0 (ray 0 is the right flank at -73.5 deg).
+   Anyone working from older notes reads the wrong ray and concludes the
+   sensor is broken.
+2. **The loop stalls on replans** (15.8). Median step 19.7 ms, but 9.3% of
+   steps exceed 40 ms, p95 112 ms, max 262 ms, and the long ones are
+   replans. The policy trains at a fixed 12.5 Hz decision rate and a 262 ms
+   step is three decisions missed while the tank keeps rolling - about 8 cm
+   at V_MAX. The fix is to move planning off the control thread, or cap the
+   work per replan.
+3. **The A\* waypoint layer and breadcrumb stuck-escape** (11.8). Still the
+   one structural gap: the 550-step trap stall from 2026-08-08 is topology,
+   and section 3 says plainly that PPO cannot solve topology. Neither needs a
+   GPU and they may be worth more than the retrain.
+4. **THE OSCILLATION IS UNDIAGNOSED.** Four candidate causes have now been
+   measured and eliminated: weak track (bench), yaw gain 2x (15.9), coast 2x
+   (16.1), surface yaw gain (16.7). Nothing measured connects the retrain to
+   that drive, so do not expect it to be fixed by training. The next lead is
+   16.4 - the board drops writes, and it can apparently lose power with the
+   motors still latched.
+5. The scale-vs-skid ambiguity in the wood coast, unresolved BY DECISION -
+   it is smaller than `RAND_TAU_SCALE` (16.3). The push test brackets it at
+   1.000 <= scale <= 1.069, containing the coast fit's 1.015 +/- 0.015.
+
+### 16.12 stop() IS NOW REPEAT-AND-CONFIRM, and the board can outlive it
+
+Pranav, 2026-08-22: **"i had instances where the board shuts down and the tank
+would still keep running."** That is worse than the dropped-write case and it
+bounds what software can promise.
+
+`MotorBridge.stop()` now writes `STOP_WRITES` times back to back to beat a
+dropped or truncated block, then polls the encoders until both wheels are
+under `STOP_CONFIRM_RADPS`, re-asserting the stop on every poll, and returns
+True/False. `control_node_v3` prints a banner telling the operator to CUT
+POWER if it comes back False, and logs a `stop_unconfirmed` event. It never
+raises - it runs in shutdown paths, where a stop that throws is worse than one
+that fails - and never blocks past its deadline.
+
+**A bug in the first version, caught only by the test:** it polled 5 x 20 ms
+= 100 ms. A real coast from 8.18 rad/s at fall tau 0.195 s takes
+`0.195 * ln(8.18/0.5) = 0.55 s` to reach the threshold, so it would have
+reported failure on a board that obeyed perfectly - screaming CUT POWER on
+every clean shutdown, which trains the operator to ignore it. The deadline is
+now 1.5 s, nearly 3x the real coast, and the test asserts BOTH directions:
+that an obedient board is confirmed despite the coast, and that a board which
+never obeys returns False without hanging.
+
+> **A safety check that false-alarms is worse than no check, because people
+> learn to ignore it. Whenever a check has a deadline, test that it passes on
+> the honest case as well as failing on the dishonest one.**
+
+**WHAT THIS CANNOT FIX.** If the board loses power or hangs, no I2C write
+reaches it and the motor driver can stay latched at its last command. Software
+has no authority there. The tank needs a **hardware kill** - an inline switch
+or relay on the motor supply, reachable without chasing it. Until that exists,
+`stop()` returning False is a request for a human to pull power, and the drive
+should be treated as needing one.

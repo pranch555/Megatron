@@ -230,6 +230,7 @@ class MotorBridge:
             )
         self.counts_per_rev = cpr
         self.counts_per_radps = cprs
+        self.stop_confirmed = None      # set by stop(): True/False, None = never called
         self.max_counts = int(cfg.get("max_speed_counts", 100))
         self.ema = float(cfg.get("speed_ema", 0.0))
 
@@ -299,9 +300,77 @@ class MotorBridge:
         self.saturated = sat
         return out
 
-    def stop(self) -> None:
-        self.board.stop()
+    # A stop that is WRITTEN is not a stop that ARRIVED.
+    #
+    # Measured 2026-08-22 at 11.35 V, with the bus to this process alone: the
+    # board silently ignored a zero-speed block write outright (the tank drove
+    # at full speed through a whole 2.5 s window) and, separately, applied only
+    # the FIRST BYTE of a four-byte write, so one track ran and the tank
+    # pivoted about 170 deg. smbus2 raised nothing either time - the board
+    # ACKed and did not act. Three failures in six attempts.
+    #
+    # During driving this self-heals: the control loop rewrites every 20 ms, so
+    # a lost write is corrected before anyone sees it. At SHUTDOWN there is no
+    # next write, and the board's speed controller holds its last command with
+    # no timeout and no deadman. A single dropped stop therefore leaves the
+    # tank driving with every piece of software that could correct it already
+    # exited. See CLAUDE.md 16.4.
+    STOP_WRITES = 5             # back-to-back, to beat a dropped/partial block
+    STOP_GAP_S = 0.02
+    STOP_POLL_S = 0.05
+    STOP_CONFIRM_RADPS = 0.5    # both wheels under this counts as stopped
+
+    def stop(self, confirm: bool = True, deadline_s: float = 1.5) -> bool:
+        """Command zero and CONFIRM the wheels actually stopped.
+
+        Returns True if both wheels were seen below STOP_CONFIRM_RADPS (or
+        were never turning). Writes repeatedly throughout, so a dropped or
+        truncated block is overridden by a later one.
+
+        THE DEADLINE MUST OUTLAST A REAL COAST, or this cries wolf on every
+        clean shutdown. From WHEEL_MAX_RADPS 8.18 with the measured fall tau
+        0.195 s, reaching 0.5 rad/s takes 0.195 * ln(8.18/0.5) = 0.55 s, so
+        the 1.5 s default leaves nearly 3x margin. An earlier version polled
+        only 5 x 20 ms = 100 ms and would have reported failure on a board
+        that had obeyed perfectly.
+
+        Never raises and never blocks past `deadline_s`: this runs in shutdown
+        paths, where a stop that throws is worse than one that fails. A False
+        return means software has done all it can and the caller should CUT
+        POWER.
+
+        confirm=False writes and returns immediately, for bench callers that
+        are about to command something else anyway.
+        """
         self.last_counts_cmd = [0, 0, 0, 0]
+        t0 = self._clock()
+
+        def _write():
+            try:
+                self.board.stop()               # speed 0 AND pwm 0
+            except Exception:                   # noqa: BLE001 - keep trying
+                pass
+
+        for _ in range(self.STOP_WRITES):       # beat a dropped block first
+            _write()
+            time.sleep(self.STOP_GAP_S)
+        if not confirm:
+            self.stop_confirmed = True
+            return True
+
+        ok = False
+        while self._clock() - t0 < deadline_s:
+            try:
+                jl, jr = self.read_wheel_speeds()
+                if max(abs(jl), abs(jr)) < self.STOP_CONFIRM_RADPS:
+                    ok = True
+                    break
+            except Exception:                   # noqa: BLE001
+                pass
+            _write()                            # keep asserting it while waiting
+            time.sleep(self.STOP_POLL_S)
+        self.stop_confirmed = ok
+        return ok
 
     # -- sensing ------------------------------------------------------------
 
