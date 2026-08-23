@@ -1981,3 +1981,123 @@ Charge the battery first if it recurs; the clean 2026-08-21 session was at
 - `measure_encoder_scale.py` - hand-push scale test, motors released
 - `COAST_HANDOFF.md` - the bench procedure, both failed attempts and why,
   the decision table, and a multi-stop fallback that needs no pushing
+
+### 16.7 The carpet yaw gain is FINE - a fourth log inference killed by measurement
+
+Suspected 2026-08-22 from the three 2026-08-21 carpet drive logs: over every
+1 s window in which the policy believed it had turned more than 10 deg, the
+pose reported only 0.33 / 0.45 / 0.58 of that, correlation 0.52 to 0.70. The
+worry was that the real carpet yaw gain sat outside `RAND_YAW_GAIN`
+(0.8, 1.25), which would have made a 30 h Colab run train on the wrong
+distribution - and `control_node_v3` MODELS `w` as `YAW_GAIN x (wr - wl)`
+rather than measuring it, so the policy could not have noticed.
+
+`characterize.py --floor-only`, ON CARPET, settles it:
+
+```
+     YAW GAIN HERE: 0.2625     sim trains on 0.2583 x U(0.8, 1.25)
+     measured / sim = 1.02     -> INSIDE the range, change nothing
+```
+
+**The hypothesis was wrong.** This is the FOURTH time a log inference has been
+killed by a controlled measurement (15.9 killed three), and it is the same
+shape every time: the aggregate signal in a drive log was real, but a drive
+log cannot isolate a variable, and reading a mechanism out of one is guessing
+with numbers attached.
+
+> **A drive log tells you SOMETHING is wrong. It does not tell you WHAT.
+> Only a bench measurement that moves one variable can do that. Budget the
+> ten minutes.**
+
+Two more results from the same sweep:
+
+- **The board tracks commanded wheel speed to 1.0% on carpet**, diff 3 to 20,
+  re-confirming 11.2 on the deployment surface.
+- **15.9's "yaw gain sags 27% at low differential" is resolved, and it was
+  misdiagnosed.** From diff 3 up the gain is flat at 0.2647 +/- 0.0066. Only
+  diff 2 sags (0.187) - and there the WHEELS reached just 28% of the
+  commanded speed, so it is a MOTOR DEADBAND, not a skid-steer knee. 15.9
+  looked for a curve in the yaw response; the curve is in the drivetrain.
+  The policy does live near there: W_MAX 2.0 rad/s needs diff 18, so small
+  heading corrections sit at diff 2 to 4. Not modelled in the sim; recorded,
+  not blocking.
+
+**B2 independently confirms the 16.1 lag correction on a surface it was not
+derived from.** Its pose coast on carpet reads 0.132 m; subtract the 5.8 cm
+lag unwind measured on WOOD and the implied true coast is 7.4 cm, against
+6.8 cm from the carpet drive logs measured a different way.
+
+### 16.8 BOTH GATES GREEN ON THE CORRECTED DYNAMICS - the retrain is cleared
+
+Re-run 2026-08-22 after the `FALL_TAU_S` change, on the Mac (see 16.9):
+
+- **Expert gate PASSED.** Path ratio 0.861 to 0.905 at every level, so the
+  waypoint stream is sound on the new dynamics; levels 0 and 1 at 100% and
+  98.4%. Levels 5 and 6 came in about 7 points below the previous table
+  (29.7 / 30.8 against 37.9 / 37.3) - about 1.3 sigma at 64 episodes, an
+  independent draw on a different machine, and NOT monotonic in the coast
+  constant (16.4 cm scored higher than both 6 and 9.4), so noise. Worth a
+  glance if the trained policy underperforms at 5-6.
+- **64-env sanity run PASSED**, 200 iterations in 5 min 49 s. Every 13.8
+  criterion holds, and the predicted diagnostic came true: **`progress` goes
+  positive at iteration 2**, where the 16.4 cm coast held it negative for 40
+  iterations while a random policy learned to brake. `arrival` nonzero from
+  iteration 10 rather than 50; `action_oob` decays -0.63 to -0.03 in 20
+  iterations rather than 40; noise std 0.25 on a 0.15 floor; no NaN; not
+  parked. That is confirmation of the coast finding from a completely
+  different measurement than the tape.
+
+### 16.9 The Mac is the fastest sim machine, and MPS is a trap
+
+Bare `TankTask.step()`, level 2, after warmup:
+
+```
+                      64 envs      512 envs
+  Mac M1 Max CPU      1080 e/s      1617 e/s
+  Mac MPS              319 e/s      2034 e/s
+  Orin CPU (15.10)      75 e/s       229 e/s
+  Orin GPU (15.10)     187 e/s       890 e/s
+```
+
+**Use `--device cpu` on the Mac.** At 64 envs MPS is 3.4x SLOWER than the CPU
+- the batch is too small to cover kernel launch overhead, the same reason the
+Orin's GPU barely beat its own CPU on the gate - and it pays ~13 s of one-time
+kernel compilation. MPS only leads at 512 envs, by 1.26x. The Mac CPU is 5.8x
+faster than the Orin GPU at gate size: expert gate 8 min against 49, sanity
+run 5:49 against 38. `gpu_python.sh` is Jetson-only by design; on the Mac just
+run `python3 <script> --device cpu`.
+
+### 16.10 Two NumPy 2 traps around tensorboard
+
+Both bite on any machine with NumPy 2, and one of them would have killed a
+Colab run late.
+
+- **Writing:** rsl_rl opens a `SummaryWriter`; torch's writer probes for
+  tensorflow only to see whether `tf.io.gfile` has a `join()`, a GCS helper
+  never used when logging locally. A tensorflow built against NumPy 1.x
+  raises `AttributeError`, which tensorboard's own no-tf fallback does not
+  catch. It dies inside `runner.learn()` - AFTER every environment is built,
+  so at 4096 envs it burns the whole startup first. `train_v2.py` now does
+  `sys.modules.setdefault("tensorflow", None)` before importing torch.
+  **Colab ships tensorflow preinstalled and its numpy pin drifts**, so this
+  was a live hazard for the real run, not a local quirk.
+- **Reading:** tensorboard's `EventAccumulator` imports a compat stub using
+  `np.string_`, also removed in NumPy 2, so the READER fails even when the
+  writer works. **`read_events.py`** (new) parses the TFRecord stream and the
+  Event protobuf directly - no tensorboard import - and produced the sanity
+  table above. 15.1 had to establish a checkpoint's provenance by counting
+  reward tags in an event file; that should not have to be improvised again.
+
+      python3 read_events.py logs/tank_v2/<timestamp> --list
+      python3 read_events.py logs/tank_v2/<timestamp> --every 20
+
+### 16.11 What is still open
+
+- **THE OSCILLATION IS UNDIAGNOSED.** 15.9's explanation (coast 2x) is dead,
+  and so are its other two candidates and the yaw-gain hypothesis above. Do
+  not expect the retrain to fix the 2026-08-21 drive; nothing measured since
+  connects the two. The strongest remaining hardware fact is 16.4.
+- **`MotorBridge.stop()` is a single-shot write on a board that drops them**
+  (16.4). Safety item, unfixed.
+- The scale-vs-skid ambiguity in the wood coast is unresolved and deliberately
+  so - it is smaller than `RAND_TAU_SCALE` (16.3).
