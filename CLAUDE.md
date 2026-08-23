@@ -2192,3 +2192,71 @@ has no authority there. The tank needs a **hardware kill** - an inline switch
 or relay on the motor supply, reachable without chasing it. Until that exists,
 `stop()` returning False is a request for a human to pull power, and the drive
 should be treated as needing one.
+
+### 16.13 A FAILED EXPERIMENT: waiving the reverse penalties during an escape
+
+Tried and REVERTED 2026-08-22. Recorded so nobody retries it, and because the
+way it failed is more useful than the change would have been.
+
+**The idea.** Pranav: *"moving away from the goal should not be that
+discouraged. i need the tank to learn how to get out of situations apart from
+being boxed in."* The proposal was to zero `reverse` and `reverse_blind`
+while in contact and for 150 body steps (3.0 s, one full 30 cm extraction at
+V_MIN) afterwards - the window being the point, since contact breaks after the
+first centimetre of backing off and a bare contact gate would restore the
+penalty 1 cm into a 30 cm extraction.
+
+Implemented, unit-verified (gate zero while touching and through the window,
+full weight outside it, forward motion unaffected in every state), all five
+sim suites green. Then the 64-env gate:
+
+```
+iter          mean_level         arrival           progress
+           before   after    before   after    before   after
+   0        0.000   0.000    0.0000  0.0000   -0.0046 -0.0046   identical
+  20        0.007   0.007    0.0000  0.0000    0.0004  0.0039   identical
+  80        0.385   0.031    0.0309  0.0000    0.0741  0.0554
+ 180        2.579   0.094    0.0206  0.0000    0.0563  0.0264
+```
+
+`arrival` fired on **145 of 200 iterations before and 16 after**; `mean_level`
+reached 2.58 and now reaches 0.09. Same seed - the runs are identical at
+iterations 0 and 20 and diverge from about 40. **The policy stopped reaching
+goals.** It was not crashing: `bump_rate` and `collision` stayed near zero. It
+drove around and never arrived.
+
+**WHY, and this is the transferable part.** The reverse penalties were priced
+as an extraction tax and evaluated only in that role. They are also **the main
+thing keeping the policy pointed forward.** `boot_forward` decays to zero over
+training (see W_BOOT_FORWARD), and after it does, the reverse penalty is most
+of what makes forward the default direction. Opening a state the policy can
+enter at will - touch anything, collect 3 s of free reverse - removed a
+load-bearing part of that pressure.
+
+> **A reward term does not have one job. Before weakening one, measure what it
+> does on the 99% of steps that are NOT the case you are thinking about.**
+
+That is CLAUDE.md 12.3 arriving from the opposite direction: 12.3 is about
+terms that read -0.0000 and are doing nothing, this is about a term that looks
+like a nuisance tax and is quietly holding the policy together. Both are the
+same instruction - measure the contribution, do not reason about it.
+
+**The premise was also weaker than it was presented.** The measured cost of a
+30 cm extraction was -7.13 (cold start, unswept rear) against -27 for staying
+wedged for 10 s. That is already a **4:1 preference for escaping**, which is a
+working incentive, not a policy being taught to sit still. It was described as
+"only 4:1" and treated as a defect.
+
+**If the concern is real, measure it rather than reweighting.** Train the full
+run, then log `reverse` / `reverse_blind` mass and wedge-escape events over a
+real rollout. 14.3 already names `reverse_blind` as the first term to look at
+"if the trained policy refuses to reverse out of a wedge" - and then the
+tuning would be against a measurement.
+
+**Do NOT make `progress` asymmetric instead.** It is the obvious alternative
+expression of the same idea and it is a farming exploit: +10/m out and -5/m
+back nets +5 per out-and-back cycle, repeatable forever without ever reaching
+a goal. Symmetric progress telescopes to net displacement and cannot be
+farmed. Note also that geodesic progress already PAYS about +3.0 for a 30 cm
+exit from a dead end, because the path out is the shortest path to the goal -
+retreat in the Euclidean sense is already approach in the geodesic one.
