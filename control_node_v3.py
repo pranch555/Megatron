@@ -85,7 +85,25 @@ FORWARD_ARC_HALF_DEG = 45.0        # +/-45 deg, the same span both literals mean
 
 WAYPOINT_EVERY = 5          # replan at 10 Hz, matches sim/tank_task.py
 PUBLISH_HZ = 10.0
-MAP_CACHE_HZ = 2.0
+# CONSOLE MAP REDRAW RATE. Display only - the policy never reads the console,
+# and nothing here reaches the sim or the training contract.
+#
+# Raised 2.0 -> 5.0 on 2026-08-22: at 2 Hz the map layers lagged half a second
+# behind the ray fan (which rides PUBLISH_HZ at 10 Hz), so a hand held in
+# front of the tank appeared to be seen late when the robot already knew. The
+# robot-side latency is 4 scans, 0.32-0.40 s (OCCUPIED_AT 3.0 with
+# HIT_INCREMENT 1.0 and DECAY 0.98: three consecutive hits reach only 2.94, so
+# a fourth is always required), and at 2 Hz the display was the slower half.
+#
+# The cost is bandwidth: each frame re-encodes and ships BOTH map layers, the
+# 320^2 planner map and the 160^2 rolling observation grid, run-length encoded.
+# That is what the throttle was for. Do not raise it much further without
+# measuring the wire cost on a real link.
+#
+# DO NOT "SPEED UP" THE MAP ITSELF to chase responsiveness. OCCUPIED_AT and
+# DECAY are shared with the sim (CLAUDE.md 13.2); a policy trained on instant
+# confirmation never learns the appearance lag every real obstacle has.
+MAP_CACHE_HZ = 5.0
 HERE = os.path.dirname(os.path.abspath(__file__))
 MAP_DIR = os.path.join(HERE, "maps")
 
