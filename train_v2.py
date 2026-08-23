@@ -52,6 +52,22 @@ import math
 import os
 import sys
 
+# rsl_rl opens a tensorboard SummaryWriter, and torch's writer probes for
+# tensorflow purely to decide whether tf.io.gfile has a join() - a GCS path
+# helper that is never used when logging to a local directory or a Drive
+# mount. If tensorflow IS installed but broken, that probe raises something
+# other than ImportError and tensorboard's fallback does not catch it, so the
+# run dies. Measured 2026-08-22 on macOS: tensorflow built against NumPy 1.x
+# under NumPy 2.2.6, "`np.complex_` was removed in the NumPy 2.0 release".
+#
+# It dies inside runner.learn(), which is AFTER every environment is built, so
+# at 4096 envs this burns the whole startup before failing - the same shape as
+# the CLAUDE.md 12.5 note about a missing tensorboard killing a run late.
+# Colab ships tensorflow preinstalled and its numpy pin drifts, so this is not
+# only a local problem. Hiding the module makes the probe raise ImportError,
+# which tensorboard handles by using its own no-tf path.
+sys.modules.setdefault("tensorflow", None)
+
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

@@ -325,6 +325,46 @@ def phase_b(board, cfg, rec, spec):
         print(f"\n     EFFECTIVE TRACK WIDTH: "
               f"{spec['effective_track_width_m']:.3f} m (median)")
 
+        # THE YAW GAIN, stated directly and compared with what the sim trains
+        # on. This is the number the policy's whole sense of its own rotation
+        # rests on: control_node_v3 does not measure w, it MODELS it as
+        # YAW_GAIN x (wr - wl), so if the real surface gain differs the policy
+        # cannot tell. Suspected 2026-08-22 from three carpet drive logs, where
+        # the tank turned only 0.33-0.58 of what the policy believed.
+        #
+        # This is measured from the ENCODERS against the POSE, so a dropped or
+        # truncated I2C write changes what is measured, not whether it is
+        # valid. Rows where the tank did not turn at all drop out above.
+        gains = [t["yaw_rate_radps"] / t["wheel_diff_radps"] for t in ok
+                 if abs(t["wheel_diff_radps"]) > 1e-3]
+        if gains:
+            g = float(np.median(gains))
+            spec["yaw_gain_measured"] = round(g, 4)
+            print(f"\n     YAW GAIN HERE: {g:.4f}   "
+                  f"(spread {min(gains):.4f} to {max(gains):.4f}, n={len(gains)})")
+            try:
+                from sim import tank_spec_sim as _S
+                ratio = g / _S.YAW_GAIN
+                lo, hi = _S.RAND_YAW_GAIN
+                spec["yaw_gain_sim"] = _S.YAW_GAIN
+                spec["yaw_gain_ratio"] = round(ratio, 3)
+                print(f"     the sim trains on {_S.YAW_GAIN:.4f} "
+                      f"x U({lo}, {hi}) = {_S.YAW_GAIN*lo:.4f} to {_S.YAW_GAIN*hi:.4f}")
+                print(f"     measured / sim = {ratio:.2f}")
+                if lo <= ratio <= hi:
+                    print("     -> INSIDE the training range. The sim is right about"
+                          " this surface; change nothing.")
+                else:
+                    print(f"     -> OUTSIDE the training range ({lo} to {hi}).")
+                    print("        The policy would train believing it turns"
+                          f" {1.0/ratio:.1f}x more than it does here,")
+                    print("        and control_node_v3 MODELS w rather than measuring"
+                          " it, so it cannot notice.")
+                    print("        WIDEN RAND_YAW_GAIN in sim/tank_spec_sim.py TO COVER"
+                          f" {ratio:.2f} BEFORE TRAINING.")
+            except Exception:                                  # noqa: BLE001
+                print("     (could not import sim.tank_spec_sim to compare)")
+
     # -- B2 stopping distance ----------------------------------------------
     print("\n  NOTE: pivoting stresses FAST-LIO. If later results look wrong,")
     print("  restart it before trusting them.")
@@ -388,6 +428,13 @@ def phase_b(board, cfg, rec, spec):
     spec["stopping_time_s"] = round(settle_t, 3)
     spec["stopping_method"] = "net displacement, settle = 2 cm ball"
     print(f"     coasted {dist:.3f} m after the command went to zero")
+    print( "     *** THIS IS A POSE NUMBER AND IT OVERSTATES THE COAST. ***")
+    print( "     CLAUDE.md 16.1: FAST-LIO lags while the tank accelerates and")
+    print( "     unwinds that lag after it stops, so it reads short during the")
+    print( "     drive and long during the coast (measured -7.6 cm / +5.8 cm).")
+    print( "     The 0.164 m this once produced became FALL_TAU_S 0.4556 and was")
+    print( "     wrong by 1.7x. Do NOT feed this figure into the sim - use")
+    print( "     measure_coast_3way.py, which settles it against a tape.")
     if math.isnan(settle_t):
         print(f"     never settled inside {BALL * 100:.0f} cm during the window"
               f" - re-run, or FAST-LIO is drifting")
