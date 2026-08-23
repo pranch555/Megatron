@@ -193,3 +193,65 @@ with the table, the same way 15.9 recorded the measurement it is correcting.
   the jerk).
 - Commits: `5e8add7` first version of the script, `f1734de` obeyed-command
   checks, and the one carrying this file.
+
+## 7. THE MULTI-STOP TEST - the fallback that needs no pushing
+
+Use this if `measure_encoder_scale.py` reports that the tracks will not turn
+even with the motors released (a non-backdrivable gearbox). It answers the
+same question using only the motors.
+
+**The idea.** The tape reads about 3 cm more than the encoders account for on
+every run. Either the encoder scale is a few per cent off, or every STOP
+loses about 3 cm to skid. So:
+
+    drive the same distance, but stop 4 times instead of once.
+
+A scale error does not care how many times you stopped. Skid is charged per
+stop. Four stops would put the tape 9 cm further along than one stop over the
+same encoder distance, which is unmissable against 1 cm of tape noise.
+
+**The runs.** Four of them, so the number of stops varies independently of
+the distance driven (otherwise the two are collinear and the fit is no better
+than the one that already disagreed with itself):
+
+| run | drive | stops | roughly |
+|---|---|---|---|
+| A | 2.8 s in one go | 1 | 103 cm |
+| B | 0.7 s x 4, 1.0 s still between | 4 | 127 cm |
+| C | 1.2 s in one go | 1 | 49 cm |
+| D | 0.3 s x 4, 1.0 s still between | 4 | 73 cm |
+
+0.3 s is five rise time constants at cmd 40, so even the short segments reach
+full speed and every stop is from the same speed. Wait a full second between
+segments: the wheels take 0.55 s to stop.
+
+Tape mark at the rear edge, measure at the end of the whole run, and record
+the encoder total. Then fit
+
+    tape_total = scale x encoder_total + n_stops x skid
+
+Predictions, so it is clear what a result looks like:
+
+| | A | B | C | D |
+|---|---|---|---|---|
+| if scale 1.000 and skid 3 cm | 106 | 139 | 52 | 85 |
+| if scale 1.048 and skid 0 | 108 | 133 | 51 | 77 |
+
+The two 4-stop runs separate the models by 6 to 8 cm. That is the measurement.
+
+Not scripted yet - `measure_coast_3way.run_once` already does one
+drive-and-cut with the write repetition and the per-track obeyed check, so
+this is a loop around it plus a tape prompt.
+
+## 8. If you would rather not spend more bench time
+
+The six runs already in hand give **chassis coast 10.2 +/- 1.1 cm**
+(combined fit, scale 1.015 +/- 0.015, rms 0.8 cm). Taking 10.2 cm and
+setting `FALL_TAU_S = 0.283` is defensible and is 6x closer to the truth
+than the 16.4 cm in the sim now. Record the uncertainty next to it, per the
+CLAUDE.md 13.6b rule, so the next person knows it is a fitted number with a
+1 cm error bar and not a measurement.
+
+The whole reason to spend the extra half hour is that adopting 0.164 m on
+thin evidence is exactly what caused this, and doing the same thing again
+with a different number would not be an improvement.

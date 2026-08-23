@@ -29,6 +29,26 @@ radius is 0.02875 m rather than 0.02743, i.e. 1.3 mm more - well inside what
 belt thickness, tread and track tension can account for, so this is a real
 candidate and not a stretch.
 
+IF THE TANK WILL NOT PUSH - THE BOARD IS HOLDING THE MOTORS. A closed-loop
+speed controller commanded to zero does not coast, it actively resists being
+turned, so `board.stop()` leaves the tracks locked. This script therefore
+sets the motor type register to 0 ("no motor") for the duration, which is how
+the board is told to stop driving at all (CLAUDE.md 11.2 records that a board
+in type 0 silently refuses to drive - here that is the feature). It restores
+type 3 on the way out, and the register is volatile anyway, so a power cycle
+also clears it.
+
+The encoder counter is hardware and keeps counting with the motors released,
+but that is checked rather than assumed: the script asks for a short shove
+first and refuses to continue if no counts arrive.
+
+If it STILL will not turn after the release, the gearbox is not backdrivable
+and hand-pushing cannot measure this. Do not lift the tank and roll the
+tracks by hand instead: that measures the belt's own perimeter travel, which
+is not the same as what the track does against carpet, and the difference is
+exactly the quantity in question. Use the multi-stop test in COAST_HANDOFF.md
+section 7, which needs no pushing at all.
+
 HOW TO PUSH. Along a wall or a straightedge so it tracks straight. Slowly and
 steadily - a shove can make the tracks slip on the carpet, which is the one
 thing that would corrupt this. Do not lift it. Push from the CHASSIS, not the
@@ -48,8 +68,8 @@ import time
 
 import numpy as np
 
-from motor_bridge import (MOTOR_TYPE_JGB37_520, HiwonderEMM, load_config,
-                          open_smbus)
+from motor_bridge import (MOTOR_TYPE_JGB37_520, MOTOR_TYPE_NONE, HiwonderEMM,
+                          load_config, open_smbus)
 
 OUT = "tank_encoder_scale.json"
 RETURN_TOL_CM = 2.0        # forward+back should cancel to within this
@@ -91,9 +111,36 @@ def main():
     es = {k: int(cfg["encoder_signs"][k]) for k in ("left", "right")}
     mpc = metres_per_count(cfg)
 
-    print(f"battery {board.read_battery_mv() / 1000.0:.2f} V   (motors stay OFF for this test)")
+    # RELEASE THE MOTORS. Type 0 tells the board there is no motor attached, so
+    # it stops driving and stops holding. Without this the closed-loop
+    # controller resists every push and the tracks slide instead of rolling.
+    board.set_motor_type(MOTOR_TYPE_NONE)
+    time.sleep(0.2)
+    print(f"battery {board.read_battery_mv() / 1000.0:.2f} V   (motors RELEASED: type "
+          f"{board.get_motor_type()} = no motor, restored on exit)")
     print(f"encoder constant under test: {mpc * 1000:.4f} mm per count")
     print(f"  = 2*pi*{cfg['wheel_radius_m']}/{cfg['counts_per_rev']}, same as 2*pi*0.02743/1980")
+    # Prove the counter still runs with the motors released, before anyone
+    # measures a careful 1 m push against an encoder that is not counting.
+    print("\nCHECK: the tracks should now turn freely.")
+    e0 = board.read_encoders()
+    input("  give the tank a short shove (10-20 cm) and press Enter ")
+    e1 = board.read_encoders()
+    moved = enc_metres(e0, e1, ch, es, mpc)
+    tl, tr = track_metres(e0, e1, ch, es, mpc)
+    print(f"  encoders moved {100 * moved:+.1f} cm  (L {100 * tl:+.1f}, R {100 * tr:+.1f})")
+    if abs(moved) < 0.03:
+        board.set_motor_type(MOTOR_TYPE_JGB37_520)
+        print("\n  THE WHEELS ARE NOT TURNING, or the encoders are not counting.")
+        print("  If the tracks physically would not move: the gearbox is not")
+        print("  backdrivable and this test cannot work. Do NOT lift the tank and")
+        print("  roll the tracks by hand - that measures belt travel, not ground")
+        print("  contact. Use the multi-stop test instead (COAST_HANDOFF.md 7).")
+        print("  If the tracks DID move but the counts did not: the encoder counter")
+        print("  needs the motor type set, so this approach cannot work either.")
+        return 1
+    print("  good, the counter is live with the motors released.")
+
     print(f"\n{args.reps} reps. Each: push forward {args.distance:.0f} cm, then back {args.distance:.0f} cm.")
     print("Along a wall or straightedge. SLOWLY - a shove slips the tracks and ruins it.")
 
@@ -134,7 +181,9 @@ def main():
     except KeyboardInterrupt:
         print("\ninterrupted")
     finally:
+        board.set_motor_type(MOTOR_TYPE_JGB37_520)   # restore before anything drives
         board.stop()
+        print(f"\n  motors restored: type {board.get_motor_type()}")
 
     good = [r for r in reps if not r.get("suspect")]
     if not good:
