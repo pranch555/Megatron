@@ -23,6 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 TESTS = [
     ("test_motor_bridge.py", "motor board register map and unit conversion", []),
     ("test_safety.py", "safety layer and step logger", []),
+    ("test_notebook.py", "Tank_Train.ipynb parses, and its scripts exist", []),
     ("test_calibrate.py", "calibration procedure against a simulated board", []),
     ("test_ray_extractor.py", "occupancy grid vs the simulator's raycaster",
      ["C:/tank_rl/obstacle_math.py"]),
