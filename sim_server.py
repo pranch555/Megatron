@@ -384,7 +384,7 @@ def main() -> int:
     # reason: the superseded model_1300 is also 258-dim, so a stale default
     # loads without complaint and quietly grades the wrong policy.
     ap.add_argument("--checkpoint",
-                    default="checkpoints/2026-08-23_04-00-45/model_1999.pt")
+                    default="checkpoints/2026-08-24_10-37-12/model_3000.pt")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--token", default="")

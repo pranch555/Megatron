@@ -47,11 +47,19 @@ VENV_PY=/mnt/ssd/tank_venv/bin/python
 # trained on the corrected coast (FALL_TAU_S 0.2609, CLAUDE.md 16.1) and with
 # the L2's 6.5% long range modelled (RAND_RANGE_SCALE, 16.x). Graded frozen at
 # level 3 over 200 episodes: goals:contacts 17.9:1 against a 3.0 bar, 8.0% of
-# episodes touching anything against a 10% bar - the first checkpoint to meet
-# the contact bar. Level 4: 6.0:1 against 2.5, but 20.5% touching, so THIN
-# obstacles (chair and table legs) are its weak point.
-# Superseded: checkpoints/2026-08-21_05-54-06/model_1300.pt, a 65%-complete run.
-CKPT=checkpoints/2026-08-23_04-00-45/model_1999.pt
+# episodes touching anything against a 10% bar. Level 4: 12.3:1 against 2.5,
+# and 13.5% touching - still over the bar, but down from 20.5%, and level 4
+# is where THIN obstacles (chair and table legs) switch on, which is partly
+# a sensor fact: S.THIN_HIT_PROB 0.25 shows a leg on one scan in four.
+#
+# It is also the SMOOTHEST policy this project has produced: 2.54 yaw sign
+# changes per metre against 4.55 for model_1999 and 3.11 for model_1300,
+# which is the dither meter section 17 was written about.
+#
+# Trained with --max_level 4 (CLAUDE.md 20.16 phase 1): static rooms only,
+# no movers and no map lies. Converged by about iteration 1800.
+# Superseded: checkpoints/2026-08-23_04-00-45/model_1999.pt.
+CKPT=checkpoints/2026-08-24_10-37-12/model_3000.pt
 LIDAR_IF=enP8p1s0
 I2C_BUS=7
 FASTLIO_CFG=unilidar_l2.yaml

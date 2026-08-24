@@ -73,7 +73,7 @@ import tank_spec_sim as S                                         # noqa: E402
 # checkpoint loads cleanly, prints nothing unusual, and drives a worse
 # policy. run_tank.sh passes --checkpoint explicitly so it was never
 # exposed; anyone launching this file directly was.
-DEFAULT_CKPT = "checkpoints/2026-08-23_04-00-45/model_1999.pt"
+DEFAULT_CKPT = "checkpoints/2026-08-24_10-37-12/model_3000.pt"
 
 # THE POSE THE POLICY STEERS ON IS LATE, AND THAT IS THE OVERSHOOT.
 #
