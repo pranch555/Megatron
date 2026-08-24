@@ -246,16 +246,38 @@ def sec_map_cage(d):
     deep = RX_RAY_MIN * 1.5
     print()
     if worst <= deep:
+        # WHAT A MARCH-FLOOR READING ACTUALLY MEANS, corrected 2026-08-24.
+        # This said "inside the chassis, where nothing real can be" and that
+        # is FALSE: clear_footprint erases the body every scan, so the
+        # smallest reading the grid can even hold is the body edge, 0.062 m
+        # dead ahead and 0.099-0.110 m at the fan extremes. 0.10 m is
+        # OUTSIDE the body at every fan bearing - 3.8 cm off the bumper. It
+        # does not mean impossible, it means ESSENTIALLY TOUCHING, and a
+        # tank that has wedged itself against furniture really can read it.
+        #
+        # So the discriminator is not the geometry, it is the CONTACT
+        # RECORD: if the safety layer was not calling `blocked` and the tank
+        # was not being stopped, nothing was there.
         print(f"   -> {ratio:.1f}x closer, and the worst median {worst:.2f} m is "
-              f"AT the {RX_RAY_MIN:.2f} m ray-march floor.")
-        print("      That is MEMORY, not geometry: a return at the march floor "
-              "is a cell touching")
-        print("      the sensor, inside the chassis, where the tank could not "
-              "have driven if")
-        print("      anything were really there.")
+              f"at the {RX_RAY_MIN:.2f} m ray-march floor,")
+        print(f"      which is {worst - 0.062:.2f} m off the bumper - "
+              f"essentially touching.")
+        blocked = float(np.mean(d.state == "blocked"))
         if sv is not None:
             print(f"      While STOPPED after driving it still read {sv:.2f} m "
-                  f"over {stopped.sum()} steps.")
+                  f"over {stopped.sum()} steps,")
+            print(f"      and `blocked` fired on {blocked * 100:.1f}% of the "
+                  f"whole drive.")
+        if blocked < 0.10:
+            print(f"      A real obstacle that close would have the safety "
+                  f"layer calling `blocked`")
+            print(f"      continuously. At {blocked * 100:.1f}% it was not, so "
+                  f"read this as MEMORY.")
+        else:
+            print(f"      `blocked` was firing hard, so the tank may genuinely "
+                  f"have been wedged.")
+            print(f"      NOT DECISIVE from this section alone - check where it "
+                  f"ended up.")
     elif ratio >= 2.0:
         print(f"   -> {ratio:.1f}x closer after driving, but the worst median is "
               f"{worst:.2f} m - which is")
