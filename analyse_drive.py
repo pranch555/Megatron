@@ -1,6 +1,14 @@
 """analyse_drive.py - read a drive log and say WHY the tank steered badly.
 
-    python3 analyse_drive.py logs/drive_v3_2026-08-23_20-26-18.jsonl
+    /mnt/ssd/tank_venv/bin/python analyse_drive.py logs/drive_v3_<stamp>.jsonl
+
+or just the newest, which is what you usually want:
+
+    /mnt/ssd/tank_venv/bin/python analyse_drive.py \
+        "$(ls -t logs/drive_v3_*.jsonl | head -1)"
+
+THE INTERPRETER IS NOT OPTIONAL. The Jetson's login shell is a conda base env
+whose `python3` has no numpy.
 
 Five measurements, each of which separates one candidate cause from another.
 It exists because four of this project's diagnoses have been log INFERENCES
@@ -52,7 +60,25 @@ import os
 import sys
 from collections import Counter
 
-import numpy as np
+# The Jetson's login shell is a conda base env with no numpy, so a bare
+# `python3 <this>` dies on the import below with a traceback and no hint.
+# Say what to run instead. A tool that is only ever used on the robot should
+# not make its operator diagnose its own dependencies.
+try:
+    import numpy as np
+except ModuleNotFoundError:                                  # noqa: F401
+    import os as _os
+    import sys as _sys
+    _venv = "/mnt/ssd/tank_venv/bin/python"
+    _me = _os.path.basename(_os.path.abspath(__file__))
+    print(f"{_me}: numpy is missing from {_sys.executable}\n")
+    print("This is almost certainly the wrong interpreter. Run:\n")
+    if _os.path.exists(_venv):
+        print(f"    {_venv} {_me} {' '.join(_sys.argv[1:])}".rstrip())
+    else:
+        print(f"    <your venv>/bin/python {_me}")
+    print("\n(the deployment venv, the same one run_tank.sh uses)")
+    raise SystemExit(2)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)

@@ -3818,7 +3818,7 @@ answer on the action space stands unchanged.
 ### 20.7 NEW FILE: `analyse_drive.py`
 
 ```
-python3 analyse_drive.py logs/drive_v3_<stamp>.jsonl
+/mnt/ssd/tank_venv/bin/python analyse_drive.py logs/drive_v3_<stamp>.jsonl
 ```
 
 Five measurements, each carrying the control that makes it mean something:
@@ -3981,7 +3981,7 @@ with what the policy sees.
 
 ```
 ./run_tank.sh          # no --drive, let it sit 15 s, Ctrl-C
-python3 spot_check.py
+/mnt/ssd/tank_venv/bin/python spot_check.py
 ```
 
 Prints the nearest return per 30 deg sector from the last ~100 scans (the min

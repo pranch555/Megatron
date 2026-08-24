@@ -1,7 +1,12 @@
 """spot_check.py - is this patch of floor clear enough for a bench test?
 
     ./run_tank.sh                     # NO --drive. Let it sit ~15 s. Ctrl-C.
-    python3 spot_check.py
+    /mnt/ssd/tank_venv/bin/python spot_check.py
+
+THE INTERPRETER IS NOT OPTIONAL. The Jetson's login shell is a conda base
+env whose `python3` has no numpy, so a bare `python3 spot_check.py` dies on
+the import with a traceback and no hint. Every tool in this repo that touches
+the cloud, the grid or a log wants the deployment venv.
 
 Prints what the tank can actually see from where it is parked, as a nearest
 return per 30 degree sector, and says whether the spot will contaminate a
@@ -43,7 +48,25 @@ import math
 import os
 import sys
 
-import numpy as np
+# The Jetson's login shell is a conda base env with no numpy, so a bare
+# `python3 <this>` dies on the import below with a traceback and no hint.
+# Say what to run instead. A tool that is only ever used on the robot should
+# not make its operator diagnose its own dependencies.
+try:
+    import numpy as np
+except ModuleNotFoundError:                                  # noqa: F401
+    import os as _os
+    import sys as _sys
+    _venv = "/mnt/ssd/tank_venv/bin/python"
+    _me = _os.path.basename(_os.path.abspath(__file__))
+    print(f"{_me}: numpy is missing from {_sys.executable}\n")
+    print("This is almost certainly the wrong interpreter. Run:\n")
+    if _os.path.exists(_venv):
+        print(f"    {_venv} {_me} {' '.join(_sys.argv[1:])}".rstrip())
+    else:
+        print(f"    <your venv>/bin/python {_me}")
+    print("\n(the deployment venv, the same one run_tank.sh uses)")
+    raise SystemExit(2)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)

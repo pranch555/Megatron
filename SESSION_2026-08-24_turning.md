@@ -22,7 +22,7 @@ Everything below is measured, from `logs/drive_v3_2026-08-23_20-26-18.jsonl`
 (clean I2C, `vsrc` encoder, `model_1999`). Reproduce any of it with:
 
 ```
-python3 analyse_drive.py logs/drive_v3_2026-08-23_20-26-18.jsonl
+/mnt/ssd/tank_venv/bin/python analyse_drive.py logs/drive_v3_2026-08-23_20-26-18.jsonl
 ```
 
 ### THE CONTROL THAT SETTLES IT
