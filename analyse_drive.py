@@ -324,8 +324,23 @@ def sec_overshoot(d, clean=0.35):
             print(f"     {label:<10s}   none")
             continue
         o = np.array(over)
+        # THE METRIC SATURATES AT 180 AND THAT MUST NOT BE READ AS A NUMBER.
+        # It measures the peak |bearing| before the sign flips back, so a
+        # tank that simply KEEPS ROTATING sweeps the bearing through the
+        # whole range and scores ~178 - the same as one that overshot by
+        # 178 and then recovered. Those are different failures: one is a
+        # late brake, the other is no brake at all. Say which.
+        sat = float(np.median(o)) > 150.0
         print(f"     {label:<10s}   {len(o):7d}   {np.median(o):6.0f}  "
-              f"{np.percentile(o, 90):5.0f}  {o.max():5.0f}")
+              f"{np.percentile(o, 90):5.0f}  {o.max():5.0f}"
+              f"{'   <- SATURATED' if sat else ''}")
+        if sat:
+            print(f"                  a median of {np.median(o):.0f} deg is this "
+                  f"metric hitting its ceiling. It does not")
+            print(f"                  mean 'overshot by {np.median(o):.0f} deg', "
+                  f"it means the turn NEVER STOPPED -")
+            print(f"                  the bearing swept the full circle. Read "
+                  f"the deg/m in the header.")
 
 
 def sec_pose_lag(d, max_lag_steps=30):
