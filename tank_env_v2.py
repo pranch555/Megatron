@@ -52,6 +52,7 @@ class TankVecEnv:
                  episode_steps: int = S.EPISODE_STEPS,
                  seed: int = 42,
                  start_level: int = 0,
+                 max_level: int = N_LEVELS - 1,
                  freeze_curriculum: bool = False):
         self.device = torch.device(device)
         self.num_envs = int(num_envs)
@@ -65,6 +66,29 @@ class TankVecEnv:
             "v_max": S.V_MAX, "w_max": S.W_MAX, "v_min": S.V_MIN,
         }
         self.freeze_curriculum = bool(freeze_curriculum)
+        # THE CURRICULUM CEILING. Levels are CUMULATIVE (world_gen's ladder:
+        # each contains every level below it), so capping at 4 is not
+        # "training on less" - a level-4 room has the perimeter, the doorway,
+        # the wall clutter, the alcove AND the thin obstacles. What it drops
+        # is level 5's dynamic obstacles and 6/7's map lies, which inherit
+        # the movers.
+        #
+        # WHY A CEILING AT ALL. The promote/demote rule is +1 for reaching
+        # ANY of 3-5 goals and -1 for bumping anything, and those are wildly
+        # unequal: reaching one goal happens in ~85% of episodes at every
+        # level, while a whole 60 s episode without touching anything is
+        # hard. So promotion is nearly free and the level runs up until the
+        # BUMP RATE rises to meet it. Measured: model_1300's run parked at
+        # mean_level 6.5 with a 77% bump rate (CLAUDE.md 15.1), while frozen
+        # grading of model_1999 meets the contact bar at level 3 and misses
+        # at level 4 (CLAUDE.md 18). Two independent measurements about
+        # three levels apart.
+        #
+        # With the ceiling at 4 the same rule parks the fleet AT the ceiling
+        # instead, and the equilibrium bump rate becomes level 4's ~22%
+        # rather than level 6's ~78%. The rule itself is untouched, which is
+        # the point: one explicit number beats a re-tuned feedback law.
+        self.max_level = max(0, min(int(max_level), N_LEVELS - 1))
 
         self.task = TankTask(num_envs, n_cells=n_cells, res=S.GRID_RES_M,
                              device=device, seed=seed,
@@ -76,8 +100,9 @@ class TankVecEnv:
         self._ep_rew = z()
         self._obs = None
 
-        lv = torch.full((self.num_envs,), int(start_level), dtype=torch.long,
-                        device=self.device)
+        lv = torch.full((self.num_envs,),
+                        min(int(start_level), self.max_level),
+                        dtype=torch.long, device=self.device)
         self.task.reset_idx(torch.arange(self.num_envs, device=self.device),
                             level=lv)
         self._obs = self.task.observations()
@@ -126,6 +151,10 @@ class TankVecEnv:
         for k, v in info["terms"].items():
             log[f"Reward / {k}"] = v.mean()
         log["Curriculum / mean_level"] = self.task.level.float().mean()
+        # A run that cannot say what ceiling it trained under cannot be
+        # compared with one that had a different ceiling - the mistake 17.3
+        # records about vsrc, applied to the curriculum.
+        log["Curriculum / max_level"] = float(self.max_level)
 
         done_idx = torch.nonzero(done, as_tuple=False).squeeze(-1)
         if done_idx.numel():
@@ -152,7 +181,7 @@ class TankVecEnv:
             lv = self.task.level[done_idx]
             if not self.freeze_curriculum:
                 lv = (lv + (info["reached"][done_idx] > 0).long()
-                      - bumped[done_idx].long()).clamp(0, N_LEVELS - 1)
+                      - bumped[done_idx].long()).clamp(0, self.max_level)
             self.task.reset_idx(done_idx, level=lv)
             # the runner feeds this observation to the next act(), so done
             # envs must already show their post-reset world

@@ -4064,6 +4064,101 @@ is not yet the 19.8 cm catastrophe of the loose case - but it is heading
 back that way, and it is NOT the cage: the cage is a near-field effect and
 the near field is measurably empty.
 
+### 20.15 THE CURRICULUM WAS PROMOTING ~3 LEVELS PAST THE SKILL
+
+Pranav, 2026-08-24: *"the tank ends up leveling up too quickly... i want it
+to spend a little more time in each so it learns fully and not guess."*
+Measured, and he is right.
+
+The rule is one line in `tank_env_v2.py`:
+
+```
+   lv = (lv + (reached > 0) - bumped).clamp(0, N_LEVELS - 1)
+```
+
+**+1 for reaching ANY of 3-5 goals, -1 for bumping anything.** Those are
+wildly unequal: reaching one goal happens in ~85% of episodes at every level,
+while a whole 60 s episode without touching anything is hard. So promotion is
+nearly free, and the level climbs until the BUMP RATE rises to meet it.
+
+Where it parks, from the measured per-level bump rates (expert gate 17.11):
+
+```
+   rule                                  mean lv   time at 5-7   equil. bump
+   current                                 5.43        73%          ~78%
+   promote only on a CLEAN episode         4.41        44%          ~45%
+   demote twice as hard                    4.84        57%          ~60%
+```
+
+**The cross-check is the strongest part**, because it is two completely
+independent measurements:
+
+```
+   the curriculum said        mean_level 6.5     (model_1300 run, 15.1)
+   frozen grading said        meets the contact bar at level 3,
+                              MISSES it at 4     (model_1999, CLAUDE.md 18)
+```
+
+About three levels apart. CLAUDE.md 5 already warned that promote/demote
+curricula equilibrate where success ~ failure and that mean_level is the
+skill meter - but the DESIGNER chooses where that equilibrium sits, and this
+one sits at a 78% bump rate. At that rate the gradient is dominated by
+contact rather than progress, and 15.1 shows the symptom: at mean_level 6.5
+the policy beat the scripted reflex on success and was **8 points WORSE on
+contact**. It learned to collect goals despite hitting things.
+
+### 20.16 THE FIX IS A CEILING, NOT A RE-TUNED FEEDBACK LAW
+
+Pranav's call, and it is the better framing: *"first we perfect avoiding
+obstacles in a room and new ones added. after that we can move onto the
+moving obstacles... we can train ontop of the model we already perfected."*
+And: *"i just dont want to complicate it too much."*
+
+`train_v2.py --max_level N`, default 7 so nothing else moves.
+
+**THE LEVELS ARE CUMULATIVE** (`world_gen`: each contains every level below),
+so a cap is not "training on less":
+
+```
+   0  open room, perimeter walls          |
+   1  + partition wall with a doorway     |  ALL OF THIS is in a
+   2  + wall clutter, free-standing       |  level-4 room
+   3  + concave corner / alcove           |
+   4  + thin obstacles; doorway 0.9 -> 0.7 m
+   ------------------------------------- the cap
+   5  + DYNAMIC obstacles                 <- humans and the like
+   6  + real obstacles MISSING from the map
+   7  + phantom obstacles in the map
+```
+
+So `--max_level 4` drops the movers and the map lies, and keeps every static
+feature. Note 6 and 7 inherit 5, so there is no way to get the map lies
+without the movers - and they matter less than they look here anyway, because
+`COLD_START_FRAC` is 1.0 and every episode already starts from an empty map
+built by driving.
+
+**And the ceiling fixes the over-promotion by itself, with the rule
+untouched.** The fleet parks AT the ceiling, so the equilibrium bump rate
+becomes level 4's ~22% instead of level 6's ~78%. One explicit number beats
+a re-tuned feedback law: the promote/demote rule keeps working exactly as
+written and there is nothing new to re-derive later.
+
+`Curriculum / max_level` is logged every step, because a run that cannot say
+what ceiling it trained under cannot be compared with one that had a
+different ceiling - 17.3's `vsrc` lesson applied to the curriculum.
+
+**THE TWO-PHASE PLAN:**
+
+```
+   phase 1   train_v2.py --num_envs 4096 --max_iterations 2000 --max_level 4
+   phase 2   train_v2.py --num_envs 4096 --max_iterations 1000 \
+                         --resume_ckpt <phase 1> --max_level 7
+```
+
+`--resume_ckpt` restores the optimizer too, and the noise floor removes the
+collapsed-std resume hazard (section 5, run 1), so phase 2 is a supported
+path rather than a hope.
+
 ### 20.12 `spot_check.py` - is this patch of floor clear enough to test on
 
 The open-floor 180 only measures the heading loop if the policy is not ALSO

@@ -74,6 +74,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from rsl_rl.runners import OnPolicyRunner
 
+from sim.world_gen import N_LEVELS
 from tank_env_v2 import TankVecEnv
 
 # Exploration floor - the run 1 lesson. With entropy_coef 0 the learned std
@@ -234,6 +235,17 @@ def main():
     p.add_argument("--episode_steps", type=int, default=3000,
                    help="60 s at 50 Hz. Run 1 used 1500 and the routes were not completable - see tank_spec_sim EPISODE BUDGET")
     p.add_argument("--start_level", type=int, default=0)
+    p.add_argument("--max_level", type=int, default=N_LEVELS - 1,
+                   help="curriculum CEILING, 0..7. Levels are cumulative, so "
+                        "--max_level 4 still trains the perimeter, the "
+                        "doorway, the wall clutter, the alcove and the thin "
+                        "obstacles - it drops level 5's DYNAMIC obstacles and "
+                        "6/7's map lies, which inherit them. Use it to learn "
+                        "static rooms properly first and resume with a higher "
+                        "ceiling later. It also fixes the over-promotion: the "
+                        "promote/demote rule parks the fleet AT the ceiling, "
+                        "so a cap of 4 gives a ~22%% equilibrium bump rate "
+                        "instead of level 6's ~78%%. See tank_env_v2.")
     p.add_argument("--log_root", type=str, default="",
                    help="where the timestamped run folder goes. Empty means "
                         "auto: $TANK_LOG_ROOT, else C:/IsaacLab/logs/tank_v2 "
@@ -250,7 +262,8 @@ def main():
           f"expect a short wait)...")
     env = TankVecEnv(args.num_envs, device=args.device, seed=args.seed,
                      episode_steps=args.episode_steps,
-                     start_level=args.start_level)
+                     start_level=args.start_level,
+                     max_level=args.max_level)
     print(f"[tank_v2] {env}")
 
     log_dir = os.path.join(

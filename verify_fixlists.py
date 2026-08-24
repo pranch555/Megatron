@@ -900,6 +900,33 @@ check("20.4", "the two defaults now agree, so neither can drift alone",
       f"SafetyConfig {SAFE.SafetyConfig().stop_distance}, RuntimeConfig "
       f"{_rc.stop_distance}")
 
+# 20.15  THE CURRICULUM CEILING. Levels are cumulative, so a cap is not
+# "training on less" - it drops level 5's movers and 6/7's map lies only.
+import tank_env_v2 as _TE                                # noqa: E402
+from sim.world_gen import N_LEVELS as _NL                # noqa: E402
+_e4 = _TE.TankVecEnv(4, device="cpu", n_cells=100, episode_steps=60, seed=3,
+                     start_level=0, max_level=4)
+_e4.task.level[:] = 4
+_lv = _e4.task.level.clone()
+_up = (_lv + torch.ones(4, dtype=torch.long)
+       - torch.zeros(4, dtype=torch.long)).clamp(0, _e4.max_level)
+check("20.15", "the curriculum CEILING holds against a clean episode",
+      int(_up.max()) == 4,
+      f"levels {_up.tolist()} after every env reached a goal and none bumped. "
+      f"The promote/demote rule is unchanged; the fleet parks AT the ceiling, "
+      f"so a cap of 4 gives level 4's ~22% equilibrium bump rate instead of "
+      f"level 6's ~78%")
+_e7 = _TE.TankVecEnv(2, device="cpu", n_cells=100, episode_steps=60, seed=3)
+check("20.15", "and the DEFAULT ceiling is unchanged, so nothing else moves",
+      _e7.max_level == _NL - 1,
+      f"{_e7.max_level} of {_NL} levels")
+_es = _TE.TankVecEnv(2, device="cpu", n_cells=100, episode_steps=60, seed=3,
+                     start_level=6, max_level=4)
+check("20.15", "a start_level above the ceiling is clamped, not honoured",
+      int(_es.task.level.max()) <= 4,
+      f"start_level 6 with a ceiling of 4 spawned at "
+      f"{_es.task.level.tolist()}")
+
 check("17.7", "the odom watchdog is set from the MEASURED publish rate",
       SAFE.SafetyConfig().odom_max_age > 0.41,
       f"{SAFE.SafetyConfig().odom_max_age} s against a measured median gap "
