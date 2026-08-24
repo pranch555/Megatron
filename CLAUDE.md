@@ -3237,6 +3237,62 @@ That is the whole reported symptom. A low goal a couple of feet ahead needs
 no near-field sight and drove perfectly. A box, a chair or a doorway edge
 close in vanished at the exact range where avoiding it was still possible.
 
+### 19.1b WHAT IT ACTUALLY DID TO THE DRIVING, and what it did NOT
+
+The reported symptom was: *"put an obstacle in front of it and it freaks out
+and starts rotating and overshooting and going in the complete wrong
+direction... it cant recover at all."* Here is the mechanism, and it is worse
+than "the tank could not see the box".
+
+```
+  obstacle at 1.00 m     painted normally, the ray reads 1.00
+  closes to 0.35 m       still fine, the ray reads 0.35
+  closes to 0.28 m       blind DELETES it. The ray finds nothing until the
+                         wall behind, so it reads 3.00 m
+```
+
+Three consequences, all of them measured or read straight out of the code:
+
+1. **The ray jumps from 0.35 m to 3.00 m as the obstacle gets CLOSER.** The
+   policy is told the road is clear at the exact moment it is not.
+2. **The map actively forgets the obstacle.** The cells it occupied at 0.4 to
+   1.0 m are now swept by a ray that passes straight through them, so they are
+   marked observed-and-clear and decay at `UNCONFIRMED_DECAY` 0.80 per scan.
+   Within a few scans the obstacle is gone from the plan map too.
+3. **The safety layer never fires.** `SafetyConfig.stop_distance` 0.30 reads
+   the same rays, so a box at 0.28 m looks like open floor to it as well.
+
+And it does not settle. Back off 10 cm and the obstacle reappears at 0.35 m,
+the policy steers hard, it closes, it vanishes again. **That is an oscillator
+driven by the sensor**, and it is the first candidate for the oscillation
+(16.11 item 4) that has survived a bench measurement. Four earlier ones did
+not: weak track, yaw gain 2x, coast 2x, surface yaw gain.
+
+**WHAT IT DOES NOT EXPLAIN**, and this must not get lost in the good news:
+
+> *"it thinks its turning a certain amount but it ends up being more than it
+> has to"*
+
+That is section 17's heading chain and `blind` is irrelevant to it. The pose
+is about 300 ms late, that is FAST-LIO and it is physical, and
+**`model_1999` was trained BEFORE it was modelled** - the checkpoint is
+`2026-08-23_04-00-45` and the sim changes that add the pose lag, the
+proprioception lag, the deadband and the yaw-smoothness cost are 17.13's
+day's work, done after it. It has never seen a lagged pose in training. Only
+the proprioception half is fixed on the robot (`--vel-source encoder`, 17.3).
+
+**THE TEST THAT SEPARATES THEM, and it costs two minutes:**
+
+> **Drive a 180 in the middle of an open floor, nothing within two metres.**
+> No obstacle, no near field, none of this section in play. If it still
+> overturns, that is the heading loop and it needs the retrain. If it turns
+> cleanly, `blind` was most of the story and the retrain drops from urgent to
+> merely worthwhile.
+
+Run that BEFORE the cluttered goals. The difference between the two runs is
+worth more than either run alone, and nobody has ever separated these two
+failure modes on this robot.
+
 ### 19.2 THE NINTH SILENT KILLER, and it is a new SHAPE
 
 The eight before it were all inside code this repo owns. This one is a single
@@ -3401,6 +3457,43 @@ range from the rotation centre. **It clears by 2.5 mm.** One centimetre closer
 and our own code deletes the obstacle, before `blind`, before the dead zone,
 before anything. Any near-field claim has to say which origin it is measured
 from.
+
+### 19.6b LOWERING BLIND WIDENED A LEAK, from 6 cm to 22 cm
+
+Stated because it is a cost of the fix, not a pre-existing item, and the next
+session must not discover it by surprise.
+
+Cells are **painted** when they are at least `SELF_RADIUS` 0.20 m from the
+ROTATION CENTRE (`ray_extractor.py:96`) and can only be **cleared** when they
+are at least `SENSOR_DEAD_ZONE_M` 0.36 m from the SENSOR
+(`ray_extractor_v2._visibility`). Those are different origins, 0.0575 m apart,
+so the gap between them is a function of BEARING and never a constant:
+
+```
+   bearing off the nose   paint starts   clear starts   trap width
+              0 deg          0.143 m        0.360 m       0.217 m
+             45 deg          0.155 m        0.360 m       0.205 m
+             90 deg          0.192 m        0.360 m       0.168 m
+            135 deg          0.236 m        0.360 m       0.124 m
+            180 deg          0.258 m        0.360 m       0.102 m
+```
+
+A cell painted in that band can never decay and never be re-observed, so it is
+permanent and it follows the robot around the map.
+
+**With `blind` at 0.3 nothing existed inside 0.30 m at all, so the trap was
+only 0.30 to 0.36 m, about 6 cm wide.** It is now up to 22 cm.
+
+Do NOT put `blind` back on the strength of this. Two reasons: an obstacle the
+tank cannot see is strictly worse than a smear it can route around, and the
+empty-scene capture measured **zero** returns inside 0.30 m slant, so in open
+space nothing paints there at all. The leak only bites when the tank passes
+close to something real, and then it leaves a trail behind it.
+
+What it does change is priority: the clear-gate question in 19.7 item 3 moves
+from "worth doing" to "next". `clear_footprint` already erases the cells the
+chassis stands on every scan, which covers about 0.13 m of the rotation
+centre, so the surviving trap is the ring outside the body and inside 0.36 m.
 
 ### 19.7 WHAT IS OPEN AFTER THIS
 
