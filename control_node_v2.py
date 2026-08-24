@@ -66,6 +66,16 @@ import sys, os                                                   # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "sim"))
 import tank_spec_sim as S                                        # noqa: E402
 
+# THIS FILE NO LONGER EXISTS IN THE REPO, deliberately: the pre-v3 training
+# checkpoints were removed on 2026-08-24 as superseded (CLAUDE.md 11.7 had
+# already demoted them to reference baselines). Running this node directly
+# will fail on the missing file, which is the honest outcome - it drives the
+# retired 112-dim v2 contract, and the live node is control_node_v3.py.
+#
+# The v2 node is KEPT because control_node_v3 imports Ros2SourceV2 from it,
+# so deleting the module would break the live path; only its checkpoint is
+# gone. Recover it with `git show 47b97bd^:checkpoints/v2b_model_3999_FINAL.pt`
+# if a v2 replay is ever needed.
 DEFAULT_CKPT = "checkpoints/v2b_model_3999_FINAL.pt"
 
 # +/-45 deg on a 32-ray fan. See the module docstring.
