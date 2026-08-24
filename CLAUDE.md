@@ -3971,6 +3971,76 @@ which is 20.1b's lesson applied before making the mistake instead of after.
 Over-leading is measured benign (20.4's last row), so the current 0.26 is
 safe on a healthy loop in the meantime.
 
+### 20.13 THE EMPTY-ROOM CONTROL, TAKEN AT LAST - and it killed my hypothesis
+
+19.7 item 1 has been open since the night `blind` was lowered: *"the entire
+safety case for lowering blind was 'the tank does not return off itself', so
+it needs the control."* Taken 2026-08-24, tank in clear floor, four captures
+across both topics:
+
+```
+   inside 0.30 m slant:  0 points  (0.00% of the cloud)   x4
+   first return of any kind in the band: 0.45 m horizontal
+   closest return overall: 0.004-0.008 m at height +2.58 m  = the CEILING
+```
+
+**Every cell inside 0.45 m horizontal is empty on both topics.** So the
+safety case for `blind` 0.10 is now MEASURED rather than assumed, and 19.7
+item 1 is closed.
+
+**AND IT KILLED THE HYPOTHESIS THIS RUN WAS TAKEN TO TEST.** The story was
+that `SELF_RADIUS` 0.20 (the cloud self-filter, from the rotation centre) is
+8 mm INSIDE `S.SWEPT_RADIUS_M` 0.2080, so the tank's own rear corners escape
+the filter and paint themselves - and that `blind` 0.3 had been hiding it,
+since returns inside 0.30 m were deleted upstream. The arithmetic is real,
+the timing fit, and it explained every symptom: worse with ROTATION rather
+than distance, a complete 360 deg ring, survival through a stop, and immunity
+to the fade because +1.0 per scan beats a 0.98 decay.
+
+**There are no returns there at all.** The 8 mm gap is real and nothing is in
+it. The tank does not see itself.
+
+That is the FIFTH log-or-reasoning inference on this project killed by a
+bench measurement (15.9 killed three, 16.7 the fourth). The rule holds and it
+was followed this time BEFORE anything was changed:
+
+> **Do not move a constant on the strength of a story, however well the story
+> fits. `SELF_RADIUS` would have gone 0.20 -> 0.22 on an argument, and the
+> cost of being wrong is blinding the tank to real obstacles at exactly the
+> range where it matters most. The measurement was two minutes.**
+
+**What the control DOES leave standing**: the near cells cannot be painted
+from a stationary tank's cloud, so they can only be painted when the tank was
+ELSEWHERE and the cells were further away. That is the smear, and the open
+question is why the fade does not clear it - see 20.14.
+
+### 20.14 A SECOND THING THE CONTROL FOUND: the mount has drifted again
+
+```
+                              2026-08-23 (19.5b)      2026-08-24 (this run)
+   mount tilt, live IMU        29.498 deg              28.929 deg
+   vs tank_level_calib.json     0.221 deg apart         0.790 deg apart
+   /cloud_registered floor,
+     residual off level        0.19, 0.03 deg          1.56, 1.82 deg
+```
+
+`dump_near_field` raised it by itself: `** RESIDUAL FLOOR TILT 1.82 deg - the
+level rotation is stale or wrong`. 19.5b established that this constant does
+not drift on its own - the MOUNT moves - and that tightening the screw put it
+back within 0.22 deg. It is now 0.79 deg off and the floor residual is ~10x
+what it was straight after tightening.
+
+**Go and check the screw again.** And this time treat a mount that has
+loosened twice in two days as wanting a mechanical fix - threadlock, a lock
+washer, something - rather than a third tightening. 12.2's structural fix
+(`floor_plane.py` fitting a plane every scan) is what keeps absorbing this,
+and it is still compensating rather than curing.
+
+At 1.8 deg a point at 3 m is displaced 9.4 cm against a 28 cm band, so this
+is not yet the 19.8 cm catastrophe of the loose case - but it is heading
+back that way, and it is NOT the cage: the cage is a near-field effect and
+the near field is measurably empty.
+
 ### 20.12 `spot_check.py` - is this patch of floor clear enough to test on
 
 The open-floor 180 only measures the heading loop if the policy is not ALSO

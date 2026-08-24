@@ -412,6 +412,54 @@ it is present. **Not made adaptive yet, on purpose:** two or three logs
 agreeing on that remainder turns it into a measurement instead of a new
 guess. Over-leading is measured benign, so 0.26 is safe meanwhile.
 
+## THE EMPTY-ROOM CONTROL, and a hypothesis killed
+
+`dump_near_field.py --label empty_room`, tank in clear floor, 2026-08-24.
+Four captures, both topics:
+
+```
+   inside 0.30 m slant:  0 points  (0.00% of the cloud)   x4
+   first return in the band: 0.45 m horizontal
+   closest return overall:   0.004-0.008 m at +2.58 m = the CEILING
+```
+
+Two results.
+
+**1. 19.7 item 1 is CLOSED.** The safety case for `blind` 0.10 - "the tank
+does not return off itself" - is now measured rather than assumed.
+
+**2. IT KILLED THE HYPOTHESIS IT WAS TAKEN TO TEST.** The story was that
+`SELF_RADIUS` 0.20 sits 8 mm inside `S.SWEPT_RADIUS_M` 0.2080, so the tank's
+own rear corners escape its self-filter and paint themselves, and `blind` 0.3
+had been hiding it. The arithmetic is real, the timing fit, and it explained
+every symptom - worse with rotation, a complete ring, surviving a stop,
+immune to the fade. **There are no returns there at all.**
+
+Fifth log-or-reasoning inference on this project killed by a bench
+measurement, and the first one caught BEFORE the constant was changed.
+`SELF_RADIUS` would have gone 0.20 -> 0.22 on an argument, and being wrong
+there blinds the tank at exactly the range that matters.
+
+**What still stands:** near cells cannot be painted from a stationary cloud,
+so they are painted when the tank was ELSEWHERE and are not being cleared.
+Why the fade does not reach them is the open question.
+
+## AND THE MOUNT HAS DRIFTED AGAIN
+
+```
+                            2026-08-23 (19.5b)   2026-08-24
+   mount tilt, live IMU      29.498 deg           28.929 deg
+   vs tank_level_calib.json   0.221 deg apart      0.790 deg apart
+   floor residual off level   0.19, 0.03 deg       1.56, 1.82 deg
+```
+
+`dump_near_field` flagged it unprompted. 19.5b established the constant does
+not drift on its own - the MOUNT moves - and tightening put it back within
+0.22 deg. **Check the screw, and this time use threadlock**: a mount that has
+loosened twice in two days wants a mechanical fix, not a third tightening.
+Not the cage (the near field is measurably empty), but heading back toward
+the 19.8 cm displacement the loose case produced.
+
 ## STILL NOT VERIFIED
 
 1. **The open-floor 180**, nothing within two metres. Two minutes, and with
