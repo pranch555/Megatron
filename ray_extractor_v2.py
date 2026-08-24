@@ -94,6 +94,57 @@ BODY_LENGTH_M = 0.2700            # S.BARE_BODY_LENGTH_M
 BODY_WIDTH_M = 0.1905             # S.WIDTH_M
 BODY_OFFSET_X_M = -0.0325         # S.BODY_OFFSET_X_M, chassis centre behind
                                   # the rotation centre
+SWEPT_RADIUS_M = 0.2080           # S.SWEPT_RADIUS_M, the rear corner
+MAX_SWEEP_SUBSTEPS = 16           # bounds the cost of one clear_swept call.
+                                  # A W_MAX step at 50 Hz needs 1; 16 covers
+                                  # a 90 deg jump, which is a loop stall, and
+                                  # a stalled loop has bigger problems than
+                                  # an unclaimed sliver.
+                                  #
+                                  # BE HONEST ABOUT WHAT SAMPLING POSES CAN
+                                  # DO: this is a sub-sampled sweep, not an
+                                  # exact swept-region solve, so a cell the
+                                  # body only grazes with a corner tip - for
+                                  # less than one substep of rotation - can
+                                  # still be missed. Measured over a 30 deg
+                                  # pivot, the cells inside the rectangle for
+                                  # under 3 deg of it are corner grazes and
+                                  # 10% of them survive even at 32 substeps.
+                                  # They are not the failure this exists for:
+                                  # the phantoms measured on the robot were
+                                  # cells the body drove squarely over.
+# A FIX THAT WAS WRITTEN HERE AND REVERTED, 2026-08-24. Recorded because
+# the measurement behind it is real and somebody will find it again.
+#
+# THE MEASUREMENT, which stands: a bearing bin with no anchor is never
+# marched, so nothing along it fades. Outside the live 200 deg FOV no bin
+# EVER has an anchor, because the sensor cannot look there. Probed on this
+# class - phantom planted at HIT_MAX, 60 scans, tank still - it decays
+# normally at every bearing inside +/-100 deg and sits at exactly 5.00 at
+# 110, 135, 180 and -135 deg, at EVERY range from 0.15 to 1.00 m. Since the
+# robot rotates, every bearing eventually passes through that arc, so an
+# occupied cell out there is immortal.
+#
+# THE FIX WAS TO MARCH THE BLIND BEARINGS INTO THE FADE MASK, returning
+# expired cells to UNKNOWN rather than to free. It is wrong, and
+# test_retrain_fixes section 9 caught it within minutes: the FOV gate on
+# decay is what stops the tank forgetting a wall it turned away from, and
+# that was itself a measured fix - before it, "stare at a barrier, turn
+# away, and at 4.7 s the planner routes straight back through it". Fading
+# the blind arc reinstates exactly that, 19 s of looking away being ample.
+#
+# THE ERROR WAS THE USUAL ONE, and CLAUDE.md 16.13 names it: a rule does not
+# have one job. "Do not fade what you cannot see" was judged only on the
+# phantoms it preserves, never on the walls it is there to keep. Blindness
+# does not distinguish a phantom from a real wall behind the tank, so no
+# threshold on it ever can.
+#
+# WHAT DOES DISTINGUISH THEM is where the phantoms actually were: inside the
+# tank's own swept radius, on cells its body had driven over. `clear_swept`
+# targets exactly that, with no sensor model in the argument and no real
+# information discarded. What still bounds a genuine rear phantom is
+# clear_swept, plus recentring, which clears anything leaving the 8 m
+# window.
 
 
 def _shift2d(a: np.ndarray, dx: int, dy: int, fill) -> np.ndarray:
@@ -121,6 +172,9 @@ class OccupancyGridV2(OccupancyGrid):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.observed = np.zeros((self.n, self.n), dtype=bool)
+        # last pose handed to clear_swept, so the sweep between two calls can
+        # be claimed rather than just the endpoints
+        self._last_swept = None
         # Second hit grid: returns BELOW the main band's floor. Cables and
         # socks the tank drives over, and the 0.033 to 0.07 m things that stop
         # it dead and which the main band cannot see.
@@ -179,7 +233,7 @@ class OccupancyGridV2(OccupancyGrid):
             self.observed |= seen_now
         used = super().update(points, robot_xy, seen=seen_now, fade=fade_now)
         self._accumulate_low(points, robot_xy, seen_now, fade=fade_now)
-        self.clear_footprint(robot_xy, yaw)
+        self.clear_swept(robot_xy, yaw)
         return used
 
     # ------------------------------------------------------------------
@@ -231,6 +285,53 @@ class OccupancyGridV2(OccupancyGrid):
     # depends on a measurement that sweeps object HEIGHT, not just range -
     # see measure_dead_zone.py.
     # ------------------------------------------------------------------
+
+    def clear_swept(self, robot_xy, yaw: float) -> int:
+        """Clear everything the chassis has swept since the last call.
+
+        WHY THE SWEPT PATH AND NOT THE POSE. `clear_footprint` asserts the
+        strongest evidence the robot has - "the body is here, so nothing
+        else is" - but it only ever asserted it about ONE pose, at the 10 Hz
+        scan cadence. A tank pivoting at W_MAX turns 11.5 deg between scans
+        and its rear corner travels 4.2 cm, so the sliver it swept through
+        was never claimed. That sliver is exactly where the phantom ring
+        lives.
+
+        Measured, drive_v3_2026-08-24_02-20-43, over the 53 s the tank spent
+        wedged at (-2.4, +1.9): it rotated 1103 deg (net +479, more than a
+        full turn) inside a 74 x 91 cm patch, and of the 77 distinct cells
+        it reported as obstacles INSIDE its own 0.208 m swept radius, 57
+        (74%) were cells its chassis rectangle physically drove over during
+        that same window, while `blocked` fired on only 114 of 1450 steps.
+        A body cannot pivot through a solid object, so those cells are
+        phantoms with no sensor model anywhere in the argument.
+
+        This runs at the CONTROL rate rather than the scan rate, because the
+        claim needs no cloud - it is made of the pose and the chassis
+        rectangle. Sub-stepping keeps consecutive rectangles overlapping, so
+        a fast pivot cannot leave gaps between the samples.
+        """
+        self.recenter(robot_xy)
+        x, y = float(robot_xy[0]), float(robot_xy[1])
+        prev = self._last_swept
+        self._last_swept = (x, y, float(yaw))
+        if prev is None:
+            return self.clear_footprint(robot_xy, yaw)
+        px, py, pyaw = prev
+        dyaw = math.atan2(math.sin(yaw - pyaw), math.cos(yaw - pyaw))
+        # enough sub-steps that consecutive rectangles overlap by at least a
+        # cell: the fastest-moving point of the body is a corner, at
+        # SWEPT_RADIUS from the rotation centre.
+        travel = math.hypot(x - px, y - py) + abs(dyaw) * SWEPT_RADIUS_M
+        n = int(min(MAX_SWEEP_SUBSTEPS,
+                    max(1, math.ceil(travel / (0.5 * self.res)))))
+        total = 0
+        for i in range(1, n + 1):
+            f = i / n
+            total += self.clear_footprint((px + (x - px) * f,
+                                           py + (y - py) * f),
+                                          pyaw + dyaw * f)
+        return total
 
     def clear_footprint(self, robot_xy, yaw: float) -> int:
         """Erase the cells the robot's own body is standing on.
