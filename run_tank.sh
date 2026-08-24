@@ -336,7 +336,14 @@ else
 fi
 CTRL_ARGS+=("${PASSTHRU[@]+"${PASSTHRU[@]}"}")
 
-IP=$(hostname -I | awk '{print $1}')
+# NOT just the first address. `hostname -I` lists the LiDAR link first on
+# this machine (192.168.123.x is Unitree's own private subnet, reachable
+# only from the L2), so the console URL printed here was one no laptop could
+# open while the control node printed a different, working one. Prefer any
+# address that is NOT on that subnet.
+IP=$(hostname -I | tr ' ' '\n' | grep -v '^192\.168\.123\.' \
+     | grep -v '^169\.254\.' | grep -v '^$' | head -1)
+[ -n "$IP" ] || IP=$(hostname -I | awk '{print $1}')
 echo
 grn "  OPEN THIS:  http://$IP:$PORT/"
 echo

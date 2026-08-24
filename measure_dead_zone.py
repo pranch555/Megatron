@@ -117,8 +117,10 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "sim"))
+import numpy as np                                          # noqa: E402
 import sensor_fan as FAN                                    # noqa: E402
 from ray_extractor import BAND_Z_MAX, BAND_Z_MIN            # noqa: E402
+from sensor_geom import load_level_rotation                 # noqa: E402
 
 OUT = "tank_dead_zone.json"
 
@@ -180,10 +182,28 @@ def main() -> int:
     node = Node("dead_zone")
     state = {"pts": [], "pose": None}
 
+    # LEVEL THE CLOUD. FAST-LIO does not gravity-align its world frame -
+    # IMU_Processing.hpp has the alignment commented out - so odom +Z carries
+    # the sensor's 29.719 deg mount tilt and a point 0.30 m above the floor
+    # reports at 1.25 m (CLAUDE.md 11.3, the first of the silent killers).
+    # control_node_v2.py:200 does `pts @ self.R.T` on every scan for exactly
+    # this reason. The first version of this script did not, so every height
+    # AND every horizontal range it reported was in the tilted frame: the
+    # floor came out at -0.007 m on one run and +0.046 m on the next, and at
+    # these ranges the tilt moves the apparent horizontal distance by over
+    # 10 cm. Measuring a 0.15 m boundary in a frame with 0.12 m of tilt error
+    # in it is measuring nothing.
+    R = load_level_rotation()
+    print(f"  level rotation loaded, applying it to every scan")
+
     def cb_cloud(msg):
-        for p in pc2.read_points(msg, field_names=("x", "y", "z"),
-                                 skip_nans=True):
-            state["pts"].append((float(p[0]), float(p[1]), float(p[2])))
+        raw = [(float(p[0]), float(p[1]), float(p[2]))
+               for p in pc2.read_points(msg, field_names=("x", "y", "z"),
+                                        skip_nans=True)]
+        if not raw:
+            return
+        lev = np.asarray(raw, dtype=np.float64) @ R.T
+        state["pts"].extend(map(tuple, lev))
 
     def cb_odom(msg):
         p = msg.pose.pose.position
@@ -213,6 +233,26 @@ def main() -> int:
     floor = a.floor_z if a.floor_z is not None else (
         statistics.median(zs[:max(1, len(zs) // 20)]))
     print(f"floor z = {floor:+.3f} m, {len(ground)} points")
+    # SANITY: after levelling, the floor must sit about one sensor height
+    # BELOW the origin, because /cloud_registered is expressed about the
+    # sensor's start pose. A floor near zero means the levelling did not
+    # happen - which is exactly what the un-rotated first version produced
+    # (-0.007 m on one run, +0.046 m on the next, from the same floor).
+    expect_lo, expect_hi = -0.40, -0.12
+    if not (expect_lo <= floor <= expect_hi):
+        print(f"\n  {'!' * 66}")
+        print(f"  THE FLOOR IS AT {floor:+.3f} m AND IT SHOULD BE NEAR "
+              f"-0.25 m.")
+        print("  The cloud does not look levelled, so every height and every")
+        print("  horizontal range below is in a frame tilted by ~30 deg - at")
+        print("  these ranges that is over 10 cm of error, which is most of")
+        print("  what is being measured. Check tank_level_calib.json and that")
+        print("  the tank is on a flat floor, and re-run.")
+        print(f"  {'!' * 66}\n")
+        if input("  continue anyway? [y/N]: ").strip().lower() != "y":
+            node.destroy_node()
+            rclpy.shutdown()
+            return 1
 
     rows = []
     half = math.radians(a.sector_deg)

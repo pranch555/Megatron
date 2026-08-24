@@ -1336,7 +1336,13 @@ def main() -> int:
                         caps=dict(robot_caps(), policy=policy_kind), log=log)
     server.start()
     print(f"\n  OPEN THIS ON YOUR LAPTOP OR PHONE:  {server.url}\n")
-    print("  waiting for odometry - start the L2 node FIRST, then FAST-LIO\n")
+    # NOT A STATUS. This is a one-shot banner printed before the loop even
+    # starts, so it used to announce "waiting for odometry" over the top of a
+    # run whose odometry was already live and whose launcher had just said so
+    # three lines earlier. Phrased as the instruction it actually is.
+    print("  if nothing happens: the L2 node must be started BEFORE "
+          "FAST-LIO,\n  or FAST-LIO stalls at 'Node init finished' and never "
+          "recovers.\n")
 
     try:
         reason = ctl.run()
