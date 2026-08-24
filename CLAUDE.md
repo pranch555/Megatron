@@ -3,9 +3,30 @@
 Autonomous tracked tank: LiDAR navigation via hierarchical RL trained in Isaac Lab,
 deploying to a Jetson Orin Nano.
 
-> **START A NEW SESSION BY READING SECTION 20 OF THIS FILE**, then 19, then
-> 17. Section 20 (2026-08-24) is the newest state and it is the one that
-> matters: **the tank was being caged by its own occupancy grid.** Cells in
+> **START A NEW SESSION BY READING SECTION 21 OF THIS FILE**, then 20, then
+> 19. Section 21 (2026-08-24 evening) is the newest state and it is the one
+> that matters.
+>
+> **THE RETRAIN LANDED AND THE TANK STILL OVERTURNS.**
+> `checkpoints/2026-08-24_10-37-12/model_3000.pt` is the best policy this
+> project has produced in SIMULATION - 2.54 yaw sign changes per metre
+> against 4.55 for `model_1999` - and it turns 439 deg per metre on carpet.
+> The first drive log ever taken with per-stage loop timing says why the
+> simulator cannot see it: **`_replan` runs on the control thread and blocks
+> it for 67% of every autonomous second**, 476 replans at 99.7 ms each,
+> 6.8 Hz, with the wheels holding their last command and the board latching
+> it forever. The sim plans in zero time, so none of that is in any policy's
+> training distribution. **The fix is a deployment change, needs no retrain,
+> and IS NOT YET WRITTEN** - it is item 1 of 21.7. It also overturns 17.7,
+> which measured replan steps as faster than average and cleared them.
+>
+> Two suspects were ELIMINATED by that same log, which is why the search
+> narrowed: the map is clean (`blocked` on 30 of 40100 steps, `clear_swept`
+> holding) and the pose lag at 152-381 ms sits inside the 40-400 ms the sim
+> trains.
+>
+> Section 20 (2026-08-24) is the previous state: **the tank was being caged
+> by its own occupancy grid.** Cells in
 > a ring 0.14 to 0.36 m out could be painted and never cleared, so it laid
 > down phantom obstacles as it drove and then executed the trained
 > wedge-escape manoeuvre against a wedge that did not exist. That is the
@@ -18,9 +39,11 @@ deploying to a Jetson Orin Nano.
 > pinned at the ray-march floor to 2.4x with nothing below 0.30 m (20.9).
 > What survived is the heading overshoot, and 20.10 budgets it to 68 deg
 > against 63 measured with the pose lag as only 21% of it: the rest is the
-> command EMA and the yaw coast, which the policy has to learn to LEAD.
-> **The retrain is now the answer and 20.8 says it is the only item in front
-> of it.**
+> command EMA and the yaw coast. **That budget is now known to be
+> INCOMPLETE** - it omitted the planner block of 21.4, which adds ~11 deg
+> per replan at 6.8 Hz and takes it to roughly 79 deg.
+> **20.8 called the retrain the only item in front of the driving. It has
+> since been run (section 21) and it was not sufficient.**
 >
 > Section 19 (2026-08-23 night) is the previous state: the tank was
 > structurally BLIND to anything tall within 0.29 m of the sensor, because
@@ -4458,3 +4481,284 @@ isolates the heading loop cleanly, and it is the measurement the retrained
 policy will be graded against.
 
 `--speed` stays 1.0, `--max-wheel` at or below 8.18.
+
+---
+
+## 21. THE RETRAIN LANDED, AND THE PLANNER OWNS THE CONTROL THREAD (2026-08-24)
+
+### 21.0 THE SHORT VERSION
+
+`checkpoints/2026-08-24_10-37-12/model_3000.pt` is the current policy and it
+is the best this project has produced **in simulation**: 2.54 yaw sign
+changes per metre against 4.55 for `model_1999`, level 3 clearing both bars
+by a wide margin.
+
+**It still overturns on the tank.** And the first drive log ever taken with
+per-stage loop timing says why the sim cannot see it:
+
+```
+   THE PLANNER, which runs ON the control thread
+     476 replans, median 99.7 ms each, 6.8 Hz
+     blocking AUTO for 46.9 s of 70.4 s  =  67% OF THE TIME IT WAS DRIVING
+     at W_MAX that is 11 deg per replan on a command the policy did not choose
+```
+
+**Two thirds of every autonomous second is spent inside `_replan` with the
+wheels holding their last command.** The simulator plans instantaneously, so
+none of this is in any policy's training distribution. **The fix is a
+deployment change and needs no retrain. It is not yet written.**
+
+### 21.1 THE RETRAIN: phase 1, static rooms, level-4 ceiling
+
+3000 iterations at 4096 envs with `--max_level 4` - CLAUDE.md 20.16's phase
+1. `actor.0.weight` is (128, 258), `iter` 3000, and `git/Megatron.diff`
+records a clean tree at the training commit, so 15.11's provenance fix is
+working and no future session has to count reward tags.
+
+**It converged at about iteration 1800, and the ceiling is why.**
+
+```
+   iter    mean_level   progress   mean_reward
+    300      3.66        0.0218       -34.2      <- ceiling nearly reached
+    600      3.95        0.1008       +40.9
+   1200      3.97        0.1670       +71.7
+   1800      3.98        0.1706       +81.2
+   2100      3.98        0.1669       +84.3      <- flat from here
+   3000      3.98        0.1761       +82.4
+```
+
+The curriculum saturated the cap in a fifth of the run; everything after
+~600 was pure level-4 refinement, and everything after ~1800 bought nothing
+measurable. **Budget ~1500 iterations for phase 2, not 5000.**
+
+**What the ceiling bought, against the last comparable run** (`model_1300`
+at its own iterations 1200-1319, section 15.1):
+
+```
+                    model_1300     model_3000
+   mean_level          6.54           3.98   (capped)
+   success            57.2%          ~88%
+   bump               77.0%          ~17%
+   goals/episode       2.67           ~3.3
+   mean reward         -6.2           ~+85
+```
+
+20.15 predicted a level-4 ceiling would settle the equilibrium bump rate near
+22% instead of 78%. Measured **~17%**, better than predicted, with success
+going the other way at the same time. That is the whole argument for the cap
+confirmed: the old curriculum was buying `mean_level` by paying in contact.
+
+### 21.2 THE GRADING - one bar missed, and the smoothness is the story
+
+200 episodes, curriculum frozen, deterministic mean action:
+
+```
+                        bar    model_1300  model_1999  model_3000
+   L3 goals:contacts    3.0       11.91       17.91       33.43
+   L3 touching         <10%       12.5%        8.0%        5.5%
+   L3 success             -       85.0%         78%       96.5%
+   L4 goals:contacts    2.5           -        6.00       12.30
+   L4 touching         <10%           -       20.5%       13.5%   <- MISSES
+   L3 yaw flips/m         -        3.11        4.55        2.54
+   L3 min clearance p5    -       0.009           -       0.026
+```
+
+**THE HEADLINE IS THE DITHER METER.** 2.54 yaw sign changes per metre is the
+lowest recorded on this task, and it is the number section 17 was written
+about - `model_1999` came out WORSE than `model_1300` on it (4.55 against
+3.11), which is what prompted `W_YAW_RATE` in the first place. 17.4 argued a
+LINEAR `|dw|` penalty would bite where the quadratic form measured 1540x too
+small and the flat per-flip form made dithering 37% worse. It did. Supporting
+it: min clearance p5 went 0.009 -> 0.026 m, and 67.6% of arrivals decelerate
+over the final 0.5 m, so the braking teacher is working rather than flooring
+it (12.3).
+
+**Level 4 touching is 13.5% against a 10% bar**, down from 20.5%. Level 4 is
+where THIN obstacles switch on, and `S.THIN_HIT_PROB` 0.25 shows a chair leg
+on one scan in four, so part of that residual is the sensor model rather than
+the policy. How much is **not measured** - do not assume 13.5% is at the
+floor, and do not assume it is not.
+
+### 21.3 IT STILL OVERTURNS, and that is the useful result
+
+`logs/drive_v3_2026-08-24_14-34-47.jsonl`, checkpoint confirmed from the log
+as `model_3000`, `vel source encoder`, `pose lead 0.24`, `speed 1.0`,
+`i2c` counters all zero.
+
+```
+   AUTO   20.9-31.5  s    431 deg over 2.22 m  (194 deg/m)  net 1.66 m
+   AUTO   34.6-68.8  s   1969 deg over 5.44 m  (362 deg/m)  net 0.45 m
+   AUTO  116.5-122.2 s    124 deg over 0.58 m  (212 deg/m)  net 0.20 m
+   AUTO  134.8-154.4 s   1224 deg over 2.79 m  (439 deg/m)  net 0.27 m
+
+   overshoot, CLEAN map:  13 crossings, median 105 deg, p90 177, max 179
+```
+
+That is the same or worse than `model_1999`'s drives. **A policy measuring
+2.54 flips/m in sim and 439 deg/m on carpet is not a policy problem** - it is
+a sim/real gap, and it localises the search.
+
+**Two suspects were eliminated by this log, which is progress:**
+
+- **THE MAP IS CLEAN.** Baseline 0.62 m, worst median 0.17 m, no walk down to
+  the 0.10 m ray-march floor, and `blocked` fired on **30 of 40100 steps**
+  (0.07%) against 32% of AUTO before. `clear_swept` (20.21) is holding. The
+  cage is not what is turning the tank.
+- **THE POSE LAG IS IN-DISTRIBUTION.** Measured 152 to 381 ms over four
+  usable segments (none at the sweep boundary), with FAST-LIO's internal
+  share about 254 ms against `POSE_LEAD_S` 0.24. The sim trains
+  `POSE_LAG_STEPS_RANGE` 40 to 400 ms, so the measured value sits inside what
+  `model_3000` learned against.
+
+**Also in that log, and not a driving fault: FAST-LIO died.** 28724 of 40100
+steps are `watchdog_odom` (72%). The AUTO legs all precede it, so the driving
+analysis stands, but the estimator quit and nobody noticed at the time.
+
+### 21.4 A TENTH SILENT KILLER: the planner owns the control thread
+
+`WAYPOINT_EVERY = 5` asks for a replan every 5 steps - 10 Hz, "matches
+sim/tank_task.py". Each replan costs **99.7 ms median**, which IS five loop
+steps at 20 ms. The loop physically cannot keep up, so it settles at 6.8 Hz
+and spends most of its life inside `_replan`:
+
+```
+   replans                476
+   each one costs         median 99.7 ms   p95 106.2   max 116.3
+   in AUTO                476 over 70.4 s = 6.8 Hz
+   blocking AUTO for      46.9 s of 70.4 s = 67%
+   loop step overall      median 20.0 ms, p95 25.0, max 161.5
+```
+
+While `_replan` runs, the policy is not deciding, the wheels hold their last
+command, and **the board holds a command forever - no timeout, no deadman**
+(16.12). At W_MAX that is 11 deg of rotation per replan that the policy never
+chose, 6.8 times a second.
+
+It has every property of the other nine: plausible output, no error, no log
+line, and nothing in the stack could observe it until `tms` was added. It
+also **inflates the 20.10 overshoot budget from 68 deg to roughly 79**,
+against 105 measured here.
+
+> **The rule: a planner on the control thread is not a slow planner, it is a
+> POLICY THAT IS NOT RUNNING. The simulator plans in zero time, so every
+> millisecond the real one takes is time the policy has never trained
+> against - and it is spent with the wheels latched.**
+
+**BE HONEST ABOUT THE STRENGTH OF THIS.** It is the best-evidenced
+overshoot candidate this project has had, it is measured rather than
+inferred, and it is a genuine defect regardless of whether it is the whole
+story. It is NOT proven to be the whole cause. Five hypotheses have already
+been killed here by a measurement after a log pointed the wrong way (15.9
+killed three, 16.7 a fourth, 20.13 a fifth). Fix it, drive again, and
+re-measure before declaring victory.
+
+### 21.5 IT ALSO OVERTURNS 17.7, AND THE RULE IS THE OLD ONE
+
+16.11 item 2 blamed replans for the loop stalls. **17.7 measured replan STEPS
+as FASTER than average (p95 39-40 ms against 108-130) and rejected it**,
+concluding the stalls "cannot be settled from [the logs] - it needs one
+instrumented run".
+
+17.7 was right that it needed an instrumented run and wrong in its
+conclusion. With per-stage timing, `plan` is **93% of the work on every slow
+step**. The earlier inference compared whole-step durations without being
+able to see inside a step.
+
+> **This is 16.7's rule for the sixth time, one level further out: a drive
+> log tells you SOMETHING is wrong, not WHAT. That applies to the diagnosis
+> that CLEARS a suspect exactly as much as to the one that convicts it -
+> 17.7's rejection has stood as fact for a day and sent this session looking
+> elsewhere.**
+
+### 21.6 TWO MORE BUGS IN `analyse_drive.py`, both mine, both found by absurdity
+
+Recorded because 20.1b already logged three of these and the pattern has not
+stopped.
+
+- **The loop rows were 1000x wrong.** `_stage_ms()` already converts every
+  stage to milliseconds, INCLUDING `loop`, and section 6 multiplied it by
+  1000 again - reporting a 20 ms control loop as **20000 ms** and an
+  unaccounted remainder of **20 seconds**. It printed without complaint. The
+  tell was only that a 50 Hz loop cannot take 20 s a step.
+- **The odom arrival age was averaged over a dead estimator.** `oage` is
+  `now - t_odom`, so once FAST-LIO stops publishing it grows without bound.
+  On a log that is 72% `watchdog_odom` it reported a median arrival age of
+  **174 SECONDS**, then subtracted it and recommended a **negative**
+  `POSE_LEAD_S` of -173 s. Same defect as 20.1b item 3: a statistic computed
+  over the steps where the thing being measured was not running.
+
+Both now fixed; the second prints how many steps it excluded.
+
+### 21.7 WHAT TO DO NEXT, in order
+
+1. **MOVE PLANNING OFF THE CONTROL THREAD.** This is the whole item. No
+   retrain, no GPU. The argument is not merely speed: in sim the plan
+   refreshes every 100 ms at zero control cost, so a background planner
+   makes the robot MORE like the simulator, not less. Today it gets a plan
+   every 147 ms AND pays 100 ms of control time for it.
+
+   `_replan` calls `wp.build_field` (which renders `world.codes()` over the
+   whole map and downsamples) then `wp.plan_to`. The map grows as the tank
+   explores, so this gets worse with time. Thread it against a SNAPSHOT so
+   the control thread only ever blocks for the copy. **Build it switchable
+   so one drive can A/B it** - a flag that runs the planner inline exactly as
+   now.
+
+2. **Drive again and re-measure.** `analyse_drive.py` section 6 will say
+   whether the block is gone; section 3 will say whether the overshoot
+   followed it. Prefer the **open-floor 180** that 19.1b asked for and which
+   has STILL never been taken: nothing within two metres, `spot_check.py` to
+   confirm >= 0.70 m in every sector, then a goal ~1.2 m BEHIND the tank.
+   That isolates the heading loop from obstacle avoidance, which no drive on
+   this robot has ever done.
+
+3. **Why did FAST-LIO die?** 72% of that log is `watchdog_odom`. It has now
+   happened on two long drives (this one and 2026-08-23_23-35-45, 84%).
+
+4. **`POSE_LEAD_S` can be fitted properly** once two or three logs agree on
+   the arrival-age split. This log says FAST-LIO's internal lag is ~254 ms
+   against the 240 ms currently typed - close, so this is a refinement, not a
+   fault.
+
+5. Level 4 touching at 13.5%. Do NOT reach for more phase-1 iterations: the
+   run was converged from ~1800. Measure how much of it is `THIN_HIT_PROB`
+   first.
+
+6. Phase 2 (`--max_level 7`, movers and map lies) is unchanged and waiting,
+   ~1500 iterations. It is NOT the answer to the overturning.
+
+**Hardware items, none of which gate anything above:** the LiDAR mount had
+drifted again as of 20.14 and wants threadlock rather than a third tightening;
+`measure_yaw_align.py` is unverified since the last tightening; the I2C
+harness still wants reseating even though this drive's `i2c` counters are
+clean.
+
+### 21.8 VERIFIED, AND WHAT IS NOT
+
+Green: `run_all_tests.py` **11 passed**, `verify_fixlists.py` **121/121**,
+all 5 `sim/tests`, `test_map_hygiene`, `test_floor_plane`,
+`test_retrain_fixes`, `test_runtime_v2`, `test_runtime_v3`,
+`tests/test_stall_watch` (new). `model_3000` verified to LOAD through
+`TankPolicyV3` from the deployed default, not merely to exist.
+
+**All three checkpoint defaults are on `model_3000`** - `control_node_v3.py`,
+`sim_server.py`, `run_tank.sh` - which is 18.1's lesson: a stale checkpoint
+name is still a VALID name and loads `strict=True` without complaint, because
+the superseded model is also 258-dim. Read the checkpoint back from line 2 of
+the drive log rather than trusting the launcher.
+
+**The nine pre-v3 checkpoints were deleted** on instruction (superseded by
+11.7). `control_node_v2.DEFAULT_CKPT` still names one and is annotated
+rather than edited: that node is KEPT because `control_node_v3` imports
+`Ros2SourceV2` from it, but running it directly now fails on the missing
+file. The blobs remain in git history.
+
+NOT verified:
+
+- **THE PLANNER FIX DOES NOT EXIST.** Everything in 21.4 is a measurement,
+  not a change.
+- **`stall_watch.py` has never fired on hardware.** It is pinned by unit
+  tests and by replay against three real logs, but no armed drive has
+  triggered an escape.
+- **The open-floor 180 has still never been taken.**
+
