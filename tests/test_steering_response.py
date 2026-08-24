@@ -208,13 +208,86 @@ def test_plan():
           not over, f"{len(over)} trials over 180 deg")
 
 
+# --------------------------------------------------------------------------
+# 4. measure_dead_zone.py - the verdict, which has three ways to be wrong
+# --------------------------------------------------------------------------
+
+def test_dead_zone_verdict():
+    print("\n4. the dead-zone verdict tells the mechanisms apart")
+
+    import io
+    import contextlib
+    src = open(os.path.join(ROOT, "measure_dead_zone.py")).read()
+    i = src.index("        by_h, by_b = {}, {}")
+    j = src.index('    with open(OUT, "w") as f:')
+    body = src[i:j]
+
+    def verdict(rows):
+        buf = io.StringIO()
+        g = {"rows": rows, "print": lambda *a, **k: print(*a, **k, file=buf),
+             "math": math}
+        exec("if rows:\n" + "\n".join("    " + l for l in body.splitlines()), g)
+        # NORMALISE WHITESPACE before matching. The script wraps its verdict
+        # across several print() calls, so a phrase like "true sensor minimum
+        # range" is split by a newline and indentation and a naive `in` test
+        # misses it. That is a test bug, and it read as a verdict bug.
+        return " ".join(buf.getvalue().split())
+
+    def R(h, b, r):
+        return {"seen": True, "object_height_m": h, "bearing_deg": b,
+                "range_from_sensor_m": r}
+
+    # deck-edge occlusion: the rim is 0.045 / 0.0953 / 0.225 m from the
+    # sensor, so the profile is 1.0 / 2.1 / 5.0 and it is parameter-free
+    out = verdict([R(.18, 0, .14), R(.18, 90, .30), R(.18, 180, .72),
+                   R(.07, 0, .30), R(.25, 0, .05)])
+    check("bearing-dependent 1.0/2.1/5.0 reads as DECK EDGE",
+          "DECK EDGE" in out and "WORSE THAN 0.36" in out,
+          "and it says the rear is worse, not better - the opposite of what "
+          "lowering the constant assumes")
+
+    out = verdict([R(.18, 0, .12), R(.18, 90, .12), R(.18, 180, .12),
+                   R(.07, 0, .31), R(.25, 0, .05)])
+    check("bearing-INdependent reads as BEAM TILT",
+          "BEAM TILT" in out and "DECK EDGE" not in out.split("->")[-1])
+
+    # THE TRAP. A live FAST-LIO `blind: 0.3` rises with object height where
+    # the geometry falls, so it flattens the curve and mimics a sensor
+    # minimum range. Reporting that as "honest" would be the wrong answer to
+    # the exact question this script exists to settle.
+    out = verdict([R(.25, 0, .29), R(.18, 0, .28), R(.07, 0, .27)])
+    check("a FLAT curve at 0.21-0.30 m is flagged as a possible `blind` cut, "
+          "not reported as a sensor minimum",
+          "blind" in out and "/unilidar/cloud" in out
+          and "true sensor minimum" not in out,
+          "a software cut RISES with height where geometry FALLS; they cross "
+          "at 0.11 m, so flat is exactly what it fakes")
+
+    out = verdict([R(.25, 0, .06), R(.18, 0, .05), R(.07, 0, .07)])
+    check("but a flat curve well inside that window IS a sensor minimum",
+          "true sensor minimum" in out)
+
+    # the bug that made a clean deck-edge dataset read as ambiguous
+    out = verdict([R(.18, 0, .14), R(.18, 90, .30), R(.18, 180, .72),
+                   R(.25, 0, .05)])
+    check("the bearing comparison holds HEIGHT CONSTANT",
+          "DECK EDGE" in out,
+          "mixing heights across bearings moves the radius 6x on its own and "
+          "swamps the 5x the test is looking for")
+
+    out = verdict([R(.18, 0, .14), R(.07, 0, .30), R(.25, 0, .05)])
+    check("with no bearing sweep it says so rather than guessing",
+          "NO BEARING SWEEP" in out)
+
+
 def main():
     print("=" * 74)
-    print("measure_steering_response.py - arithmetic and verdict, no robot")
+    print("bench scripts - arithmetic and verdicts, no robot attached")
     print("=" * 74)
     test_encoder_math()
     test_verdicts()
     test_plan()
+    test_dead_zone_verdict()
     print("\n" + "=" * 74)
     if FAILED:
         print(f"FAILED: {len(FAILED)} check(s)")

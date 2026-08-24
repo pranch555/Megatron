@@ -50,23 +50,58 @@ USAGE
   Needs the LiDAR node and FAST-LIO running, in that order. The tank does NOT
   move and the motors are never opened.
 
-PROCEDURE. You place one object directly in front of the tank at a series of
-ranges, and tell the script the range and the object's height. It reports
-whether the object is visible in the raw cloud, in the sensing band, and at
-what range it first appears. Sweep at least two heights - something tall
-(a box, 20 cm+) and something short (a book lying flat, 5 cm) - because the
-whole point is whether the answer depends on height.
+PROCEDURE, and there are THREE sweeps, in this order.
+
+  STEP 0, TWO MINUTES, AND IT MUST COME FIRST. Is FAST-LIO's `blind` cut
+  live? CLAUDE.md 11.6 records `blind: 0.3` in unilidar_l2.yaml, which
+  discards returns closer than 0.30 m before they are ever published:
+
+      ros2 param get /laser_mapping preprocess.blind
+
+  IT CAN FAKE THE WHOLE ANSWER. A software cut RISES with object height in
+  horizontal terms (0.21 m at z=0.07, 0.30 m at z=0.25) where the geometry
+  FALLS (0.31 -> 0.05). They cross at z = 0.11 m, so for anything taller a
+  live cut BINDS and flattens the height curve - which looks exactly like a
+  true sensor minimum range and is not one. If it reads 0.3, run everything
+  below on the RAW topic as well:
+
+      --cloud-topic /unilidar/cloud     (raw, before FAST-LIO)
+      --cloud-topic /cloud_registered   (the default, after it)
+
+  The difference between those two runs IS the `blind` measurement, free.
+
+  STEP 1, HEIGHT. Sweep at least two heights dead ahead - something tall
+  (a box, 20 cm+) and something short (a book lying flat, 5 cm).
+
+  STEP 2, BEARING, AND IT IS THE DECISIVE ONE. Take ONE object at ONE height
+  and place it at 0, 90 and 180 degrees. Nothing in this project has ever
+  varied bearing, and height alone cannot separate the two candidates:
+  deck-edge occlusion and beam tilt agree dead ahead and differ FIVEFOLD
+  astern.
 
 WHAT EACH OUTCOME MEANS
 
-  visible right up close, at every height   the dead zone is not real and
-                                            SENSOR_DEAD_ZONE_M is pure loss
-  blind radius falls as height rises,       tilt-plus-band geometry, exactly
-  matching (h - z)/tan(d)                   as predicted; the constant should
-                                            become a function
-  blind radius the same at every height     a true sensor minimum range, and
-                                            0.36 would be honest
-  bearing dependent                         self-occlusion by the chassis
+  visible right up close at every       the dead zone is not real and
+  height and bearing                     SENSOR_DEAD_ZONE_M is pure loss
+
+  falls with height AND rises with      SELF-OCCLUSION by the tank's own
+  bearing as 1.0 / 2.1 / 5.0            deck edge. The rear is WORSE than
+                                         0.36, not better. Do not lower the
+                                         constant as a circle. The physical
+                                         fix is a ~30 mm standoff under the
+                                         LiDAR, which halves every blind
+                                         radius at every bearing at once.
+
+  falls with height, SAME at every      beam tilt plus the z-band. One
+  bearing                                height curve suffices, rear is not
+                                         special.
+
+  flat in height, sitting at            SUSPECT A LIVE `blind` FIRST. Re-run
+  0.21 - 0.30 m                          on /unilidar/cloud before believing
+                                         it is the sensor.
+
+  flat in height, well under 0.20 m     a true sensor minimum range, and a
+                                         single constant is honest.
 """
 
 from __future__ import annotations
@@ -192,7 +227,15 @@ def main() -> int:
             except ValueError:
                 print("    a number, please")
                 continue
-            s = input("  range in cm from the FRONT of the tank: ").strip()
+            s = input("  bearing: 0 = ahead, 90 = left flank, 180 = behind "
+                      "[0]: ").strip()
+            try:
+                psi = float(s) if s else 0.0
+            except ValueError:
+                print("    a number, please")
+                continue
+            s = input(f"  range in cm from the tank's "
+                      f"{'FRONT' if abs(psi) < 45 else 'nearest EDGE'}: ").strip()
             try:
                 r_front = float(s) / 100.0
             except ValueError:
@@ -218,13 +261,15 @@ def main() -> int:
                     continue
                 b = math.atan2(dy, dx) - yaw
                 b = (b + math.pi) % (2 * math.pi) - math.pi
-                if abs(b) > half:
+                db = (b - math.radians(psi) + math.pi) % (2*math.pi) - math.pi
+                if abs(db) > half:
                     continue
                 near.append((rr, pz - floor))
 
             in_band = [r for r, h in near if BAND_Z_MIN <= h <= BAND_Z_MAX]
             on_obj = [r for r, h in near if 0.02 <= h <= z_obj + 0.05]
             row = {
+                "bearing_deg": round(psi, 1),
                 "object_height_m": round(z_obj, 3),
                 "range_from_front_m": round(r_front, 3),
                 "range_from_sensor_m": round(r_sensor, 3),
@@ -258,26 +303,107 @@ def main() -> int:
             print(f"  {r['object_height_m']:>7.2f}m{r['range_from_sensor_m']:>14.2f}m"
                   f"{('yes' if r['seen'] else 'no'):>7}"
                   f"{r['closest_in_band_m']:>17.3f}m")
-        by_h = {}
+        by_h, by_b = {}, {}
         for r in rows:
             if r["seen"]:
                 by_h.setdefault(r["object_height_m"], []).append(
                     r["range_from_sensor_m"])
+                # KEYED ON (height, bearing). Comparing bearings across
+                # DIFFERENT object heights is meaningless - height moves the
+                # blind radius by 6x on its own, which would swamp the 5x the
+                # bearing test is looking for. An earlier version did exactly
+                # that and reported a clean deck-edge dataset as ambiguous.
+                by_b.setdefault((r["object_height_m"],
+                                 r.get("bearing_deg", 0.0)), []).append(
+                    r["range_from_sensor_m"])
+
+        flat_h = None
         if len(by_h) >= 2:
             print("\n  BLIND RADIUS BY HEIGHT (closest range still seen):")
             for h in sorted(by_h, reverse=True):
                 print(f"    object {h:.2f} m  ->  seen down to "
                       f"{min(by_h[h]):.2f} m")
             hs = sorted(by_h)
-            if min(by_h[hs[-1]]) < min(by_h[hs[0]]) - 0.03:
-                print("\n    TALLER OBJECTS ARE SEEN CLOSER IN. That is the")
-                print("    tilt-plus-band geometry, not a sensor minimum")
-                print("    range, and SENSOR_DEAD_ZONE_M should become a")
-                print("    function of height rather than one circle.")
+            tall, short = min(by_h[hs[-1]]), min(by_h[hs[0]])
+            flat_h = abs(tall - short) <= 0.03
+            if tall < short - 0.03:
+                print("\n    TALLER OBJECTS ARE SEEN CLOSER IN, so the blind")
+                print("    zone is a FUNCTION OF HEIGHT, not a circle.")
+                print("    SENSOR_DEAD_ZONE_M 0.36 is the worst-case corner.")
+            elif flat_h:
+                print("\n    The blind radius does NOT depend on height.")
+                # THE TRAP. A live FAST-LIO `blind` cut RISES with object
+                # height (0.21 m at z=0.07, 0.30 m at z=0.25) where the
+                # geometry FALLS (0.31 -> 0.05). They cross at z = 0.11 m,
+                # so for anything taller a live cut BINDS and flattens the
+                # curve - which looks exactly like a sensor minimum range
+                # and is not one. Never report flat as "honest" without
+                # saying this.
+                lo = min(min(v) for v in by_h.values())
+                if 0.18 <= lo <= 0.33:
+                    print("    *** BUT IT SITS AT "
+                          f"{lo:.2f} m, INSIDE THE 0.21-0.30 m WINDOW A LIVE")
+                    print("    FAST-LIO `blind: 0.3` WOULD PRODUCE. A software")
+                    print("    cut RISES with height where geometry FALLS, so a")
+                    print("    flat curve is exactly what it fakes.")
+                    print("    RE-RUN ON THE RAW TOPIC BEFORE CONCLUDING:")
+                    print("      --cloud-topic /unilidar/cloud")
+                    print("    and check:  ros2 param get /laser_mapping "
+                          "preprocess.blind")
+                else:
+                    print("    and it is outside the window a live `blind`")
+                    print("    would produce, so this looks like a true sensor")
+                    print("    minimum range.")
+
+        # only heights that were swept at more than one bearing can say
+        # anything about bearing
+        hb = {}
+        for (h, b), v in by_b.items():
+            hb.setdefault(h, {})[b] = min(v)
+        multi = {h: d for h, d in hb.items() if len(d) >= 2}
+        if multi:
+            RIM = {0.0: 0.045, 90.0: 0.0953, 180.0: 0.225}
+            print("\n  BLIND RADIUS BY BEARING (this is the DECISIVE one):")
+            e_deck = e_tilt = n = 0.0
+            for h in sorted(multi, reverse=True):
+                d = multi[h]
+                fk = min(d, key=lambda x: abs(x))
+                fwd = d[fk]
+                print(f"\n    object {h:.2f} m, forward reference {fwd:.2f} m")
+                print(f"    {'bearing':>9}{'seen to':>10}{'measured':>11}"
+                      f"{'deck edge':>12}{'beam tilt':>12}")
+                base = RIM[min(RIM, key=lambda k: abs(k - abs(fk)))]
+                for b in sorted(d):
+                    key = min(RIM, key=lambda k: abs(k - abs(b)))
+                    m = d[b] / max(fwd, 1e-6)
+                    dk = RIM[key] / base
+                    print(f"    {b:>8.0f}d{d[b]:>10.2f}{m:>11.2f}"
+                          f"{dk:>12.2f}{1.00:>12.2f}")
+                    e_deck += abs(m - dk); e_tilt += abs(m - 1.0); n += 1
+            e_deck /= max(n, 1); e_tilt /= max(n, 1)
+            print(f"\n    mean error vs deck edge {e_deck:.2f}, "
+                  f"vs beam tilt {e_tilt:.2f}")
+            if e_deck < e_tilt * 0.6:
+                print("\n    -> DECK EDGE. The blocker is the tank's own rim,")
+                print("       which sensor_fan.py:118 already suspects. THE REAR")
+                print("       IS WORSE THAN 0.36, NOT BETTER, so do not lower")
+                print("       the constant as a circle. The physical fix is a")
+                print("       ~30 mm standoff under the LiDAR: it halves every")
+                print("       blind radius at every bearing at once.")
+            elif e_tilt < e_deck * 0.6:
+                print("\n    -> BEAM TILT, bearing independent. A single height")
+                print("       curve is enough and the rear is not special.")
             else:
-                print("\n    The blind radius does NOT depend on height, so it")
-                print("    is a true sensor minimum range and a single "
-                      "constant is honest.")
+                print("\n    -> AMBIGUOUS. Neither profile fits. Sweep more")
+                print("       bearings at ONE height, or the deck carries a")
+                print("       taller occluder in one azimuth (Jetson, battery,")
+                print("       wiring) and the rim is not the clean rectangle")
+                print("       both models assume. Look at the tank.")
+        elif len(by_h) >= 2:
+            print("\n  NO BEARING SWEEP WAS RUN, so this cannot yet tell deck-edge")
+            print("  occlusion from beam tilt. They agree dead ahead and differ")
+            print("  5-fold astern. Re-run with bearings 0, 90 and 180.")
+
     with open(OUT, "w") as f:
         json.dump({"floor_z": round(floor, 4), "rows": rows,
                    "code_dead_zone_m": FAN.SENSOR_DEAD_ZONE_M,
