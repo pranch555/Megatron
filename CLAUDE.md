@@ -3368,7 +3368,7 @@ here and then withdrawn by this measurement.
 **FAST-LIO's world frame stopped drifting off gravity.** The residual is the
 gap between the attitude FAST-LIO froze its world frame at and gravity now, so
 a mount that wanders makes it grow without bound while a firm one pins it near
-zero. 19.20 cm of displacement at 3 m against a 28 cm band is 11.3's first
+zero. 19.8 cm of displacement at 3 m against a 28 cm band is 11.3's first
 defect and 12.2's fifth killer arriving together; 1.0 cm is neither. Note
 FAST-LIO was also restarted between the two runs, so the restart is a
 confounder for the residual - but not for the TILT, which moved 2.5 deg and
