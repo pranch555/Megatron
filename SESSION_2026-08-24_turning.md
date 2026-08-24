@@ -425,8 +425,12 @@ Four captures, both topics:
 
 Two results.
 
-**1. 19.7 item 1 is CLOSED.** The safety case for `blind` 0.10 - "the tank
-does not return off itself" - is now measured rather than assumed.
+**1. 19.7 item 1 is CLOSED, from BOTH sides.** The safety case for `blind`
+0.10 - "the tank does not return off itself" - is now measured. And a second
+run with an object inside 0.30 m reported it present at the correct height
+and range, so the chain has no false positive AND no false negative. A
+near-field check that only ever saw an empty room would prove the returns
+were filtered, not that they were correct.
 
 **2. IT KILLED THE HYPOTHESIS IT WAS TAKEN TO TEST.** The story was that
 `SELF_RADIUS` 0.20 sits 8 mm inside `S.SWEPT_RADIUS_M` 0.2080, so the tank's

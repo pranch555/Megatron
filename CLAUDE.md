@@ -3988,6 +3988,29 @@ across both topics:
 safety case for `blind` 0.10 is now MEASURED rather than assumed, and 19.7
 item 1 is closed.
 
+**AND THE OTHER HALF WAS TAKEN TOO**, which is what makes it a test rather
+than an observation. Pranav then ran it again with an object inside 0.30 m
+and it reported the object present, at the correct height band and range.
+So:
+
+```
+   nothing there      ->  0 returns inside 0.30 m     no false positive
+   object there       ->  returns, right height       no false negative
+```
+
+That is 16.12's rule applied to a sensing chain: **test that it passes on the
+honest case as well as failing on the dishonest one.** A near-field check
+that only ever saw an empty room would prove the returns were filtered, not
+that they were correct. Section 19 established the `blind` fix by inference
+from before-and-after counts; this is the same claim closed from both sides
+by the operator.
+
+**What it eliminates.** The near-field sensing is correct AND specific, so
+the ring is not the sensor mis-reporting close range, and it is not the tank
+seeing itself. By elimination the ring can only be cells painted while the
+tank was ELSEWHERE, that the fade is failing to clear as it drives onto them.
+That is a much smaller search space than it was this morning.
+
 **AND IT KILLED THE HYPOTHESIS THIS RUN WAS TAKEN TO TEST.** The story was
 that `SELF_RADIUS` 0.20 (the cloud self-filter, from the rotation centre) is
 8 mm INSIDE `S.SWEPT_RADIUS_M` 0.2080, so the tank's own rear corners escape
