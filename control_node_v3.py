@@ -63,7 +63,16 @@ import sys                                                        # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "sim"))
 import tank_spec_sim as S                                         # noqa: E402
 
-DEFAULT_CKPT = "checkpoints/2026-08-21_05-54-06/model_1300.pt"
+# The completed 2000-iteration run, 2026-08-23. Trained on the corrected
+# coast (FALL_TAU_S 0.2609, CLAUDE.md 16.1) and the L2's measured 6.5% long
+# range. See CLAUDE.md 18.
+#
+# THIS DEFAULT MUST BE KEPT CURRENT, and it is not a cosmetic point. The
+# superseded model_1300 is ALSO 258-dim, so pointing here at a stale
+# checkpoint loads cleanly, prints nothing unusual, and drives a worse
+# policy. run_tank.sh passes --checkpoint explicitly so it was never
+# exposed; anyone launching this file directly was.
+DEFAULT_CKPT = "checkpoints/2026-08-23_04-00-45/model_1999.pt"
 
 # THE SAFETY FORWARD ARC, AND WHY IT IS NO LONGER TYPED.
 #

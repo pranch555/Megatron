@@ -380,8 +380,11 @@ class SimActuator:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="the tank console, on a fake tank")
+    # Same checkpoint control_node_v3.py defaults to, and for the same
+    # reason: the superseded model_1300 is also 258-dim, so a stale default
+    # loads without complaint and quietly grades the wrong policy.
     ap.add_argument("--checkpoint",
-                    default="checkpoints/2026-08-21_05-54-06/model_1300.pt")
+                    default="checkpoints/2026-08-23_04-00-45/model_1999.pt")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--token", default="")

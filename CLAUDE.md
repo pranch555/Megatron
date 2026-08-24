@@ -12,6 +12,10 @@ deploying to a Jetson Orin Nano.
 > rather than a measurement. Section 17.14 is the ordered next-action list,
 > and the first three items are BENCH work, not training.
 >
+> **Section 18 names the CURRENT CHECKPOINT**,
+> `checkpoints/2026-08-23_04-00-45/model_1999.pt`, and records the two stale
+> default strings that were still loading the superseded `model_1300`.
+>
 > Section 14 (2026-08-20 evening) is still the reference for the
 > observation contract and the arrival-facing task.
 > `TRAINING_EXPLAINED.md` is the companion walk-through of how the reward
@@ -2992,3 +2996,89 @@ the four defects above are fixed on the ROBOT, not in the policy. If the
 driving comes good at step 2 or 3, the retrain is still worth doing - the sim
 was lying to the policy in four separate ways - but it stops being urgent, and
 you will know which fix did it.
+
+---
+
+## 18. THE COMPLETED RETRAIN, AND THE STALE DEFAULT IT EXPOSED (2026-08-23)
+
+**`checkpoints/2026-08-23_04-00-45/model_1999.pt` is the current policy.** The
+full 2000-iteration run, trained on the corrected coast (`FALL_TAU_S` 0.2609,
+16.1) and with the L2's measured 6.5% long range modelled per episode. It
+supersedes `2026-08-21_05-54-06/model_1300.pt`, which was a 65%-complete run
+(15.1) trained against the wrong coast.
+
+Verified on this machine: `actor.0.weight` is **(128, 258)**, `iter` 1999. The
+258 is DERIVED from `sensor_fan` (19 head + 4 x 50 fan + 3 x 13 rear), so a 144
+or a 212 would have proved a stale tree trained it. `git/Megatron.diff` records
+the tree as **clean** at the training commit, which is 15.11's fix working: no
+future session has to establish provenance by counting reward tags the way 15.1
+had to.
+
+Graded frozen, 200 episodes, curriculum off, deterministic mean action:
+
+```
+             goals:contacts   bar     episodes touching   bar
+  level 3        17.91 : 1    3.0            8.0%         10%
+  level 4         6.00 : 1    2.5           20.5%         10%
+```
+
+**Level 3 is the first checkpoint in this project to meet the CONTACT bar.**
+Against `model_1300` at the same level: goals:contacts 11.9 -> 17.9 and
+touching 12.5% -> 8.0%, on 5x the episodes. The nominally lower success rate
+(85% on n=40 against 78% on n=200) is 1.1 sigma and is not a real difference.
+
+Level 4 misses the touching bar, and that is where THIN obstacles switch on.
+Chair and table legs are this policy's weak point, and it is substantially a
+sensor fact rather than a policy fault: `S.THIN_HIT_PROB` is 0.25 because the
+real rosette grazes a 5 cm leg about one scan in four (13.4b). Expect the real
+tank to be worse around chair legs than around walls.
+
+### 18.1 AN EIGHTH SILENT KILLER, and it was two stale default strings
+
+`run_tank.sh` was updated to the new checkpoint. **Two other entry points were
+not**, and both would have loaded the superseded policy without a word of
+complaint:
+
+```
+control_node_v3.py:66   DEFAULT_CKPT = ".../2026-08-21_05-54-06/model_1300.pt"
+sim_server.py:384       --checkpoint default, the same path
+```
+
+**The reason this is a silent killer and not a typo: model_1300 is ALSO
+258-dim.** Every dimension check in the stack passes, the network loads
+strict=True, the node prints its usual banner, and the tank drives the older,
+worse policy. There is no error to notice. Both defaults now point at
+`model_1999`, with the reason written beside them so the next checkpoint bump
+does not miss them again.
+
+`run_tank.sh` was never exposed, because it passes `--checkpoint` explicitly.
+Anyone launching `control_node_v3.py` directly was, and CLAUDE.md 11.5 shows a
+direct launch, so that is the likely path.
+
+> **The rule: a default that names a specific artefact goes stale silently,
+> because a stale name is still a valid name. Version-bumping one caller is
+> not version-bumping the project - grep for the old string.**
+
+**The runtime check that costs nothing:** the node logs the checkpoint it
+actually loaded as the `config` event on line 2 of every drive log.
+
+```
+head -2 logs/drive_v3_<stamp>.jsonl | grep -o '"checkpoint":"[^"]*"'
+```
+
+Read it once at the start of every drive rather than trusting the launcher.
+
+### 18.2 What this does NOT change
+
+- **The bench ladder still has not been walked on the v3 fan** (16.11 item 1,
+  16.12b). Step 1 (drivetrain symmetry) passed. Step 2, the sensing dry run, is
+  still the largest untested gap in the stack, and a new checkpoint does not
+  touch it. **Dead ahead is ray 24, not ray 0.**
+- **The oscillation is still undiagnosed** (16.11 item 4), and the leading
+  candidate is mechanical: the I2C harness truncating writes so that byte 0,
+  the RIGHT track, lands and the left does not (16.12c). `set_wheel_speeds` now
+  verifies by read-back, but **the harness still needs reseating**. Do not read
+  a clean drive as proof that the harness is fixed, and do not read a bad one
+  as proof that the policy is.
+- `--speed` stays **1.0** and `--max-wheel` stays at or below **8.18** (13.1,
+  11.5). Neither is affected by the retrain.
