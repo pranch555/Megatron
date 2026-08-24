@@ -49,7 +49,7 @@ import world_planner as wp
 import sensor_fan as FAN
 from ray_extractor_v2 import (BAND_Z_MAX, BAND_Z_MIN, N_RAYS, RAY_MAX,
                               OccupancyGridV2)
-from safety import SafetyConfig, SafetyLayer
+from safety import STATE_OK, SafetyConfig, SafetyLayer
 from startup_scan import PivotScan
 from step_logger import StepLogger
 from tank_api import (MODE_AUTO, MODE_ESTOP, MODE_EXPLORE, MODE_IDLE,
@@ -73,6 +73,70 @@ import tank_spec_sim as S                                         # noqa: E402
 # policy. run_tank.sh passes --checkpoint explicitly so it was never
 # exposed; anyone launching this file directly was.
 DEFAULT_CKPT = "checkpoints/2026-08-23_04-00-45/model_1999.pt"
+
+# THE POSE THE POLICY STEERS ON IS LATE, AND THAT IS THE OVERSHOOT.
+#
+# FAST-LIO's pose arrives about a quarter of a second after the instant it
+# describes. Reproduce the measurement with
+#
+#     python3 analyse_drive.py logs/drive_v3_2026-08-23_20-26-18.jsonl
+#
+# section 4, which cross-correlates the pose-differenced yaw rate against
+# obs 14 (the encoder-windowed rate, only ~75 ms old) per AUTO segment:
+#
+#     segment  46-54 s    lead 160 ms   corr 0.925   usable
+#     segment  58-72 s    lead  64 ms   corr 0.980   usable
+#     segment  86-106 s   lead 332 ms   corr 0.941   usable
+#     segment 144-175 s   lead 403 ms   corr 0.764   AT BOUNDARY, rejected
+#     segment 191-223 s   lead 417 ms   corr 0.731   AT BOUNDARY, rejected
+#
+#     + half the 150 ms encoder window  ->  POSE AGE 139 to 407 ms
+#     mean of the three usable segments ->  0.26 s, which is this constant
+#
+# The two rejected segments are the ones where the tank was spinning, and
+# their peak sits at the EDGE of the sweep: a near-constant-rate spin
+# correlates at every lag, so that peak is an artefact of the window and
+# not a lag. That is the 13.6b rule - write the criterion next to the
+# number - and it is why this is 0.26 and not the 0.42 an unfiltered
+# median over all five segments would have given.
+#
+# Independent agreement: CLAUDE.md 17.2 measures the FAST-LIO estimator lag
+# at ~218 ms from the coast test, a completely different experiment.
+#
+# WHY IT MATTERS HERE AND NOT ELSEWHERE. Every other angle in the
+# observation is relative to the nose, so a late pose does not move it. The
+# waypoint and goal bearings are the exception: they are computed FROM the
+# pose, so a pose `tau` old under-reads a turn by `w * tau`. At W_MAX 2.0
+# that is 30 deg of rotation the policy cannot see, and it compounds -
+# the faster it turns the more it under-reads. Measured overshoot past the
+# waypoint bearing on a CLEAN map in that drive: median 17 deg, p90 94,
+# which is the right order for 0.26 s at the yaw rates actually commanded.
+# (The same table's CAGED row reads a median of 152 deg, and that is a
+# different fault entirely - see ray_extractor_v2._visibility. Do not read
+# the caged number as evidence for this constant.)
+#
+# AND IT IS NOT WHAT model_1999 TRAINED ON. That checkpoint's simulator
+# handed the policy the TRUE pose plus 0.63 deg of drift per episode -
+# noisy, never late (CLAUDE.md 17.2). Predicting the pose forward therefore
+# moves the robot TOWARD the training distribution, not away from it. The
+# pose lag was added to the sim AFTER this checkpoint was trained.
+POSE_LEAD_S = 0.26              # measured; 0 disables, --pose-lead overrides
+# Caps, so a bad yaw rate cannot invent a pose. 0.52 rad is W_MAX x 0.26 s,
+# i.e. the most the tank can physically rotate inside the lead window, and
+# 0.09 m is V_MAX x 0.26 x 1.1. A prediction that wants more than the
+# vehicle can do is not a prediction, it is a bad velocity estimate.
+POSE_LEAD_MAX_RAD = S.W_MAX * POSE_LEAD_S
+POSE_LEAD_MAX_M = S.V_MAX * POSE_LEAD_S * 1.1
+# Hard ceiling on the flag. A lead longer than one policy decision (80 ms)
+# is already predicting past the next correction; 0.5 s is over six of them
+# and is a backstop against a typo, not a usable setting.
+POSE_LEAD_CEILING_S = 0.5
+
+
+def clamp_pose_lead(seconds: float) -> float:
+    """The only place --pose-lead is bounded. Module level so it is testable
+    without standing up a whole controller."""
+    return float(min(max(float(seconds), 0.0), POSE_LEAD_CEILING_S))
 
 # THE SAFETY FORWARD ARC, AND WHY IT IS NO LONGER TYPED.
 #
@@ -138,6 +202,7 @@ class TankController:
                  world: Optional[WorldMap] = None,
                  logger: Optional[StepLogger] = None,
                  vel_from_wheels: bool = True,
+                 pose_lead_s: float = POSE_LEAD_S,
                  scan_on_start: bool = False,
                  scan_kw: Optional[Dict[str, Any]] = None,
                  clock: Callable[[], float] = time.monotonic,
@@ -151,6 +216,11 @@ class TankController:
         self.log = log or (lambda msg: None)
         self.vel_from_wheels = bool(vel_from_wheels) and hasattr(
             actuator, "wheel_speeds")
+        # Seconds to predict the pose forward before the policy and the
+        # planner read it. See POSE_LEAD_S. Clamped to something physical:
+        # a lead longer than a policy decision would be predicting past the
+        # next correction.
+        self.pose_lead_s = clamp_pose_lead(pose_lead_s)
 
         self.commands = CommandQueue()
         self.snapshots = SnapshotBuffer()
@@ -334,14 +404,34 @@ class TankController:
                     prev_xy, prev_t, prev_yaw = (x, y), self.src.t_odom, yaw
                     last_odom_t = self.src.t_odom
 
+                # THE POSE THE STEERING LOOP SEES, advanced by its own
+                # measured lateness. Computed AFTER the velocity, because it
+                # needs w, and BEFORE the planner, because the planner is
+                # part of the steering loop. The raw pose has already been
+                # used for the grid and the divergence check above and is
+                # not touched here. See _lead_pose.
+                lx, ly, lyaw = self._lead_pose((x, y, yaw), v, w)
+
                 # planning
                 if self.step % WAYPOINT_EVERY == 0:
-                    self._replan((x, y))
+                    self._replan((lx, ly))
 
                 mode = self.arbiter.mode
-                wl, wr, phase = self._command_wheels(mode, (x, y, yaw), v, w, k)
+                wl, wr, phase = self._command_wheels(mode, (lx, ly, lyaw),
+                                                     v, w, k)
                 st = self.safety.filter(wl, wr, rays)
                 self.act.set_wheel_speeds(st.wl, st.wr)
+                # obs 15/16 MUST describe the command that was applied, not
+                # the one the policy asked for. Gated on `ok` so the normal
+                # path - including ordinary cmd_to_wheels saturation, which
+                # the simulator does identically while keeping cmd_v/cmd_w
+                # pre-saturation - is byte-identical. See
+                # TankPolicyV3.set_command.
+                if self.policy is not None and st.state != STATE_OK:
+                    half = 0.5 * S.TRACK_WIDTH_EFF_M
+                    av = 0.5 * (st.wl + st.wr) * S.WHEEL_RADIUS_M
+                    aw = 0.5 * (st.wr - st.wl) * S.WHEEL_RADIUS_M / half
+                    self.policy.set_command(av * k, aw * k)
 
                 if self.logger:
                     self.logger.step(step=self.step, phase=phase, mode=mode,
@@ -359,6 +449,14 @@ class TankController:
                                      # how the model survived four months.
                                      vsrc=getattr(self.act, "vel_source_live",
                                                   None),
+                                     # The pose the policy actually steered
+                                     # on, and how far ahead of the measured
+                                     # one it was. Without these a log
+                                     # cannot say whether the correction was
+                                     # live, which is the mistake 17.3
+                                     # records about vsrc.
+                                     plead=round(self.pose_lead_s, 3),
+                                     yawp=round(lyaw, 5),
                                      i2c=self._i2c_health())
 
                 now = time.monotonic()
@@ -420,6 +518,50 @@ class TankController:
                 "fail": br.write_failures, "err": br.write_errors}
 
     # -- velocity -----------------------------------------------------------
+
+    def _lead_pose(self, pose, v: float, w: float):
+        """The pose the policy and the planner should steer on: the measured
+        one, advanced by POSE_LEAD_S of its own known lateness.
+
+        Returns (x, y, yaw). With `pose_lead_s` 0 it returns `pose`
+        unchanged, byte for byte, so this is a switchable correction and not
+        a silent behaviour edit.
+
+        WHAT MAY AND MAY NOT USE IT:
+
+          policy, planner, arrival check   YES - they read a heading error,
+                                           and a late heading error is the
+                                           overshoot (see POSE_LEAD_S)
+          grid.update / extract_rays       NO  - the cloud was registered at
+                                           the pose FAST-LIO reported, and
+                                           the simulator likewise casts its
+                                           rays from the true pose at scan
+                                           time and delivers them late
+                                           (S.LATENCY_MS_RANGE). Leading the
+                                           ray origin would desynchronise
+                                           the map from the sensor that
+                                           filled it.
+          safety.feed_pose                 NO  - the divergence check exists
+                                           to catch a lying estimator, and
+                                           it has to see the raw stream. A
+                                           predicted pose would launder
+                                           exactly the jumps it looks for.
+
+        The yaw uses the ENCODER rate, which is the honest half of the
+        proprioception: measured against the pose over the same drive it
+        came out at gain 0.95 and corr 0.968. Position advances along the
+        MIDPOINT heading, which is the second-order-correct arc rather than
+        the straight line - at 0.52 rad of turn a straight-line step is 4%
+        long and points 15 deg wrong.
+        """
+        lead = self.pose_lead_s
+        x, y, yaw = float(pose[0]), float(pose[1]), float(pose[2])
+        if lead <= 0.0:
+            return x, y, yaw
+        dyaw = max(-POSE_LEAD_MAX_RAD, min(POSE_LEAD_MAX_RAD, w * lead))
+        ds = max(-POSE_LEAD_MAX_M, min(POSE_LEAD_MAX_M, v * lead))
+        mid = yaw + 0.5 * dyaw
+        return (x + ds * math.cos(mid), y + ds * math.sin(mid), yaw + dyaw)
 
     def _vel_from_wheels(self) -> Tuple[float, float]:
         """Encoders, not pose differentiation. HANDOFF 0.3 defect 5: on a
@@ -1200,6 +1342,16 @@ def main() -> int:
     ap.add_argument("--pose-velocity", action="store_true",
                     help="differentiate the pose instead of using the wheels. "
                          "HANDOFF 0.3 defect 5 says do not.")
+    ap.add_argument("--pose-lead", type=float, default=POSE_LEAD_S,
+                    help="seconds to predict the pose forward before the "
+                         "policy and the planner read it, to cancel the "
+                         "measured FAST-LIO lag. 0 reproduces the "
+                         "pre-2026-08-24 behaviour exactly, which is the "
+                         "clean A/B if you want one drive to test one change. "
+                         "See POSE_LEAD_S: the pose is 139-407 ms old, which "
+                         "at W_MAX is 30 deg of rotation the policy cannot "
+                         "see, against a measured clean-map overshoot past "
+                         "the waypoint bearing of 17 deg median.")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--log-dir", default="logs")
     a = ap.parse_args()
@@ -1323,12 +1475,21 @@ def main() -> int:
                         name=time.strftime("drive_v3_%Y-%m-%d_%H-%M-%S.jsonl"))
     ctl = TankController(src, actuator, policy, config=cfg, world=world,
                          logger=logger, vel_from_wheels=not a.pose_velocity,
+                         pose_lead_s=a.pose_lead,
                          scan_on_start=a.scan, log=log)
+    if ctl.pose_lead_s > 0.0:
+        log(f"POSE LEAD : {ctl.pose_lead_s:.3f} s - the policy and the "
+            f"planner steer on a pose predicted forward by the measured")
+        log("            FAST-LIO lag. The grid, the rays and the divergence "
+            "check still use the raw pose. --pose-lead 0 disables.")
+    else:
+        log("POSE LEAD : OFF - the policy steers on a pose 139-407 ms old. "
+            "See CLAUDE.md 17.2 / POSE_LEAD_S.")
     logger.event("config", node="v3", checkpoint=a.checkpoint,
                  dry_run=bool(a.dry_run), floor_z=("tracked" if a.floor_z is None
                                                    else float(a.floor_z)),
                  vel_from_wheels=ctl.vel_from_wheels,
-                 vel_source=a.vel_source,
+                 vel_source=a.vel_source, pose_lead_s=ctl.pose_lead_s,
                  scan_on_start=a.scan, **cfg.snapshot())
 
     server = TankServer(ctl.snapshots, ctl.commands, map_source=ctl.map_source,

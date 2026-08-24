@@ -319,6 +319,43 @@ class TankPolicyV3:
                                require_heading, dt)
         return self.tick(dt)
 
+    def set_command(self, v: float, w: float) -> None:
+        """Force the filtered command state to what was ACTUALLY APPLIED.
+
+        obs 15/16 are `cmd_v / V_MAX` and `cmd_w / W_MAX`, and in the
+        simulator they are the dynamics' own filtered command - there is
+        nothing between the policy and the wheels that can alter it. On the
+        robot there are two such things, and both were invisible here:
+
+          the node returns (0, 0) without calling step() at all whenever
+          there is no route, no goal, or the mode is IDLE or MANUAL. The
+          EMA then FREEZES mid-turn. Measured on
+          drive_v3_2026-08-23_20-26-18: 744 steps of no_goal and 395 in one
+          leg alone, up to 8 s at a time, after which the policy resumed
+          from a command it had issued 8 s and one full spin earlier -
+          cmd_w 0.8 x 1.5 rad/s of pure history before the network's new
+          action got its 20% say.
+
+          SafetyLayer.filter strips the forward component when the forward
+          arc is blocked and keeps the pivot (safety.py case 5), and zeroes
+          both wheels on any watchdog. The policy was told it was driving
+          at 0.31 m/s through all of it.
+
+        Either way obs 15/16 described something that was not happening, in
+        exactly the regime where the tank misbehaves. This is CLAUDE.md
+        12.3 - acting on a quantity it cannot measure - one level in: the
+        quantity was measurable, it was just not measured.
+
+        NOT called for ordinary SATURATION. cmd_to_wheels scales both
+        wheels when the pair exceeds WHEEL_MAX_RADPS, and the simulator
+        does the identical thing in TankDynamics.cmd_to_wheels while
+        keeping cmd_v/cmd_w PRE-saturation. Syncing there would introduce
+        the sim-to-real gap this exists to close, so the caller gates on
+        the safety state and leaves the normal path byte-identical.
+        """
+        self.cmd_v = float(v)
+        self.cmd_w = float(w)
+
     def step_wheels(self, *args, **kwargs) -> Tuple[float, float]:
         """`step()` then the wheel arithmetic. Returns (left, right) rad/s."""
         return cmd_to_wheels(*self.step(*args, **kwargs))

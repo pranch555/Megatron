@@ -192,21 +192,35 @@ class OccupancyGrid:
 
     # -- update -------------------------------------------------------------
 
-    def update(self, points: np.ndarray, robot_xy, seen=None) -> int:
+    def update(self, points: np.ndarray, robot_xy, seen=None,
+               fade=None) -> int:
         """Fold one cloud into the grid. Returns the number of points used.
 
         points: (N, 3) float array of odom-frame XYZ, floor at z = 0.
         seen:   optional (n, n) bool of the cells THIS scan looked through.
-                Only those fade. Passing None fades the whole grid, which is
-                the old behaviour and is wrong for a sensor with a blind arc
-                - see OccupancyGridV2.update, which supplies the mask.
+                Passing None fades the whole grid, which is the old
+                behaviour and is wrong for a sensor with a blind arc - see
+                OccupancyGridV2.update, which supplies the mask.
+        fade:   optional (n, n) bool of the cells ALLOWED TO FADE, which
+                defaults to `seen` and is a SUPERSET of it. The two differ
+                only in the sensor's near field, and the distinction is the
+                fix for the phantom ring measured in
+                drive_v3_2026-08-23_20-26-18: `seen` claims a cell was
+                observed and is therefore free, and must stay conservative;
+                `fade` only declines to remember a cell FOREVER, which is a
+                far weaker claim and needs far weaker evidence. A cell that
+                can be painted but is in neither mask is immortal, and
+                because the robot drives, an immortal occupied cell follows
+                it around the map. See OccupancyGridV2._visibility.
         """
         self.recenter(robot_xy)
+        if fade is None:
+            fade = seen
         if self.decay < 1.0:
-            if seen is None:
+            if fade is None:
                 self.grid *= self.decay
             else:
-                np.multiply(self.grid, np.where(seen, self.decay, 1.0),
+                np.multiply(self.grid, np.where(fade, self.decay, 1.0),
                             out=self.grid, casting="unsafe")
 
         if points is None or len(points) == 0:

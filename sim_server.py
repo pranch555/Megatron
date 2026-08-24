@@ -432,6 +432,17 @@ def main() -> int:
     cfg = RuntimeConfig(speed_scale=a.speed)
     ctl = TankController(src, act, policy, config=cfg, world=world,
                          vel_from_wheels=True,
+                         # THE POSE LEAD MUST MATCH THE POSE'S ACTUAL AGE,
+                         # and here it is known exactly rather than measured.
+                         # SimSource publishes the CURRENT pose at ODOM_HZ,
+                         # so its only staleness is sampling: 0 to one period,
+                         # mean half of it. control_node_v3.POSE_LEAD_S 0.26
+                         # is FAST-LIO's measured lag on the real robot and
+                         # would over-predict by ~0.22 s against a source
+                         # that is not late, which would make this simulator
+                         # disagree with the robot in the one place it is
+                         # meant to stand in for it.
+                         pose_lead_s=0.5 / ODOM_HZ,
                          scan_on_start=not (a.no_scan or a.prefilled),
                          # SimSource stamps odom with the tank's own clock, so
                          # the safety layer has to age it on that clock too.

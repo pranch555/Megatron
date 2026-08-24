@@ -165,14 +165,20 @@ class OccupancyGridV2(OccupancyGrid):
         # it is what says which cells are allowed to fade. Recentre first so
         # _cells() is valid, then mark, then hand the mask down.
         self.recenter(robot_xy)
-        seen_now = self._visibility(points, robot_xy, yaw)
+        seen_now, fade_now = self._visibility(points, robot_xy, yaw)
         if seen_now is not None:
             # Before the paint pass, not after: a scan whose in-band returns
             # all sit beyond INTEGRATE_MAX_M paints nothing, but it looked
             # through everything up to them, and the validity flags need it.
+            #
+            # `observed` takes `seen_now`, NEVER `fade_now`. `observed` is
+            # what codes() renders as free and what the validity flags and
+            # world_map read, so widening it into the near field would
+            # invent free space the sensor cannot see. Only the DECAY gets
+            # the wider mask.
             self.observed |= seen_now
-        used = super().update(points, robot_xy, seen=seen_now)
-        self._accumulate_low(points, robot_xy, seen_now)
+        used = super().update(points, robot_xy, seen=seen_now, fade=fade_now)
+        self._accumulate_low(points, robot_xy, seen_now, fade=fade_now)
         self.clear_footprint(robot_xy, yaw)
         return used
 
@@ -180,6 +186,15 @@ class OccupancyGridV2(OccupancyGrid):
     # A FIX THAT WAS WRITTEN HERE AND REVERTED, 2026-08-23. Recorded so it
     # is not re-attempted, because the reasoning was sound and the
     # conclusion was still wrong.
+    #
+    # WHAT LANDED INSTEAD, 2026-08-24: the leak is closed on the DECAY side
+    # rather than the paint side. `_visibility` now returns two masks -
+    # `seen`, still floored at SENSOR_DEAD_ZONE_M and still the only thing
+    # allowed to claim free space, and `fade`, floored at RAY_MIN_M, which
+    # only permits a near cell to be FORGOTTEN. Nothing refuses a paint and
+    # nothing claims a near cell was observed, so the objection below does
+    # not apply to it. Read `_visibility`'s docstring for the discriminator
+    # that makes the weaker claim sound.
     #
     # The bug is real: the PAINT gate is `r from the ROBOT CENTRE >= 0.20`
     # (ray_extractor.SELF_RADIUS) and the CLEAR gate is `r from the SENSOR
@@ -221,12 +236,19 @@ class OccupancyGridV2(OccupancyGrid):
         """Erase the cells the robot's own body is standing on.
 
         WHY THIS HAS TO EXIST, and it is not a tidy-up. Decay only touches
-        cells in the `seen` mask, and `_visibility` builds that mask with
-        `t >= SENSOR_DEAD_ZONE_M` - the near-field disc is deliberately
-        excluded, because nothing can be seen there. So a cell that becomes
-        occupied inside 0.36 m of the sensor can NEVER decay and can NEVER
-        be re-observed. It is permanent, and because the robot drives, it
-        follows the robot around the map.
+        cells the scan looked down, and until 2026-08-24 that mask was
+        floored at `t >= SENSOR_DEAD_ZONE_M`, so a cell that became occupied
+        inside 0.36 m of the sensor could NEVER decay and could NEVER be
+        re-observed. It was permanent, and because the robot drives, it
+        followed the robot around the map.
+
+        `_visibility` now returns a second, wider `fade` mask that reaches
+        into the near field, so that ring is no longer immortal - but only
+        where a beam demonstrably passed through it, and it takes ~2.5 s to
+        forget. This still has to exist and it is still the stronger
+        statement: fading is "stop remembering", whereas this is
+        "measured empty, now". It is also instant, which matters because a
+        cell wrongly painted UNDER the tank blocks the planner immediately.
 
         Measured, drive_v3_2026-08-23_20-26-18: over five goal legs the
         nearest return fell 0.62 -> 0.40 -> 0.35 -> 0.23 -> 0.30 m and the
@@ -274,7 +296,7 @@ class OccupancyGridV2(OccupancyGrid):
         self.observed[yy, xx] = True     # it is not unknown, it is empty
         return int(m.sum())
 
-    def _accumulate_low(self, points, robot_xy, seen_now) -> None:
+    def _accumulate_low(self, points, robot_xy, seen_now, fade=None) -> None:
         """Fold returns BELOW the band floor into the low grid.
 
         Same accumulate-and-decay rule as the main grid, so a low reading
@@ -282,12 +304,19 @@ class OccupancyGridV2(OccupancyGrid):
         actually looked through fade, for the same reason the main grid does:
         the tank is blind behind itself and fading what it cannot see is not
         forgetting, it is losing information.
+
+        `fade` is the wider near-field mask and defaults to `seen_now`; the
+        low channel needs it for exactly the reason the main grid does, and
+        leaving it out would have left an immortal phantom ring in the low
+        channel after the main one was fixed. See _visibility.
         """
+        if fade is None:
+            fade = seen_now
         if self.decay < 1.0:
-            if seen_now is None:
+            if fade is None:
                 self.low *= self.decay
             else:
-                np.multiply(self.low, np.where(seen_now, self.decay, 1.0),
+                np.multiply(self.low, np.where(fade, self.decay, 1.0),
                             out=self.low, casting="unsafe")
         p = np.asarray(points, dtype=np.float32)
         keep = np.zeros(len(p), dtype=bool)
@@ -318,13 +347,60 @@ class OccupancyGridV2(OccupancyGrid):
         np.clip(self.low, 0.0, HIT_MAX, out=self.low)
 
     def _visibility(self, points: np.ndarray, robot_xy, yaw: float):
-        """Cells this scan actually looked through, (n, n) bool or None.
+        """(seen, fade) masks for this scan, each (n, n) bool, or (None, None).
 
         Returns from the cloud are binned by azimuth; the nearest return in a
         bin is where that ray stopped, and everything between the sensor and
         it was looked through. A bin with no returns is never marked, so the
         arc the tank's own body blanks stays correctly unknown rather than
         being claimed as free.
+
+        THE TWO MASKS DIFFER ONLY INSIDE SENSOR_DEAD_ZONE_M, and that is the
+        fix for the phantom ring. They answer two different questions:
+
+          seen  "was this cell OBSERVED, i.e. may I record it as free?"
+                Still floored at SENSOR_DEAD_ZONE_M. Nothing is invented.
+          fade  "may this cell be allowed to FORGET?"
+                Floored at RAY_MIN_M, so the near field is included.
+
+        Why the weaker claim needs weaker evidence, measured on
+        drive_v3_2026-08-23_20-26-18: the PAINT gate is 0.20 m from the
+        rotation centre (ray_extractor.SELF_RADIUS) and the old decay gate
+        was 0.36 m from the SENSOR, which sits 0.0575 m further forward. A
+        cell between those two surfaces - a ring 0.14 to 0.36 m out,
+        17 to 22 cm wide depending on bearing - could be painted and could
+        never be decayed, re-observed or erased. It was immortal, and
+        because the robot drives, an immortal occupied cell follows the
+        robot around the map. The tank drove itself into a cage: parked in
+        the same spot 4 minutes apart, the nearest fan return read 0.70 m
+        at t=40 s and 0.15 m at t=280 s, on a tank that had not moved for
+        60 s. 100% of the last minute's steps had something inside the
+        0.30 m safety stop.
+
+        AND THE FADE MASK IS NOT A BLANKET. It is still built from the same
+        per-bearing ray stops, so a near cell only fades when a beam
+        DEMONSTRABLY PASSED THROUGH IT and stopped further out. The near
+        returns themselves are excluded from the anchor set below, so a real
+        object at 0.20 m that blocks the beam leaves its bearing bin with no
+        anchor at all and its cells are NOT faded. A phantom lets the beam
+        through, so its bin has a far anchor and it IS faded. That is a real
+        discriminator, not a guess: the L2 sits ~0.25 m up tilted 29.719 deg
+        down, so a beam that reaches 1.5 m passes through 0.20 m range at
+        about 0.217 m of height - inside the 0.07 to 0.35 m band, which is
+        exactly where a tall near obstacle would have stopped it.
+
+        This is deliberately NOT the fix that was written here and reverted
+        on 2026-08-23 (see the note above clear_footprint). That one made
+        the PAINT gate match the clear gate and blinded the tank to
+        anything tall at 0.15 to 0.36 m. Nothing here refuses a paint, and
+        nothing here claims a near cell was seen. Fading is gradual and
+        reversible - a real obstacle that keeps being hit gains
+        HIT_INCREMENT 1.0 per scan against a DECAY of 0.98 and does not
+        move - while an unrenewed cell at HIT_MAX takes ~25 scans (2.5 s)
+        to fall below OCCUPIED_AT. An obstacle closing from the 0.32 m
+        where a 7 cm object goes blind to the 0.21 m swept radius takes
+        3.5 scans at V_MAX, so the memory that matters outlasts the
+        approach by 7x.
         """
         p = np.asarray(points, dtype=np.float32)
         z = p[:, 2]
@@ -341,7 +417,7 @@ class OccupancyGridV2(OccupancyGrid):
         keep &= (dxs * dxs + dys * dys) >= (SENSOR_DEAD_ZONE_M ** 2)
         p = p[keep]
         if len(p) == 0:
-            return None
+            return None, None
 
         dx = p[:, 0] - sx
         dy = p[:, 1] - sy
@@ -355,7 +431,7 @@ class OccupancyGridV2(OccupancyGrid):
         np.minimum.at(nearest, b, rng.astype(np.float32))
         live = np.isfinite(nearest)
         if not live.any():
-            return None
+            return None, None
 
         ang = self._bin_mid[live]
         stop = np.minimum(nearest[live], MARK_MAX_M)
@@ -367,11 +443,17 @@ class OccupancyGridV2(OccupancyGrid):
         # and nothing inside the sensor's dead disc was truly sampled - the
         # tilted beams pass over that region (sensor_fan.SENSOR_DEAD_ZONE_M),
         # so claiming visibility there invents observations.
-        seen = (inside & (t[None, :] <= stop[:, None] + 0.5 * self.res)
-                & (t[None, :] >= SENSOR_DEAD_ZONE_M))
+        reached = inside & (t[None, :] <= stop[:, None] + 0.5 * self.res)
+        seen = reached & (t[None, :] >= SENSOR_DEAD_ZONE_M)
+        # RAY_MIN_M, not 0: the ray march already starts there, and cells
+        # closer than that to the sensor are the robot's own body, which
+        # clear_footprint erases outright from positive evidence.
+        fade = reached & (t[None, :] >= RAY_MIN_M)
         out = np.zeros((self.n, self.n), dtype=bool)
         out[iy[seen], ix[seen]] = True
-        return out
+        out_fade = np.zeros((self.n, self.n), dtype=bool)
+        out_fade[iy[fade], ix[fade]] = True
+        return out, out_fade
 
     # -- extraction ---------------------------------------------------------
 

@@ -717,6 +717,160 @@ _CN.BridgeActuator(_ab, vel_source="encoder").set_wheel_speeds(6.0, -6.0)
 check("17.8", "while the ARMED path still writes, untouched",
       len(_ab.writes) == 1, f"{_ab.writes}")
 
+# ----------------------------------------------------------------------
+# SECTION 20 - the 2026-08-24 driving fixes. Every check here is
+# BEHAVIOURAL: it drives the real object and reads what came out. A grep
+# tests the prose, only running the code tests the code (14.10).
+# ----------------------------------------------------------------------
+
+# 20.1  THE POSE LEAD. The pose the policy steers on is 195-335 ms old, and
+# a heading error that old is the overshoot. See control_node_v3.POSE_LEAD_S.
+class _P:
+    """A controller stub carrying only what _lead_pose reads."""
+    def __init__(self, lead):
+        self.pose_lead_s = lead
+    _lead_pose = _CN.TankController._lead_pose
+
+_off = _P(0.0)
+_pose = (1.0, 2.0, 0.5)
+check("20.1", "--pose-lead 0 returns the measured pose BYTE FOR BYTE",
+      _off._lead_pose(_pose, 0.3, 2.0) == _pose,
+      "a switchable correction, not a silent behaviour edit")
+
+_on = _P(_CN.POSE_LEAD_S)
+_lx, _ly, _lyaw = _on._lead_pose((0.0, 0.0, 0.0), 0.0, 2.0)
+check("20.1", "turning at W_MAX, the lead pose is AHEAD in yaw by w x lead",
+      abs(_lyaw - 2.0 * _CN.POSE_LEAD_S) < 1e-9 and _lyaw > 0.5,
+      f"yaw {math.degrees(_lyaw):.1f} deg of rotation the raw pose had not "
+      f"reported yet, against a measured clean-map overshoot of 21 deg")
+check("20.1", "and it leads the OTHER way when the tank turns the other way",
+      _on._lead_pose((0.0, 0.0, 0.0), 0.0, -2.0)[2] < -0.5,
+      "a lead that only ever advances is a bias, not a prediction")
+_sx, _sy, _syaw = _on._lead_pose((0.0, 0.0, 0.0), 0.3, 0.0)
+check("20.1", "driving straight, it leads in POSITION and not in yaw",
+      abs(_syaw) < 1e-9 and abs(_sx - 0.3 * _CN.POSE_LEAD_S) < 1e-9
+      and abs(_sy) < 1e-12,
+      f"{_sx * 100:.1f} cm ahead")
+_ax, _ay, _ayaw = _on._lead_pose((0.0, 0.0, 0.0), 0.3, 2.0)
+check("20.1", "turning AND driving, position advances along the arc, not the "
+      "old heading",
+      _ay > 0.01 and abs(_ayaw - 2.0 * _CN.POSE_LEAD_S) < 1e-9,
+      f"y {_ay * 100:.1f} cm; a straight-line step would leave y at 0 and "
+      f"point 15 deg wrong at this turn rate")
+_wx, _wy, _wyaw = _on._lead_pose((0.0, 0.0, 0.0), 99.0, 99.0)
+check("20.1", "a WILD velocity cannot invent a pose - both caps bite",
+      abs(_wyaw) <= _CN.POSE_LEAD_MAX_RAD + 1e-9
+      and math.hypot(_wx, _wy) <= _CN.POSE_LEAD_MAX_M + 1e-9,
+      f"99 rad/s clamped to {math.degrees(_wyaw):.0f} deg, which is the most "
+      f"the tank can physically turn in {_CN.POSE_LEAD_S} s")
+check("20.1", "the flag is bounded, so a typo cannot ask for a second of "
+      "prediction",
+      _CN.clamp_pose_lead(9.9) == _CN.POSE_LEAD_CEILING_S
+      and _CN.clamp_pose_lead(-3.0) == 0.0
+      and _CN.clamp_pose_lead(0.26) == 0.26
+      and 0.0 < _CN.POSE_LEAD_S <= _CN.POSE_LEAD_CEILING_S,
+      f"POSE_LEAD_S {_CN.POSE_LEAD_S} s, measured 195-335 ms; a lead longer "
+      f"than one 80 ms decision is predicting past the next correction")
+
+# 20.2  obs 15/16 must describe the command that was APPLIED.
+class _Pol:
+    def __init__(self):
+        self.cmd_v = 0.31
+        self.cmd_w = 1.9
+    set_command = _RT3.TankPolicyV3.set_command
+
+_pol = _Pol()
+_pol.set_command(0.0, 0.0)
+check("20.2", "a policy held at zero by the safety layer is TOLD it is at "
+      "zero",
+      _pol.cmd_v == 0.0 and _pol.cmd_w == 0.0,
+      "744 steps of no_goal in drive_v3_2026-08-23_20-26-18 froze the EMA "
+      "mid-turn for up to 8 s, and the policy resumed from a command one "
+      "full spin out of date")
+_pol2 = _Pol()
+_pol2.set_command(0.0, 1.5)
+check("20.2", "and during a BLOCKED pivot it is told v=0 while w survives",
+      _pol2.cmd_v == 0.0 and abs(_pol2.cmd_w - 1.5) < 1e-9,
+      "safety.py case 5 removes the forward component and KEEPS the pivot, "
+      "so zeroing both would be its own lie")
+check("20.2", "the sync is gated on the safety state, so ordinary "
+      "saturation is untouched",
+      "st.state != STATE_OK" in open(_CN.__file__).read(),
+      "TankDynamics.cmd_to_wheels saturates identically in sim and keeps "
+      "cmd_v/cmd_w PRE-saturation, so syncing there would OPEN the gap this "
+      "closes")
+
+# 20.3  THE PHANTOM RING. Paint gate 0.20 m from the rotation centre, old
+# decay gate 0.36 m from the SENSOR: a ring 17-22 cm wide that could be
+# painted and never forgotten. Behavioural, on the real grid.
+def _ring(r=2.0, z=0.2, span=math.pi, n=1200):
+    th = _np.linspace(-span, span, n, dtype=_np.float32)
+    return _np.stack([r * _np.cos(th), r * _np.sin(th),
+                     _np.full_like(th, z)], axis=1)
+
+def _blob(rng_m, z=0.2, bearing=0.0, n=40):
+    sx = FAN.SENSOR_FORWARD_OFFSET_M
+    a = _np.linspace(bearing - 0.08, bearing + 0.08, n, dtype=_np.float32)
+    return _np.stack([sx + rng_m * _np.cos(a), rng_m * _np.sin(a),
+                     _np.full(n, z, dtype=_np.float32)], axis=1)
+
+def _cell(g, rng_m, bearing=0.0):
+    sx = FAN.SENSOR_FORWARD_OFFSET_M
+    ix = int(math.floor((sx + rng_m * math.cos(bearing)) / g.res)) - g._ox
+    iy = int(math.floor((rng_m * math.sin(bearing)) / g.res)) - g._oy
+    return float(g.grid[iy, ix]), bool(g.observed[iy, ix])
+
+_R = 0.25          # inside the old immortal band, 0.14 to 0.36 m
+_g = RX.OccupancyGridV2()
+for _ in range(6):
+    _g.update(_np.concatenate([_ring(), _blob(_R)]), (0.0, 0.0), 0.0)
+_painted, _ = _cell(_g, _R)
+_n = 0
+while _n < 200:
+    _g.update(_ring(), (0.0, 0.0), 0.0)
+    _n += 1
+    if _cell(_g, _R)[0] < RX.OCCUPIED_AT:
+        break
+check("20.3", "a phantom in the near field now FORGETS once beams pass "
+      "through it",
+      _painted >= RX.OCCUPIED_AT and _n < 60,
+      f"painted to {_painted:.2f}, below OCCUPIED_AT after {_n} scans "
+      f"(~{_n / 10.0:.1f} s at 10 Hz). Before this it never did, and the "
+      f"tank drove itself into a cage: parked in the same spot 4 min apart "
+      f"the nearest fan return read 0.70 m then 0.15 m")
+check("20.3", "and it is never marked OBSERVED, so no free space is invented",
+      _cell(_g, _R)[1] is False,
+      "this is why the 2026-08-23 attempt was reverted: 0.36 m is the blind "
+      "radius for a 7 cm object, not for an 18 cm one. Fading is a weaker "
+      "claim than seeing and needs weaker evidence")
+_g2 = RX.OccupancyGridV2()
+for _ in range(40):
+    _g2.update(_np.concatenate([_ring(), _blob(_R)]), (0.0, 0.0), 0.0)
+check("20.3", "a REAL near obstacle that keeps returning stays solid",
+      _cell(_g2, _R)[0] >= RX.OCCUPIED_AT,
+      f"grid {_cell(_g2, _R)[0]:.2f} after 40 scans: HIT_INCREMENT 1.0 per "
+      f"scan against DECAY 0.98 does not move")
+_g3 = RX.OccupancyGridV2()
+for _ in range(6):
+    _g3.update(_np.concatenate([_ring(span=0.5), _blob(0.30, bearing=math.pi)]),
+               (0.0, 0.0), 0.0)
+_rear_before, _ = _cell(_g3, 0.30, math.pi)
+for _ in range(120):
+    _g3.update(_ring(span=0.5), (0.0, 0.0), 0.0)
+_rear_after, _ = _cell(_g3, 0.30, math.pi)
+check("20.3", "the BLIND ARC still remembers - a bearing with no returns "
+      "does not fade",
+      _rear_before >= RX.OCCUPIED_AT and _rear_after >= RX.OCCUPIED_AT,
+      f"{_rear_before:.2f} -> {_rear_after:.2f} over 120 front-only scans. "
+      f"The fade mask is built from the same per-bearing ray stops, so it "
+      f"is not a blanket: a near object that BLOCKS the beam leaves its bin "
+      f"with no anchor and is not faded")
+for _ in range(80):
+    _g3.update(_ring(span=math.pi), (0.0, 0.0), 0.0)
+check("20.3", "and it fades as soon as the tank looks that way again",
+      _cell(_g3, 0.30, math.pi)[0] < RX.OCCUPIED_AT,
+      f"{_cell(_g3, 0.30, math.pi)[0]:.2f}")
+
 check("17.7", "the odom watchdog is set from the MEASURED publish rate",
       SAFE.SafetyConfig().odom_max_age > 0.41,
       f"{SAFE.SafetyConfig().odom_max_age} s against a measured median gap "

@@ -1,0 +1,409 @@
+"""analyse_drive.py - read a drive log and say WHY the tank steered badly.
+
+    python3 analyse_drive.py logs/drive_v3_2026-08-23_20-26-18.jsonl
+
+Five measurements, each of which separates one candidate cause from another.
+It exists because four of this project's diagnoses have been log INFERENCES
+that a bench measurement then killed (CLAUDE.md 16.7), and the common thread
+was reading an aggregate without the control that makes it mean something.
+Every table here carries its own control.
+
+  1. MAP CAGE          is the nearest return growing closer with DISTANCE
+                       DRIVEN, and does it survive a full stop? If so it is
+                       MEMORY, not geometry - the room did not change, the
+                       map did. Distance comes from the ENCODERS: the first
+                       version of this section summed pose deltas and was
+                       therefore told the tank had travelled 26.9 m over a
+                       stretch it spent latched in ESTOP, which is the
+                       construction CLAUDE.md 16.1 retired. It also binned
+                       by log DURATION over ten, so an 84-minute log with
+                       eight minutes of driving got 505 s buckets and the
+                       whole ramp collapsed into bucket one - and it then
+                       printed "the near returns are real geometry" about a
+                       map that had gone from 1.35 m to 0.10 m. Every
+                       statistic here now also excludes steps where the
+                       estimator is dead or the pose is frozen, and the
+                       section REFUSES a verdict rather than guessing when
+                       there is no clean baseline or under 2 m of driving.
+  2. STEERING SIGN     does the policy turn toward the waypoint? Split by
+                       whether the map is clean, because a frame or sign bug
+                       fails in BOTH halves and a map fault only in one.
+  3. OVERSHOOT         how far past the waypoint bearing does it go after
+                       crossing it? Reported separately for a clean and a
+                       caged map, for the same reason.
+  4. POSE LAG          cross-correlate the pose-differenced yaw rate against
+                       obs 14. Only peaks strictly INSIDE the sweep are
+                       reported: a near-constant-rate spin makes the
+                       correlation monotone, so a boundary peak is a window
+                       artefact and not a lag. That distinction is the whole
+                       reason POSE_LEAD_S is 0.26 and not 0.46.
+  5. TURN AND DRIVE    does forward speed actually depend on heading error,
+                       or are the two commands independent?
+
+Reads the same jsonl step_logger writes. Needs numpy, nothing else.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+from collections import Counter
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, "sim"))
+import tank_spec_sim as S                                    # noqa: E402
+import sensor_fan as FAN                                     # noqa: E402
+
+R_WHEEL = S.WHEEL_RADIUS_M
+TRACK = S.TRACK_WIDTH_EFF_M
+
+
+def load(path):
+    steps, events = [], []
+    with open(path) as f:
+        for line in f:
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if d.get("type") == "step":
+                steps.append(d)
+            elif d.get("type") == "event":
+                events.append(d)
+    return steps, events
+
+
+class Drive:
+    """Vectorised view of one log, plus the quantities the log does not store.
+
+    `wl`/`wr` are what the safety layer APPLIED, so inverting them recovers
+    the command the tank actually received rather than the one the policy
+    asked for - which is the number that explains the motion.
+    """
+
+    def __init__(self, steps, events):
+        self.steps = steps
+        self.events = events
+        g = lambda k, d=0.0: np.array([s.get(k, d) for s in steps], float)
+        self.t = g("t")
+        self.x, self.y, self.yaw = g("x"), g("y"), g("yaw")
+        self.v, self.w = g("v"), g("w")
+        self.wl, self.wr = g("wl"), g("wr")
+        self.mode = np.array([s.get("mode", "") for s in steps])
+        self.state = np.array([s.get("state", "") for s in steps])
+        self.uyaw = np.unwrap(self.yaw)
+        self.v_cmd = 0.5 * (self.wl + self.wr) * R_WHEEL
+        self.w_cmd = (self.wr - self.wl) * R_WHEEL / TRACK
+        n_fan = FAN.N_FAN
+        self.min_fan = np.array([min(s["rays"][:n_fan]) if s.get("rays")
+                                 else np.inf for s in steps])
+        self.min_all = np.array([min(s["rays"]) if s.get("rays") else np.inf
+                                 for s in steps])
+        self.n_wps = np.array([len(s.get("wps") or ()) for s in steps])
+        self.wp_bear = np.full(len(steps), np.nan)
+        for i, s in enumerate(steps):
+            wps = s.get("wps") or ()
+            if wps:
+                b = math.atan2(wps[0][1] - self.y[i], wps[0][0] - self.x[i])
+                self.wp_bear[i] = (b - self.yaw[i] + math.pi) % (2 * math.pi) \
+                    - math.pi
+        # DISTANCE DRIVEN, INTEGRATED FROM THE ENCODERS, not summed from the
+        # pose. CLAUDE.md 16.1 retired pose-summed |delta| as a distance
+        # measure and this tool walked straight back into it: on
+        # drive_v3_2026-08-23_23-35-45 the pose claims 26.9 m of travel over
+        # a stretch the tank spent latched in ESTOP, while the encoders
+        # correctly say 0.000 m. A cage diagnosis keyed to a distance that
+        # grows while the tank is parked cannot work.
+        dt = np.diff(self.t, prepend=self.t[0])
+        np.clip(dt, 0.0, 0.5, out=dt)
+        self.driven = np.cumsum(np.abs(self.v) * dt)
+        # IS THE ESTIMATOR ALIVE? Two independent signs, because either alone
+        # misses cases: the watchdog's own verdict, and a pose that has not
+        # changed in over a second (the loop runs at 50 Hz against odom at
+        # 12, so ~4 identical steps in a row is normal and 50 is not).
+        self.dead_odom = self.state == "watchdog_odom"
+        frozen = np.zeros(len(self.t), bool)
+        last_change = self.t[0]
+        for i in range(1, len(self.t)):
+            if (self.x[i] != self.x[i - 1] or self.y[i] != self.y[i - 1]
+                    or self.yaw[i] != self.yaw[i - 1]):
+                last_change = self.t[i]
+            frozen[i] = (self.t[i] - last_change) > 1.0
+        self.pose_frozen = frozen
+
+        # centred yaw rate from the pose: unbiased in TIME, unlike a trailing
+        # difference, which matters for the lag estimate in section 4
+        self.w_pose = np.full(len(steps), np.nan)
+        h = 5
+        for i in range(h, len(steps) - h):
+            dt = self.t[i + h] - self.t[i - h]
+            if 0.0 < dt < 1.0:
+                self.w_pose[i] = (self.uyaw[i + h] - self.uyaw[i - h]) / dt
+
+    def auto_segments(self, min_len=100):
+        idx = np.where((self.mode == "AUTO") | (self.mode == "EXPLORE"))[0]
+        if not len(idx):
+            return []
+        out, a, prev = [], idx[0], idx[0]
+        for i in idx[1:]:
+            if i != prev + 1:
+                out.append((a, prev))
+                a = i
+            prev = i
+        out.append((a, prev))
+        return [(p, q) for p, q in out if q - p >= min_len]
+
+
+MAX_WINDOWS = 24                 # printed; the rest is elided out loud
+
+
+def sec_map_cage(d):
+    print("\n1. IS THE MAP CAGING THE TANK?")
+    print("   The x axis is DISTANCE DRIVEN, from the encoders. That is the")
+    print("   axis the question lives on - a cage accumulates as the robot")
+    print("   moves - and it is the only one immune to the estimator, which")
+    print("   claims metres of travel on a parked tank (CLAUDE.md 16.1).")
+
+    total = d.driven[-1]
+    if total < 2.0:
+        print(f"\n   NO VERDICT: the tank drove {total:.2f} m in this log. "
+              f"Under 2 m there is nothing to accumulate.")
+        return
+    step = max(1.0, total / 12.0)
+    print(f"\n     driven          nearest fan ray        estimator   modes")
+    edges = np.arange(0.0, total + step, step)
+    for lo in edges[:-1]:
+        m = (d.driven >= lo) & (d.driven < lo + step)
+        if m.sum() < 5:
+            continue
+        dead = np.mean(d.dead_odom[m] | d.pose_frozen[m])
+        print(f"   {lo:5.1f}-{lo + step:<5.1f} m    med {np.median(d.min_fan[m]):4.2f}"
+              f"   min {d.min_fan[m].min():4.2f}      "
+              f"{'DEAD ' + str(int(dead * 100)) + '%' if dead > 0.2 else 'ok':9s}  "
+              f"{'/'.join(sorted(set(d.mode[m])))[:26]}")
+
+    # THE TEST. Baseline before the tank has gone anywhere, against the state
+    # once it has driven. Both taken from steps with a LIVE estimator, or the
+    # comparison is between two different sensors.
+    live = ~(d.dead_odom | d.pose_frozen)
+    base = live & (d.driven < 1.0)
+    if base.sum() < 20:
+        print("\n   NO VERDICT: no live stretch before the tank had driven 1 m,")
+        print("   so there is no clean baseline in this log to compare against.")
+        return
+    b = float(np.median(d.min_fan[base]))
+    print(f"\n   BASELINE, live estimator, before 1 m driven: "
+          f"nearest fan ray {b:.2f} m")
+    worst, worst_at = b, 0.0
+    for lo in edges[:-1]:
+        m = live & (d.driven >= lo) & (d.driven < lo + step)
+        if m.sum() < 20:
+            continue
+        v = float(np.median(d.min_fan[m]))
+        if v < worst:
+            worst, worst_at = v, lo
+    print(f"   WORST afterwards:                            "
+          f"nearest fan ray {worst:.2f} m at {worst_at:.1f} m driven")
+    ratio = b / max(worst, 1e-6)
+
+    # DOES IT SURVIVE A STOP? That is what separates memory from geometry.
+    stopped = live & (np.abs(d.v) < 0.01) & (d.driven > 1.0)
+    tail = ""
+    if stopped.sum() > 100:
+        sv = float(np.median(d.min_fan[stopped]))
+        tail = (f"\n   AND WHILE STOPPED after driving: {sv:.2f} m over "
+                f"{stopped.sum()} steps - a near return that survives a full "
+                f"stop\n   cannot be something the tank is approaching.")
+
+    if ratio >= 2.0:
+        print(f"\n   -> {ratio:.1f}x CLOSER after driving, on a map that started "
+              f"clean.{tail}")
+        print("   That is MEMORY, not geometry: the room did not change, the "
+              "map did.")
+    elif ratio >= 1.3:
+        print(f"\n   -> {ratio:.1f}x closer after driving.{tail}")
+        print("   Suggestive but not decisive. Drive further before reading "
+              "anything into it.")
+    else:
+        print(f"\n   -> no growth ({ratio:.1f}x). The near returns behave like "
+              f"real geometry.{tail}")
+
+
+def sec_sign(d, clean=0.35):
+    print(f"\n2. DOES THE POLICY TURN TOWARD THE WAYPOINT?")
+    print(f"   Split on whether the map is clean. A frame or sign bug fails in")
+    print(f"   BOTH rows; a map fault only in the caged one. 50% is a coin flip.")
+    auto = (((d.mode == "AUTO") | (d.mode == "EXPLORE")) & (d.n_wps > 0)
+            & ~(d.dead_odom | d.pose_frozen))
+    turning = np.abs(d.w_cmd) > 0.20
+    print("\n     map              n     toward wp   |wp bearing|   |w_cmd|   v_cmd")
+    for label, m in (("clean  >= %.2f m" % clean, d.min_all >= clean),
+                     ("caged   < %.2f m" % clean, d.min_all < clean)):
+        mm = auto & turning & m
+        if mm.sum() < 20:
+            print(f"     {label}  n={mm.sum()} too few")
+            continue
+        agree = np.mean(np.sign(d.w_cmd[mm]) == np.sign(d.wp_bear[mm]))
+        print(f"     {label}  {mm.sum():5d}     {agree * 100:5.1f}%      "
+              f"{math.degrees(np.abs(d.wp_bear[mm]).mean()):6.1f} deg   "
+              f"{np.abs(d.w_cmd[mm]).mean():.2f}     {d.v_cmd[mm].mean():+.3f}")
+
+
+def sec_overshoot(d, clean=0.35):
+    print("\n3. HOW FAR PAST ITS TARGET HEADING DOES IT GO?")
+    print("   Peak |waypoint bearing| reached after each zero crossing.")
+    auto = (((d.mode == "AUTO") | (d.mode == "EXPLORE")) & (d.n_wps > 0)
+            & ~(d.dead_odom | d.pose_frozen))
+    print("\n     map            crossings   median   p90    max")
+    for label, m in (("clean", d.min_all >= clean), ("caged", d.min_all < clean)):
+        sel = np.where(auto & m)[0]
+        over = []
+        for k in range(len(sel) - 1):
+            i, j = sel[k], sel[k + 1]
+            if j != i + 1 or abs(d.wp_bear[i]) > 1.0:
+                continue
+            if np.sign(d.wp_bear[i]) == np.sign(d.wp_bear[j]):
+                continue
+            sg, pk = np.sign(d.wp_bear[j]), 0.0
+            for q in range(j, min(j + 200, len(d.wp_bear))):
+                if np.isnan(d.wp_bear[q]) or np.sign(d.wp_bear[q]) != sg:
+                    break
+                pk = max(pk, abs(d.wp_bear[q]))
+            over.append(math.degrees(pk))
+        if not over:
+            print(f"     {label:<10s}   none")
+            continue
+        o = np.array(over)
+        print(f"     {label:<10s}   {len(o):7d}   {np.median(o):6.0f}  "
+              f"{np.percentile(o, 90):5.0f}  {o.max():5.0f}")
+
+
+def sec_pose_lag(d, max_lag_steps=30):
+    print("\n4. HOW OLD IS THE POSE THE POLICY STEERS ON?")
+    print("   obs 14 is the encoder rate, ~75 ms old. The pose-differenced")
+    print("   rate is centred, so the lead between them IS the pose lag minus")
+    print("   that 75 ms. A peak at the EDGE of the sweep is a window")
+    print("   artefact - a steady spin correlates at every lag - and is")
+    print("   reported as untrustworthy rather than used.")
+    print("\n     segment            peak lead   corr   gain   verdict")
+    good = []
+    for a, b in d.auto_segments():
+        wo, wa = d.w[a:b + 1], d.w_pose[a:b + 1]
+        cs = []
+        for lag in range(max_lag_steps + 1):
+            o = wo[:len(wo) - lag] if lag else wo
+            aa = wa[lag:] if lag else wa
+            k = ~np.isnan(aa)
+            cs.append(np.corrcoef(o[k], aa[k])[0, 1] if k.sum() > 100
+                      else np.nan)
+        cs = np.array(cs)
+        if np.all(np.isnan(cs)):
+            continue
+        p = int(np.nanargmax(cs))
+        dt = np.median(np.diff(d.t[a:b + 1]))
+        interior = 0 < p < max_lag_steps
+        k = ~np.isnan(wa)
+        o = wo[:len(wo) - p] if p else wo
+        aa = wa[p:] if p else wa
+        kk = ~np.isnan(aa)
+        gain = np.polyfit(o[kk], aa[kk], 1)[0] if kk.sum() > 100 else np.nan
+        ms = p * dt * 1000.0
+        verdict = "usable" if interior and cs[p] > 0.85 else (
+            "AT BOUNDARY - artefact" if not interior else "corr too low")
+        print(f"     {d.t[a]:6.0f}-{d.t[b]:<6.0f}s      {ms:6.0f} ms  "
+              f"{cs[p]:.3f}  {gain:5.2f}   {verdict}")
+        if verdict == "usable":
+            good.append(ms)
+    if good:
+        print(f"\n     usable leads {', '.join(f'{m:.0f}' for m in good)} ms, "
+              f"+ half the {S_WINDOW * 1000:.0f} ms encoder window")
+        print(f"     => POSE AGE AT THE POLICY "
+              f"{min(good) + S_WINDOW * 500:.0f} to "
+              f"{max(good) + S_WINDOW * 500:.0f} ms")
+        print(f"        at W_MAX {S.W_MAX} rad/s that is "
+              f"{math.degrees(S.W_MAX * (np.mean(good) / 1000 + S_WINDOW / 2)):.0f}"
+              f" deg of rotation it cannot see")
+    else:
+        print("\n     no segment gave a trustworthy peak. Do not read a lag "
+              "out of this log.")
+
+
+S_WINDOW = 0.15          # motor_bridge.SPEED_WINDOW_S
+
+
+def sec_turn_and_drive(d):
+    print("\n5. IS FORWARD SPEED GATED ON HEADING ERROR, OR INDEPENDENT OF IT?")
+    print("   If v_cmd does not fall as the heading error grows, the tank is")
+    print("   being told to turn and to drive at the same time.")
+    auto = (((d.mode == "AUTO") | (d.mode == "EXPLORE")) & (d.n_wps > 0)
+            & ~(d.dead_odom | d.pose_frozen))
+    print("\n     |wp bearing|      n    mean v_cmd   mean |w_cmd|   driving on")
+    for lo, hi in ((0, 15), (15, 45), (45, 90), (90, 135), (135, 180)):
+        m = auto & (np.degrees(np.abs(d.wp_bear)) >= lo) \
+            & (np.degrees(np.abs(d.wp_bear)) < hi)
+        if m.sum() < 20:
+            continue
+        print(f"       {lo:3d}-{hi:3d} deg    {m.sum():5d}     "
+              f"{d.v_cmd[m].mean():+.3f}       {np.abs(d.w_cmd[m]).mean():.2f}"
+              f"         {np.mean(d.v_cmd[m] > 0.15) * 100:4.0f}%")
+
+
+def sec_header(d, path):
+    cfg = next((e for e in d.events if e.get("kind") == "config"), {})
+    print("=" * 74)
+    print(f"{os.path.basename(path)}   {len(d.steps)} steps, "
+          f"{d.t[-1] - d.t[0]:.0f} s")
+    print("=" * 74)
+    print(f"  checkpoint  {cfg.get('checkpoint', '?')}")
+    print(f"  vel source  {cfg.get('vel_source', '?')}   "
+          f"pose lead {cfg.get('pose_lead_s', 'ABSENT (pre-2026-08-24 node)')}")
+    print(f"  stop dist   {cfg.get('stop_distance', '?')}   "
+          f"arrival {cfg.get('arrival_radius', '?')}   "
+          f"speed {cfg.get('speed_scale', '?')}")
+    vs = Counter(s.get("vsrc") for s in d.steps)
+    print(f"  vsrc live   {dict(vs)}")
+    worst = {}
+    for s in d.steps:
+        for k, val in (s.get("i2c") or {}).items():
+            worst[k] = max(worst.get(k, 0), val)
+    print(f"  i2c         {worst or 'not logged'}")
+    print(f"  modes       {dict(Counter(d.mode))}")
+    print(f"  states      {dict(Counter(d.state).most_common(6))}")
+    for a, b in d.auto_segments():
+        rot = math.degrees(np.abs(np.diff(d.uyaw[a:b + 1])).sum())
+        pl = np.hypot(np.diff(d.x[a:b + 1]), np.diff(d.y[a:b + 1])).sum()
+        net = math.hypot(d.x[b] - d.x[a], d.y[b] - d.y[a])
+        print(f"  AUTO {d.t[a]:6.1f}-{d.t[b]:<6.1f}s  rotated {rot:5.0f} deg "
+              f"over {pl:4.2f} m ({rot / max(pl, 1e-3):4.0f} deg/m), "
+              f"net displacement {net:4.2f} m")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("log")
+    ap.add_argument("--clean", type=float, default=0.35,
+                    help="min ray above which the map counts as clean (m)")
+    a = ap.parse_args()
+    steps, events = load(a.log)
+    if len(steps) < 50:
+        print(f"{a.log}: only {len(steps)} step records, nothing to measure")
+        return 1
+    d = Drive(steps, events)
+    sec_header(d, a.log)
+    sec_map_cage(d)
+    sec_sign(d, a.clean)
+    sec_overshoot(d, a.clean)
+    sec_pose_lag(d)
+    sec_turn_and_drive(d)
+    print()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

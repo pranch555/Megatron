@@ -3,16 +3,29 @@
 Autonomous tracked tank: LiDAR navigation via hierarchical RL trained in Isaac Lab,
 deploying to a Jetson Orin Nano.
 
-> **START A NEW SESSION BY READING SECTION 19 OF THIS FILE**, then 17, then
-> 16. Section 19 (2026-08-23 night) is the newest state and it is the one
-> that matters: the tank was structurally BLIND to anything tall within
-> 0.29 m of the sensor, because FAST-LIO's `preprocess.blind` was 0.3 and
-> deleted those returns before the cloud was ever published. That value
-> lives in the ROS workspace, OUTSIDE this repo and outside version
-> control. It is now 0.10 and `run_tank.sh` refuses to arm the motors if it
-> drifts back. Section 19.7 is the open list.
+> **START A NEW SESSION BY READING SECTION 20 OF THIS FILE**, then 19, then
+> 17. Section 20 (2026-08-24) is the newest state and it is the one that
+> matters: **the tank was being caged by its own occupancy grid.** Cells in
+> a ring 0.14 to 0.36 m out could be painted and never cleared, so it laid
+> down phantom obstacles as it drove and then executed the trained
+> wedge-escape manoeuvre against a wedge that did not exist. That is the
+> erratic turning. Parked in the same spot four minutes apart, the nearest
+> return read 0.70 m and then 0.15 m on a tank that had not moved.
+> `_visibility` now returns a separate FADE mask so the ring can be
+> forgotten without any free space being invented, and the pose the policy
+> steers on is predicted forward by its measured 0.26 s of lateness.
+> Section 20.8 is what to do next, and it is a two-minute drive.
 >
-> Section 17 (2026-08-23 day) is the previous state: `model_1999` drove, avoided obstacles well, and could
+> Section 19 (2026-08-23 night) is the previous state: the tank was
+> structurally BLIND to anything tall within 0.29 m of the sensor, because
+> FAST-LIO's `preprocess.blind` was 0.3 and deleted those returns before the
+> cloud was ever published. That value lives in the ROS workspace, OUTSIDE
+> this repo and outside version control. It is now 0.10 and `run_tank.sh`
+> refuses to arm the motors if it drifts back. **19.6b predicted section
+> 20's fault** and listed it as the next item; it turned out to be the whole
+> story.
+>
+> Section 17 (2026-08-23 day): `model_1999` drove, avoided obstacles well, and could
 > not hold a heading. Four defects were measured, three of which had never
 > been modelled in the simulator at all, and the largest of them is that
 > the policy's own yaw rate on the robot is a model of its own COMMAND
@@ -3541,3 +3554,291 @@ finding, before and after, from four captures on the bench.
 
 NOT verified: nothing has been driven since the change. **The retrain is
 untouched and unnecessary for this** - the fault was never in the policy.
+
+---
+
+## 20. THE TANK WAS CAGED BY ITS OWN MAP (2026-08-24)
+
+`SESSION_2026-08-24_turning.md` is the full record. Pranav drove `model_1999`
+with the `blind` fix in and reported: less erratic, and *"the turning part is
+still the same. it turns way more than it has to and starts driving the wrong
+way."* Plus a hypothesis: *"the turn command and the going straight command is
+being sent at the same time."*
+
+**The dominant cause is the OCCUPANCY GRID, and section 19.6b predicted it.**
+The leak it flagged - painted from 0.20 m of the rotation centre, clearable
+only from 0.36 m of the SENSOR - is not a cosmetic smear. It is a ring of
+immortal obstacles that the tank paints as it drives and can never erase, so
+it drives itself into a cage and then executes the trained wedge-escape
+manoeuvre against a wedge that does not exist.
+
+### 20.1 THE CONTROL THAT SETTLES IT, and it needed no new hardware run
+
+The evidence was already sitting in `logs/drive_v3_2026-08-23_20-26-18.jsonl`.
+The tank, parked and motionless, in the same place four minutes apart:
+
+```
+   t   2-33 s, before driving anywhere   at (-0.06, +0.00)   nearest ray 0.70 m
+   t 244-304 s, after 27 m of driving    at (-0.27, -0.09)   nearest ray 0.15 m
+```
+
+**21 cm apart, 4.7x closer, on a tank that had not moved for a minute.** The
+room did not change. It grows monotonically with distance DRIVEN - median
+nearest ray 0.70, 0.70, 0.28, 0.10, 0.10 over the first five 30 s windows -
+and it never recovers.
+
+> **The rule: to tell a sensing fault from a real obstacle, find the two
+> moments when the robot was in the SAME PLACE and compare. A near return
+> that appears with distance driven and survives a full stop is memory. This
+> log had been read twice already for other things; the control was free.**
+
+### 20.1b A SECOND LOG CONFIRMS IT, AND MY OWN TOOL GOT IT WRONG FIRST
+
+`logs/drive_v3_2026-08-23_23-35-45.jsonl`, pulled from the Jetson after
+section 20 was written. It is a better log for this than the one above,
+because it BOOTS CLEAN: the nearest fan ray reads 1.30 m before the tank has
+driven a metre.
+
+```
+   driven (encoders)     nearest fan ray, median
+        0-1 m                   1.30
+        1-2 m                   0.90
+        2-3 m                   0.42
+        4-5 m                   0.50
+        5-6 m                   0.17
+        7-8 m                   0.10        <- the RAY_MIN_M floor
+```
+
+**13.0x closer after driving 7 m, on a map that started clean**, and it then
+held 0.10 m through **33,078 consecutive stationary steps**. A near return
+that survives a full stop is not something the tank is approaching.
+
+The steering split is sharper here than in 20.2, and it is the cleanest form
+of the whole argument:
+
+```
+   map clean (>= 0.35 m)   turns TOWARD the waypoint   70.3%
+   map caged (<  0.35 m)                               50.1%   <- a coin flip
+```
+
+**And the pose lag re-measures at 273 to 330 ms** on this log - two usable
+segments at 198 and 255 ms of lead, corr 0.963 and 0.859, with the third
+rejected at the sweep boundary. `POSE_LEAD_S` 0.26 sits inside that, from a
+log it was not fitted to.
+
+**THREE DEFECTS IN `analyse_drive.py`, and it printed a confident WRONG
+verdict before they were fixed.** It said *"no growth (0.4x). The near
+returns are real geometry."* about the 13x collapse above.
+
+1. **It summed POSE deltas for distance driven.** That is the construction
+   16.1 retired, walked straight back into by the tool written to stop
+   exactly this. Measured on this log: over a stretch the tank spent latched
+   in ESTOP, the pose claims **26.9 m** of travel and the encoders correctly
+   say **0.000 m**. Now integrated from `|v| * dt` off the encoders.
+2. **It binned by log DURATION over ten.** This log is 84 minutes with 8
+   minutes of driving, so the buckets were 505 s wide and the entire ramp
+   collapsed into bucket one. Now binned by DISTANCE DRIVEN, which is the
+   axis the question actually lives on.
+3. **Its "control" compared the first and last fifth of the tank's IDLE
+   time**, and 95% of this log is idle with a dead estimator, so "first
+   fifth" landed at t ~ 200 s with the cage already formed. Now it compares
+   a live-estimator baseline before 1 m driven against the worst afterwards,
+   and it **refuses a verdict** when there is no clean baseline or under 2 m
+   of driving.
+
+> **The rule: a diagnostic that can only ever answer, answers wrongly.
+> 19.3 said stop writing tests and print the distribution; this is the same
+> lesson for a tool that has to have an opinion - make it able to say NO
+> VERDICT, and make it say WHY. All three defects were invisible on the log
+> it was developed against and fired on the first log it had not seen.**
+
+Also in that log, and not a map fault: **`watchdog_odom` on 84% of steps**
+(211,294 of 251,097). FAST-LIO stopped publishing about 10 minutes in and
+the node sat there for another 80 minutes. Every section of the analyser now
+excludes dead-estimator and pose-frozen steps, because they are not
+measurements of anything.
+
+### 20.2 WHAT THE CAGE DID TO THE STEERING, measured
+
+Split every AUTO step on whether the map was clean (nearest ray >= 0.35 m):
+
+| | map CLEAN | map CAGED |
+|---|---|---|
+| turns TOWARD the waypoint | 73.6% | 65.4% |
+| mean \|w_cmd\| | 0.71 | **1.17** |
+| mean v_cmd | +0.166 | **+0.051** |
+| overshoot past the waypoint bearing | **median 17 deg** | **median 152 deg** |
+
+Rotation per metre over the five AUTO legs: 57 -> 172 -> 218 -> 420 -> 332,
+against net displacements of 1.69, 1.53, 1.09, 0.98 and **0.49 m**. `no_goal`
+ran 744 steps and `blocked` 399 - 32% of AUTO. The planner agreed the tank
+was boxed in.
+
+**The split is the diagnosis.** A frame or sign error fails in both rows
+equally; this fails in one. That is what rules out the yaw-align and
+ray-index suspects without touching the robot.
+
+### 20.3 THE FIX: separate "may I call this free" from "may I forget this"
+
+`_visibility` now returns TWO masks. `seen` keeps its 0.36 m floor and is
+still the only thing allowed to claim free space, so **no observation is
+invented**. `fade` is floored at RAY_MIN_M 0.10 and only permits a cell to be
+FORGOTTEN.
+
+That is what makes it different from the fix written and REVERTED on
+2026-08-23, which made the paint gate match the clear gate and blinded the
+tank to anything tall at 0.15-0.36 m. Nothing here refuses a paint.
+
+**The fade mask is not a blanket**, and this is the part that makes the
+weaker claim sound. It is built from the same per-bearing ray stops, and near
+returns are excluded from the anchor set, so a real object at 0.20 m that
+BLOCKS the beam leaves its bearing bin with no anchor and is not faded. A
+phantom lets the beam through and is. The geometry backs it: a beam reaching
+1.5 m passes 0.20 m range at ~0.217 m of height, inside the sensing band,
+exactly where a tall near obstacle would have stopped it.
+
+> **The rule: when one gate is doing two jobs with different evidence
+> requirements, the answer is usually two gates, not a different threshold.
+> "This cell is free" and "stop remembering this cell" are not the same
+> claim, and the reverted fix failed because it tried to serve both with one
+> number.**
+
+Measured on the real grid: a phantom at HIT_MAX falls below OCCUPIED_AT in 26
+scans (2.6 s at 10 Hz); a real obstacle closing from the 0.32 m where a 7 cm
+object goes blind to the 0.21 m swept radius takes 3.5 scans, so the memory
+that matters outlasts the approach 7x. Cost 2.19 ms per 20,000-point scan.
+
+**Closed loop, same room, same seed, same policy, phantom ring injected:**
+
+```
+                       path in 25 s   rotation     overshoot p90
+   old single mask        0.29 m       1085 deg/m      60 deg
+   two masks             4.35 m          94 deg/m      33 deg
+   (no phantom at all)   4.29 m          98 deg/m      54 deg
+```
+
+0.29 m in 25 s at 1085 deg/m is the reported symptom exactly.
+
+### 20.4 THE SECOND FIX: the pose is a quarter of a second late
+
+`control_node_v3.POSE_LEAD_S = 0.26`, `--pose-lead`, and `0` restores the old
+behaviour byte for byte. The policy and the planner now steer on a pose
+advanced by its own measured lateness, using the encoder yaw rate.
+
+Measured pose age **139 to 407 ms**, and the method matters more than the
+number: `analyse_drive.py` section 4 cross-correlates the pose-differenced
+yaw rate against obs 14 per segment and **rejects any peak sitting at the
+edge of the sweep**, because a near-constant-rate spin correlates at every
+lag. The three usable segments give 160 / 64 / 332 ms of lead; the two
+spinning segments peak at the boundary with corr 0.73-0.76 and are thrown
+out. Keeping them would have given 0.42 s.
+
+> **The rule, and it is 13.6b again: a cross-correlation peak at the edge of
+> its own sweep is not a measurement, it is the window. Print the whole curve
+> and let the boundary case fail loudly.**
+
+At W_MAX that lag is 30 deg of rotation the policy cannot see, against a
+measured clean-map overshoot of 17 deg median. **And `model_1999` trained
+with no pose lag at all** - the sim handed it the true pose plus 0.63 deg of
+drift per episode, and 17.2's lag model was added AFTER this checkpoint was
+trained. So predicting forward moves the robot TOWARD its training
+distribution, not away from it.
+
+The raw pose still feeds `grid.update`, `extract_rays` and
+`safety.feed_pose`, and `_lead_pose`'s docstring says why for each: the cloud
+was registered at the pose FAST-LIO reported, and the divergence check has to
+see the raw stream or it launders the jumps it exists to catch.
+
+**Closed loop, 0.26 s of lag injected with the pose and the cloud delayed
+TOGETHER** (which is what FAST-LIO does), 4 near-replicate seeds:
+
+```
+                           goal 1 reached   path     rotation      overshoot
+   no lag, no lead              yes        4.29 m   98/95 deg/m    18/39 deg
+   lag 0.26, lead 0            1 of 4    2.46-4.60  119-135        28-34
+   lag 0.26, lead 0.26         4 of 4    4.51-4.53  117-124        30-33
+   no lag,   lead 0.26            -       4.25 m   98/89 deg/m    17/33 deg
+```
+
+**Report the negative result with the positive one.** The lag wedges the tank
+in 3 of 4 runs and the lead restores arrival in 4 of 4 - but the lead does
+NOT reduce per-crossing overshoot. So the lag is measured and real, and that
+cancelling it improves driving is SUGGESTIVE rather than established.
+
+The last row is the one that makes a single constant safe: leading by 0.26 s
+against a source only ~40 ms stale lands exactly on the reference. The
+measured age spans 139-407 ms and being wrong by +/-140 ms costs nothing
+measurable. `sim_server.py` still sets its own lead to `0.5 / ODOM_HZ`,
+because the lead should match the pose's actual age on the platform it runs
+on, and there that age is known rather than measured.
+
+### 20.5 obs 15/16 were describing a command that was not being applied
+
+Sim's obs 15/16 are `dyn.cmd_v / cmd_w`, and nothing in sim sits between the
+policy and the wheels. On the robot two things do, and both were invisible:
+
+- **the node returns (0, 0) without calling `step()` at all** on no route, no
+  goal, IDLE or MANUAL, so the EMA FREEZES mid-turn. 744 steps of `no_goal`
+  in that drive, up to 8 s at a stretch, after which the policy resumed from
+  a command it had issued one full spin earlier.
+- `SafetyLayer.filter` strips forward motion when the arc is blocked and
+  keeps the pivot, and zeroes both wheels on any watchdog.
+
+`TankPolicyV3.set_command` now writes the APPLIED command back, called only
+when `st.state != STATE_OK`. **Gated on purpose:** ordinary `cmd_to_wheels`
+saturation is left alone because `TankDynamics.cmd_to_wheels` saturates
+identically in sim while keeping `cmd_v`/`cmd_w` pre-saturation. Syncing
+there would have OPENED the gap this closes - which is only knowable by
+reading what the sim actually does, not by reasoning about what is "honest".
+
+### 20.6 HIS HYPOTHESIS WAS THE RIGHT OBSERVATION AND THE WRONG MECHANISM
+
+*"the turn command and the going straight command is being sent at the same
+time"* - measured, no. Only 1-13% of steps command both v > 0.05 and
+|w| > 1.0, and forward speed IS gated on heading error:
+
+```
+   |wp bearing|    0-15    15-45   45-90   90-135  135-180 deg
+   mean v_cmd     +0.193  +0.190  +0.094  +0.004  +0.012
+   driving on        83%     80%     39%      2%      1%
+```
+
+What he saw is that table's tolerance being wide: the tank commits forward
+anywhere inside about 45 deg of error, and with a pose 0.26 s late it is
+often further off than it believes. It finishes a spin pointing somewhere
+arbitrary, reads a bearing that looks acceptable, and drives. Section 17.8's
+answer on the action space stands unchanged.
+
+### 20.7 NEW FILE: `analyse_drive.py`
+
+```
+python3 analyse_drive.py logs/drive_v3_<stamp>.jsonl
+```
+
+Five measurements, each carrying the control that makes it mean something:
+map cage (with the same-place comparison), steering sign (split clean vs
+caged), overshoot, pose lag (with the boundary guard), and whether forward
+speed is gated on heading error at all.
+
+It exists because four of this project's diagnoses have been log inferences
+that a bench measurement later killed (16.7), and every one of them read an
+aggregate without its control. This session's whole finding came out of a log
+that had already been read twice - the data was never the problem.
+
+### 20.8 VERIFIED, AND WHAT IS NOT
+
+Green: `run_all_tests.py` 10 passed, `verify_fixlists.py` **99/99** (15 new
+behavioural checks in section 20), all 5 `sim/tests`, `test_map_hygiene`,
+`test_floor_plane`, `test_retrain_fixes`, `test_runtime_v3`,
+`test_runtime_v2` 26/26. Plus the four fade-mask properties on the real grid
+and the closed-loop drives above.
+
+**NOTHING HAS BEEN DRIVEN.** The first drive is the test and it is two
+minutes: run the same goals, then `analyse_drive.py` section 1. If the
+nearest-ray line stays flat instead of collapsing 0.70 -> 0.10 m, the fix
+holds. **Then** the open-floor 180 that 19.1b asked for, which is still the
+one test that separates the heading loop from the map, and which nobody has
+ever run on this robot.
+
+The retrain is untouched and unnecessary for any of this. `--speed` stays
+1.0, `--max-wheel` at or below 8.18.
