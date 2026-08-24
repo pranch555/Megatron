@@ -3323,21 +3323,67 @@ point without a word.
 
 ### 19.5 WHAT ELSE THE RUNS MEASURED
 
-- **`tank_level_calib.json` is 2.3 deg stale.** Live IMU gravity reads 32.02
-  to 32.04 deg against the stored 29.719. That is 12.2's drift, still there.
-  `floor_plane.py` absorbs the consequence every scan, which is exactly why it
-  exists, so this is hygiene rather than a blocker.
-- **FAST-LIO's world frame is off gravity, and it grows.** In the same
-  seconds, the sensor-frame cloud's floor fitted **0.15 to 0.49 deg** off
-  level and `/cloud_registered`'s fitted **1.16, 1.19, 3.01, 3.78 deg**. That
-  gap IS 11.3's first defect, measured live and quantified for the first time.
-  Absorbed downstream by the plane fit.
+- **THE MOUNT TILT DRIFT WAS A LOOSE SCREW, and tightening it fixed it.**
+  See 19.5b below. This is the biggest thing in this section after `blind`.
 - **The sensor sits 0.242 to 0.268 m above the floor** over eight independent
   per-scan fits. The typed `floor_plane.LIDAR_HEIGHT_M` 0.249 is within 0.02 m
   of every one of them, so that constant is fine.
 - **The raw sensor's own nearest return was 0.15 m** (225 points at the 0.15
   to 0.20 m column). `blind` 0.10 therefore sits below the sensor's own floor
   and has stopped being the binding constraint rather than moving it.
+
+### 19.5b THE FIFTH SILENT KILLER HAD A MECHANICAL CAUSE ALL ALONG
+
+Section 12.2 named the drifting mount tilt the fifth silent killer, measured
+it at 32.75 to 33.87 deg against a stored 29.719, and fixed it STRUCTURALLY:
+`floor_plane.py` fits a plane every scan so the height and the residual tilt
+are corrected together and continuously. That fix is right and it stays.
+
+**Nobody tried tightening the mount.** Pranav did, on 2026-08-23 night,
+between two runs of `dump_near_field.py` with nothing else changed. Measured
+by the identical live-IMU method on the identical topic:
+
+```
+  mount tilt, live IMU        vs stored 29.719 deg
+    loose   32.037 deg              2.318 deg apart
+    firm    29.498 deg              0.221 deg apart
+
+  /cloud_registered floor, residual off level
+    loose   1.16, 1.19, 3.01, 3.78 deg
+    firm    0.19, 0.03 deg
+
+  displacement of a point 3 m out, 12.2's own arithmetic
+    loose (3.78 deg)   19.8 cm      against a 28 cm tall sensing band
+    firm  (0.19 deg)    1.0 cm
+```
+
+Two things follow, and both matter.
+
+**`tank_level_calib.json` IS NOT STALE. It is correct to 0.22 deg**, and it
+has been correct the whole time - the mount was moving away from it and has
+now been moved back. Do NOT re-run `measure_tilt.py` on the strength of 12.2
+or of anything written earlier in this section; that instruction was issued
+here and then withdrawn by this measurement.
+
+**FAST-LIO's world frame stopped drifting off gravity.** The residual is the
+gap between the attitude FAST-LIO froze its world frame at and gravity now, so
+a mount that wanders makes it grow without bound while a firm one pins it near
+zero. 19.20 cm of displacement at 3 m against a 28 cm band is 11.3's first
+defect and 12.2's fifth killer arriving together; 1.0 cm is neither. Note
+FAST-LIO was also restarted between the two runs, so the restart is a
+confounder for the residual - but not for the TILT, which moved 2.5 deg and
+landed on the stored value, and that is the measurement that points at the
+mount.
+
+> **The rule: a constant that keeps drifting may not have a software problem.
+> Five sessions of this project treated a wandering mount tilt as a
+> calibration-hygiene issue and built real machinery to absorb it. It was a
+> loose screw. Before automating around a drifting physical constant, spend
+> two minutes checking whether the physical thing is loose.**
+
+The structural fix keeps earning its place regardless: it is what let the tank
+drive at all while the mount was wandering, and it is what will absorb the
+next loosening before anyone notices. But it was compensating, not curing.
 
 ### 19.6 "10 CM IN FRONT OF THE TANK" IS NOT 10 CM FROM THE SENSOR
 
@@ -3366,10 +3412,15 @@ from.
    below it. But the entire safety case for lowering `blind` was "the tank
    does not return off itself", so it needs the control: clear a metre in
    every direction, one capture, read the same line.
-2. **The mount was made firmer on 2026-08-23 night.** That invalidates
-   `tank_level_calib.json`, `tank_yaw_align.json` and `tank_lidar_offset.json`,
-   all three of which `control_node_v3` reads at startup and `dump_near_field`
-   does not. Re-run `measure_tilt.py` at minimum before the next drive.
+2. **The mount was made firmer on 2026-08-23 night, and the tilt came back
+   to the stored calibration** (19.5b), so `tank_level_calib.json` needs no
+   re-run. `tank_yaw_align.json` (-5.33 deg) and `tank_lidar_offset.json`
+   (0.0575 m) were NOT measured by this tool and are unverified since the
+   tightening. The tilt landing back on its calibrated value is evidence the
+   geometry returned to where it was calibrated rather than moving somewhere
+   new, so this is a watch item, not a blocker: if the tank drives at a
+   constant angle to where it believes it points, `measure_yaw_align.py`
+   first.
 3. **`SENSOR_DEAD_ZONE_M = 0.36` is still unchanged**, and it was never a
    measurement: `sensor_fan.py:119` derives it as `0.3302/2 - 0.0575` off a
    chassis length 11.1 superseded with `BARE_BODY_LENGTH_M` 0.2700. The
