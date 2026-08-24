@@ -508,7 +508,12 @@ def sec_loop(d):
         return
     keys = [k for k in have[0] if k != "loop"]
     total = np.array([sum(h.get(k, 0.0) for k in keys) for h in have])
-    loop = np.array([h.get("loop", 0.0) * 1000.0 for h in have])
+    # _stage_ms() has ALREADY converted every value to milliseconds,
+    # INCLUDING "loop". Multiplying again here reported a 20 ms loop as
+    # 20000 ms and an unaccounted remainder of 20 seconds, which is
+    # nonsense on its face and still got printed - the units were only
+    # obvious because a control loop cannot take 20 s per step.
+    loop = np.array([h.get("loop", 0.0) for h in have])
     print(f"     {len(have)} timed steps")
     print("\n     stage       median   p95     max    share of accounted")
     for k in sorted(keys, key=lambda k: -np.median([h.get(k, 0.0)
@@ -531,6 +536,34 @@ def sec_loop(d):
             print(f"       {k:10s} median {np.median(a):6.1f} ms   "
                   f"{100.0 * a.sum() / max(total[slow].sum(), 1e-9):4.0f}% "
                   f"of the slow steps' work")
+    # WHAT THE PLANNER COSTS THE CONTROL LOOP. It runs ON the control
+    # thread, so every millisecond it takes is a millisecond the policy is
+    # not deciding and the wheels are holding their last command - and the
+    # board holds a command forever (CLAUDE.md 16.12). The SIMULATOR plans
+    # instantaneously, so none of this is in the training distribution.
+    pl = np.array([h.get("plan", 0.0) for h in have])
+    ran = pl > 0.5
+    auto = np.array([s.get("mode") in ("AUTO", "EXPLORE") for s in d.steps
+                     if isinstance(s.get("tms"), dict) and s.get("tms")])
+    if ran.any():
+        t_auto = float(loop[auto].sum()) / 1000.0 if auto.any() else 0.0
+        print(f"\n     THE PLANNER, which runs ON the control thread:")
+        print(f"       replans            {int(ran.sum())}")
+        print(f"       each one costs     median {np.median(pl[ran]):.1f} ms  "
+              f"p95 {np.percentile(pl[ran], 95):.1f}  max {pl[ran].max():.1f}")
+        if t_auto > 0:
+            n_auto = int((ran & auto).sum())
+            spent = float(pl[ran & auto].sum()) / 1000.0
+            print(f"       in AUTO            {n_auto} replans over "
+                  f"{t_auto:.1f} s = {n_auto / t_auto:.1f} Hz")
+            print(f"       blocking AUTO for  {spent:.1f} s of {t_auto:.1f} s "
+                  f"= {100.0 * spent / t_auto:.0f}% of the time the tank was "
+                  f"driving itself")
+            deg = np.median(pl[ran & auto]) / 1000.0 * 2.0
+            print(f"       at W_MAX that is   {math.degrees(deg):.0f} deg of "
+                  f"rotation per replan on a command the policy did not "
+                  f"choose")
+
     gap = loop - total
     print(f"\n     UNACCOUNTED (loop step minus the stages above):")
     print(f"       median {np.median(gap):.1f} ms   p95 "
