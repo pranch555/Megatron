@@ -70,8 +70,17 @@ Two things in that log that are NOT this fault:
 - **`watchdog_odom` on 84% of steps** (211,294 of 251,097). FAST-LIO stopped
   publishing about 10 minutes in and the node sat there for another 80. Worth
   knowing separately; it is why the log is 5044 s long.
-- `stop_distance` is **0.25**, and CLAUDE.md 16.3 raised it to 0.30 on a
-  measured worst-case coast of 0.205 m. 0.25 leaves 45 mm.
+- `stop_distance` reads **0.25**, and CLAUDE.md 16.3 raised it to 0.30 two
+  months ago. **The raise never took effect**: `control_node_v3` builds
+  `SafetyConfig` from `RuntimeConfig` and rewrites it from that snapshot
+  every step, so the `SafetyConfig` default is dead code and
+  `RuntimeConfig`'s 0.25 won. Now 0.30, re-derived from the CORRECTED coast
+  (16.3's own "0.205 m worst coast" was the FAST-LIO-lag figure 16.1
+  replaced with 0.0939): worst coast 0.1315 + reaction over a 120 ms stale
+  ray 0.0372 + the 0.0624 m from the sensor to the bumper = a 0.2310 m
+  floor. 0.25 left 19 mm; 0.30 leaves 69 mm, and refuses no gap down to
+  0.6 m because the frames leave the +/-45 deg arc first. See CLAUDE.md
+  20.7b.
 
 ### THREE DEFECTS IN `analyse_drive.py`, found by that log
 
@@ -317,7 +326,7 @@ read an aggregate without its control.
 
 ## VERIFIED HERE
 
-- `run_all_tests.py` 10 passed, `verify_fixlists.py` **99/99** (15 new
+- `run_all_tests.py` 10 passed, `verify_fixlists.py` **102/102** (18 new
   behavioural checks, section 20), all 5 `sim/tests`, `test_map_hygiene`,
   `test_floor_plane`, `test_retrain_fixes`, `test_runtime_v3`,
   `test_runtime_v2` 26/26

@@ -871,6 +871,35 @@ check("20.3", "and it fades as soon as the tank looks that way again",
       _cell(_g3, 0.30, math.pi)[0] < RX.OCCUPIED_AT,
       f"{_cell(_g3, 0.30, math.pi)[0]:.2f}")
 
+# 20.4  THE FORWARD STOP DISTANCE. 16.3 decided 0.30 and the robot ran 0.25
+# for two months because RuntimeConfig shadows SafetyConfig.
+import tank_api as _TA                                  # noqa: E402
+_rc = _TA.RuntimeConfig()
+_applied = SAFE.SafetyLayer(SAFE.SafetyConfig(
+    stop_distance=_rc.snapshot()["stop_distance"],
+    forward_arc=_CN.forward_arc())).cfg.stop_distance
+check("20.4", "the stop distance that REACHES the safety layer is "
+      "RuntimeConfig's, not SafetyConfig's default",
+      _applied == _rc.stop_distance,
+      f"{_applied} m. control_node_v3 passes c['stop_distance'] into "
+      f"SafetyConfig and rewrites it from that snapshot every step, so the "
+      f"SafetyConfig default is dead code - which is why 16.3's raise to "
+      f"0.30 never took effect and every drive log since reads 0.25")
+_front = 0.5 * S.LENGTH_M - S.LIDAR_AHEAD_OF_CHASSIS_CENTRE_M
+_coast = S.STOPPING_DISTANCE_M * S.RAND_TAU_SCALE[1]
+_react = S.V_MAX * 0.12
+_floor = _coast + _react + _front
+check("20.4", "and it clears the DERIVED minimum, not a remembered one",
+      _applied >= _floor,
+      f"{_applied} m against a floor of {_floor:.3f} m = worst coast "
+      f"{_coast:.3f} + reaction over a 120 ms stale ray {_react:.3f} + the "
+      f"{_front:.3f} m from the sensor to the bumper. Margin "
+      f"{_applied - _floor:+.3f} m")
+check("20.4", "the two defaults now agree, so neither can drift alone",
+      SAFE.SafetyConfig().stop_distance == _rc.stop_distance,
+      f"SafetyConfig {SAFE.SafetyConfig().stop_distance}, RuntimeConfig "
+      f"{_rc.stop_distance}")
+
 check("17.7", "the odom watchdog is set from the MEASURED publish rate",
       SAFE.SafetyConfig().odom_max_age > 0.41,
       f"{SAFE.SafetyConfig().odom_max_age} s against a measured median gap "

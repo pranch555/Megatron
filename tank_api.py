@@ -160,7 +160,44 @@ class RuntimeConfig:
     speed_scale: float = 1.0            # 1.0 = trained speed, see module docs
     max_wheel_radps: float = 8.18       # SAFETY ceiling, not the speed control
     arrival_radius: float = 0.25        # 0.15 is unreachable, CLAUDE.md 11.1
-    stop_distance: float = 0.25
+    # 0.30, DERIVED, and this is the value that actually reaches the robot.
+    # CLAUDE.md 16.3 raised SafetyConfig.stop_distance 0.25 -> 0.30 and it
+    # NEVER TOOK EFFECT: control_node_v3 builds SafetyConfig with
+    # `stop_distance=c["stop_distance"]` from here and re-writes it from this
+    # snapshot every step, so the SafetyConfig default is dead code and this
+    # 0.25 won. Every drive log since reads 0.25. That is CLAUDE.md 18.1
+    # again - version-bumping one caller is not version-bumping the project.
+    #
+    # THE ARITHMETIC, on the CORRECTED coast (16.1 cut STOPPING_DISTANCE_M
+    # 0.164 -> 0.0939, so 16.3's own justification - "worst measured coast is
+    # 0.205 m" - was measuring FAST-LIO's lag, not the chassis):
+    #
+    #   rays are cast from the SENSOR, and the collision envelope's front
+    #   face sits 0.5 * LENGTH_M - LIDAR_AHEAD_OF_CHASSIS_CENTRE_M
+    #   = 0.1524 - 0.0900 = 0.0624 m ahead of it, so a forward ray reading R
+    #   means R - 0.062 m of air in front of the bumper
+    #
+    #   worst-case coast, STOPPING_DISTANCE_M x RAND_TAU_SCALE[1]   0.1315 m
+    #   reaction over a 120 ms stale ray at V_MAX                   0.0372 m
+    #   needed in front of the bumper                               0.1686 m
+    #   => minimum honest ray threshold                             0.2310 m
+    #
+    #   0.25 leaves 19 mm of margin. 0.30 leaves 69 mm.
+    #
+    # AND IT REFUSES NOTHING. The forward arc is +/-45 deg, so a gap's frames
+    # leave the arc before the tank is close enough to trip on them: 0.42 m
+    # for a 0.6 m gap, 0.64 m for a doorway. Nothing down to 0.6 m wide can
+    # trip a 0.30 m forward stop.
+    #
+    # It also matches what the sensor can SEE. A 7 cm object is invisible
+    # inside 0.32 m (the beam geometry in ray_extractor_v2._visibility), so
+    # 0.30 fires essentially the moment a short obstacle becomes visible;
+    # going lower spends visibility the tank does not have.
+    #
+    # The response is mild - safety.py case 5 removes the forward component
+    # and KEEPS the pivot - so erring high costs a slower approach, while
+    # erring low costs a contact. Hence 0.30 rather than 0.25.
+    stop_distance: float = 0.30
     plan_through_unknown: bool = True   # else the tank can never enter new space
     geofence: Geofence = field(default_factory=Geofence)
 

@@ -3825,9 +3825,52 @@ that a bench measurement later killed (16.7), and every one of them read an
 aggregate without its control. This session's whole finding came out of a log
 that had already been read twice - the data was never the problem.
 
+### 20.7b THE STOP DISTANCE: 16.3 DECIDED 0.30 AND THE ROBOT RAN 0.25
+
+Noticed while reading the two logs, and it is 18.1's shape exactly.
+`safety.SafetyConfig.stop_distance` is 0.30 - that is 16.3's raise. But
+`control_node_v3` builds `SafetyConfig(stop_distance=c["stop_distance"])`
+from `RuntimeConfig` and **re-writes it from that snapshot every step**, and
+`tank_api.RuntimeConfig.stop_distance` was still **0.25**. So the
+`SafetyConfig` default is dead code, and every drive log since reads 0.25.
+
+**And 16.3's own justification had since been retired.** It argued 0.30 from
+"worst measured coast is 0.205 m", which is the FAST-LIO-lag figure 16.1
+replaced with 0.0939 m. So the number was right and its reason was not.
+Re-derived from the corrected coast:
+
+```
+   rays are cast from the SENSOR; the collision envelope's front face is
+   0.5 * LENGTH_M - LIDAR_AHEAD_OF_CHASSIS_CENTRE_M = 0.0624 m ahead of it,
+   so a forward ray reading R is R - 0.062 m of air in front of the bumper
+
+   worst-case coast, STOPPING_DISTANCE_M x RAND_TAU_SCALE[1]      0.1315 m
+   reaction over a 120 ms stale ray at V_MAX                      0.0372 m
+   needed in front of the bumper                                  0.1686 m
+   => minimum honest ray threshold                                0.2310 m
+
+   0.25 leaves 19 mm.   0.30 leaves 69 mm.
+```
+
+**0.30 refuses nothing.** The forward arc is +/-45 deg, so a gap's frames
+leave the arc before the tank is close enough to trip on them - 0.42 m for a
+0.6 m gap, 0.64 m for a 0.9 m doorway. Nothing down to 0.6 m wide can trip
+it. It also matches what the sensor can SEE: a 7 cm object is invisible
+inside 0.32 m, so 0.30 fires about when a short obstacle first becomes
+visible, and going lower spends visibility the tank does not have. And the
+response is mild - safety.py case 5 removes the forward component and keeps
+the pivot - so erring high costs a slower approach while erring low costs a
+contact.
+
+`RuntimeConfig.stop_distance` is now **0.30** with that derivation beside it,
+and `verify_fixlists` 20.4 pins three things behaviourally: that the value
+reaching the safety layer is RuntimeConfig's, that it clears the DERIVED
+floor rather than a remembered one, and that the two defaults agree so
+neither can drift alone.
+
 ### 20.8 VERIFIED, AND WHAT IS NOT
 
-Green: `run_all_tests.py` 10 passed, `verify_fixlists.py` **99/99** (15 new
+Green: `run_all_tests.py` 10 passed, `verify_fixlists.py` **102/102** (18 new
 behavioural checks in section 20), all 5 `sim/tests`, `test_map_hygiene`,
 `test_floor_plane`, `test_retrain_fixes`, `test_runtime_v3`,
 `test_runtime_v2` 26/26. Plus the four fade-mask properties on the real grid
