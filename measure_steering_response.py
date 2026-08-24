@@ -1,12 +1,48 @@
-"""measure_steering_response.py - the two numbers the driving depends on.
+"""measure_steering_response.py - does the tank turn what it is told to?
 
-Answers exactly two questions, each with one variable moving, because
-CLAUDE.md 16.7's rule is that a drive log tells you SOMETHING is wrong and
-only a bench measurement tells you WHAT. Four oscillation hypotheses have
-already been killed that way.
+Three phases, each moving one variable, because CLAUDE.md 16.7's rule is that
+a drive log tells you SOMETHING is wrong and only a bench measurement tells
+you WHAT. Four oscillation hypotheses have already been killed that way.
 
-  PHASE A - THE STEERING DEADBAND.  What fraction of a small commanded
-  wheel speed does the motor actually deliver?
+  ============================================================
+  PHASE C IS THE ONE TO RUN. Start here; A and B are extras.
+  ============================================================
+
+  PHASE C - COMMANDED YAW versus WHAT THE TANK ACTUALLY DID, refereed by a
+  human with a protractor. Five pivots, about five minutes, no ROS.
+
+    Every other instrument on this robot has been caught lying. The
+    encoders read a stopped track 17% of the time during a pivot that
+    delivered 96% of its command (the board batches its registers).
+    FAST-LIO reads 7.6 cm short while accelerating and unwinds it after
+    (CLAUDE.md 16.1), and has diverged to 3837 m on a stationary tank.
+    A tape measure has never once been wrong, and 16.1 is the precedent:
+    the coast dispute was settled by making the tape the referee and
+    watching the other two disagree with it.
+
+    THE POINT. Phase A below measures what the WHEELS did. The policy does
+    not care what the wheels did - it cares what the TANK did, and the
+    difference between those two is exactly the track slip the encoders
+    cannot see. This phase measures the whole chain, command to chassis,
+    with the one instrument that cannot be wrong.
+
+    It also records the encoders and, if ROS is up, FAST-LIO over the same
+    window, so one run says whether either of those can be trusted for the
+    next question. And a turn in the WRONG DIRECTION is visible instantly,
+    which is bench-ladder step 1 for free.
+
+  PHASE A - THE STEERING DEADBAND, measured at the wheels.  What fraction
+  of a small commanded wheel speed does the motor actually deliver?
+
+    Worth knowing what this is and is not. The simulator already randomises
+    the deadband wide - delivered fraction 0.15 to 0.70, knee 0.49 to 0.98
+    rad/s - and by the argument in CLAUDE.md 16.3, if reality sits anywhere
+    inside that range then pinning it down exactly cannot change what the
+    policy learns. So phase A is a CHECK, not a refinement: it says whether
+    reality is inside the range we train over. The half that could actually
+    invalidate the model is A2, which separates stiction (bites only near a
+    standstill, which is what the sim models) from a differential deadband
+    (bites at every speed, and would need a different model).
 
     `characterize.py` measured one point inside the deadband and one just
     outside it, and they are 4x apart:
@@ -42,8 +78,13 @@ already been killed that way.
 USAGE
 
     cd /mnt/ssd/Megatron
-    .venv/bin/python measure_steering_response.py            # both phases
-    .venv/bin/python measure_steering_response.py --phase a  # deadband only
+    /mnt/ssd/tank_venv/bin/python measure_steering_response.py
+
+  runs phase C alone, which is the one that matters. Add letters for more:
+
+    --phase c     commanded yaw vs the protractor        <- the default
+    --phase ca    plus the wheel-level deadband sweep
+    --phase cab   plus the loop-delay cross-correlation  (needs ROS)
 
   PHASE A WANTS THE TRACKS ON THE FLOOR.  Stiction is a property of the
   motor under its real load; measuring it in the air measures a different
@@ -249,6 +290,270 @@ def summarise_a(rows) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# phase C - commanded yaw vs what the tank actually did, refereed by a human
+# ---------------------------------------------------------------------------
+
+def _wheel_angles(board, cfg):
+    """Cumulative wheel angle per side, radians. Exact, no differentiation."""
+    counts = board.read_encoders()
+    cpr = float(cfg["counts_per_rev"])
+    ch, sg = cfg["channels"], cfg.get("encoder_signs", {"left": 1, "right": 1})
+    out = {}
+    for side in ("left", "right"):
+        c = counts[ch[side]]
+        out[side] = c * float(sg.get(side, 1)) / cpr * 2.0 * math.pi
+    return out
+
+
+def _unwrap_into(state, prev):
+    """Accumulate a wrapped yaw reading into a continuous total."""
+    y = state["yaw"]
+    if y is None:
+        return prev, None
+    return prev, y
+
+
+def phase_c(br, board, cfg, rates, target_deg, hold_cap, odom_topic):
+    """Command a known pivot; a HUMAN measures the angle it really turned.
+
+    One trial per commanded yaw rate. The duration is set so a PERFECT tank
+    would turn `target_deg`, which keeps every trial in the range a
+    protractor reads well and leaves headroom above it if the tank
+    overdelivers. The encoders are read as cumulative COUNTS either side of
+    the window and differenced once, so the batching that ruins a per-tick
+    read averages out exactly rather than approximately.
+    """
+    node = state = None
+    if odom_topic:
+        try:
+            import rclpy
+            from nav_msgs.msg import Odometry
+            from rclpy.node import Node
+            rclpy.init()
+            node = Node("turn_by_hand")
+            state = {"yaw": None}
+
+            def cb(msg):
+                q = msg.pose.pose.orientation
+                state["yaw"] = math.atan2(
+                    2.0 * (q.w * q.z + q.x * q.y),
+                    1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+            node.create_subscription(Odometry, odom_topic, cb, 20)
+            t0 = time.monotonic()
+            while state["yaw"] is None and time.monotonic() - t0 < 5.0:
+                rclpy.spin_once(node, timeout_sec=0.05)
+            if state["yaw"] is None:
+                print("  (no /Odometry - recording encoders and tape only)")
+                node.destroy_node()
+                rclpy.shutdown()
+                node = state = None
+        except Exception:                                   # noqa: BLE001
+            print("  (no ROS - recording encoders and tape only)")
+            node = state = None
+
+    print("""
+  HOW TO MEASURE THE ANGLE. Any of these; the first is easiest.
+
+    1. Lay a strip of tape on the floor and butt one flat side of the
+       chassis against it. After the turn, lay a second strip along that
+       same side. The angle between the two strips is the answer - a phone
+       protractor app reads it to about a degree, and we are looking for
+       errors of seventy percent.
+    2. Or point the tank at a wall a few metres away, mark where it points
+       before and after, and work back from the distance. At 3 m one degree
+       is 5.2 cm, so this is the precise version.
+
+  The tank PIVOTS IN PLACE and barely translates. Clear a metre around it.
+  Enter the magnitude in degrees; the direction is checked separately.
+""")
+
+    rows = []
+    for w in rates:
+        dur = min(math.radians(target_deg) / w, hold_cap)
+        nominal = math.degrees(w * dur)
+        wheel = w / (2.0 * S.YAW_GAIN)
+        want = "LEFT (counter-clockwise seen from above)"
+        print(f"\n  --- commanded {w:.3f} rad/s for {dur:.1f} s "
+              f"= {nominal:.0f} deg, turning {want}")
+        r = input("      align the tank, press Enter to turn (s to skip): ")
+        if r.strip().lower().startswith("s"):
+            continue
+
+        a0 = _wheel_angles(board, cfg)
+        y_prev = y_tot = None
+        if node is not None:
+            rclpy.spin_once(node, timeout_sec=0.0)
+            y_prev, y_tot = state["yaw"], 0.0
+
+        br.set_wheel_speeds(-wheel, wheel)
+        t_end = time.monotonic() + dur
+        while time.monotonic() < t_end:
+            if node is not None:
+                rclpy.spin_once(node, timeout_sec=0.0)
+                y = state["yaw"]
+                if y is not None and y_prev is not None:
+                    d = (y - y_prev + math.pi) % (2 * math.pi) - math.pi
+                    y_tot += d
+                    y_prev = y
+            time.sleep(0.005)
+        br.set_wheel_speeds(0.0, 0.0)
+        time.sleep(1.2)                    # let the coast finish before reading
+        if node is not None:
+            for _ in range(20):
+                rclpy.spin_once(node, timeout_sec=0.01)
+            y = state["yaw"]
+            if y is not None and y_prev is not None:
+                d = (y - y_prev + math.pi) % (2 * math.pi) - math.pi
+                y_tot += d
+        a1 = _wheel_angles(board, cfg)
+
+        d_l = a1["left"] - a0["left"]
+        d_r = a1["right"] - a0["right"]
+        yaw_enc = math.degrees(S.YAW_GAIN * (d_r - d_l))
+
+        while True:
+            t = input("      degrees it ACTUALLY turned (number, or s to "
+                      "skip): ").strip().lower()
+            if t.startswith("s"):
+                measured = None
+                break
+            try:
+                measured = abs(float(t))
+                break
+            except ValueError:
+                print("      a number, please")
+        if measured is None:
+            continue
+        d = input("      did it turn the way it was asked, LEFT? [Y/n]: ")
+        right_way = not d.strip().lower().startswith("n")
+
+        row = {"w_cmd_radps": round(w, 4), "seconds": round(dur, 2),
+               "nominal_deg": round(nominal, 1),
+               "measured_deg": round(measured, 1),
+               "encoder_deg": round(yaw_enc, 1),
+               "turned_commanded_direction": right_way,
+               "delivered": round(measured / nominal, 3) if nominal else None}
+        if node is not None and y_tot is not None:
+            row["pose_deg"] = round(abs(math.degrees(y_tot)), 1)
+        rows.append(row)
+        extra = (f", pose {row['pose_deg']:.0f}" if "pose_deg" in row else "")
+        print(f"      -> asked {nominal:.0f}, got {measured:.0f} "
+              f"({row['delivered']:.0%}), encoders say {abs(yaw_enc):.0f}"
+              f"{extra}")
+        if not right_way:
+            print("      *** IT TURNED THE WRONG WAY. Stop and fix the sign "
+                  "before anything else. ***")
+
+    if node is not None:
+        node.destroy_node()
+        rclpy.shutdown()
+    return rows
+
+
+def summarise_c(rows) -> dict:
+    """The tape is the referee. Say plainly which instrument disagrees."""
+    if not rows:
+        return {}
+    print("\n  COMMANDED YAW vs WHAT THE TANK DID")
+    has_pose = any("pose_deg" in r for r in rows)
+    hdr = f"  {'w_cmd':>7}{'asked':>8}{'TAPE':>8}{'enc':>8}"
+    hdr += f"{'pose':>8}" if has_pose else ""
+    hdr += f"{'delivered':>11}"
+    print(hdr)
+    print("  " + "-" * (len(hdr) - 2))
+    for r in rows:
+        line = (f"  {r['w_cmd_radps']:>7.3f}{r['nominal_deg']:>8.0f}"
+                f"{r['measured_deg']:>8.0f}{abs(r['encoder_deg']):>8.0f}")
+        if has_pose:
+            line += f"{r.get('pose_deg', float('nan')):>8.0f}"
+        line += f"{r['delivered']:>10.0%}"
+        print(line)
+
+    out = {"rows": rows}
+
+    # A DEADBAND AND A GAIN ERROR ARE NOT THE SAME FAULT and they need
+    # different fixes, so they must not be reported as the same thing. A
+    # deadband is RATE DEPENDENT: slow commands fall short and fast ones do
+    # not. A uniform shortfall at every rate is a gain error or track slip,
+    # and no amount of STICTION_FRAC models it.
+    below = [r for r in rows if r["delivered"] < 0.85]
+    above = [r for r in rows if r["delivered"] >= 0.85]
+    delivered = [r["delivered"] for r in rows]
+    spread = max(delivered) - min(delivered) if delivered else 0.0
+    w_knee_sim = 3 / S.COUNTS_PER_RADPS * 2 * S.YAW_GAIN
+    lo, hi = S.RAND_STICTION_FRAC
+
+    if not below:
+        out["verdict"] = "clean"
+        print("\n    NO SHORTFALL AT ANY RATE TESTED. If phase A agrees, "
+              "S.STICTION_FRAC should")
+        print("    be raised towards 1.0 - the sim is currently pessimistic "
+              "about fine steering.")
+    elif above and spread > 0.2:
+        floor = min(delivered)
+        knee_w = min(r["w_cmd_radps"] for r in above)
+        out.update({"verdict": "deadband", "knee_w_radps": knee_w,
+                    "floor_delivered": floor})
+        print(f"\n    A DEADBAND, and it is real at the CHASSIS. Commands "
+              f"below {knee_w:.2f} rad/s deliver")
+        print(f"    as little as {floor:.0%}, while faster ones deliver in "
+              f"full. That is the shape")
+        print(f"    the sim models: knee {w_knee_sim:.3f} rad/s, floor "
+              f"{S.STICTION_FRAC:.0%}.")
+        inside = lo <= floor <= hi
+        out["floor_inside_training_range"] = bool(inside)
+        print(f"    Measured floor inside the randomised training range "
+              f"({lo:.0%}-{hi:.0%}): "
+              f"{'YES - change nothing' if inside else 'NO - narrow it'}")
+    else:
+        mean = sum(delivered) / len(delivered)
+        out.update({"verdict": "uniform_shortfall", "delivered_mean": mean,
+                    "spread": spread})
+        print(f"\n    A UNIFORM SHORTFALL, NOT A DEADBAND. Every rate tested "
+              f"delivers about {mean:.0%}")
+        print(f"    (spread {spread:.0%}), so it does not depend on how fast "
+              f"the turn is asked for.")
+        print("    That is a GAIN error or track slip, and STICTION_FRAC "
+              "does not model it.")
+        print("    Check the encoder row below: if the encoders match the "
+              "tape, the wheels are")
+        print("    also turning short and it is a gain problem "
+              "(TRACK_WIDTH_EFF_M / YAW_GAIN).")
+        print("    If they do not, the wheels turn and the tank does not, "
+              "and it is SLIP.")
+
+    # the referee: do the other two instruments agree with the tape
+    def ratio(key):
+        v = [abs(r[key]) / r["measured_deg"] for r in rows
+             if key in r and r["measured_deg"] > 5.0]
+        return sum(v) / len(v) if v else None
+
+    re_, rp = ratio("encoder_deg"), ratio("pose_deg")
+    out["encoder_over_tape"] = round(re_, 3) if re_ else None
+    out["pose_over_tape"] = round(rp, 3) if rp else None
+    print("\n  DO THE ROBOT'S OWN INSTRUMENTS AGREE WITH THE TAPE?")
+    if re_:
+        print(f"    encoders / tape  {re_:.2f}   "
+              + ("usable" if 0.85 <= re_ <= 1.15 else
+                 "OFF - the wheels turn but the tank does not: TRACK SLIP"))
+    if rp:
+        print(f"    FAST-LIO / tape  {rp:.2f}   "
+              + ("usable" if 0.85 <= rp <= 1.15 else "OFF - do not trust it"))
+    if re_ and 0.85 <= re_ <= 1.15:
+        print("\n    -> --vel-source encoder is measuring the right thing.")
+    elif re_:
+        print("\n    -> the encoders do NOT represent the chassis here. That "
+              "is track slip,\n       and no proprioception source on this "
+              "robot can see it.")
+    if any(not r["turned_commanded_direction"] for r in rows):
+        print("\n    *** AT LEAST ONE TURN WENT THE WRONG WAY. Fix the sign "
+              "first. ***")
+        out["wrong_direction"] = True
+    return out
+
+
+# ---------------------------------------------------------------------------
 # phase B - the loop delay
 # ---------------------------------------------------------------------------
 
@@ -369,7 +674,19 @@ def phase_b(br: MotorBridge, odom_topic: str, cycles: int) -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--phase", default="ab", choices=("a", "b", "ab"))
+    ap.add_argument("--phase", default="c",
+                    help="letters, any combination: c = commanded yaw vs a "
+                         "protractor (the one to run), a = the wheel-level "
+                         "deadband sweep, b = the loop-delay cross-"
+                         "correlation (needs ROS). Default c.")
+    ap.add_argument("--rates", default="0.10,0.20,0.32,0.50,1.00",
+                    help="commanded yaw rates for phase C, rad/s. The "
+                         "defaults straddle the modelled deadband knee at "
+                         "0.317 rad/s.")
+    ap.add_argument("--target-deg", type=float, default=90.0,
+                    help="how far a PERFECT tank would turn each trial")
+    ap.add_argument("--hold-cap", type=float, default=25.0,
+                    help="seconds, so a very slow rate cannot run forever")
     ap.add_argument("--counts", default="1,2,3,4,5,6,8",
                     help="commanded +-N board counts per wheel for phase A")
     ap.add_argument("--hold", type=float, default=HOLD_S)
@@ -390,9 +707,13 @@ def main() -> int:
     a = ap.parse_args()
 
     counts = [int(c) for c in a.counts.split(",") if c.strip()]
+    rates = [float(r) for r in a.rates.split(",") if r.strip()]
+    bad = set(a.phase) - set("abc")
+    if bad:
+        ap.error(f"unknown phase letter(s) {sorted(bad)}; use a, b, c")
 
     print("=" * 70)
-    print("steering response - the deadband, and the loop delay")
+    print("steering response - does the tank turn what it is told to?")
     print("=" * 70)
     if a.air:
         print("\n  --air: measuring the UNLOADED curve. Stiction under load is")
@@ -414,6 +735,13 @@ def main() -> int:
                 print(f"\n  battery {out['battery_mv'] / 1000.0:.2f} V")
             except Exception:                               # noqa: BLE001
                 pass
+            if "c" in a.phase:
+                print("\nPHASE C - commanded yaw vs a protractor")
+                rows = phase_c(br, board, cfg, rates, a.target_deg,
+                               a.hold_cap,
+                               a.odom_topic if "c" in a.phase else None)
+                out["phase_c"] = rows
+                out["phase_c_summary"] = summarise_c(rows)
             if "a" in a.phase:
                 print("\nPHASE A - the steering deadband, pivoting")
                 rows = phase_a(br, counts, a.hold)

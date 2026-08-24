@@ -2774,18 +2774,55 @@ is gated by `MAP_HZ = 2.0` in `webserver.py`, which the node never passes.
 Both map layers still ship at 2 Hz; the only thing the change bought was 2.5x
 the RLE encoding cost on the control thread. Not fixed here, flagged.
 
-### 17.10 NEW FILE
+### 17.10 NEW FILE, AND THE MEASUREMENT THAT MATTERS MOST
 
-`measure_steering_response.py` - the bench measurement this session's
-diagnosis rests on, so it stops being an argument. Phase A sweeps the deadband
-curve at 1 to 8 counts, both directions, and prints whether the measured floor
-and knee sit inside the randomisation the sim now trains over. Phase B
-commands a clean yaw square wave and cross-correlates command, encoders and
-FAST-LIO pose to split the delay into its stages. Phase A needs the floor and
-the board; phase B also needs the LiDAR node and FAST-LIO, in that start order.
+`measure_steering_response.py`, three phases. **Phase C is the one to run**,
+and it exists because Pranav asked the right question about the first two:
+*"what is the point of the deadband curve - how about it turning in place a
+certain amount of degrees and asking me how much it turned."*
 
-**Phase A wants the tracks ON THE FLOOR.** Stiction is a property of the motor
-under load, and measuring it in the air measures a different machine.
+He was right, and the reasoning is worth keeping.
+
+- **Phase A** sweeps the deadband at the WHEELS, refereed by the encoders. It
+  is mostly a CHECK, not a refinement: the sim already randomises the deadband
+  over 0.15-0.70 delivered and a 0.49-0.98 rad/s knee, and by 16.3's argument,
+  if reality is anywhere inside that range then pinning it exactly cannot
+  change what the policy learns. Only its rolling half (A2) can invalidate the
+  model, by separating stiction from a differential deadband.
+- **Phase C** commands a known pivot and a HUMAN measures the angle with a
+  protractor. It measures the CHASSIS, not the wheels, and the difference
+  between those two is exactly the track slip no instrument on this robot can
+  see. It is 16.1's pattern - make the tape the referee and watch the other
+  instruments disagree with it - and every other instrument here has already
+  been caught lying: the encoders read a stopped track 17% of ticks during a
+  pivot that delivered 96%, and FAST-LIO has reported 3837 m on a stationary
+  tank.
+
+  It answers three questions in one five-minute run: does the tank turn what
+  it is told, do the encoders represent the chassis (which is whether
+  `--vel-source encoder` is measuring the right thing), and does it turn the
+  right way at all.
+
+**The verdict separates three faults that need three different fixes**, and
+conflating them is how a bench script sends the next session to change the
+wrong constant:
+
+```
+   rate-dependent shortfall     DEADBAND            -> S.STICTION_FRAC
+   uniform, encoders agree      GAIN error          -> YAW_GAIN / track width
+   uniform, encoders disagree   TRACK SLIP          -> nothing models it
+```
+
+The first version reported a uniform 55% shortfall as "THE DEADBAND IS REAL",
+which is the wrong fault with the wrong fix behind it.
+`tests/test_steering_response.py` pins all four verdicts, the encoder
+arithmetic, and that the default trial plan puts rates on BOTH sides of the
+modelled knee - one side alone cannot tell a deadband from a gain error.
+
+**Phase A and C both want the tracks ON THE FLOOR.** Stiction is a property of
+the motor under load, and measuring it in the air measures a different
+machine. Phase B additionally needs the LiDAR node and FAST-LIO, in that start
+order.
 
 ### 17.11 THE EXPERT GATE ON THE NEW DYNAMICS - PASSED, and it VALIDATES
 
@@ -2924,9 +2961,18 @@ NOT verified, and it is the whole hardware side:
 
 ### 17.14 WHAT TO DO NEXT, in order
 
-1. **`measure_steering_response.py`, phase A, on the floor.** Ten minutes, no
-   ROS. It either confirms the deadband model or narrows it, and the whole
-   17.1 story rests on two data points until it is run.
+1. **`measure_steering_response.py`, on the floor.** Five minutes, no ROS:
+
+   ```
+   cd /mnt/ssd/Megatron
+   /mnt/ssd/tank_venv/bin/python measure_steering_response.py
+   ```
+
+   Five pivots, and you measure each one with a protractor. It says whether
+   the tank turns what it is told, whether the encoders represent the chassis
+   (which is whether step 2 below is even measuring the right thing), and
+   whether it turns the right way. The whole 17.1 story rests on two data
+   points until this is run. Add `--phase ca` for the wheel-level sweep too.
 2. **Bench step 2 with `--vel-source encoder`.** Confirm `vsrc` says
    `encoder`, and that `w` in the log tracks the wheels when you turn the
    tank by hand. This is the change most likely to fix the driving on its own,

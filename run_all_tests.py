@@ -41,6 +41,8 @@ TESTS = [
      "console boundary: arbiter, config, world map, planner, websocket", []),
     ("test_frontend.py",
      "the browser half: assets, JS syntax, map decoder vs python", []),
+    ("test_steering_response.py",
+     "bench script: encoder maths, and deadband vs gain vs slip", []),
 ]
 
 

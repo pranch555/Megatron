@@ -96,10 +96,22 @@ authority is wanted later, the lever is the 12.5 Hz decision rate.
 
 ## New file
 
-`measure_steering_response.py` - phase A sweeps the deadband curve (floor,
-board, ten minutes, no ROS), phase B cross-correlates command / encoders /
-pose to split the delay into stages. The 17.1 story rests on two data points
-until phase A is run.
+`measure_steering_response.py`. **Phase C is the one to run** and it is
+Pranav's idea, which is better than the two I wrote first: command a known
+pivot, measure the angle with a protractor. It measures the CHASSIS rather
+than the wheels, and the gap between those is exactly the track slip no
+instrument here can see. Every other instrument on this robot has been caught
+lying; a tape measure has not (16.1).
+
+The verdict separates three faults that need three different fixes:
+rate-dependent shortfall = DEADBAND (STICTION_FRAC); uniform with the encoders
+agreeing = GAIN error (YAW_GAIN / track width); uniform with them disagreeing
+= TRACK SLIP (nothing models it). The first version called a uniform 55%
+shortfall a deadband, which is the wrong fault with the wrong fix behind it.
+`tests/test_steering_response.py` pins all four verdicts.
+
+Phase A (wheel-level deadband sweep) and B (loop-delay cross-correlation) are
+still there behind `--phase ca` and `--phase cab`.
 
 ## Verified
 
@@ -139,7 +151,8 @@ starting it, or Colab trains yesterday's simulator.
 
 ## Next, in order - the first three are BENCH, not training
 
-1. `measure_steering_response.py --phase a`, tracks ON THE FLOOR. Ten minutes.
+1. `measure_steering_response.py`, tracks ON THE FLOOR. Five minutes, no ROS,
+   five pivots you measure with a protractor.
 2. Bench with `--vel-source encoder`: confirm `vsrc` reads `encoder` and that
    `w` follows the wheels when you turn the tank by hand. **This one needs no
    retrain** - `model_1999` trained on TRUE `w`, and the encoders are far
