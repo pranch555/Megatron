@@ -338,20 +338,90 @@ read an aggregate without its control.
   safety layer and control loop
 - `sim_server.py` still parses and constructs with its own pose lead
 
-## NOT VERIFIED - nothing has been driven
+## IT HAS BEEN DRIVEN - the map fix holds, the overshoot does not
 
-**The first drive is the test, and it is two minutes.**
+`logs/drive_v3_2026-08-24_01-45-18.jsonl`, 106 s, `pose_lead_s` 0.26 and
+`stop_distance` 0.3 both live. Goal in front: straight line. Goal behind:
+reached. Second goal behind: *"it over turned once and then kept over
+turning and driving the wrong direction."*
 
-1. **Drive the same goals as before.** The near-return line in
-   `analyse_drive.py` section 1 should now stay flat instead of collapsing
-   from 0.70 m to 0.10 m. That single number is the fix, pass or fail.
-2. **Then the open-floor 180** that `SESSION_2026-08-23_blind.md` asked for,
-   nothing within two metres. That separates what is left of the heading loop
-   from the map, and nobody has ever separated them on this robot. With the
-   pose lead in, a clean 180 says the heading chain is now good enough and the
-   retrain drops to merely worthwhile.
-3. Send the log. It carries `plead` and `yawp` for the first time, so it can
-   say whether the correction was live - the mistake 17.3 records about `vsrc`.
+```
+                          23-35-45 (before)   01-45-18 (after)
+   baseline                    1.30 m              0.72 m
+   worst after driving         0.10 m              0.30 m
+   ratio                       13.0x                2.4x
+   deepest bin median      0.10 m, PINNED      0.30 m, nothing below
+   blocked + no_goal        32% of AUTO        123 of 4712 steps
+   AUTO legs, deg/m        151 / 401 / 478      51 / 143 / 362
+```
+
+0.10 m is `RAY_MIN_M`, the ray-march floor - a cell touching the sensor,
+inside the chassis, where nothing real can be. **No bin in the new log goes
+below 0.30 m**, which is 0.24 m off the bumper and exactly where a real
+obstacle would sit. The first two legs at 51 and 143 deg/m are normal
+driving.
+
+**My own tool over-called the residual** - it read 2.4x and said "MEMORY,
+not geometry" about a drive whose cage had just been fixed. Driving toward a
+wall legitimately reduces the nearest ray. DEPTH is the discriminator the
+ratio was missing and the verdict now uses it, saying NOT DECISIVE rather
+than guessing. Recovery was considered and rejected: the fan median recovers
+in the pre-fix logs too, because the tank turns and the immortal cells sit
+behind it - recovery of the FAN does not prove recovery of the MAP.
+
+### The overshoot is the whole chain, and the pose was a fifth of it
+
+Measured clean-map overshoot: median 63 deg, p90 167. The budget at the
+|w_cmd| 1.53 the policy commands past 90 deg of heading error:
+
+```
+   decision hold, S.POLICY_DT             80 ms    7.0 deg   10%
+   pose age measured THIS drive          167 ms   14.6 deg   21%
+   command EMA spin-down, ~3 x tau       269 ms   23.6 deg   35%
+   yaw coast, FALL_TAU_S                 261 ms   22.9 deg   34%
+   TOTAL                                         68.1 deg
+```
+
+68 predicted, 63 measured, and **no single term dominates** - which is
+exactly why the pose lead never moved the per-crossing overshoot.
+
+69% of that budget was ALREADY in `model_1999`'s training. What was not is
+late feedback: its sim gave it the exact instantaneous true v and w and a
+true pose, so it could time its deceleration perfectly. On the robot obs 14
+is ~75 ms old and the pose 160-330 ms, so the same learned lead fires late
+by precisely the amount it cannot see.
+
+**No cheap deployment lever is left, and it is worth not re-attempting.** A
+yaw cap has to go below 1.24 rad/s to help, and `V_MAX / 1.24 = 0.25 m` is
+the arrival radius - 13.1's orbiting trap. `speed_scale` preserves the
+loop-step terms by design, so `--speed 0.6` cuts 68 deg to 53, a 22% gain
+and nothing structural. **The retrain is the answer and it is the only item
+in front of it.**
+
+### And the pose age varies by drive, so the lead should not be a constant
+
+```
+   23-35-45   pose age 273-330 ms   (84% watchdog_odom, sick loop)
+   01-45-18   pose age 160-174 ms   (97% ok, healthy loop)
+```
+
+Flat 0.26 under-leads on one and over-leads on the other. Total = FAST-LIO's
+internal lag + the odom ARRIVAL age, and only the first is a constant. The
+arrival age is now logged as `oage` and section 4 reports the split whenever
+it is present. **Not made adaptive yet, on purpose:** two or three logs
+agreeing on that remainder turns it into a measurement instead of a new
+guess. Over-leading is measured benign, so 0.26 is safe meanwhile.
+
+## STILL NOT VERIFIED
+
+1. **The open-floor 180**, nothing within two metres. Two minutes, and with
+   the cage gone it now isolates the heading loop cleanly. It is also the
+   measurement the retrained policy gets graded against, so it is worth
+   having before the run rather than after.
+2. **The retrain.** Both gates green, four defects modelled, no cheap lever
+   left. Push first - Colab trains from the repo.
+3. One more drive at some point to fit `POSE_LEAD_S` off the new `oage`
+   field, whenever convenient.
 
 Untouched and still open: the I2C harness still wants reseating (16.12c), the
 ~6 Hz 115 ms loop stall is undiagnosed (17.7), `SENSOR_DEAD_ZONE_M` 0.36 is

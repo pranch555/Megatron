@@ -59,6 +59,13 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "sim"))
 import tank_spec_sim as S                                    # noqa: E402
 import sensor_fan as FAN                                     # noqa: E402
+from ray_extractor import RAY_MIN_M as RX_RAY_MIN            # noqa: E402
+
+# Rays are cast from the SENSOR; this is how far the collision envelope's
+# front face sits ahead of it, so a forward ray reading R is R - this of air
+# in front of the bumper. Same identity tank_api.RuntimeConfig derives the
+# stop distance from.
+FRONT_FROM_SENSOR_M = 0.5 * S.LENGTH_M - S.LIDAR_AHEAD_OF_CHASSIS_CENTRE_M
 
 R_WHEEL = S.WHEEL_RADIUS_M
 TRACK = S.TRACK_WIDTH_EFF_M
@@ -214,25 +221,62 @@ def sec_map_cage(d):
 
     # DOES IT SURVIVE A STOP? That is what separates memory from geometry.
     stopped = live & (np.abs(d.v) < 0.01) & (d.driven > 1.0)
-    tail = ""
+    sv = None
     if stopped.sum() > 100:
         sv = float(np.median(d.min_fan[stopped]))
-        tail = (f"\n   AND WHILE STOPPED after driving: {sv:.2f} m over "
-                f"{stopped.sum()} steps - a near return that survives a full "
-                f"stop\n   cannot be something the tank is approaching.")
 
-    if ratio >= 2.0:
-        print(f"\n   -> {ratio:.1f}x CLOSER after driving, on a map that started "
-              f"clean.{tail}")
-        print("   That is MEMORY, not geometry: the room did not change, the "
-              "map did.")
+    # THE RATIO ALONE OVER-CALLS IT, and this section did on
+    # drive_v3_2026-08-24_01-45-18: it read 2.4x and asserted "MEMORY, not
+    # geometry" about a drive whose deep cage had in fact just been fixed.
+    # Driving toward a wall legitimately reduces the nearest ray, so a
+    # baseline taken in open floor against a worst taken next to something
+    # produces a ratio with no fault in it.
+    #
+    # DEPTH is the discriminator the ratio is missing. Rays march from
+    # RAY_MIN_M, so a reading at that floor means a cell touching the
+    # sensor - inside the chassis, where nothing real can be and where the
+    # tank could not have driven if it were. A median AT the floor is
+    # unambiguous. A median at 0.30 m is 0.24 m off the bumper and is
+    # exactly where a real obstacle the tank drove up to would sit.
+    #
+    # Recovery was considered as the discriminator and rejected: the ray
+    # median recovers in the PRE-fix logs too, because the tank turns and
+    # the fan points at different cells while the immortal ones sit behind
+    # it. Recovery of the FAN does not prove recovery of the MAP.
+    deep = RX_RAY_MIN * 1.5
+    print()
+    if worst <= deep:
+        print(f"   -> {ratio:.1f}x closer, and the worst median {worst:.2f} m is "
+              f"AT the {RX_RAY_MIN:.2f} m ray-march floor.")
+        print("      That is MEMORY, not geometry: a return at the march floor "
+              "is a cell touching")
+        print("      the sensor, inside the chassis, where the tank could not "
+              "have driven if")
+        print("      anything were really there.")
+        if sv is not None:
+            print(f"      While STOPPED after driving it still read {sv:.2f} m "
+                  f"over {stopped.sum()} steps.")
+    elif ratio >= 2.0:
+        print(f"   -> {ratio:.1f}x closer after driving, but the worst median is "
+              f"{worst:.2f} m - which is")
+        print(f"      {worst - FRONT_FROM_SENSOR_M:.2f} m off the bumper and "
+              f"entirely plausible as a real obstacle the tank")
+        print(f"      drove up to. NOT DECISIVE either way. What IS absent is "
+              f"the deep cage:")
+        print(f"      medians walking down to the {RX_RAY_MIN:.2f} m floor and "
+              f"pinning there.")
+        if sv is not None:
+            print(f"      While stopped after driving: {sv:.2f} m over "
+                  f"{stopped.sum()} steps. Read that as")
+            print(f"      real geometry unless the tank was parked in open "
+                  f"floor.")
     elif ratio >= 1.3:
-        print(f"\n   -> {ratio:.1f}x closer after driving.{tail}")
-        print("   Suggestive but not decisive. Drive further before reading "
-              "anything into it.")
+        print(f"   -> {ratio:.1f}x closer after driving, worst median "
+              f"{worst:.2f} m. Nothing here")
+        print("      looks like a cage.")
     else:
-        print(f"\n   -> no growth ({ratio:.1f}x). The near returns behave like "
-              f"real geometry.{tail}")
+        print(f"   -> no growth ({ratio:.1f}x). The near returns behave like "
+              f"real geometry.")
 
 
 def sec_sign(d, clean=0.35):
@@ -332,6 +376,26 @@ def sec_pose_lag(d, max_lag_steps=30):
     else:
         print("\n     no segment gave a trustworthy peak. Do not read a lag "
               "out of this log.")
+    oa = np.array([s.get("oage") for s in d.steps if s.get("oage") is not None],
+                  dtype=float)
+    if len(oa) > 100:
+        print(f"\n     ODOM ARRIVAL AGE, logged from 2026-08-24: median "
+              f"{np.median(oa) * 1000:.0f} ms, p90 "
+              f"{np.percentile(oa, 90) * 1000:.0f}, max {oa.max() * 1000:.0f}")
+        if good:
+            est = np.mean(good) / 1000 + S_WINDOW / 2 - float(np.median(oa))
+            print(f"     => FAST-LIO's own internal lag is the remainder, "
+                  f"about {est * 1000:.0f} ms.")
+            print(f"        THAT is the part that is a constant. The arrival "
+                  f"age is measurable live,")
+            print(f"        so POSE_LEAD_S can become "
+                  f"{est:.3f} + (now - t_odom) once two or three logs")
+            print(f"        agree on it. One log is not a fit.")
+    else:
+        print("\n     odom arrival age not logged (pre-2026-08-24 node), so "
+              "the split between")
+        print("     arrival age and FAST-LIO's internal lag cannot be taken "
+              "from this log.")
 
 
 S_WINDOW = 0.15          # motor_bridge.SPEED_WINDOW_S

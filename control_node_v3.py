@@ -457,6 +457,28 @@ class TankController:
                                      # records about vsrc.
                                      plead=round(self.pose_lead_s, 3),
                                      yawp=round(lyaw, 5),
+                                     # ODOM ARRIVAL AGE, so POSE_LEAD_S can
+                                     # be FITTED instead of guessed. The
+                                     # total pose age is this plus
+                                     # FAST-LIO's own internal lag, and only
+                                     # the second half is a constant.
+                                     # Measured total varies by drive - 273
+                                     # to 330 ms on 2026-08-23_23-35-45 with
+                                     # a sick loop, 160 to 174 ms on
+                                     # 2026-08-24_01-45-18 with a healthy
+                                     # one - so a flat 0.26 under-leads on
+                                     # one and over-leads on the other. The
+                                     # split between arrival age and
+                                     # estimator lag has never been
+                                     # separated because this was not
+                                     # logged. One drive with it will do it,
+                                     # and then the lead can track the
+                                     # loop's health instead of averaging
+                                     # over it. Not made adaptive here on
+                                     # purpose: instrument first, then tune,
+                                     # or the constant is another guess.
+                                     oage=(None if self.src.t_odom is None
+                                           else round(now - self.src.t_odom, 4)),
                                      i2c=self._i2c_health())
 
                 now = time.monotonic()
