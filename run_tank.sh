@@ -55,6 +55,10 @@ CKPT=checkpoints/2026-08-23_04-00-45/model_1999.pt
 LIDAR_IF=enP8p1s0
 I2C_BUS=7
 FASTLIO_CFG=unilidar_l2.yaml
+# The ROS workspace, and the ONE value in it this repo cannot function without.
+# See check_fastlio_blind below for why 0.15 and not something larger.
+FASTLIO_WS=/mnt/ssd/tank_ros_ws
+BLIND_MAX=0.15
 PORT=8080
 
 STAMP=$(date +%Y-%m-%d_%H-%M-%S)
@@ -179,6 +183,67 @@ wait_for_log() {
 
 show_tail() { echo; ylw "  last 25 lines of $1:"; tail -25 "$1" 2>/dev/null | sed 's/^/    /'; }
 
+# FAST-LIO's near-field cut, and the reason this check exists at all.
+#
+# `preprocess.blind` deletes every return closer than that many metres to the
+# sensor BEFORE /cloud_registered is published. It is upstream of every line of
+# Python in this repo, so nothing here can see past it and nothing here can
+# report it. Measured on the bench 2026-08-23, tank stationary, 18 cm box
+# 20-30 cm ahead:
+#
+#     blind 0.3   /unilidar/cloud 1127-3474 returns inside 0.30 m slant
+#                 /cloud_registered              EXACTLY ZERO
+#     blind 0.10  10014 vs 9745, a 97.3% match, and the box's own cells
+#                 match to 99.3%
+#
+# So at 0.3 the tank was structurally blind to anything tall within 0.29 m of
+# the sensor, which is inside its own 0.208 m swept radius plus a hand's width.
+# That is the "it drives into things right in front of it" fault.
+#
+# The value lives in the ROS workspace, OUTSIDE this repo and outside version
+# control. A fresh Jetson, a clean checkout, or a `colcon build` that copies
+# src/ over install/ silently restores 0.3, with nothing to connect the two
+# events - which is this project's single most repeated failure mode
+# (CLAUDE.md 12.2, 15.8, 17.6, 18.1). Hence a check rather than a note.
+#
+# 0.15 as the bar, not 0.10: the sensor's own nearest measured return was
+# 0.15 m, so anything at or below that has stopped being the binding
+# constraint. A tighter bar would fail on a legitimate value.
+check_fastlio_blind() {
+    local found=0 bad=0 f v
+    while IFS= read -r f; do
+        v=$(grep -oE '^[[:space:]]*blind:[[:space:]]*[0-9.]+' "$f" \
+            | head -1 | awk '{print $2}')
+        [ -n "$v" ] || continue
+        found=1
+        if awk "BEGIN{exit !($v > $BLIND_MAX)}"; then
+            red "  FAST-LIO blind: $v   TOO LARGE (max $BLIND_MAX)"
+            echo "     $f"
+            bad=1
+        else
+            grn "  FAST-LIO blind: $v  ($(basename "$(dirname "$(dirname "$f")")")/...)"
+        fi
+    done < <(find "$FASTLIO_WS" -name "$FASTLIO_CFG" 2>/dev/null)
+
+    if [ "$found" -eq 0 ]; then
+        ylw "  FAST-LIO blind: no $FASTLIO_CFG found under $FASTLIO_WS"
+        echo "     cannot verify the near-field cut; if the tank drives into"
+        echo "     things directly ahead, check preprocess.blind by hand"
+        return 0
+    fi
+    if [ "$bad" -eq 1 ]; then
+        echo "     the tank will be blind to obstacles within ~0.29 m of the"
+        echo "     sensor. Fix EVERY copy, install/ and src/ both:"
+        echo "       find $FASTLIO_WS -name $FASTLIO_CFG -print0 | xargs -0 \\"
+        echo "         sed -i.bak --follow-symlinks -E 's/^([[:space:]]*blind:[[:space:]]*).*/\\10.10/'"
+        if [ "$DRIVE" -eq 1 ]; then
+            die "refusing to arm the motors with blind > $BLIND_MAX"
+        fi
+        ylw "  continuing anyway: motors are disabled"
+    fi
+}
+
+
 # ---------------------------------------------------------------- preflight
 cd "$TANK_HOME" || die "no $TANK_HOME"
 
@@ -190,6 +255,8 @@ grn "  checkpoint : $CKPT"
 for f in tank_hw_config.json tank_level_calib.json tank_lidar_offset.json tank_yaw_align.json; do
     [ -f "$f" ] || ylw "  MISSING calibration file $f (the node may fall back to defaults)"
 done
+
+check_fastlio_blind
 
 if [ "$RESTART" -eq 1 ]; then
     echo "  --restart: killing any stale nodes"

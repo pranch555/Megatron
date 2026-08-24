@@ -3,9 +3,16 @@
 Autonomous tracked tank: LiDAR navigation via hierarchical RL trained in Isaac Lab,
 deploying to a Jetson Orin Nano.
 
-> **START A NEW SESSION BY READING SECTION 17 OF THIS FILE**, then 16, then
-> `HANDOFF.md`. Section 17 (2026-08-23) is the newest state and it is the
-> one that matters: `model_1999` drove, avoided obstacles well, and could
+> **START A NEW SESSION BY READING SECTION 19 OF THIS FILE**, then 17, then
+> 16. Section 19 (2026-08-23 night) is the newest state and it is the one
+> that matters: the tank was structurally BLIND to anything tall within
+> 0.29 m of the sensor, because FAST-LIO's `preprocess.blind` was 0.3 and
+> deleted those returns before the cloud was ever published. That value
+> lives in the ROS workspace, OUTSIDE this repo and outside version
+> control. It is now 0.10 and `run_tank.sh` refuses to arm the motors if it
+> drifts back. Section 19.7 is the open list.
+>
+> Section 17 (2026-08-23 day) is the previous state: `model_1999` drove, avoided obstacles well, and could
 > not hold a heading. Four defects were measured, three of which had never
 > been modelled in the simulator at all, and the largest of them is that
 > the policy's own yaw rate on the robot is a model of its own COMMAND
@@ -3166,3 +3173,227 @@ Read it once at the start of every drive rather than trusting the launcher.
   as proof that the policy is.
 - `--speed` stays **1.0** and `--max-wheel` stays at or below **8.18** (13.1,
   11.5). Neither is affected by the retrain.
+
+---
+
+## 19. THE TANK WAS BLIND AT CLOSE RANGE, AND THE CAUSE WAS OUTSIDE THIS REPO (2026-08-23 night)
+
+`model_1999` drove. Pranav reported the obstacle avoidance and the map as
+good, needing no changes, and then: an 18 cm box **right in front of the
+tank** was not detected. Section 18.2 still listed the oscillation as
+undiagnosed.
+
+It was **FAST-LIO's `preprocess.blind`, set to 0.3 m**, deleting every return
+closer than that to the sensor before `/cloud_registered` was ever published.
+Not one line of Python in this repo could see past it, report it, or even
+name it.
+
+### 19.0 THE MEASUREMENT, in one table
+
+`dump_near_field.py` (new), tank stationary, 18 cm box 20 to 30 cm ahead,
+counting returns inside 0.30 m of SLANT range from the sensor:
+
+```
+                        /unilidar/cloud      /cloud_registered
+  blind 0.3, capture 1        1127                    0
+  blind 0.3, capture 2        3474                   89   (all at the boundary)
+  blind 0.3, capture 3           0                    0   (box at 0.35 m)
+  blind 0.10                 10014                 9745   97.3% match
+```
+
+**Zero. Not "fewer".** Capture 3 is the control that makes it airtight: with
+the box outside the cut the two topics agree cell for cell, so the pipeline
+was never lossy, it had a wall at exactly 0.30 m.
+
+The box's own cells, rows +0.15 and +0.20 at columns 0.20 to 0.30 m:
+
+```
+  raw 3695     registered 3670     99.3%
+  before the change those six cells were EMPTY on /cloud_registered
+```
+
+The deleted returns sat at **+0.150 to +0.207 m above the floor**, dead centre
+of the 0.07 to 0.35 m sensing band. Not floor, not noise: the obstacle class
+the tank exists to avoid.
+
+### 19.1 WHY IT PRESENTED AS "SHORT GOALS FINE, OBSTACLES CATASTROPHIC"
+
+`blind` cuts a 3-D SLANT range, so what it deletes depends on obstacle HEIGHT.
+With the sensor measured at 0.255 m up and the floor first returning at 0.40
+to 0.45 m horizontal:
+
+```
+                    physically visible from    blind 0.3 deleted out to
+  7 cm object            0.29 to 0.33 m               0.24 m
+  18 cm object           0.11 to 0.13 m               0.29 m
+  22 cm object           0.05 to 0.06 m               0.30 m
+```
+
+For a **short** object `blind` cost nothing, because the physical cone already
+hid it. For a **tall** one it threw away everything from 0.13 m out to 0.29 m,
+which is inside the tank's own 0.208 m swept radius plus a hand's width.
+
+That is the whole reported symptom. A low goal a couple of feet ahead needs
+no near-field sight and drove perfectly. A box, a chair or a doorway edge
+close in vanished at the exact range where avoiding it was still possible.
+
+### 19.2 THE NINTH SILENT KILLER, and it is a new SHAPE
+
+The eight before it were all inside code this repo owns. This one is a single
+number in a YAML file in a different workspace, **outside version control**:
+
+```
+/mnt/ssd/tank_ros_ws/install/fast_lio/share/fast_lio/config/unilidar_l2.yaml
+```
+
+Note CLAUDE.md 11.6's `/mnt/ssd/fastlio_ws` path is **stale**.
+
+It has every property of the other eight - plausible output, no error, no log
+line - plus one they do not have: **nothing in this repository can observe
+it.** `run_tank.sh` now greps every copy under `$FASTLIO_WS` in preflight and
+**refuses to arm the motors** if any reads above `BLIND_MAX` 0.15, warning and
+continuing on a dry run. Six behavioural cases are exercised, including the
+two honest ones per 16.12's rule: 0.10 passes, exactly 0.15 passes, and
+install-fixed-but-src-still-0.3 fails, because a `colcon build` copies `src/`
+over `install/` and would silently restore the fault months later.
+
+> **The rule: a value your software depends on and cannot read is not a
+> configuration, it is an unverifiable assumption. Either read it at startup
+> and refuse, or accept that it will be wrong one day with nothing to connect
+> the symptom to the cause.**
+
+### 19.3 THE TOOL HAD TO STOP HAVING AN OPINION
+
+Three versions of `measure_dead_zone.py` produced confident wrong answers in
+one evening, each from a different piece of cleverness:
+
+1. the `seen` test checked a return's HEIGHT but never its RANGE, so it
+   counted the floor and reported SEEN for every placement
+2. it read the cloud RAW, with no gravity rotation, so heights were 13 cm out
+   and the floor came back at +0.046 m instead of -0.25 m. That is 11.3's
+   first silent killer, walked straight into by the tool built to find killers
+3. after both were fixed it still could not see the box, and said so
+
+Every one was a TEST that could be wrong about frames, filters or thresholds.
+`dump_near_field.py` has **no test, no verdict, no threshold, and no `if` that
+produces an English conclusion.** It prints a 2-D histogram of returns, range
+across and height down, for both cloud topics side by side in the same
+seconds, and a human reads it. It got the answer on its first clean run.
+
+> **When three instrumented tests in a row disagree with the operator, stop
+> writing tests. Print the raw distribution and let a human look at it. A
+> verdict can be wrong in ways a histogram cannot.**
+
+Pranav was right, from driving the robot, four separate times before this:
+about the deadband (17.1), the coast (16.1), the carpet yaw gain (16.7), and
+now the near field. Every one of those was a log inference or a stored
+constant losing to a direct observation.
+
+### 19.4 FOUR BUGS IN THE TOOL ITSELF, all frame errors, all caught by review
+
+Recorded because they are the same class as the thing being hunted:
+
+1. **The sensor origin was 5.75 cm off.** It ADDED `SENSOR_FORWARD_OFFSET_M`
+   to the odom position. FAST-LIO publishes the SENSOR pose, so odom IS the
+   sensor; `control_node_v2._odom` SUBTRACTS the offset to reach the chassis
+   and `ray_extractor_v2._sensor_xy` adds it back. Every `/cloud_registered`
+   range printed was short by that much.
+2. **A raw odom position was subtracted from a levelled cloud**, mixing two
+   frames.
+3. **Bearings on the world topic were in ODOM AXES with yaw never
+   subtracted.** At a heading of 90 deg an object dead ahead lands at
+   **+84.7 deg** and falls outside a +-25 deg wedge entirely. Neither chain
+   applied the -5.33 deg mount yaw either. The captures already taken were
+   not invalidated: the tank sat at FAST-LIO's init pose so yaw was near zero,
+   AND both topics kept 32 to 33 percent of their points inside their wedges,
+   which they could not have done if one wedge were pointing at a flank.
+4. **The floor was a 1st-percentile scalar** over the whole unbounded cloud,
+   the construction 12.2 retired, biased low by far grazing returns; and the
+   slant profile used a TYPED sensor height. Both now measured per scan by
+   `floor_plane.FloorPlane`, with the residual plane tilt reported.
+
+Both chains now return (range from the SENSOR, height above the MEASURED
+floor, bearing off the NOSE) so the two tables are comparable cell by cell,
+verified against a synthetic scene at four headings to 0.09 deg and 1 mm.
+
+**Topic roles are explicit flags, never a substring match.** The first version
+branched on `"registered" in topic`; the two chains are OPPOSITE, and a remap
+would have sent a sensor-frame cloud down the world-frame path, moving every
+point without a word.
+
+### 19.5 WHAT ELSE THE RUNS MEASURED
+
+- **`tank_level_calib.json` is 2.3 deg stale.** Live IMU gravity reads 32.02
+  to 32.04 deg against the stored 29.719. That is 12.2's drift, still there.
+  `floor_plane.py` absorbs the consequence every scan, which is exactly why it
+  exists, so this is hygiene rather than a blocker.
+- **FAST-LIO's world frame is off gravity, and it grows.** In the same
+  seconds, the sensor-frame cloud's floor fitted **0.15 to 0.49 deg** off
+  level and `/cloud_registered`'s fitted **1.16, 1.19, 3.01, 3.78 deg**. That
+  gap IS 11.3's first defect, measured live and quantified for the first time.
+  Absorbed downstream by the plane fit.
+- **The sensor sits 0.242 to 0.268 m above the floor** over eight independent
+  per-scan fits. The typed `floor_plane.LIDAR_HEIGHT_M` 0.249 is within 0.02 m
+  of every one of them, so that constant is fine.
+- **The raw sensor's own nearest return was 0.15 m** (225 points at the 0.15
+  to 0.20 m column). `blind` 0.10 therefore sits below the sensor's own floor
+  and has stopped being the binding constraint rather than moving it.
+
+### 19.6 "10 CM IN FRONT OF THE TANK" IS NOT 10 CM FROM THE SENSOR
+
+Worth carrying, because it makes a knife-edge out of a constant nobody was
+watching. The sensor sits 4.5 cm behind the bare-body bumper, so a box 0.10 m
+in front of the tank is:
+
+```
+  0.1450 m from the SENSOR
+  0.2025 m from the ROTATION CENTRE
+```
+
+and `ray_extractor.py:96` has `SELF_RADIUS = 0.20`, a hard cloud filter on
+range from the rotation centre. **It clears by 2.5 mm.** One centimetre closer
+and our own code deletes the obstacle, before `blind`, before the dead zone,
+before anything. Any near-field claim has to say which origin it is measured
+from.
+
+### 19.7 WHAT IS OPEN AFTER THIS
+
+1. **The empty-scene capture has not been taken.** With `blind` at 0.10 the
+   raw topic showed 10014 returns inside 0.30 m slant, of which **6820 were
+   BEHIND the tank at heights up to +0.537 m** - and no earlier capture had a
+   single rear point there. It is probably the room, since at 0.30 m slant a
+   return at +0.537 m sits 0.28 m ABOVE the sensor and the tank's structure is
+   below it. But the entire safety case for lowering `blind` was "the tank
+   does not return off itself", so it needs the control: clear a metre in
+   every direction, one capture, read the same line.
+2. **The mount was made firmer on 2026-08-23 night.** That invalidates
+   `tank_level_calib.json`, `tank_yaw_align.json` and `tank_lidar_offset.json`,
+   all three of which `control_node_v3` reads at startup and `dump_near_field`
+   does not. Re-run `measure_tilt.py` at minimum before the next drive.
+3. **`SENSOR_DEAD_ZONE_M = 0.36` is still unchanged**, and it was never a
+   measurement: `sensor_fan.py:119` derives it as `0.3302/2 - 0.0575` off a
+   chassis length 11.1 superseded with `BARE_BODY_LENGTH_M` 0.2700. The
+   measured worst case, for the shortest thing the band can hold, is 0.29 to
+   0.33 m. It is the CLEAR gate, so it is what blocks the map-decay fix. Not
+   changed here on purpose: `model_1999` trained under 0.36, and both gates
+   would need re-running.
+4. The oscillation (16.11 item 4, 18.2). **This is the first cause found that
+   is upstream of everything measured so far**, and unlike the four eliminated
+   candidates it explains the shape of the failure: an obstacle that vanishes
+   inside 0.29 m makes the policy commit to a turn it cannot see the reason
+   for, then re-see the obstacle only after backing off. Do not treat it as
+   diagnosed until a drive log says so.
+
+### 19.8 VERIFIED HERE, AND WHAT IS NOT
+
+Verified on this machine: `dump_near_field.py` both chains against a synthetic
+floor-plus-box-plus-body scene at four headings; `run_tank.sh` syntax plus six
+behavioural cases of the new `check_fastlio_blind` (0.3 armed dies, 0.3 dry
+warns, 0.10 passes, 0.15 exactly passes, install-fixed-src-stale dies, no
+config found warns).
+
+Verified ON THE ROBOT, which is rarer and matters more: the whole `blind`
+finding, before and after, from four captures on the bench.
+
+NOT verified: nothing has been driven since the change. **The retrain is
+untouched and unnecessary for this** - the fault was never in the policy.
