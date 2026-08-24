@@ -439,8 +439,21 @@ def sec_pose_lag(d, max_lag_steps=30):
     else:
         print("\n     no segment gave a trustworthy peak. Do not read a lag "
               "out of this log.")
-    oa = np.array([s.get("oage") for s in d.steps if s.get("oage") is not None],
-                  dtype=float)
+    # LIVE-ESTIMATOR STEPS ONLY. `oage` is (now - t_odom), so once FAST-LIO
+    # stops publishing it grows without bound - and it is the watchdog, not
+    # the arrival age, that is measuring that. Including dead steps reported
+    # a median arrival age of 174 SECONDS on a log that is 72%
+    # watchdog_odom, and then subtracted it to claim FAST-LIO has a NEGATIVE
+    # internal lag of -173 s. Same defect as CLAUDE.md 20.1b item 3: a
+    # statistic computed over the steps where the thing being measured was
+    # not running.
+    oa = np.array([s.get("oage") for s in d.steps
+                   if s.get("oage") is not None
+                   and s.get("state") != "watchdog_odom"], dtype=float)
+    n_dead = sum(1 for s in d.steps if s.get("state") == "watchdog_odom")
+    if n_dead:
+        print(f"\n     ({n_dead} steps excluded: watchdog_odom, the estimator "
+              f"was not publishing)")
     if len(oa) > 100:
         print(f"\n     ODOM ARRIVAL AGE, logged from 2026-08-24: median "
               f"{np.median(oa) * 1000:.0f} ms, p90 "
