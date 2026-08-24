@@ -41,11 +41,56 @@ wheel independently and destroys the differential.
 from __future__ import annotations
 
 import math
+import os
 import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
+
+# ---------------------------------------------------------------------------
+# the deployed policy
+# ---------------------------------------------------------------------------
+
+# THE ONE PLACE THE DEPLOYED CHECKPOINT IS NAMED. Import it; do not retype it.
+#
+# This constant exists because the same mistake has now been made three
+# times, and every time it was silent. CLAUDE.md 15.3 item 4 had run_tank.sh
+# pointing at a retired TREE; 18.1 had control_node_v3 and sim_server still
+# defaulting to the superseded model_1300 after run_tank.sh had been bumped;
+# 20.26 had thirteen bench scripts naming a retired tree in their usage
+# blocks. Nothing raised in any of them, because a stale name is still a
+# VALID name: every checkpoint since 2026-08-21 is 258-dim, so a stale
+# default loads strict=True, prints the usual banner, and drives a worse
+# policy with no error to notice.
+#
+# checkpoints/2026-08-24_10-37-12/model_3000.pt is the CLAUDE.md 20.16 phase
+# 1 run: 4096 envs, `--max_level 4`, so static rooms only - no dynamic
+# obstacles and no map lies. It parks at mean_level 3.98, i.e. AT the
+# ceiling, which is the ceiling doing its job. Converged by about iteration
+# 1800. The run stopped at iteration 3004 without writing a final
+# checkpoint, so this file is 4 iterations shy of the end of a curve that
+# had been flat for 1200 - see CLAUDE.md 21.
+#
+# Relative on purpose: the tree moves between the Jetson, the Mac and Colab,
+# and an absolute path is the 20.26 failure with a different prefix. Callers
+# resolve it against the repo root with deployed_ckpt_path().
+DEPLOYED_CKPT = "checkpoints/2026-08-24_10-37-12/model_3000.pt"
+
+
+def deployed_ckpt_path(repo_root: str = "") -> str:
+    """`DEPLOYED_CKPT` resolved against the repo root, absolute.
+
+    Bare `DEPLOYED_CKPT` only resolves when the process happens to have been
+    started from the repo root, and `run_tank.sh` is the only launcher that
+    guarantees that. Anything invoked from elsewhere - a systemd unit, a
+    bench script, a Colab cell - would get a path that does not exist, and
+    the failure lands as "checkpoint not found" rather than "you launched
+    from the wrong directory".
+    """
+    root = repo_root or os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(root, DEPLOYED_CKPT)
+
 
 # ---------------------------------------------------------------------------
 # modes

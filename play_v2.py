@@ -33,7 +33,7 @@ USAGE (from C:/IsaacLab, no Isaac Sim app is launched - the body is analytic)
   .\\isaaclab.bat -p C:/tank_rl/play_v2.py --level 3 --num_envs 64 --episodes 200
 
   .\\isaaclab.bat -p C:/tank_rl/play_v2.py --level 4 --episodes 200 ^
-      --checkpoint C:/IsaacLab/logs/tank_v2/2026-08-13_16-06-26/model_1999.pt
+      --checkpoint checkpoints/2026-08-24_10-37-12/model_3000.pt
 
 Defaults to the newest checkpoint under whichever log root exists: the
 Windows C:/IsaacLab/logs/tank_v2, the Colab Drive mount, or <repo>/logs/tank_v2
@@ -68,6 +68,7 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from sim import tank_spec_sim as S                 # noqa: E402
+from tank_api import deployed_ckpt_path            # noqa: E402
 from sim.tank_task import OBS_DIM, TankTask, to_sensor        # noqa: E402
 
 
@@ -224,13 +225,23 @@ def main():
     roots = [args.log_root] if args.log_root else log_roots()
     ck = args.checkpoint or newest_checkpoint(roots)
     if not ck:
-        print("no model_*.pt found. Searched:")
-        for r in roots:
-            print(f"  {r}")
-        print("Pass --checkpoint, or --log_root, or set $TANK_LOG_ROOT. "
-              "The baselines in checkpoints/ are NOT auto-discovered: they "
-              "are named v2_model_*.pt and are reference only.")
-        return 1
+        # Fall back to the DEPLOYED policy rather than dying. The log roots
+        # are where TRAINING writes, so they are the right first look on a
+        # box that trains; on the Jetson they hold at most a sanity run, and
+        # refusing to grade the checkpoint the robot actually drives is a
+        # worse answer than grading it. Not searched by mtime: the four run
+        # folders in checkpoints/ all take their mtime from whenever the
+        # tree was last checked out, so "newest folder" there means "newest
+        # checkout", which is not a fact about any policy.
+        ck = deployed_ckpt_path()
+        if not os.path.exists(ck):
+            print("no model_*.pt found. Searched:")
+            for r in roots:
+                print(f"  {r}")
+            print(f"  {ck}   (tank_api.DEPLOYED_CKPT)")
+            print("Pass --checkpoint, or --log_root, or set $TANK_LOG_ROOT.")
+            return 1
+        print("no run folder found; falling back to the DEPLOYED checkpoint")
     policy, it = load_actor(ck, dev)
     print(f"checkpoint : {ck}")
     print(f"iteration  : {it}")

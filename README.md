@@ -14,7 +14,7 @@
 >
 > | file | what it is |
 > |---|---|
-> | `CLAUDE.md` section 14 | newest state, and what is still open before training |
+> | `CLAUDE.md` sections 20 and 21 | newest state; 21 names the deployed checkpoint |
 > | `TRAINING_EXPLAINED.md` | how the observation, reward, PPO loop and curriculum actually work, with measured numbers |
 > | `TRAINING_CHANGES.md` | what changed for the retrain and the measurement that forced each change |
 > | `colab_setup.md` | running the training on Colab, with the three gates |

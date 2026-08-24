@@ -20,6 +20,7 @@ import inspect
 import math
 import ast
 import os
+import re
 import sys
 
 import torch
@@ -1169,6 +1170,56 @@ check("20.15", "a start_level above the ceiling is clamped, not honoured",
       int(_es.task.level.max()) <= 4,
       f"start_level 6 with a ceiling of 4 spawned at "
       f"{_es.task.level.tolist()}")
+
+# 21.1  ONE NAME FOR THE DEPLOYED CHECKPOINT. This is the THIRD recurrence
+# of the same failure: 15.3 item 4 (run_tank.sh on a retired tree), 18.1 (two
+# defaults still on model_1300 after run_tank.sh was bumped), 20.26 (thirteen
+# usage blocks on a retired tree). Every one was silent, because every
+# checkpoint since 2026-08-21 is 258-dim: a stale path loads strict=True,
+# prints the usual banner, and drives a worse policy.
+_ckpt = _TA.deployed_ckpt_path()
+check("21.1", "the deployed checkpoint tank_api names actually EXISTS",
+      os.path.exists(_ckpt),
+      f"{_TA.DEPLOYED_CKPT}. Resolved to {_ckpt}. A missing file is the "
+      f"HONEST failure here - it is a stale one that loads that costs a "
+      f"drive")
+check("21.1", "control_node_v3's default IS that constant, not a copy of it",
+      _CN.DEFAULT_CKPT == _ckpt,
+      f"node {_CN.DEFAULT_CKPT!r} vs tank_api {_ckpt!r}")
+# sim_server is parsed rather than imported: importing it starts building a
+# fake tank. The argparse default is what a console session grades with, so
+# a stale one silently grades the wrong policy against the right console.
+_ss = open(os.path.join(HERE, "sim_server.py")).read()
+check("21.1", "sim_server's --checkpoint default is that constant too",
+      "default=deployed_ckpt_path()" in _ss
+      and "checkpoints/" not in _ss.split("--checkpoint")[1][:200],
+      "sim_server.py must not retype the path; it is the second half of the "
+      "18.1 pair and it went stale for exactly the same reason")
+# run_tank.sh keeps a LITERAL on purpose - an operator reads that file to see
+# which policy is about to drive - so the literal is checked against the
+# constant instead of being removed. This is the one place two copies are
+# allowed, and it is the one place they are compared.
+_rt = open(os.path.join(HERE, "run_tank.sh")).read()
+_m = re.search(r"^CKPT=(\S+)", _rt, re.M)
+check("21.1", "run_tank.sh's literal CKPT agrees with tank_api",
+      _m is not None and _m.group(1) == _TA.DEPLOYED_CKPT,
+      f"run_tank.sh {_m.group(1) if _m else 'no CKPT= line'!r} vs "
+      f"tank_api {_TA.DEPLOYED_CKPT!r}. run_tank.sh passes --checkpoint "
+      f"explicitly, so it is immune to a stale default and was never "
+      f"exposed by 18.1 - which is exactly why it can drift the OTHER way "
+      f"and nobody notices")
+# The dimension is the one thing a wrong checkpoint CANNOT fake if it is old
+# enough, and the one thing that is free to check. 258 is DERIVED from
+# sensor_fan (19 head + 4 x 50 fan + 3 x 13 rear), so a 144 or a 212 proves
+# a stale tree trained it.
+if os.path.exists(_ckpt):
+    _sd = torch.load(_ckpt, map_location="cpu",
+                     weights_only=False)["model_state_dict"]
+    _obs = tuple(_sd["actor.0.weight"].shape)[1]
+    check("21.1", "and it is a 258-dim v3 policy, not an older contract",
+          _obs == _RT3.OBS_DIM,
+          f"actor.0.weight takes {_obs} inputs; the fan derives "
+          f"{_RT3.OBS_DIM} = 19 + 4*{FAN.N_FAN} + 3*{FAN.N_REAR}")
 
 check("17.7", "the odom watchdog is set from the MEASURED publish rate",
       SAFE.SafetyConfig().odom_max_age > 0.41,

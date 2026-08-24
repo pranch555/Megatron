@@ -43,7 +43,7 @@ import numpy as np
 from control_node_v3 import (MAP_DIR, TankController, forward_arc,
                              robot_caps)
 from ray_extractor_v2 import BAND_Z_MAX, BAND_Z_MIN
-from tank_api import RuntimeConfig
+from tank_api import RuntimeConfig, deployed_ckpt_path
 from tank_runtime_v3 import N_ALL, TankPolicyV3
 from webserver import TankServer
 from world_map import WorldMap
@@ -70,10 +70,12 @@ BAND_HEIGHTS = (0.10, 0.22, 0.34)  # the three slices the sim band uses
 class StubPilot:
     """NOT THE POLICY. Pure pursuit with a clearance brake, nothing learned.
 
-    The checkpoints in `checkpoints/` are 112-dim observation models and
-    `tank_runtime_v2` is the 144-dim runtime (CLAUDE.md 12.5), so until the
-    retrain lands there is no loadable policy. Rather than leave the whole
-    AUTO path untestable until then, this drives the same interface:
+    THIS IS THE FALLBACK, NOT THE DEFAULT. It was written when the only
+    checkpoints in the tree were 112-dim and none of them loaded against the
+    258-dim runtime; `--checkpoint` now defaults to the deployed policy
+    (tank_api.DEPLOYED_CKPT) and the real thing loads. This stays for the
+    case where that file is missing - a fresh clone without LFS, say - so a
+    console session is still testable. It drives the same interface:
     `push_scan` / `step`, waypoints in, (v_cmd, w_cmd) out, same EMA.
 
     It exists to exercise the CONSOLE - click a goal, watch a route, watch the
@@ -380,11 +382,10 @@ class SimActuator:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="the tank console, on a fake tank")
-    # Same checkpoint control_node_v3.py defaults to, and for the same
-    # reason: the superseded model_1300 is also 258-dim, so a stale default
-    # loads without complaint and quietly grades the wrong policy.
-    ap.add_argument("--checkpoint",
-                    default="checkpoints/2026-08-24_10-37-12/model_3000.pt")
+    # The same constant control_node_v3.py defaults to, imported rather than
+    # retyped: every 258-dim checkpoint loads without complaint, so a stale
+    # default here would quietly grade the wrong policy (CLAUDE.md 18.1).
+    ap.add_argument("--checkpoint", default=deployed_ckpt_path())
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--token", default="")

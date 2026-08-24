@@ -43,11 +43,12 @@ not something to fix in the code.
 
 ## 2. Try it right now, with no robot
 
-There is a complete simulator behind the console. On the Windows machine:
+There is a complete simulator behind the console, and it runs the DEPLOYED
+policy by default (section 1). Anywhere the repo is checked out:
 
 ```
-cd C:\Users\user\Downloads\simTankJetson_2026-08-18\simTankJetson
-python sim_server.py --prefilled
+cd /mnt/ssd/Megatron
+/mnt/ssd/tank_venv/bin/python sim_server.py --prefilled
 ```
 
 It prints a URL. Open it on the laptop, and open the same URL on the phone
@@ -68,22 +69,23 @@ frontend. Fake: the room, the LiDAR (a 2D ray cast that does model the
 measured yaw gain). **It proves the software works end to end. It says nothing
 about how the policy behaves on a real floor.**
 
-**The pilot is currently a stand-in.** Every checkpoint in `checkpoints/` is a
-112-dim observation model and `tank_runtime_v2` is the 144-dim runtime
-(`CLAUDE.md` 12.5), so none of them load. Rather than leave the whole AUTO
-path untestable until the retrain lands, `sim_server.py` falls back to
-`StubPilot`, which is pure pursuit with a clearance brake and nothing learned.
-The console shows an orange banner saying so, and `hello.caps.policy` reads
-`"stub"`. Drop the retrained checkpoint into `--checkpoint` and it loads the
-real thing with no other change.
+**The pilot is the real policy.** `sim_server.py` defaults `--checkpoint` to
+`tank_api.DEPLOYED_CKPT`, the same 258-dim policy `control_node_v3.py` drives
+(`checkpoints/2026-08-24_10-37-12/model_3000.pt`), so the console exercises
+the trained network and not a stand-in. `StubPilot` - pure pursuit with a
+clearance brake, nothing learned - survives only as the FALLBACK for when
+that file is missing, e.g. a fresh clone without LFS. When it is in use the
+console shows an orange banner and `hello.caps.policy` reads `"stub"`; with
+the real policy loaded it reads the checkpoint path, so **read that field
+rather than assuming**.
 
 ---
 
 ## 3. On the Jetson
 
 ```
-cd /mnt/ssd/simTankJetson
-.venv/bin/python control_node_v3.py --checkpoint checkpoints/<the retrain>.pt
+cd /mnt/ssd/Megatron
+/mnt/ssd/tank_venv/bin/python control_node_v3.py
 ```
 
 Still needs, in separate terminals, and **LiDAR FIRST, then FAST-LIO**:
