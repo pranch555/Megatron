@@ -481,6 +481,64 @@ def sec_turn_and_drive(d):
               f"         {np.mean(d.v_cmd[m] > 0.15) * 100:4.0f}%")
 
 
+def sec_loop(d):
+    """Where does the loop's time actually go?
+
+    CLAUDE.md 17.7: the stalls recur at ~6 Hz, last ~115 ms and consume
+    36-45% of wall time, and could not be localised because nothing was
+    timed. It also disproved the standing explanation - 16.11 item 2 blames
+    replans, and 17.7 measured replan steps as FASTER than average. Logs
+    from before 2026-08-24 carry no `tms`, so this says so rather than
+    inventing a breakdown.
+    """
+    print("\n6. WHERE DOES THE LOOP'S TIME GO?")
+    tms = [s.get("tms") for s in d.steps]
+    have = [t for t in tms if isinstance(t, dict) and t]
+    if len(have) < 50:
+        print("   this log predates per-stage timing (`tms`), so the ~6 Hz")
+        print("   stall cannot be localised from it. Any drive from")
+        print("   2026-08-24 on carries it.")
+        dt = np.diff(d.t)
+        dt = dt[(dt > 0) & (dt < 1.0)]
+        if len(dt):
+            print(f"\n     loop step  median {np.median(dt)*1000:5.1f} ms   "
+                  f"p95 {np.percentile(dt, 95)*1000:5.1f}   "
+                  f"max {dt.max()*1000:5.1f}   "
+                  f"over 40 ms: {np.mean(dt > 0.040)*100:.1f}%")
+        return
+    keys = [k for k in have[0] if k != "loop"]
+    total = np.array([sum(h.get(k, 0.0) for k in keys) for h in have])
+    loop = np.array([h.get("loop", 0.0) * 1000.0 for h in have])
+    print(f"     {len(have)} timed steps")
+    print("\n     stage       median   p95     max    share of accounted")
+    for k in sorted(keys, key=lambda k: -np.median([h.get(k, 0.0)
+                                                    for h in have])):
+        a = np.array([h.get(k, 0.0) for h in have])
+        print(f"     {k:10s} {np.median(a):6.1f} {np.percentile(a, 95):6.1f} "
+              f"{a.max():7.1f}    {100.0 * a.sum() / max(total.sum(), 1e-9):5.1f}%")
+    print(f"     {'ACCOUNTED':10s} {np.median(total):6.1f} "
+          f"{np.percentile(total, 95):6.1f} {total.max():7.1f}")
+    print(f"     {'loop step':10s} {np.median(loop):6.1f} "
+          f"{np.percentile(loop, 95):6.1f} {loop.max():7.1f}")
+    slow = total > 40.0
+    print(f"\n     steps over 40 ms of accounted work: {slow.sum()} "
+          f"({100.0 * slow.mean():.1f}%)")
+    if slow.any():
+        print("     what dominates THOSE steps:")
+        for k in sorted(keys, key=lambda k: -np.array(
+                [h.get(k, 0.0) for h in have])[slow].sum())[:4]:
+            a = np.array([h.get(k, 0.0) for h in have])[slow]
+            print(f"       {k:10s} median {np.median(a):6.1f} ms   "
+                  f"{100.0 * a.sum() / max(total[slow].sum(), 1e-9):4.0f}% "
+                  f"of the slow steps' work")
+    gap = loop - total
+    print(f"\n     UNACCOUNTED (loop step minus the stages above):")
+    print(f"       median {np.median(gap):.1f} ms   p95 "
+          f"{np.percentile(gap, 95):.1f}   max {gap.max():.1f}")
+    print("       this is the sleep plus anything outside the timed blocks;")
+    print("       a large p95 here means the stall is NOT in the stages.")
+
+
 def sec_header(d, path):
     cfg = next((e for e in d.events if e.get("kind") == "config"), {})
     print("=" * 74)
@@ -528,6 +586,7 @@ def main() -> int:
     sec_overshoot(d, a.clean)
     sec_pose_lag(d)
     sec_turn_and_drive(d)
+    sec_loop(d)
     print()
     return 0
 

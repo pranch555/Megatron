@@ -47,6 +47,7 @@ import numpy as np
 
 import world_planner as wp
 import sensor_fan as FAN
+from stall_watch import Escape, StallWatch
 from ray_extractor_v2 import (BAND_Z_MAX, BAND_Z_MIN, N_RAYS, RAY_MAX,
                               OccupancyGridV2)
 from safety import STATE_OK, SafetyConfig, SafetyLayer
@@ -120,17 +121,39 @@ DEFAULT_CKPT = "checkpoints/2026-08-23_04-00-45/model_1999.pt"
 # noisy, never late (CLAUDE.md 17.2). Predicting the pose forward therefore
 # moves the robot TOWARD the training distribution, not away from it. The
 # pose lag was added to the sim AFTER this checkpoint was trained.
-POSE_LEAD_S = 0.26              # measured; 0 disables, --pose-lead overrides
+# THE LEAD IS TWO TERMS, AND ONLY ONE OF THEM IS A CONSTANT. The pose the
+# node holds is late by (FAST-LIO's own internal estimator lag) + (how long
+# ago that message ARRIVED). The second half varies enormously with the
+# loop's health and is measurable live, at every step:
+#
+#   2026-08-23_23-35-45   total pose age 273-330 ms   84% watchdog_odom
+#   2026-08-24_01-45-18   total pose age 160-174 ms   states 97% ok
+#   2026-08-24_02-20-43   arrival age median 18 ms, p90 134, max 198
+#
+# A flat 0.26 under-leads the first and over-leads the second. Since
+# 2026-08-24 the arrival age is logged (`oage`), so it no longer has to be
+# averaged over: the node measures it and adds it to the constant half.
+# That is also the answer to "what if we get a bad read that takes 300 ms" -
+# a 300 ms arrival age produces a 300 ms larger lead by construction,
+# without anyone choosing a number for it.
+POSE_LEAD_S = 0.24              # FAST-LIO's INTERNAL lag alone. 0.26 measured
+                                # total minus the 18 ms median arrival age on
+                                # the drive it was fitted to. 0 disables the
+                                # whole correction; --pose-lead overrides.
 # Caps, so a bad yaw rate cannot invent a pose. 0.52 rad is W_MAX x 0.26 s,
 # i.e. the most the tank can physically rotate inside the lead window, and
 # 0.09 m is V_MAX x 0.26 x 1.1. A prediction that wants more than the
 # vehicle can do is not a prediction, it is a bad velocity estimate.
-POSE_LEAD_MAX_RAD = S.W_MAX * POSE_LEAD_S
-POSE_LEAD_MAX_M = S.V_MAX * POSE_LEAD_S * 1.1
-# Hard ceiling on the flag. A lead longer than one policy decision (80 ms)
-# is already predicting past the next correction; 0.5 s is over six of them
-# and is a backstop against a typo, not a usable setting.
+# Hard ceiling on the TOTAL lead, flag plus measured arrival age. A lead
+# longer than one policy decision (80 ms) is already predicting past the
+# next correction; 0.5 s is over six of them and is a backstop against a
+# typo or a badly stalled loop, not a usable setting.
 POSE_LEAD_CEILING_S = 0.5
+
+# Caps are priced against the CEILING, not against the nominal, because the
+# lead is now dynamic and a stale odom message legitimately makes it larger.
+POSE_LEAD_MAX_RAD = S.W_MAX * POSE_LEAD_CEILING_S
+POSE_LEAD_MAX_M = S.V_MAX * POSE_LEAD_CEILING_S * 1.1
 
 
 def clamp_pose_lead(seconds: float) -> float:
@@ -237,6 +260,13 @@ class TankController:
         self.safety = SafetyLayer(SafetyConfig(
             stop_distance=c["stop_distance"], forward_arc=forward_arc(),
             max_wheel_radps=c["max_wheel_radps"]), clock=clock)
+        # ...and so must the pose lead, for exactly the same reason: it ages
+        # t_odom to decide how far to predict forward. Against the wall clock
+        # in the simulator that difference is the loop's real-time deficit,
+        # which only grows, so the lead would pin at its ceiling and predict
+        # half a second ahead on a source that is not late at all. Same bug
+        # as 15.4, one field further on.
+        self._clock = clock
 
         self.goal: Optional[Tuple[float, float]] = None
         self.plan = wp.Plan()
@@ -249,6 +279,16 @@ class TankController:
         self._note = ""
         self._stop = threading.Event()
         self.step = 0
+        # NOTHING WATCHED THE GEODESIC UNTIL NOW. It has been computed,
+        # logged and shipped to the console every step since the wavefront
+        # landed, and the one question it exists to answer - is this tank
+        # getting anywhere - was never asked. See stall_watch.
+        self.stall = StallWatch()
+        self.escape = Escape()
+        self._last_rear = None
+        self._stall_goal = None
+        self._lead_used = 0.0
+        self._stage = {}
         self.t0 = time.monotonic()
 
         # Map cache, so the server thread never touches a mutating array.
@@ -349,8 +389,11 @@ class TankController:
                 _prev_loop_t = now
                 self._real_dt = real_dt
 
+                _mark = time.monotonic
+                _t = _mark()
                 self._apply_commands()
                 self.src.poll()
+                self._stage["poll"] = _mark() - _t
                 if self.src.pose is None:
                     # No localisation yet. Publish anyway so the UI can say so
                     # rather than showing a frozen page and no explanation.
@@ -372,22 +415,30 @@ class TankController:
                         self.logger.event("diverged", x=x, y=y)
 
                 cloud = self.src.take_cloud()
+                self._stage["grid"] = self._stage["rays"] = 0.0
+                self._stage["world"] = 0.0
                 if cloud is not None:
+                    _t = _mark()
                     self.grid.update(cloud, (x, y), yaw)
                     self._obs_rev += 1
+                    self._stage["grid"] = _mark() - _t
+                    _t = _mark()
                     rays, vb = self.grid.extract_rays_v2((x, y), yaw,
                                                          RAY_SPEC)
                     valid = vb.astype(np.float32)
                     low = self.grid.extract_low_rays((x, y), yaw, RAY_SPEC)
+                    self._stage["rays"] = _mark() - _t
                     if self.policy is not None:
                         self.policy.push_scan(rays, valid, low)
                     self.safety.feed_scan(self.src.t_cloud)
+                    _t = _mark()
                     try:
                         self.world.integrate_grid(self.grid, (x, y))
                     except MemoryError as exc:
                         self.arbiter.estop(True)
                         self._note = str(exc)
                         self.log(self._note)
+                    self._stage["world"] = _mark() - _t
 
                 # velocity
                 if self.vel_from_wheels:
@@ -410,17 +461,42 @@ class TankController:
                 # part of the steering loop. The raw pose has already been
                 # used for the grid and the divergence check above and is
                 # not touched here. See _lead_pose.
+                # THE BODY IS POSITIVE EVIDENCE, AND IT IS FREE TO ASSERT.
+                # clear_swept needs no cloud, so it runs at the control rate
+                # rather than the 10 Hz scan rate, and it claims the whole
+                # path the chassis swept since the last call instead of one
+                # rectangle at one pose. Measured on
+                # drive_v3_2026-08-24_02-20-43: while wedged the tank
+                # rotated 1103 deg inside a 74 x 91 cm patch, and 74% of the
+                # cells it called obstacles inside its own swept radius were
+                # cells its own body had driven over. See
+                # OccupancyGridV2.clear_swept.
+                _t = _mark()
+                self.grid.clear_swept((x, y), yaw)
+                self._stage["sweep"] = _mark() - _t
+                # the rear sectors, for the escape's reverse guard. safety.py
+                # watches the FORWARD arc only and the sensor is blind behind,
+                # so this is the only thing looking that way at all.
+                self._last_rear = (rays[FAN.N_FAN:], valid[FAN.N_FAN:])
+
                 lx, ly, lyaw = self._lead_pose((x, y, yaw), v, w)
 
                 # planning
+                self._stage["plan"] = 0.0
                 if self.step % WAYPOINT_EVERY == 0:
+                    _t = _mark()
                     self._replan((lx, ly))
+                    self._stage["plan"] = _mark() - _t
 
                 mode = self.arbiter.mode
+                _t = _mark()
                 wl, wr, phase = self._command_wheels(mode, (lx, ly, lyaw),
                                                      v, w, k)
                 st = self.safety.filter(wl, wr, rays)
+                self._stage["policy"] = _mark() - _t
+                _t = _mark()
                 self.act.set_wheel_speeds(st.wl, st.wr)
+                self._stage["act"] = _mark() - _t
                 # obs 15/16 MUST describe the command that was applied, not
                 # the one the policy asked for. Gated on `ok` so the normal
                 # path - including ordinary cmd_to_wheels saturation, which
@@ -433,6 +509,7 @@ class TankController:
                     aw = 0.5 * (st.wr - st.wl) * S.WHEEL_RADIUS_M / half
                     self.policy.set_command(av * k, aw * k)
 
+                _t = _mark()
                 if self.logger:
                     self.logger.step(step=self.step, phase=phase, mode=mode,
                                      x=x, y=y, yaw=yaw, v=v, w=w,
@@ -455,7 +532,11 @@ class TankController:
                                      # cannot say whether the correction was
                                      # live, which is the mistake 17.3
                                      # records about vsrc.
-                                     plead=round(self.pose_lead_s, 3),
+                                     # the lead ACTUALLY used, which is the
+                                     # constant plus this step's measured
+                                     # arrival age - not the flag
+                                     plead=round(getattr(self, "_lead_used",
+                                                         self.pose_lead_s), 3),
                                      yawp=round(lyaw, 5),
                                      # ODOM ARRIVAL AGE, so POSE_LEAD_S can
                                      # be FITTED instead of guessed. The
@@ -479,9 +560,21 @@ class TankController:
                                      # or the constant is another guess.
                                      oage=(None if self.src.t_odom is None
                                            else round(now - self.src.t_odom, 4)),
-                                     i2c=self._i2c_health())
+                                     i2c=self._i2c_health(),
+                                     # PER-STAGE MILLISECONDS. CLAUDE.md 17.7
+                                     # measured stalls recurring at ~6 Hz,
+                                     # lasting ~115 ms and eating 36-45% of
+                                     # wall time, and could not say WHERE
+                                     # because nothing was timed. 16.11 item
+                                     # 2 blames replans; 17.7 measured replan
+                                     # steps as FASTER than average, so that
+                                     # is already disproved and this is what
+                                     # settles it. One dict of rounded ms per
+                                     # step, about 3 us to collect.
+                                     tms=self._stage_ms())
 
                 now = time.monotonic()
+                _t2 = _mark()
                 if now >= next_pub:
                     next_pub = now + 1.0 / PUBLISH_HZ
                     self._publish((x, y, yaw), (v, w), (st.wl, st.wr),
@@ -489,6 +582,10 @@ class TankController:
                 if now >= next_map:
                     next_map = now + 1.0 / MAP_CACHE_HZ
                     self._refresh_map_cache()
+                self._stage["log"] = _t2 - _t
+                self._stage["pub"] = _mark() - _t2
+                # the whole iteration, so the stages can be read as shares
+                self._stage["loop"] = real_dt
 
                 self.step += 1
                 next_t += dt
@@ -580,10 +677,43 @@ class TankController:
         x, y, yaw = float(pose[0]), float(pose[1]), float(pose[2])
         if lead <= 0.0:
             return x, y, yaw
+        # plus however long ago this particular message actually arrived
+        lead = clamp_pose_lead(lead + self._odom_age())
+        self._lead_used = lead
         dyaw = max(-POSE_LEAD_MAX_RAD, min(POSE_LEAD_MAX_RAD, w * lead))
         ds = max(-POSE_LEAD_MAX_M, min(POSE_LEAD_MAX_M, v * lead))
         mid = yaw + 0.5 * dyaw
         return (x + ds * math.cos(mid), y + ds * math.sin(mid), yaw + dyaw)
+
+    def _stage_ms(self):
+        """This step's per-stage timings, in whole tenths of a millisecond.
+
+        Rounded rather than raw because the log is already the largest
+        artefact a drive produces, and a tenth of a millisecond is two
+        orders below the 40 ms that matters here.
+        """
+        return {k: round(v * 1000.0, 1) for k, v in self._stage.items()}
+
+    def _odom_age(self) -> float:
+        """How long ago the pose we are holding actually arrived.
+
+        This is the HALF OF THE LAG THAT IS NOT A CONSTANT, and it is free
+        to measure. Clamped at the ceiling so a stalled source cannot ask
+        for an unbounded prediction; negative (a source stamping ahead of
+        the clock, as sim_server's did before 15.4) reads as zero.
+
+        ON self._clock AND NOT time.monotonic: the source stamps t_odom on
+        ITS clock, and in the simulator that is the tank's own, not wall
+        time. Ageing across the two measures the loop's real-time deficit -
+        which only ever grows - so this would saturate at the ceiling and
+        predict half a second ahead against a source with no lag at all.
+        That is CLAUDE.md 15.4's silent killer, one field further on.
+        """
+        t = getattr(self.src, "t_odom", None)
+        if t is None:
+            return 0.0
+        return float(min(max(self._clock() - float(t), 0.0),
+                         POSE_LEAD_CEILING_S))
 
     def _vel_from_wheels(self) -> Tuple[float, float]:
         """Encoders, not pose differentiation. HANDOFF 0.3 defect 5: on a
@@ -696,11 +826,38 @@ class TankController:
                 return 0.0, 0.0, "explore_hop"
 
         if self.policy is None or not self.plan.ok or len(self.plan.waypoints) < 2:
-            # No route is a STOP, never "drive at it anyway".
+            # No route is a STOP, never "drive at it anyway". It is ALSO fed
+            # to the stall watcher, because a route that keeps vanishing is
+            # how a map full of phantoms wedges the tank - 930 of 2288 AUTO
+            # steps on drive_v3_2026-08-24_02-20-43 - and an earlier version
+            # of this that skipped these steps missed that wedge entirely.
             self.safety.set_goal_valid(False)
+            if self.goal is not None and self._stall_tick(
+                    (x, y, yaw), float("inf")):
+                return 0.0, 0.0, "stalled"
             return 0.0, 0.0, "no_route"
 
         self.safety.set_goal_valid(True)
+
+        # AN ESCAPE IN PROGRESS OUTRANKS THE POLICY, because the policy is
+        # what got here. It is bounded in distance and in time by
+        # construction (stall_watch.Escape), so it cannot become a mode the
+        # tank gets stuck in - which would be the same bug one level up.
+        if self.escape.active:
+            ev, ew, ephase = self.escape.step(time.monotonic(), (x, y, yaw))
+            if not self.escape.active:
+                self.stall.reset()
+                self._note = f"escape finished ({ephase})"
+                self.log(self._note)
+                if self.logger:
+                    self.logger.event("escape_end", phase=ephase, x=x, y=y)
+            if ephase:
+                # real units, not dilated: this is a scripted manoeuvre and
+                # there is no trained per-step displacement to preserve
+                ewl, ewr = cmd_to_wheels(ev, ew,
+                                         wheel_max=c["max_wheel_radps"])
+                return ewl, ewr, ephase
+
         # The v3 policy reads the goal directly (obs 10-12) and derives the
         # arrival-facing error from it (obs 6-8), so the goal is part of the
         # contract now, not just something the planner consumed. `self.goal`
@@ -711,8 +868,53 @@ class TankController:
                                   v * k, w * k,
                                   is_final=(self.plan.geodesic_m < LOOKAHEADS_M[1]),
                                   dt=getattr(self, "_real_dt", None))
+
+        # IS IT GETTING ANYWHERE? Fed with the command, not the measurement,
+        # so a tank pinned against something by its own throttle still
+        # counts as trying. The wedge this exists for was rotating at
+        # 1103 deg over 53 s, so every speed- or motion-based test would
+        # have called it healthy.
+        # A NEW GOAL IS A NEW BASELINE. The watcher remembers the best
+        # geodesic it has seen, and a goal further away than the last one
+        # can never beat it - so without this a goal change would be
+        # reported as a stall exactly `window_s` later, every time.
+        if self._stall_tick((x, y, yaw), self.plan.geodesic_m,
+                            turn_sign=1.0 if cw >= 0 else -1.0):
+            return 0.0, 0.0, "stalled"
+
         wl, wr = cmd_to_wheels(cv / k, cw / k, wheel_max=c["max_wheel_radps"])
         return wl, wr, mode.lower()
+
+    def _stall_tick(self, pose, geodesic_m: float,
+                    turn_sign: float = 1.0) -> bool:
+        """Feed the stall watcher and start an escape if it fires."""
+        x, y, yaw = pose
+        goal = self.goal
+        # A NEW GOAL IS A NEW BASELINE. The watcher remembers the best
+        # geodesic it has seen, and a goal further away than the last one
+        # could never beat it - so without this a goal change would be
+        # reported as a stall exactly `window_s` later, every time.
+        if goal != self._stall_goal:
+            self._stall_goal = goal
+            self.stall.reset()
+        if not self.stall.update(time.monotonic(), geodesic_m,
+                                 wants_to_move=goal is not None):
+            return False
+        rear = self._last_rear
+        self.escape.begin(time.monotonic(), (x, y, yaw),
+                          rear_m=None if rear is None else rear[0],
+                          rear_valid=None if rear is None else rear[1],
+                          turn_sign=turn_sign)
+        self._note = "stalled - escaping"
+        self.log(f"stalled: no route or no geodesic progress for "
+                 f"{self.stall.window_s} s")
+        if self.logger:
+            self.logger.event("stall", x=round(x, 3), y=round(y, 3),
+                              geodesic_m=(round(geodesic_m, 2)
+                                          if math.isfinite(geodesic_m)
+                                          else None),
+                              phase=self.escape.phase)
+        return True
 
     # -- publishing ---------------------------------------------------------
 
