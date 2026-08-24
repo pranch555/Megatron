@@ -1638,68 +1638,75 @@ def test_pose_lag():
 # --------------------------------------------------------------------------
 
 def test_stiction():
-    print("\n12. small wheel commands fall short, as the bench measured")
+    print("\n12. small wheel commands fall short, as the CHASSIS measured")
 
     from sim.tank_dynamics import TankDynamics
 
     d = TankDynamics(1, quantise=True)
     d.set_nominal()
 
-    def pivot_diff(counts):
-        """Steady-state wheel differential for a commanded +-counts pivot."""
-        w = (counts / S.COUNTS_PER_RADPS * 2.0
-             * S.WHEEL_RADIUS_M / S.TRACK_WIDTH_EFF_M)
+    def achieved(wc, n=500):
         d.reset_idx(torch.tensor([0]), randomise=False)
         d.set_nominal()
-        for _ in range(400):
-            d.step(torch.tensor([0.0]), torch.tensor([w]))
-        return float(d.wr - d.wl)
-
-    # tank_spec.json, characterize.py phase B1, 2026-08-22
-    measured = {2: 0.226, 3: 1.376, 4: 1.645, 5: 2.028, 6: 2.427,
-                8: 3.232, 12: 4.868, 16: 6.505, 20: 8.143}
-    worst_k, worst_r = None, 0.0
-    for c, m in measured.items():
-        r = abs(pivot_diff(c) / m - 1.0)
-        if r > worst_r:
-            worst_k, worst_r = c, r
-    check("the sim reproduces the whole measured pivot table",
-          worst_r < 0.12,
-          f"worst row is {worst_k} counts at {worst_r*100:.0f}%")
-    check("and the 2-count deadband row specifically, which is the one the "
-          "old linear model got 2.8x wrong",
-          abs(pivot_diff(2) / 0.226 - 1.0) < 0.05,
-          f"{pivot_diff(2):.3f} rad/s vs 0.226 measured")
-
-    # the part that matters for driving: what happens to fine steering
-    def achieved_w(wc):
-        d.reset_idx(torch.tensor([0]), randomise=False)
-        d.set_nominal()
-        for _ in range(400):
-            d.step(torch.tensor([0.0]), torch.tensor([wc]))
+        for _ in range(n):
+            d.step(torch.tensor([0.0]), torch.tensor([float(wc)]))
         return float(d.w)
 
-    check("a 0.05 rad/s steering command does nothing at all",
-          abs(achieved_w(0.05)) < 1e-6,
-          "it quantises below one board count")
-    check("a 0.2 rad/s steering command executes at about a third",
-          0.15 < achieved_w(0.2) / 0.2 < 0.55,
-          f"{achieved_w(0.2)/0.2:.2f} of command")
-    check("a 0.5 rad/s steering command executes in full",
-          achieved_w(0.5) / 0.5 > 0.95,
-          f"{achieved_w(0.5)/0.5:.2f} of command")
-    frac_dead = 0.32 / S.W_MAX
-    check("so the bottom sixth of the steering range is dead or attenuated",
-          0.10 < frac_dead < 0.25,
-          f"{frac_dead*100:.0f}% of W_MAX {S.W_MAX}")
+    def quantised(wc):
+        """What the board can actually EXPRESS for this command.
 
-    # monotone, because a non-monotone actuator would be unlearnable
-    ws = [achieved_w(x) for x in (0.1, 0.2, 0.3, 0.5, 0.8, 1.2, 1.6, 2.0)]
+        The board takes an integer count, so scoring against the raw
+        command folds rounding into the answer - up to 6% at these rates,
+        which is most of the effect being measured. This is the honest
+        denominator, and using the wrong one is how the first pass at this
+        analysis produced a table that looked like scatter.
+        """
+        c = round(wc / (2 * S.YAW_GAIN) * S.COUNTS_PER_RADPS)
+        return 2 * S.YAW_GAIN * (c / S.COUNTS_PER_RADPS)
+
+    # measure_steering_response.py phase C, 2026-08-23, encoder-referenced
+    # (the encoders scattered 2x less than the protractor and agreed with
+    # it on the mean to 5%). Command -> delivered fraction of the QUANTISED
+    # command.
+    measured = {0.10: 0.84, 0.20: 0.98, 0.32: 1.03, 0.50: 0.99, 1.00: 1.00}
+    worst_w, worst = None, 0.0
+    for wc, frac in measured.items():
+        got = achieved(wc) / quantised(wc)
+        if abs(got - frac) > worst:
+            worst_w, worst = wc, abs(got - frac)
+    check("the sim reproduces the measured chassis pivot table",
+          worst < 0.06,
+          f"worst row {worst_w} rad/s, off by {worst*100:.0f} points")
+    check("the ONE count that falls short does, and by the measured amount",
+          abs(achieved(0.10) / quantised(0.10) - 0.84) < 0.02,
+          f"{achieved(0.10)/quantised(0.10):.2f} of the 1-count command, "
+          f"measured 0.84")
+    check("and TWO counts upward deliver in full, which is what retired the "
+          "old 28% model",
+          all(achieved(w) / quantised(w) > 0.95
+              for w in (0.20, 0.32, 0.50, 1.00)),
+          "the 28% came from a row whose own table gives it a +40% "
+          "track-width outlier off a 4.3 deg rotation")
+
+    check("a 0.05 rad/s steering command still does nothing at all",
+          abs(achieved(0.05)) < 1e-6,
+          "it quantises below one board count - that is the quantiser, not "
+          "the deadband")
+
+    # THE CORRECTION THAT MATTERS. An earlier draft of CLAUDE.md 17.1 said
+    # the bottom sixth of the steering range was dead. It is not. Only the
+    # one-count command falls short, and only to 84%.
+    dead_w = S.STICTION_KNEE_RADPS * 2 * S.YAW_GAIN
+    check("the ATTENUATED band is one count wide, not a sixth of the range",
+          dead_w / S.W_MAX < 0.12,
+          f"below {dead_w:.3f} rad/s = {dead_w/S.W_MAX:.0%} of W_MAX, and "
+          f"even there it delivers {S.STICTION_FRAC:.0%}")
+
+    ws = [achieved(x) for x in (0.1, 0.2, 0.3, 0.5, 0.8, 1.2, 1.6, 2.0)]
     check("the response stays monotone in the command",
           all(b >= a - 1e-6 for a, b in zip(ws, ws[1:])),
           " ".join(f"{x:.2f}" for x in ws))
 
-    # randomisation must actually spread it, or it is a pinned constant
     d2 = TankDynamics(256, quantise=True)
     d2.randomise_idx(torch.arange(256))
     lo_f, hi_f = S.RAND_STICTION_FRAC
@@ -1709,7 +1716,11 @@ def test_stiction():
           and float(d2.stiction_frac.std()) > 0.05,
           f"{float(d2.stiction_frac.min()):.2f}.."
           f"{float(d2.stiction_frac.max()):.2f}")
-    check("and the knee, which is the unmeasured half",
+    check("the range CONTAINS the measurement, which the retired one did not",
+          lo_f <= S.STICTION_FRAC <= hi_f,
+          f"measured {S.STICTION_FRAC} inside ({lo_f}, {hi_f}); the old "
+          f"(0.15, 0.70) excluded it entirely")
+    check("and the knee is randomised too",
           float(d2.stiction_knee.std()) > 0.02,
           f"{float(d2.stiction_knee.min()):.2f}.."
           f"{float(d2.stiction_knee.max()):.2f} rad/s")
@@ -1717,8 +1728,6 @@ def test_stiction():
           (d2.set_nominal() or close(float(d2.stiction_frac[0]),
                                      S.STICTION_FRAC))
           and close(float(d2.stiction_knee[0]), S.STICTION_KNEE_RADPS))
-
-
 
 
 # --------------------------------------------------------------------------

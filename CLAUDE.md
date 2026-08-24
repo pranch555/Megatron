@@ -2393,13 +2393,15 @@ Everything below is measured, from the code and from the 17 drive logs in
 
 ### 17.0 THE SHORT VERSION
 
-The tank overshoots because it is flying on a **fiction plus a delay**:
+The tank overshoots because it is flying on a **fiction plus a delay**.
+Four suspects were measured; **three survived and one shrank to a minor
+effect once it was measured at the chassis (17.1)**:
 
 | | what the sim gave the policy | what the robot gives it |
 |---|---|---|
 | `obs[14]`, its own yaw rate | the TRUE instantaneous value | a model of its own COMMAND |
 | pose / goal bearing | the TRUE instantaneous value | FAST-LIO, ~300 ms late |
-| fine steering | perfectly linear | bottom 16% dead or at 30% |
+| fine steering | perfectly linear | 1 count short, 84% (see 17.1) |
 | one policy decision | exactly 80 ms | 80 ms median, 160-450 ms tail |
 
 Measured across the drive logs, on steps commanding more than 1.0 rad/s:
@@ -2437,82 +2439,85 @@ drives perfectly. A 180, or an obstacle, needs large yaw, and every one of
 them scales with yaw rate. It cannot recover because the faster it turns the
 worse its own estimate of the turn gets.
 
-### 17.1 THE MOTOR DEADBAND - measured months ago, never modelled
+### 17.1 THE MOTOR DEADBAND - REAL, BUT FAR SMALLER THAN THIS SECTION FIRST CLAIMED
 
-`tank_spec.json`, from Pranav's own `characterize.py` run, records what the
-wheels do for a commanded pivot of +-N board counts. Reading it against the
-ideal `2N / COUNTS_PER_RADPS`:
+**This section was wrong when first written, and the bench corrected it the
+same evening. The wrong version is described at the end because the reason it
+was wrong is the useful part.**
 
-```
-   counts   commanded diff   measured   achieved
-      2         0.818          0.226      0.28     <- the deadband
-      3         1.227          1.376      1.12
-      4         1.636          1.645      1.01
-      5..20     2.046..8.182   ..8.143    0.99-1.00
-```
-
-CLAUDE.md 16.7 already identified this correctly ("a MOTOR DEADBAND, not a
-skid-steer knee") and then filed it as "recorded, not blocking". **It is
-blocking.** Steering maps to counts as `counts = 9.46 * w_cmd`, so:
+`measure_steering_response.py` phase C, 2026-08-23, on the floor: command a
+known pivot, read the angle off the floor with a protractor, and read the
+encoders as cumulative counts either side of the window.
 
 ```
-   w_cmd < 0.053 rad/s    quantises to zero counts - nothing happens at all
-   w_cmd < 0.32  rad/s    under 3 counts - delivered at about 30%
-   w_cmd > 0.32  rad/s    executes as commanded
+   counts  expected  tape  enc   tape/exp  enc/exp
+      1       95      70    80      74%      84%
+      2       95     105    93     110%      98%
+      3       89      90    92     101%     103%
+      5       95      80    94      84%      99%
+      9       86      83    86      97%     100%
+
+   tape     mean 0.93  sd 0.13    a hand protractor on a pivoting tank
+   encoder  mean 0.97  sd 0.07    2x tighter, and agrees on the mean to 5%
 ```
 
-**The bottom 16% of the W_MAX 2.0 steering range is dead or badly attenuated,
-and the simulator modelled every bit of it as perfectly linear.**
+**Two counts and up deliver 98 to 103 percent. One count delivers 84.** The
+deadband is real, it is ONE COUNT wide, and it is 84% deep.
 
-**WHERE IT BITES, precisely, because this matters and the obvious reading is
-wrong.** Stiction is a per-motor effect on that motor's own speed, and it was
-measured in a PIVOT, so it is modelled on ABSOLUTE wheel speed. Measured out
-of the new sim, achieved-over-commanded yaw:
+`EXPECTED` is against the QUANTISED command, not the raw one. The board takes
+an integer count, so at these rates rounding alone moves the answer by up to
+6% - which is most of the effect being measured. Scoring against the raw
+nominal makes an obedient tank look like it under-delivers at some rates and
+over-delivers at others, and that is exactly what the first pass of this
+analysis did.
+
+**WHAT THIS SECTION SAID BEFORE, AND WHY IT WAS WRONG.** It modelled a 28%
+deadband across one and two counts, on the strength of a single row of
+`characterize.py` phase B1 in `tank_spec.json`, and concluded that "the bottom
+16% of the steering range is dead or badly attenuated". That is not true. The
+attenuated band is 11% of W_MAX, it is one count wide, and even there the tank
+delivers 84%.
+
+The old row loses on its own table, not merely on being older:
 
 ```
-   w_cmd     v=0.00   v=0.05   v=0.10   v=0.20   v=0.30
-    0.05      0.00     1.06     1.06     1.06     1.06
-    0.10      0.30     0.53     1.06     1.06     1.06
-    0.20      0.30     0.79     1.06     1.06     1.06
-    0.50      1.06     1.03     1.06     0.95     0.95
+   diff  rotation_deg  eff_track_width_m   vs the other rows
+      2       4.3          0.2326               +40%
+      3      44.3          0.1593                -4%
+      4      50.0          0.1654                -1%
+     ...     ...           ...                  within 4%
 ```
 
-So once the tank is ROLLING above about 0.10 m/s both tracks are well clear of
-the knee and fine steering executes normally. **The deadband is a pivot and
-near-stationary effect.** That is not a let-off, it is the whole reported
-failure: "moves a couple of inches and then starts rotating", a 180 that
-overshoots, and an inability to recover are all manoeuvres that begin from a
-near stop.
+The diff-2 row - the ONLY source of the 28% - derives an effective track
+width 40% off every other row in the same table, from a rotation of 4.3
+degrees. Today's rotations were 70 to 105 degrees, five trials, two
+instruments agreeing to 5%. A 4.3 degree rotation is at the edge of what that
+method resolves, and the track-width outlier is the table saying so.
 
-**And it lands squarely on the arrival task.** Arrival requires
-`|v| < SETTLE_V = 0.05` and `|w| < SETTLE_W = 0.2` with the FRONT facing the
-goal (`ARRIVAL_FACE_OFFSET_RAD = 0.0`, worth +5). At `v < 0.05` the mean wheel
-speed is under 1.14 rad/s and the knee is 0.614, so **the final heading
-correction the facing bonus pays for happens entirely inside the deadband.**
-The policy is asked to be precise in the one regime where the drivetrain
-cannot be.
+> **The rule: when two measurements disagree, look for the one whose own
+> internal consistency check fails. It is usually there, and it is more
+> decisive than which one is newer.**
 
-A policy that learns to hold a heading with small continuous corrections
-discovers on hardware that those corrections do not execute, so the error
-grows until it commands something above the knee, which then over-corrects.
-Bang-bang control of a system that also has 450 ms of phase error oscillates,
-and this is why every steady-state bench test came back clean:
-`motor_symmetry_test.py` runs at 2, 4 and 6 rad/s, and `characterize.py` phase
-B1 at diff 3 and up. **The deadband was never in the test set.**
+**WHERE IT STILL BITES.** Stiction is a per-motor effect on that motor's own
+speed and it was measured in a pivot, so it is modelled on ABSOLUTE wheel
+speed. Above about 0.10 m/s both tracks are well clear of one count and fine
+steering executes normally; the shortfall is a pivot and near-standstill
+effect. At 84% it is a minor one.
 
-Applied: `TankDynamics._stiction()`, a two-point fit that reproduces BOTH
-measured rows rather than splitting them, applied after quantisation because
-that is the physical order (the board receives an integer count, then the
-motor falls short of small counts). `sim/tests/test_tank_task.py` group 12
-checks the whole measured pivot table to within 11%, the 2-count row to
-within 5%, and that the response stays monotone.
+Applied: `TankDynamics._stiction()`, floor at one count (0.2046 rad/s), knee
+at two (0.4091), delivering `STICTION_FRAC` 0.84. Randomised
+`RAND_STICTION_FRAC` (0.55, 1.00) - one trial at one count, so wide - which
+**contains the measurement, where the retired (0.15, 0.70) excluded it
+entirely.** That is the part that mattered: a randomisation that excludes
+reality trains the policy against a machine that does not exist.
 
-**One measured point is not a curve.** There is exactly one sample inside the
-deadband. The floor and the knee are randomised - `RAND_STICTION_FRAC`
-(0.15, 0.70), `RAND_STICTION_KNEE` (0.80, 1.60) - wide enough to contain the
-measurement and the uncertainty around it, on the same argument 16.3 used for
-the coast constants. `measure_steering_response.py` phase A measures the real
-curve in about ten minutes; narrow them once it has been run.
+**WHAT THIS COSTS THE DIAGNOSIS IN 17.0.** One of the four defects listed
+there shrank to a minor effect. The other three are untouched by this
+measurement and stand: obs 13/14 are still a fiction on the robot (17.3), the
+pose is still late (17.2), and the runtime still stretched decisions (17.5).
+The same run also **validated the fix for the largest of them** - encoders
+over tape came out 1.05, so the encoders do represent the chassis on this
+surface and `--vel-source encoder` is measuring the right thing.
 
 ### 17.2 THE POSE WAS NEVER LATE IN SIMULATION
 
@@ -2827,6 +2832,51 @@ modelled knee - one side alone cannot tell a deadband from a gain error.
 the motor under load, and measuring it in the air measures a different
 machine. Phase B additionally needs the LiDAR node and FAST-LIO, in that start
 order.
+
+### 17.10b THE BENCH RUN, 2026-08-23 evening - and what it settled
+
+`measure_steering_response.py`, phase C, five pivots, battery 11.28 V, no
+ROS running so tape and encoders only. Three results, in order of what they
+are worth:
+
+**1. THE ENCODER PATH IS VALIDATED.** `encoders / tape = 1.05`. The encoders
+do represent the chassis on this surface, so `--vel-source encoder` is
+measuring the right thing and there is no significant track slip to hide
+behind it. That is the single most valuable fix in section 17 confirmed by
+direct measurement, and it needed no retrain.
+
+**2. THE DEADBAND IS MINOR**, and 17.1 has been rewritten around it. One
+count delivers 84%, everything above delivers in full.
+
+**3. NO SIGN ERRORS.** All five turns went the commanded direction. That is
+bench-ladder step 1 for the v3 fan, closed.
+
+**A defect in the script itself, found by its own output.** It first reported
+this data as "A DEADBAND, and it is real at the CHASSIS... as little as 78%",
+reading one low row among five while the row beside it read 117%. Two things
+were wrong and both are fixed:
+
+- **It scored against the RAW command, not the quantised one.** The board
+  takes an integer count; at these rates rounding alone moves the answer up
+  to 6%, so an obedient tank appeared to under-deliver at some rates and
+  over-deliver at others. Scoring against what the board can EXPRESS turns
+  a scattered table into a clean one: 84, 98, 103, 99, 100.
+- **It had no monotonicity test.** A deadband is rate dependent by
+  definition, and **a deadband cannot over-deliver**. One low reading beside
+  a 110% reading is scatter. The verdict now requires every short row to be
+  slower than every good row, reports `scatter` when they are not, and says
+  which rows over-delivered.
+
+It also now reads the trend off whichever series scatters less - here the
+encoders, at sd 0.07 against the tape's 0.13 - while still using the tape to
+keep the encoders' MEAN honest. That is the right division of labour: the
+protractor is unbiased and imprecise, the encoders are precise and could be
+biased, and each covers the other's weakness.
+
+> **A bench script that cannot tell a deadband from measurement noise sends
+> the next session to change the wrong constant. Test the VERDICT, not just
+> the arithmetic.** `tests/test_steering_response.py` now pins all five
+> verdicts against synthetic data, including the scatter case this run was.
 
 ### 17.11 THE EXPERT GATE ON THE NEW DYNAMICS - PASSED, and it VALIDATES
 

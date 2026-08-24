@@ -477,15 +477,33 @@ def _pivot_diff(counts):
     return float(_d.wr - _d.wl)
 
 
-check("17.1", "the sim models the measured motor deadband",
-      abs(_pivot_diff(2) / 0.226 - 1.0) < 0.10
-      and abs(_pivot_diff(5) / 2.028 - 1.0) < 0.05,
-      f"2 counts -> {_pivot_diff(2):.3f} (measured 0.226), "
-      f"5 counts -> {_pivot_diff(5):.3f} (measured 2.028)")
-check("17.1", "so the bottom sixth of the steering range is attenuated, as "
-      "it is on the tank",
-      0.10 < (3 / S.COUNTS_PER_RADPS * 2 * S.YAW_GAIN) / S.W_MAX < 0.25,
-      f"below {3/S.COUNTS_PER_RADPS*2*S.YAW_GAIN:.3f} rad/s of commanded yaw")
+
+
+def _delivered(counts):
+    """Achieved / QUANTISED-command, the honest denominator."""
+    q = 2 * S.YAW_GAIN * (counts / S.COUNTS_PER_RADPS)
+    _d.reset_idx(torch.tensor([0]), randomise=False)
+    _d.set_nominal()
+    for _ in range(500):
+        _d.step(torch.tensor([0.0]), torch.tensor([float(q)]))
+    return float(_d.w) / q
+
+
+check("17.1", "the sim models the deadband MEASURED AT THE CHASSIS",
+      abs(_delivered(1) - 0.84) < 0.03 and _delivered(2) > 0.95,
+      f"1 count {_delivered(1):.2f} (measured 0.84), "
+      f"2 counts {_delivered(2):.2f} (measured 0.98)")
+check("17.1", "and the attenuated band is ONE COUNT wide, not a sixth of "
+      "the steering range",
+      (S.STICTION_KNEE_RADPS * 2 * S.YAW_GAIN) / S.W_MAX < 0.12,
+      f"below {S.STICTION_KNEE_RADPS*2*S.YAW_GAIN:.3f} rad/s; the retired "
+      f"28%-across-two-counts model came from a row that is a +40% "
+      f"track-width outlier in its own table")
+check("17.1", "the randomised range CONTAINS the measurement",
+      S.RAND_STICTION_FRAC[0] <= S.STICTION_FRAC <= S.RAND_STICTION_FRAC[1],
+      f"{S.STICTION_FRAC} inside {S.RAND_STICTION_FRAC}; the retired "
+      f"(0.15, 0.70) excluded it, which would have trained the policy "
+      f"against a machine that does not exist")
 
 _p = TT.TankTask(4, n_cells=60, res=S.GRID_RES_M, device="cpu", seed=3)
 _p.reset_idx(torch.arange(4), level=torch.zeros(4, dtype=torch.long))

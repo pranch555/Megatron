@@ -188,67 +188,66 @@ DECEL_LINEAR_RADPS2 = 17.10     # the linear-model alternative; R^2 0.965
 MAX_BODY_SPEED_MS = 0.36        # at 11.65 V
 
 # ---------------------------------------------------------------------------
-# MOTOR DEADBAND (stiction) - measured, and previously NOT modelled at all
+# MOTOR DEADBAND (stiction) - MEASURED AT THE CHASSIS 2026-08-23
 # ---------------------------------------------------------------------------
-# `characterize.py` phase B1 pivots the tank at a commanded differential of
-# +-N board counts per wheel and records what the WHEELS actually did. From
-# `tank_spec.json`, with COUNTS_PER_RADPS 4.8886 so N counts is
-# N / 4.8886 rad/s per wheel:
+# SUPERSEDED ONCE ALREADY. The first version of this block, written earlier
+# the same day, modelled a 28% deadband across 1 and 2 counts on the strength
+# of a single row of `characterize.py` phase B1. A direct chassis measurement
+# the same evening disagreed, and the direct one wins. The history is kept
+# because the reason the first number was wrong is the useful part.
 #
-#   counts   commanded diff   measured diff   achieved
-#      2         0.818            0.226        0.28      <- the deadband
-#      3         1.227            1.376        1.12
-#      4         1.636            1.645        1.01
-#      5..20     2.046..8.182     2.028..8.143 0.99-1.00
+# WHAT WAS MEASURED (measure_steering_response.py phase C: command a known
+# pivot, a human reads the angle off the floor with a protractor, the
+# encoders are read as cumulative counts either side of the window):
 #
-# So a wheel commanded to about 0.41 rad/s from rest reaches about 0.11, and
-# from roughly 0.6 rad/s upward the board tracks to 1%. That is start-up
-# stiction / a minimum useful PWM, not a skid-steer knee: CLAUDE.md 16.7
-# established it by noting the WHEELS, not just the yaw, fell short.
+#   counts  expected  tape  enc   tape/exp  enc/exp
+#      1       95      70    80      74%      84%
+#      2       95     105    93     110%      98%
+#      3       89      90    92     101%     103%
+#      5       95      80    94      84%      99%
+#      9       86      83    86      97%     100%
 #
-# WHY THIS MATTERS MORE THAN ITS SIZE SUGGESTS. Steering commands map to
-# counts as  counts = w / (2 * YAW_GAIN) * COUNTS_PER_RADPS = 9.46 * w, so:
+#   tape     mean 0.93  sd 0.13     <- a hand protractor on a pivoting tank
+#   encoder  mean 0.97  sd 0.07     <- 2x tighter, and it agrees on the mean
 #
-#   w < 0.053 rad/s   quantises to zero counts     - nothing happens at all
-#   w < ~0.32 rad/s   under 3 counts               - heavily attenuated
-#   w > ~0.32 rad/s   3 counts or more             - executes as commanded
+# So: 2 counts and up deliver 98-103%, mean 100%. ONE count delivers 84%.
+# That is a real deadband and it is one count wide, not two, and it is 84%
+# deep, not 28%.
 #
-# The bottom 16% of the W_MAX 2.0 steering range is therefore dead or badly
-# attenuated on the real tank, and the simulator modelled all of it as
-# perfectly linear. That is the fine-correction regime: a policy that holds a
-# heading with small continuous corrections in sim finds, on hardware, that
-# those corrections do not execute, so heading error accumulates until it
-# commands something above the knee - which then over-corrects. Bang-bang
-# control of a system that also has ~300 ms of pose lag oscillates.
+# EXPECTED IS AGAINST THE QUANTISED COMMAND, not the raw one. The board takes
+# an integer count, so at these rates rounding alone moves the answer up to
+# 6%; scoring against the raw nominal makes an obedient tank look like it
+# under-delivers at some rates and over-delivers at others, which is exactly
+# what the first pass of this analysis did.
 #
-# ONE MEASURED POINT IS NOT A CURVE. There is exactly one sample inside the
-# deadband (2 counts) and one just outside it (3 counts); the shape between
-# them is unmeasured, and CLAUDE.md 15.9 records the cost of reading a curve
-# off one point. So the knee and the depth are RANDOMISED wide enough to
-# contain the measurement and the uncertainty around it, on the same argument
-# as the coast constants above: the ambiguity is smaller than the
-# randomisation, so it cannot change what the policy learns.
-# `measure_steering_response.py` measures the real curve in about ten
-# minutes; narrow these once it has been run.
-# The model is a two-point fit, because there are exactly two relevant
-# measurements and it reproduces BOTH of them rather than splitting them:
+# WHY THE OLD 28% LOSES, and it is not just "newer". It came from ONE row of
+# `tank_spec.json`, cmd_diff 2, and that row derives an effective track width
+# of 0.2326 m where every other row in its own table lands within 4% of
+# 0.1665 - a +40% outlier - off a rotation of 4.3 degrees. Today's rotations
+# were 70 to 105 degrees, five trials, two instruments that agree to 5%.
+# A 4.3 degree rotation is at the edge of what that method resolves, and the
+# track-width outlier is the table telling you so.
 #
-#   |cmd| <= STICTION_FLOOR_RADPS   gain = STICTION_FRAC   (2 counts, 0.28)
-#   floor .. knee                   gain ramps linearly
-#   |cmd| >= STICTION_KNEE_RADPS    gain = 1.0             (3 counts, ~1.0)
+#   > The rule: when two measurements disagree, look for the one whose own
+#   > internal consistency check fails. It is usually there, and it is more
+#   > decisive than which one is newer.
 #
-# Below the floor there is NO measurement: 1 count is 0.205 rad/s and was
-# never commanded, and under 0.5 counts the board quantises to zero anyway,
-# so the sim already stops there. Holding the gain flat at STICTION_FRAC
-# across 1 count is an interpolation, not a fact. A real motor more likely
-# does nothing at all down there, which is HARSHER than modelled - so this
-# choice is the optimistic one, and RAND_STICTION_FRAC reaching 0.15 is what
-# covers the pessimistic reading.
-STICTION_FLOOR_RADPS = 2 / COUNTS_PER_RADPS      # 0.4091, the measured point
-STICTION_KNEE_RADPS = 3 / COUNTS_PER_RADPS       # 0.6137, first clean command
-STICTION_FRAC = 0.28            # achieved / commanded at 2 counts, measured
-RAND_STICTION_FRAC = (0.15, 0.70)   # achieved fraction at/below the floor
-RAND_STICTION_KNEE = (0.80, 1.60)   # x STICTION_KNEE_RADPS, per episode
+# WHAT THIS MEANS FOR THE POLICY, stated plainly because an earlier draft of
+# CLAUDE.md 17.1 got it wrong: the fine-steering range is NOT dead. Only
+# commands under about 0.21 rad/s of yaw - one board count - fall short, and
+# only to 84%. The deadband is a real but minor effect, not one of the
+# reasons the tank cannot hold a heading.
+STICTION_FLOOR_RADPS = 1 / COUNTS_PER_RADPS      # 0.2046, the 1-count command
+STICTION_KNEE_RADPS = 2 / COUNTS_PER_RADPS       # 0.4091, measured at 98%
+STICTION_FRAC = 0.84            # delivered at 1 count, encoder-referenced
+# ONE TRIAL at one count, so the range is wide. It contains the measurement
+# comfortably and keeps a harsher tail, but it deliberately does NOT reach
+# down to the retired 0.28: covering a number whose own table contradicts it
+# would train the policy against a machine that does not exist. If the deep
+# deadband ever needs covering, `--phase a` resolves it at low noise.
+RAND_STICTION_FRAC = (0.55, 1.00)
+RAND_STICTION_KNEE = (1.0, 2.0)     # x STICTION_KNEE_RADPS, i.e. 2 to 4 counts
+STICTION_FRAC_RETIRED_2026_08_23 = 0.28   # the characterize.py phase B1 row
 
 MECH_PULL_DEG_PER_M = 1.9       # leftward, both wheels commanded equally
 

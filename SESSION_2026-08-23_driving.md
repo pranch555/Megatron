@@ -23,7 +23,7 @@ lag is causing the over-rotation.
 
 **70 to 75% of the lag on the screen is lag the policy is also flying on.**
 
-## The four defects, all measured, three never modelled at all
+## The defects. Four suspects, three survived; the fourth shrank at the bench
 
 1. **`obs[14]`, the tank's own yaw rate, is a FICTION on the robot.**
    `BridgeActuator.wheel_speeds()` returns a first-order model of the last
@@ -37,14 +37,16 @@ lag is causing the over-rotation.
 2. **The pose was never late in simulation.** Drift only, worth 0.63 deg of
    yaw over a whole episode. On the robot it is ~300 ms late. A heading
    estimate `tau` old under-reads a turn by `w * tau`: 34 deg at W_MAX.
-3. **The motor deadband was measured in `tank_spec.json` and never modelled.**
-   Commanded yaw below 0.32 rad/s - the bottom 16% of W_MAX - is delivered at
-   about 30%, or not at all below 0.053, and the sim had it perfectly linear.
-   It is a PIVOT and near-stationary effect: above ~0.10 m/s both tracks clear
-   the knee and fine steering works. That is exactly the reported failure
-   though - the rotating, the 180s and the recoveries all start from a near
-   stop - and it lands on the ARRIVAL task, which requires precise final
-   heading at |v| < 0.05 m/s, entirely inside the deadband.
+3. **A motor deadband, but a MINOR one - this was overstated at first and
+   the bench corrected it.** Measured at the chassis with a protractor:
+   two board counts and up deliver 98-103%, one count delivers 84%. The
+   original claim - 28% across two counts, "the bottom 16% of the steering
+   range is dead" - came from a single `characterize.py` row that derives an
+   effective track width **+40% off every other row in its own table**, off a
+   4.3 degree rotation. Today's rotations were 70-105 degrees, five trials,
+   two agreeing instruments. The sim now models 84% at one count, and the
+   randomised range CONTAINS the measurement where the old one excluded it.
+   **Not one of the reasons the tank cannot hold a heading.**
 4. **The runtime decimated by CALL COUNT.** Measured loop p95 41-122 ms, max
    363, so one decision was held 160-450 ms against a trained 80, on up to
    19.5% of decisions, with the board holding its last command throughout.

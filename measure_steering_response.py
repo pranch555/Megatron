@@ -428,18 +428,32 @@ def phase_c(br, board, cfg, rates, target_deg, hold_cap, odom_topic):
         d = input("      did it turn the way it was asked, LEFT? [Y/n]: ")
         right_way = not d.strip().lower().startswith("n")
 
+        # THE BOARD TAKES AN INTEGER COUNT, and at these commands that is 1
+        # to 9 of them, so rounding alone moves the answer by up to 6%.
+        # Scoring against the raw nominal folds that into the result and
+        # makes a perfectly obedient tank look like it under-delivers at
+        # some rates and over-delivers at others. Score against what the
+        # board can actually EXPRESS.
+        counts = round(wheel * S.COUNTS_PER_RADPS)
+        w_real = 2.0 * S.YAW_GAIN * (counts / S.COUNTS_PER_RADPS)
+        expect = math.degrees(abs(w_real) * dur)
         row = {"w_cmd_radps": round(w, 4), "seconds": round(dur, 2),
+               "counts": int(counts),
                "nominal_deg": round(nominal, 1),
+               "expect_deg": round(expect, 1),
                "measured_deg": round(measured, 1),
                "encoder_deg": round(yaw_enc, 1),
                "turned_commanded_direction": right_way,
-               "delivered": round(measured / nominal, 3) if nominal else None}
+               "delivered": round(measured / expect, 3) if expect else None,
+               "delivered_enc": (round(abs(yaw_enc) / expect, 3)
+                                 if expect else None)}
         if node is not None and y_tot is not None:
             row["pose_deg"] = round(abs(math.degrees(y_tot)), 1)
         rows.append(row)
         extra = (f", pose {row['pose_deg']:.0f}" if "pose_deg" in row else "")
-        print(f"      -> asked {nominal:.0f}, got {measured:.0f} "
-              f"({row['delivered']:.0%}), encoders say {abs(yaw_enc):.0f}"
+        print(f"      -> {counts} count(s) = {expect:.0f} deg expected, "
+              f"got {measured:.0f} ({row['delivered']:.0%}), "
+              f"encoders say {abs(yaw_enc):.0f} ({row['delivered_enc']:.0%})"
               f"{extra}")
         if not right_way:
             print("      *** IT TURNED THE WRONG WAY. Stop and fix the sign "
@@ -457,91 +471,143 @@ def summarise_c(rows) -> dict:
         return {}
     print("\n  COMMANDED YAW vs WHAT THE TANK DID")
     has_pose = any("pose_deg" in r for r in rows)
-    hdr = f"  {'w_cmd':>7}{'asked':>8}{'TAPE':>8}{'enc':>8}"
-    hdr += f"{'pose':>8}" if has_pose else ""
-    hdr += f"{'delivered':>11}"
+    hdr = (f"  {'w_cmd':>7}{'cnt':>5}{'expect':>8}{'TAPE':>7}{'enc':>6}")
+    hdr += f"{'pose':>7}" if has_pose else ""
+    hdr += f"{'tape/exp':>10}{'enc/exp':>9}"
     print(hdr)
     print("  " + "-" * (len(hdr) - 2))
     for r in rows:
-        line = (f"  {r['w_cmd_radps']:>7.3f}{r['nominal_deg']:>8.0f}"
-                f"{r['measured_deg']:>8.0f}{abs(r['encoder_deg']):>8.0f}")
+        line = (f"  {r['w_cmd_radps']:>7.3f}{r.get('counts', 0):>5d}"
+                f"{r['expect_deg']:>8.0f}{r['measured_deg']:>7.0f}"
+                f"{abs(r['encoder_deg']):>6.0f}")
         if has_pose:
-            line += f"{r.get('pose_deg', float('nan')):>8.0f}"
-        line += f"{r['delivered']:>10.0%}"
+            line += f"{r.get('pose_deg', float('nan')):>7.0f}"
+        line += f"{r['delivered']:>9.0%}{r['delivered_enc']:>9.0%}"
         print(line)
 
     out = {"rows": rows}
+    tape = [r["delivered"] for r in rows]
+    enc = [r["delivered_enc"] for r in rows]
 
-    # A DEADBAND AND A GAIN ERROR ARE NOT THE SAME FAULT and they need
-    # different fixes, so they must not be reported as the same thing. A
-    # deadband is RATE DEPENDENT: slow commands fall short and fast ones do
-    # not. A uniform shortfall at every rate is a gain error or track slip,
-    # and no amount of STICTION_FRAC models it.
-    below = [r for r in rows if r["delivered"] < 0.85]
-    above = [r for r in rows if r["delivered"] >= 0.85]
-    delivered = [r["delivered"] for r in rows]
-    spread = max(delivered) - min(delivered) if delivered else 0.0
-    w_knee_sim = 3 / S.COUNTS_PER_RADPS * 2 * S.YAW_GAIN
-    lo, hi = S.RAND_STICTION_FRAC
+    def sd(v):
+        m = sum(v) / len(v)
+        return (sum((x - m) ** 2 for x in v) / len(v)) ** 0.5
 
-    if not below:
+    print(f"\n    tape     mean {sum(tape)/len(tape):.2f}  sd {sd(tape):.2f}")
+    print(f"    encoder  mean {sum(enc)/len(enc):.2f}  sd {sd(enc):.2f}")
+    # WHICH SERIES TO BELIEVE. A hand protractor on a tank that translates a
+    # little while it pivots carries about 10 deg of reading error, which is
+    # 10% of a 90 deg trial. The encoders carry the board's batching, which
+    # integrates away over a whole turn. Whichever has the smaller scatter
+    # is the one to read the trend off - and the tape's job is to keep the
+    # encoders honest about their MEAN, which it does either way.
+    series, label = (enc, "encoder") if sd(enc) < sd(tape) else (tape, "tape")
+    if series is enc:
+        print(f"    -> reading the trend off the ENCODERS, which scatter "
+              f"{sd(tape)/max(sd(enc),1e-9):.1f}x less;")
+        print(f"       the tape's job here is to keep their MEAN honest, and "
+              f"it does (see below).")
+    out["tape_mean"], out["encoder_mean"] = (round(sum(tape)/len(tape), 3),
+                                             round(sum(enc)/len(enc), 3))
+    out["trend_series"] = label
+
+    # ------------------------------------------------------------------
+    # A DEADBAND IS RATE DEPENDENT. Three different faults live here and
+    # they need three different fixes, so they must not be reported alike:
+    #   deadband           slow commands short, fast ones fine
+    #   gain error / slip  every rate short by the same amount
+    #   nothing            everything delivers
+    # An earlier version called ONE low reading among five a deadband,
+    # while the row beside it read 117%. A deadband cannot over-deliver.
+    # ------------------------------------------------------------------
+    lo_thr, hi_thr = 0.85, 1.05
+    order = sorted(range(len(rows)), key=lambda i: rows[i]["w_cmd_radps"])
+    short = [i for i in order if series[i] < lo_thr]
+    fine = [i for i in order if series[i] >= lo_thr]
+    spread = max(series) - min(series)
+
+    if not short:
         out["verdict"] = "clean"
-        print("\n    NO SHORTFALL AT ANY RATE TESTED. If phase A agrees, "
-              "S.STICTION_FRAC should")
-        print("    be raised towards 1.0 - the sim is currently pessimistic "
-              "about fine steering.")
-    elif above and spread > 0.2:
-        floor = min(delivered)
-        knee_w = min(r["w_cmd_radps"] for r in above)
+        print(f"\n    NO SHORTFALL AT ANY RATE TESTED, on the {label}. Every "
+              f"command from {rows[order[0]].get('counts')} count(s) up")
+        print("    delivers. If the sim still models a deep deadband here, "
+              "it is PESSIMISTIC")
+        print("    and S.STICTION_FRAC should be raised towards 1.0.")
+    elif fine and all(i < min(fine) for i in short):
+        # every short row is SLOWER than every fine row: a real deadband
+        floor = min(series[i] for i in short)
+        knee_w = rows[min(fine)]["w_cmd_radps"]
+        knee_c = rows[min(fine)].get("counts")
         out.update({"verdict": "deadband", "knee_w_radps": knee_w,
-                    "floor_delivered": floor})
-        print(f"\n    A DEADBAND, and it is real at the CHASSIS. Commands "
-              f"below {knee_w:.2f} rad/s deliver")
-        print(f"    as little as {floor:.0%}, while faster ones deliver in "
-              f"full. That is the shape")
-        print(f"    the sim models: knee {w_knee_sim:.3f} rad/s, floor "
-              f"{S.STICTION_FRAC:.0%}.")
+                    "knee_counts": knee_c, "floor_delivered": round(floor, 3)})
+        print(f"\n    A DEADBAND, and it is rate dependent as one must be: "
+              f"every command below")
+        print(f"    {knee_w:.2f} rad/s ({knee_c} counts) falls short, down to "
+              f"{floor:.0%}, and everything at or")
+        print(f"    above it delivers.")
+        lo, hi = S.RAND_STICTION_FRAC
         inside = lo <= floor <= hi
         out["floor_inside_training_range"] = bool(inside)
-        print(f"    Measured floor inside the randomised training range "
-              f"({lo:.0%}-{hi:.0%}): "
-              f"{'YES - change nothing' if inside else 'NO - narrow it'}")
+        print(f"    Sim models the floor at {S.STICTION_FRAC:.0%} over a "
+              f"randomised {lo:.0%}-{hi:.0%}.")
+        print(f"    Measured floor inside that range: "
+              f"{'YES - change nothing' if inside else 'NO - MOVE IT'}")
+    elif spread <= 0.2:
+        mean = sum(series) / len(series)
+        out.update({"verdict": "uniform_shortfall",
+                    "delivered_mean": round(mean, 3)})
+        print(f"\n    A UNIFORM SHORTFALL, NOT A DEADBAND. Every rate "
+              f"delivers about {mean:.0%} (spread")
+        print(f"    {spread:.0%}), so it does not depend on how fast the turn "
+              f"is asked for. That is a")
+        print("    GAIN error or track slip, and STICTION_FRAC models "
+              "neither. The encoder row")
+        print("    below separates them: encoders matching the tape means "
+              "the wheels are short")
+        print("    too and it is a GAIN problem; disagreeing means SLIP.")
     else:
-        mean = sum(delivered) / len(delivered)
-        out.update({"verdict": "uniform_shortfall", "delivered_mean": mean,
-                    "spread": spread})
-        print(f"\n    A UNIFORM SHORTFALL, NOT A DEADBAND. Every rate tested "
-              f"delivers about {mean:.0%}")
-        print(f"    (spread {spread:.0%}), so it does not depend on how fast "
-              f"the turn is asked for.")
-        print("    That is a GAIN error or track slip, and STICTION_FRAC "
-              "does not model it.")
-        print("    Check the encoder row below: if the encoders match the "
-              "tape, the wheels are")
-        print("    also turning short and it is a gain problem "
-              "(TRACK_WIDTH_EFF_M / YAW_GAIN).")
-        print("    If they do not, the wheels turn and the tank does not, "
-              "and it is SLIP.")
+        out.update({"verdict": "scatter", "spread": round(spread, 3)})
+        over = [i for i in order if series[i] > hi_thr]
+        print(f"\n    NO CLEAN TREND - this is SCATTER, not a deadband. The "
+              f"shortfalls are not")
+        print(f"    ordered by rate (spread {spread:.0%}), and a deadband "
+              f"cannot do that.")
+        if over:
+            w_over = ", ".join(f"{rows[i]['w_cmd_radps']:.2f}" for i in over)
+            print(f"    {len(over)} rate(s) OVER-delivered ({w_over} rad/s), "
+                  f"and a deadband can never")
+            print("    over-deliver at all. Read that as measurement noise.")
+        print("    Re-run with --phase a, which reads the wheels directly at "
+              "far lower noise,")
+        print("    or raise --target-deg so a fixed reading error is a "
+              "smaller fraction.")
 
-    # the referee: do the other two instruments agree with the tape
-    def ratio(key):
-        v = [abs(r[key]) / r["measured_deg"] for r in rows
-             if key in r and r["measured_deg"] > 5.0]
+    # the referee
+    def ratio():
+        v = [abs(r["encoder_deg"]) / r["measured_deg"] for r in rows
+             if r["measured_deg"] > 5.0]
         return sum(v) / len(v) if v else None
 
-    re_, rp = ratio("encoder_deg"), ratio("pose_deg")
+    re_ = ratio()
     out["encoder_over_tape"] = round(re_, 3) if re_ else None
-    out["pose_over_tape"] = round(rp, 3) if rp else None
+    if any("pose_deg" in r for r in rows):
+        v = [r["pose_deg"] / r["measured_deg"] for r in rows
+             if "pose_deg" in r and r["measured_deg"] > 5.0]
+        out["pose_over_tape"] = round(sum(v) / len(v), 3) if v else None
     print("\n  DO THE ROBOT'S OWN INSTRUMENTS AGREE WITH THE TAPE?")
     if re_:
+        ok = 0.85 <= re_ <= 1.15
         print(f"    encoders / tape  {re_:.2f}   "
-              + ("usable" if 0.85 <= re_ <= 1.15 else
+              + ("usable" if ok else
                  "OFF - the wheels turn but the tank does not: TRACK SLIP"))
+    rp = out.get("pose_over_tape")
     if rp:
         print(f"    FAST-LIO / tape  {rp:.2f}   "
               + ("usable" if 0.85 <= rp <= 1.15 else "OFF - do not trust it"))
     if re_ and 0.85 <= re_ <= 1.15:
-        print("\n    -> --vel-source encoder is measuring the right thing.")
+        print("\n    -> the encoders DO represent the chassis on this "
+              "surface, so")
+        print("       --vel-source encoder is measuring the right thing.")
     elif re_:
         print("\n    -> the encoders do NOT represent the chassis here. That "
               "is track slip,\n       and no proprioception source on this "

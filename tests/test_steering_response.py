@@ -54,15 +54,24 @@ class FakeBoard:
 
 
 def _rows(deliver, enc_over_tape=1.0, pose_over_tape=None, direction=True):
+    """Synthetic trials. `expect_deg` is the QUANTISED command, which is the
+    denominator the real script uses - scoring against the raw command folds
+    up to 6% of integer rounding into the answer."""
     out = []
     for w in (0.10, 0.20, 0.32, 0.50, 1.00):
-        nom = math.degrees(w * min(math.radians(90) / w, 25.0))
-        got = nom * deliver(w)
-        r = {"w_cmd_radps": w, "seconds": 0.0, "nominal_deg": round(nom, 1),
+        dur = min(math.radians(90) / w, 25.0)
+        counts = round(w / (2 * S.YAW_GAIN) * S.COUNTS_PER_RADPS)
+        w_real = 2 * S.YAW_GAIN * (counts / S.COUNTS_PER_RADPS)
+        expect = math.degrees(w_real * dur)
+        got = expect * deliver(w)
+        r = {"w_cmd_radps": w, "seconds": round(dur, 2), "counts": counts,
+             "nominal_deg": round(math.degrees(w * dur), 1),
+             "expect_deg": round(expect, 1),
              "measured_deg": round(got, 1),
              "encoder_deg": round(got * enc_over_tape, 1),
              "turned_commanded_direction": direction,
-             "delivered": round(got / nom, 3)}
+             "delivered": round(got / expect, 3),
+             "delivered_enc": round(got * enc_over_tape / expect, 3)}
         if pose_over_tape is not None:
             r["pose_deg"] = round(got * pose_over_tape, 1)
         out.append(r)
@@ -119,16 +128,34 @@ def test_verdicts():
         with contextlib.redirect_stdout(io.StringIO()):
             return MSR.summarise_c(rows)
 
-    v = verdict(_rows(lambda w: 0.30 if w < 0.317 else 1.0))
+    v = verdict(_rows(lambda w: 0.60 if w < 0.317 else 1.0))
     check("rate-dependent shortfall reads as a DEADBAND",
           v["verdict"] == "deadband"
-          and abs(v["floor_delivered"] - 0.30) < 0.02
+          and abs(v["floor_delivered"] - 0.60) < 0.02
           and abs(v["knee_w_radps"] - 0.32) < 1e-6,
           f"knee {v.get('knee_w_radps')} rad/s, floor "
           f"{v.get('floor_delivered')}")
     check("and it says whether that floor is inside the training range",
           v["floor_inside_training_range"] is True,
-          f"0.30 against RAND_STICTION_FRAC {S.RAND_STICTION_FRAC}")
+          f"0.60 against RAND_STICTION_FRAC {S.RAND_STICTION_FRAC}")
+    v = verdict(_rows(lambda w: 0.20 if w < 0.317 else 1.0))
+    check("a floor OUTSIDE the randomised range is called out, because a "
+          "range that excludes reality trains against a machine that does "
+          "not exist",
+          v["floor_inside_training_range"] is False,
+          f"0.20 against {S.RAND_STICTION_FRAC}")
+
+    # THE CASE THAT WAS GOT WRONG ON THE REAL BENCH RUN, 2026-08-23. One low
+    # reading among five, with a 110% reading beside it, was reported as a
+    # deadband. A deadband is rate dependent and cannot over-deliver, so
+    # this has to come back as scatter, not as a fault to go and fix.
+    noisy = {0.10: 1.00, 0.20: 1.10, 0.32: 1.00, 0.50: 0.74, 1.00: 0.97}
+    v = verdict(_rows(lambda w: noisy[w]))
+    check("an unordered mix of high and low readings is SCATTER, not a "
+          "deadband",
+          v["verdict"] == "scatter",
+          "one short row beside an over-delivering one is measurement "
+          "noise; the first version of this script called it a deadband")
 
     v = verdict(_rows(lambda w: 0.55, enc_over_tape=1 / 0.55))
     check("a UNIFORM shortfall is NOT reported as a deadband",
