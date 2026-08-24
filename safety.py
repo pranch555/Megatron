@@ -56,7 +56,24 @@ class SafetyConfig:
     # map cells either way and the semantics do not change.
     stop_distance: float = 0.30
     forward_arc: tuple = FORWARD_ARC
-    max_wheel_radps: float = 18.0    # lower this hard for the first drives
+    # 8.18 = tank_api.WHEEL_CEILING_RADPS, the top of the board's LINEAR
+    # command region. Above it motor_bridge clips each wheel independently,
+    # which straightens out turns exactly when the tank is moving fastest
+    # (CLAUDE.md 11.5) - so a permissive default here is not "no cap", it is
+    # a cap that destroys steering.
+    #
+    # This was 18.0, commented "lower this hard for the first drives", a
+    # bring-up note rather than a designed value: 18.0 is more than twice
+    # WHEEL_MAX_RADPS_SAT 8.68, so it never fired at all. It was harmless in
+    # practice ONLY because control_node_v3 passes RuntimeConfig's 8.18 in
+    # and rewrites it every step - the same shadowing that let 16.3's
+    # stop_distance raise sit dead for two months (CLAUDE.md 20.7b). Any
+    # caller that builds a SafetyLayer WITHOUT passing it - a test, a bench
+    # script, a new entry point - got no cap at all.
+    #
+    # A literal rather than an import from tank_api: safety.py is deliberately
+    # dependency-free. The two are pinned equal by verify_fixlists 20.4.
+    max_wheel_radps: float = 8.18
     # ODOM AGE. Was 0.15 s, justified as "FAST-LIO2 runs well above 50 Hz".
     # It does not. Measured over the 2026-08-21/22 drive logs, the interval
     # between DISTINCT poses is median 80.1 ms - 12.5 Hz, matching the L2's

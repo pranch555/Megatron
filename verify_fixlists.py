@@ -899,6 +899,19 @@ check("20.4", "the two defaults now agree, so neither can drift alone",
       SAFE.SafetyConfig().stop_distance == _rc.stop_distance,
       f"SafetyConfig {SAFE.SafetyConfig().stop_distance}, RuntimeConfig "
       f"{_rc.stop_distance}")
+# The same audit run over EVERY field the two classes share, so a third one
+# cannot appear silently. 20.7b was found by reading a log; this finds the
+# next one by construction.
+_shared = [f for f in SAFE.SafetyConfig.__dataclass_fields__
+           if hasattr(_rc, f)]
+_split = [f for f in _shared
+          if getattr(_rc, f) != getattr(SAFE.SafetyConfig(), f)]
+check("20.4", "and NO other field the two classes share disagrees",
+      not _split,
+      f"audited {len(_shared)}: {sorted(_shared)}. max_wheel_radps was the "
+      f"second one - SafetyConfig defaulted to 18.0, over twice the "
+      f"drivetrain's own ceiling, so any caller that did not pass it got no "
+      f"cap at all")
 
 # 20.15  THE CURRICULUM CEILING. Levels are cumulative, so a cap is not
 # "training on less" - it drops level 5's movers and 6/7's map lies only.
