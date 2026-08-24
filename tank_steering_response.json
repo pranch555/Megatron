@@ -1,0 +1,106 @@
+{
+  "air": false,
+  "battery_mv": 11278,
+  "phase_c": [
+    {
+      "delivered": 0.778,
+      "encoder_deg": 79.7,
+      "measured_deg": 70.0,
+      "nominal_deg": 90.0,
+      "seconds": 15.71,
+      "turned_commanded_direction": true,
+      "w_cmd_radps": 0.1
+    },
+    {
+      "delivered": 1.167,
+      "encoder_deg": 92.7,
+      "measured_deg": 105.0,
+      "nominal_deg": 90.0,
+      "seconds": 7.85,
+      "turned_commanded_direction": true,
+      "w_cmd_radps": 0.2
+    },
+    {
+      "delivered": 1.0,
+      "encoder_deg": 91.6,
+      "measured_deg": 90.0,
+      "nominal_deg": 90.0,
+      "seconds": 4.91,
+      "turned_commanded_direction": true,
+      "w_cmd_radps": 0.32
+    },
+    {
+      "delivered": 0.889,
+      "encoder_deg": 93.7,
+      "measured_deg": 80.0,
+      "nominal_deg": 90.0,
+      "seconds": 3.14,
+      "turned_commanded_direction": true,
+      "w_cmd_radps": 0.5
+    },
+    {
+      "delivered": 0.922,
+      "encoder_deg": 85.8,
+      "measured_deg": 83.0,
+      "nominal_deg": 90.0,
+      "seconds": 1.57,
+      "turned_commanded_direction": true,
+      "w_cmd_radps": 1.0
+    }
+  ],
+  "phase_c_summary": {
+    "encoder_over_tape": 1.049,
+    "floor_delivered": 0.778,
+    "floor_inside_training_range": false,
+    "knee_w_radps": 0.2,
+    "pose_over_tape": null,
+    "rows": [
+      {
+        "delivered": 0.778,
+        "encoder_deg": 79.7,
+        "measured_deg": 70.0,
+        "nominal_deg": 90.0,
+        "seconds": 15.71,
+        "turned_commanded_direction": true,
+        "w_cmd_radps": 0.1
+      },
+      {
+        "delivered": 1.167,
+        "encoder_deg": 92.7,
+        "measured_deg": 105.0,
+        "nominal_deg": 90.0,
+        "seconds": 7.85,
+        "turned_commanded_direction": true,
+        "w_cmd_radps": 0.2
+      },
+      {
+        "delivered": 1.0,
+        "encoder_deg": 91.6,
+        "measured_deg": 90.0,
+        "nominal_deg": 90.0,
+        "seconds": 4.91,
+        "turned_commanded_direction": true,
+        "w_cmd_radps": 0.32
+      },
+      {
+        "delivered": 0.889,
+        "encoder_deg": 93.7,
+        "measured_deg": 80.0,
+        "nominal_deg": 90.0,
+        "seconds": 3.14,
+        "turned_commanded_direction": true,
+        "w_cmd_radps": 0.5
+      },
+      {
+        "delivered": 0.922,
+        "encoder_deg": 85.8,
+        "measured_deg": 83.0,
+        "nominal_deg": 90.0,
+        "seconds": 1.57,
+        "turned_commanded_direction": true,
+        "w_cmd_radps": 1.0
+      }
+    ],
+    "verdict": "deadband"
+  }
+}
