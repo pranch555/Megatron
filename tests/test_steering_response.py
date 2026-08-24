@@ -233,21 +233,48 @@ def test_dead_zone_verdict():
         # misses it. That is a test bug, and it read as a verdict bug.
         return " ".join(buf.getvalue().split())
 
-    def R(h, b, r):
-        return {"seen": True, "object_height_m": h, "bearing_deg": b,
-                "range_from_sensor_m": r}
+    def sweep(blind_fn, heights, bearings,
+              ladder=(0.05, 0.10, 0.15, 0.20, 0.25, 0.30,
+                      0.40, 0.55, 0.80, 1.10)):
+        """A REALISTIC sweep: a ladder of ranges at each height and bearing,
+        with `seen` decided by the model under test.
+
+        The ladder must BRACKET the boundary - some placements seen, some
+        not. A fixture where everything is seen measures where the boundary
+        is NOT, and the script now refuses such a run outright. That refusal
+        is why this helper exists: the first fixtures here were all-seen, and
+        they were the same mistake the bench run made.
+        """
+        rows = []
+        for h in heights:
+            for b in bearings:
+                lim = blind_fn(h, b)
+                for r in ladder:
+                    rows.append({"object_height_m": h, "bearing_deg": b,
+                                 "range_from_sensor_m": r,
+                                 "closest_in_band_m": r,
+                                 "seen": r >= lim})
+        return rows
+
+    # the two physical models, as blind-radius functions
+    RIM = {0.0: 0.045, 90.0: 0.0953, 180.0: 0.225}
+
+    def deck(h, b):
+        return (RIM[min(RIM, key=lambda k: abs(k - abs(b)))]
+                * (0.2805 - h) / 0.0315)
+
+    def tilt(h, b):
+        return (0.249 - h) / math.tan(math.radians(29.719))
 
     # deck-edge occlusion: the rim is 0.045 / 0.0953 / 0.225 m from the
     # sensor, so the profile is 1.0 / 2.1 / 5.0 and it is parameter-free
-    out = verdict([R(.18, 0, .14), R(.18, 90, .30), R(.18, 180, .72),
-                   R(.07, 0, .30), R(.25, 0, .05)])
+    out = verdict(sweep(deck, (0.07, 0.18), (0, 90, 180)))
     check("bearing-dependent 1.0/2.1/5.0 reads as DECK EDGE",
           "DECK EDGE" in out and "WORSE THAN 0.36" in out,
           "and it says the rear is worse, not better - the opposite of what "
           "lowering the constant assumes")
 
-    out = verdict([R(.18, 0, .12), R(.18, 90, .12), R(.18, 180, .12),
-                   R(.07, 0, .31), R(.25, 0, .05)])
+    out = verdict(sweep(tilt, (0.07, 0.18), (0, 90, 180)))
     check("bearing-INdependent reads as BEAM TILT",
           "BEAM TILT" in out and "DECK EDGE" not in out.split("->")[-1])
 
@@ -255,7 +282,7 @@ def test_dead_zone_verdict():
     # the geometry falls, so it flattens the curve and mimics a sensor
     # minimum range. Reporting that as "honest" would be the wrong answer to
     # the exact question this script exists to settle.
-    out = verdict([R(.25, 0, .29), R(.18, 0, .28), R(.07, 0, .27)])
+    out = verdict(sweep(lambda h, b: 0.28, (0.07, 0.18, 0.25), (0,)))
     check("a FLAT curve at 0.21-0.30 m is flagged as a possible `blind` cut, "
           "not reported as a sensor minimum",
           "blind" in out and "/unilidar/cloud" in out
@@ -263,21 +290,52 @@ def test_dead_zone_verdict():
           "a software cut RISES with height where geometry FALLS; they cross "
           "at 0.11 m, so flat is exactly what it fakes")
 
-    out = verdict([R(.25, 0, .06), R(.18, 0, .05), R(.07, 0, .07)])
+    out = verdict(sweep(lambda h, b: 0.06, (0.07, 0.18, 0.25), (0,)))
     check("but a flat curve well inside that window IS a sensor minimum",
           "true sensor minimum" in out)
 
     # the bug that made a clean deck-edge dataset read as ambiguous
-    out = verdict([R(.18, 0, .14), R(.18, 90, .30), R(.18, 180, .72),
-                   R(.25, 0, .05)])
+    out = verdict(sweep(deck, (0.18,), (0, 90, 180))
+                  + sweep(deck, (0.07,), (0,)))
     check("the bearing comparison holds HEIGHT CONSTANT",
           "DECK EDGE" in out,
           "mixing heights across bearings moves the radius 6x on its own and "
           "swamps the 5x the test is looking for")
 
-    out = verdict([R(.18, 0, .14), R(.07, 0, .30), R(.25, 0, .05)])
+    out = verdict(sweep(deck, (0.07, 0.18), (0,)))
     check("with no bearing sweep it says so rather than guessing",
           "NO BEARING SWEEP" in out)
+
+    # THE FAILURE THAT ACTUALLY HAPPENED AT THE BENCH, 2026-08-23. Every
+    # placement was made at ONE range with the object touching the tank, two
+    # heights 2 cm apart, and nothing ever failed to be seen. The script
+    # printed a confident "BEAM TILT, bearing independent". It had measured
+    # nothing: "the closest range at which it was still seen" is only
+    # meaningful if some ranges FAILED.
+    def Rc(h, b, r, c):
+        return {"seen": True, "object_height_m": h, "bearing_deg": b,
+                "range_from_sensor_m": r, "closest_in_band_m": c}
+
+    out = verdict([Rc(.18, 0, .045, .504), Rc(.18, 90, .045, .936),
+                   Rc(.16, 0, .045, .529), Rc(.16, 90, .045, .938)])
+    check("a run at ONE range with no misses is REFUSED, not summarised",
+          "CANNOT SUPPORT A VERDICT" in out
+          and "BEAM TILT" not in out and "DECK EDGE" not in out,
+          "every placement seen at one range measures where the boundary is "
+          "not, which is not where it is")
+    check("and it names each reason",
+          "only 1 distinct range" in out
+          and "never bracketed" in out
+          and "differ by only 2 cm" in out)
+    check("while still reporting the one number that IS meaningful",
+          "0.504" in out and "1.86x" in out,
+          "the closest in-band return needs no sweep to mean something")
+
+    # a proper sweep, with the boundary bracketed, must still conclude
+    out = verdict(sweep(tilt, (0.05, 0.20), (0,)))
+    check("a real sweep with misses in it is NOT refused",
+          "CANNOT SUPPORT A VERDICT" not in out
+          and "FUNCTION OF HEIGHT" in out)
 
 
 def main():

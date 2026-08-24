@@ -1268,16 +1268,38 @@ def main() -> int:
             # every write. configure_board() is deliberately NOT called: if
             # the board is in its power-on type-0 state it then cannot drive
             # at all, whatever anything sends it.
-            actuator = ReadOnlyActuator(bridge, vel_source=a.vel_source)
-            log(f"DRY RUN   : motors REFUSED, encoders READ. "
-                f"battery {board.read_battery_v():.2f} V")
-            log("            Reading is not driving, so vsrc/enc/i2c are "
-                "live and the")
-            log("            velocity path can be checked before anything "
-                "can move.")
-            if not actuator.stopped_at_start:
-                log("            *** the board did not confirm a stop. "
-                    "CUT POWER. ***")
+            #
+            # EVERY BOARD CALL HERE IS INSIDE THE TRY, and that is the whole
+            # point of a dry run. The first version left the battery read
+            # outside it and a board that did not answer - motor power off on
+            # the bench, or the intermittent IIC harness of CLAUDE.md 16.4 -
+            # took the entire node down with OSError 121, killing the LiDAR
+            # and FAST-LIO with it through run_tank.sh's trap. A dry run that
+            # cannot survive an absent motor board is not a dry run.
+            try:
+                actuator = ReadOnlyActuator(bridge, vel_source=a.vel_source)
+                volts = board.read_battery_v()
+                log(f"DRY RUN   : motors REFUSED, encoders READ. "
+                    f"battery {volts:.2f} V")
+                log("            Reading is not driving, so vsrc/enc/i2c are "
+                    "live and the")
+                log("            velocity path can be checked before "
+                    "anything can move.")
+                if not actuator.stopped_at_start:
+                    log("            *** the board did not confirm a stop. "
+                        "CUT POWER. ***")
+            except Exception as e:                          # noqa: BLE001
+                actuator = NullActuator()
+                log(f"DRY RUN   : the motor board did not answer "
+                    f"({e.__class__.__name__}"
+                    + (f" {e.errno}" if getattr(e, "errno", None) else "")
+                    + "), so enc/vsrc/i2c")
+                log("            will be null. Everything else - LiDAR, map, "
+                    "planner, policy,")
+                log("            console - runs normally. Check motor power "
+                    "and the four IIC")
+                log("            wires if you wanted the velocity path in "
+                    "this run.")
         # SAY WHERE obs 13/14 COME FROM, out loud, at startup. Until
         # 2026-08-23 the answer was "an open-loop model of the command" and
         # nothing anywhere said so, which is most of why it survived four
