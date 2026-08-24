@@ -17,7 +17,7 @@ speed (register 0x33), because they are different code paths on the board.
 
 HANDS COMPLETELY OFF. Tracks in the air. Writes nothing to disk.
 
-    cd /mnt/ssd/simTankJetson && .venv/bin/python motor_drive_test.py
+    cd /mnt/ssd/Megatron && /mnt/ssd/tank_venv/bin/python motor_drive_test.py
 """
 
 import sys

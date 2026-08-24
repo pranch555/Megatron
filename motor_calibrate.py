@@ -16,7 +16,7 @@ Interactive calibration for the Hiwonder board. Writes tank_hw_config.json.
 
 Run ON THE JETSON, with the tank on a stand and the TRACKS IN THE AIR:
 
-    python3 /home/pranav/simTankJetson/motor_calibrate.py
+    python3 /mnt/ssd/Megatron/motor_calibrate.py
 
 Six steps:
   1. find the board on the I2C bus and read the battery

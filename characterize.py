@@ -11,10 +11,10 @@ Produces tank_spec.json plus a printed report.
 PHASE A runs with the TRACKS IN THE AIR and needs nothing but the motor board.
 PHASE B runs ON THE FLOOR and needs FAST-LIO running for yaw and position.
 
-    cd /mnt/ssd/simTankJetson
+    cd /mnt/ssd/Megatron
     source /opt/ros/humble/setup.bash
-    .venv/bin/python characterize.py            # both phases
-    .venv/bin/python characterize.py --air-only # phase A alone
+    /mnt/ssd/tank_venv/bin/python characterize.py            # both phases
+    /mnt/ssd/tank_venv/bin/python characterize.py --air-only # phase A alone
 """
 
 import json

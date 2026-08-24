@@ -23,8 +23,8 @@ Encoders only - no LiDAR and no FAST-LIO needed.
 
 ON THE FLOOR, about 2 m clear ahead. Three runs, roughly 20 s.
 
-    cd /mnt/ssd/simTankJetson
-    .venv/bin/python measure_fall_tau.py
+    cd /mnt/ssd/Megatron
+    /mnt/ssd/tank_venv/bin/python measure_fall_tau.py
 """
 
 import json

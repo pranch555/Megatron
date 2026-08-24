@@ -3,7 +3,7 @@
 Park the tank 0.5 to 1.0 m from the surface, FACING it, with run_tank.sh (or
 the LiDAR + FAST-LIO pair) already up in another terminal, then:
 
-    cd /mnt/ssd/simTankJetson101
+    cd /mnt/ssd/Megatron
     source /mnt/ssd/tank_ros_ws/tank_env.sh
     /mnt/ssd/tank_venv/bin/python measure_glossy.py --seconds 30 --label drawer
 

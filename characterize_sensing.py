@@ -21,9 +21,9 @@ Needs the LiDAR node and FAST-LIO running. Put the tank somewhere with walls or
 furniture within a few metres in every direction, ideally the room it will drive
 in. Part D needs about 0.6 m clear all round.
 
-    cd /mnt/ssd/simTankJetson
+    cd /mnt/ssd/Megatron
     source /opt/ros/humble/setup.bash
-    .venv/bin/python characterize_sensing.py
+    /mnt/ssd/tank_venv/bin/python characterize_sensing.py
 """
 
 import json

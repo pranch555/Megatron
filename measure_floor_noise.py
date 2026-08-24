@@ -20,7 +20,7 @@ RUN IT with the tank STATIONARY on a normal floor, LiDAR node and FAST-LIO
 both already up:
 
     source /opt/ros/humble/setup.bash
-    cd /mnt/ssd/simTankJetson
+    cd /mnt/ssd/Megatron
     python3 measure_floor_noise.py
 
 It prints the band floor it recommends and why. Nothing is written to disk and

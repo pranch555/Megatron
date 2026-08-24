@@ -17,7 +17,7 @@ into body speed. wheel_radius_m has never been verified against the real robot.
 
 Writes nothing. Run PART 1 with the tracks in the air, PART 2 on open floor.
 
-    cd /mnt/ssd/simTankJetson && .venv/bin/python verify_geometry.py
+    cd /mnt/ssd/Megatron && /mnt/ssd/tank_venv/bin/python verify_geometry.py
 """
 
 import math

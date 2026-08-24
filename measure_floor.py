@@ -16,7 +16,7 @@ sees, and it absorbs any tilt in the mount.
 Run with the tank STATIONARY on the floor, with FAST-LIO already running:
 
     source /opt/ros/humble/setup.bash
-    python3 /mnt/ssd/simTankJetson/measure_floor.py
+    python3 /mnt/ssd/Megatron/measure_floor.py
 """
 
 import sys

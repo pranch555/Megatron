@@ -17,9 +17,9 @@ Two outcomes, and the script distinguishes them:
 
 Needs FAST-LIO running and about 2 m of clear floor ahead.
 
-    cd /mnt/ssd/simTankJetson
+    cd /mnt/ssd/Megatron
     source /opt/ros/humble/setup.bash
-    .venv/bin/python measure_yaw_align.py
+    /mnt/ssd/tank_venv/bin/python measure_yaw_align.py
 """
 
 import json

@@ -13,7 +13,7 @@ Produces tank_hw_config.json. Nothing is written until every step succeeds.
 
 TRACKS IN THE AIR on a stand for steps 2, 4 and 5.
 
-    cd /mnt/ssd/simTankJetson && .venv/bin/python calibrate_2motor.py
+    cd /mnt/ssd/Megatron && /mnt/ssd/tank_venv/bin/python calibrate_2motor.py
 """
 
 import math

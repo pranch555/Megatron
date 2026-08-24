@@ -14,9 +14,9 @@ If the LiDAR sat exactly on the centre of rotation the path would be a point.
 Needs FAST-LIO running and about 0.6 m of clear floor all round. The tank spins
 in place for roughly one and a half turns.
 
-    cd /mnt/ssd/simTankJetson
+    cd /mnt/ssd/Megatron
     source /opt/ros/humble/setup.bash
-    .venv/bin/python measure_lidar_offset.py
+    /mnt/ssd/tank_venv/bin/python measure_lidar_offset.py
 """
 
 import json

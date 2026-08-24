@@ -9,7 +9,7 @@ Replaces the contaminated parts of motor_probe.py. Two fixes:
 
 Nothing is written to disk. Run with the TRACKS IN THE AIR:
 
-    cd /mnt/ssd/simTankJetson && .venv/bin/python motor_id.py
+    cd /mnt/ssd/Megatron && /mnt/ssd/tank_venv/bin/python motor_id.py
 """
 
 import sys

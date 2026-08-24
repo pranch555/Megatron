@@ -13,7 +13,7 @@ pipeline turned transient noise into permanent walls:
 
 Run with any python3 that has numpy:
 
-    /mnt/ssd/tank_venv/bin/python /mnt/ssd/simTankJetson101/test_map_hygiene.py
+    /mnt/ssd/tank_venv/bin/python /mnt/ssd/Megatron/test_map_hygiene.py
 """
 
 import math

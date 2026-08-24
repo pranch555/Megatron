@@ -12,7 +12,7 @@ Nothing is written to disk. This only pulses motors and reads counters.
 
 Run with the TRACKS IN THE AIR, tank on a stand:
 
-    cd /mnt/ssd/simTankJetson && .venv/bin/python motor_probe.py
+    cd /mnt/ssd/Megatron && /mnt/ssd/tank_venv/bin/python motor_probe.py
 """
 
 import sys

@@ -15,7 +15,7 @@ gravity, so its direction in the sensor frame IS the tilt.
 Run with the tank COMPLETELY STILL, LiDAR node running:
 
     source /opt/ros/humble/setup.bash
-    python3 /mnt/ssd/simTankJetson/measure_tilt.py
+    python3 /mnt/ssd/Megatron/measure_tilt.py
 """
 
 import json

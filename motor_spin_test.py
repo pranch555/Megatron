@@ -13,7 +13,7 @@ differential chassis, ready to paste into tank_hw_config.json.
 
 TRACKS IN THE AIR. Writes nothing to disk.
 
-    cd /mnt/ssd/simTankJetson && .venv/bin/python motor_spin_test.py
+    cd /mnt/ssd/Megatron && /mnt/ssd/tank_venv/bin/python motor_spin_test.py
 """
 
 import sys
