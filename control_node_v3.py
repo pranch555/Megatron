@@ -568,7 +568,8 @@ class TankController:
             ray_low=low, cfg=self.cfg.snapshot(), safety_state=st.state,
             safety_reasons=st.reasons, explore=self.explore_status,
             battery_mv=self._battery(), map_rev=self.world.rev, phase=phase,
-            note=self._note)
+            note=self._note,
+            vsrc=str(getattr(self.act, "vel_source_live", "") or ""))
         snap["step"] = self.step
         snap["scan"] = (None if self._scan is None else
                         {"done": self._scan.done,
@@ -1101,6 +1102,44 @@ class NullActuator:
         self.last = (0.0, 0.0)
 
 
+class ReadOnlyActuator(BridgeActuator):
+    """--dry-run WITH the board attached: reads the encoders, never drives.
+
+    WHY THIS EXISTS. The dry run used to be NullActuator, which does not
+    open I2C at all, so `enc`, `vsrc` and `i2c` came out null in every
+    dry-run log. That made the one bench check worth doing - "is the
+    encoder velocity path actually working" - impossible to do without
+    arming the motors, which is precisely backwards: the dry run exists so
+    the sensing chain can be validated BEFORE anything can move.
+
+    READING IS NOT DRIVING. The encoder registers are read-only; nothing
+    about polling them can turn a wheel. So this subclasses BridgeActuator
+    for the whole read path, including the windowed differencing and the
+    fallback, and overrides only the WRITE.
+
+    IT STOPS THE BOARD ONCE, AT STARTUP, and that is a deliberate
+    difference from NullActuator. The board's speed controller holds its
+    last command forever - no timeout, no deadman (CLAUDE.md 16.12) - so a
+    previous run that ended badly can leave it latched and driving. A dry
+    run that writes nothing at all would let that continue while reporting
+    "motors disabled". One repeat-and-confirm stop at startup closes that,
+    and it is the only write this class ever makes.
+    """
+
+    def __init__(self, bridge, vel_source: str = "encoder"):
+        super().__init__(bridge, vel_source=vel_source)
+        self.refused = 0
+        self.stopped_at_start = bool(bridge.stop())
+
+    def set_wheel_speeds(self, wl: float, wr: float) -> None:
+        """Record what WOULD have been sent. Send nothing."""
+        self._last = (float(wl), float(wr))
+        self.refused += 1
+
+    def stop(self) -> bool:
+        return True
+
+
 def main() -> int:
     import argparse
 
@@ -1126,6 +1165,11 @@ def main() -> int:
     ap.add_argument("--speed", type=float, default=1.0,
                     help="initial speed scale 0.2..1.0; the console changes it live")
     ap.add_argument("--max-wheel", type=float, default=8.18)
+    ap.add_argument("--no-board", action="store_true",
+                    help="dry run WITHOUT opening I2C at all. The default "
+                         "dry run now reads the encoders (never writes), so "
+                         "the velocity path can be checked before the motors "
+                         "are armed; this turns that off for desk work.")
     ap.add_argument("--vel-source", default="encoder",
                     choices=("encoder", "model"),
                     help="where obs 13/14 come from. 'encoder' differences "
@@ -1197,20 +1241,61 @@ def main() -> int:
     src = Ros2SourceV2(a.cloud_topic, a.odom_topic, a.floor_z)
 
     actuator = NullActuator()
-    if not a.dry_run:
+    if not a.dry_run or not a.no_board:
         from motor_bridge import (DEFAULT_ADDRESS, DEFAULT_BUS, HiwonderEMM,
                                   MotorBridge, load_config, open_smbus)
-        hw = load_config(a.config)
-        bus = open_smbus(int(hw.get("i2c_bus", DEFAULT_BUS)))
-        board = HiwonderEMM(bus, int(hw.get("address", DEFAULT_ADDRESS)))
-        bridge = MotorBridge(board, hw)
-        # Register 0x14 is VOLATILE: it resets to 0 ("no motor") on every power
-        # cycle, and with type 0 the board silently refuses to drive.
-        bridge.configure_board()
-        actuator = BridgeActuator(bridge, vel_source=a.vel_source)
-        log(f"motors    : battery {board.read_battery_v():.2f} V")
-    else:
-        log("DRY RUN   : no motor commands")
+        try:
+            hw = load_config(a.config)
+            bus = open_smbus(int(hw.get("i2c_bus", DEFAULT_BUS)))
+            board = HiwonderEMM(bus, int(hw.get("address", DEFAULT_ADDRESS)))
+            bridge = MotorBridge(board, hw)
+        except Exception as e:                              # noqa: BLE001
+            if not a.dry_run:
+                raise
+            # A dry run must not die because the board is unplugged - it is
+            # also how the map and the planner get exercised at a desk.
+            log(f"DRY RUN   : no motor board ({e.__class__.__name__}), so "
+                f"enc/vsrc/i2c will be null")
+            bridge = None
+        if bridge is not None and not a.dry_run:
+            # Register 0x14 is VOLATILE: it resets to 0 ("no motor") on every
+            # power cycle, and with type 0 the board silently refuses to drive.
+            bridge.configure_board()
+            actuator = BridgeActuator(bridge, vel_source=a.vel_source)
+            log(f"motors    : battery {board.read_battery_v():.2f} V")
+        elif bridge is not None:
+            # DRY RUN WITH THE BOARD ATTACHED. Reads the encoders, refuses
+            # every write. configure_board() is deliberately NOT called: if
+            # the board is in its power-on type-0 state it then cannot drive
+            # at all, whatever anything sends it.
+            actuator = ReadOnlyActuator(bridge, vel_source=a.vel_source)
+            log(f"DRY RUN   : motors REFUSED, encoders READ. "
+                f"battery {board.read_battery_v():.2f} V")
+            log("            Reading is not driving, so vsrc/enc/i2c are "
+                "live and the")
+            log("            velocity path can be checked before anything "
+                "can move.")
+            if not actuator.stopped_at_start:
+                log("            *** the board did not confirm a stop. "
+                    "CUT POWER. ***")
+        # SAY WHERE obs 13/14 COME FROM, out loud, at startup. Until
+        # 2026-08-23 the answer was "an open-loop model of the command" and
+        # nothing anywhere said so, which is most of why it survived four
+        # months. A setting this consequential should not need a grep
+        # through a 25 MB drive log to read back.
+        if a.vel_source == "encoder":
+            log("velocity  : ENCODERS, differenced over "
+                f"{MotorBridge.SPEED_WINDOW_S*1000:.0f} ms "
+                "(falls back to the command model if the read fails)")
+        else:
+            log("velocity  : COMMAND MODEL - the 2026-08-19 open-loop "
+                "estimate.")
+            log("            It cannot disagree with the command. Measured "
+                "reading 1.3-1.5")
+            log("            rad/s while the chassis turned at 0.25-1.05. "
+                "See CLAUDE.md 17.3.")
+    elif a.no_board:
+        log("DRY RUN   : --no-board, nothing opened. enc/vsrc/i2c stay null")
 
     logger = StepLogger(a.log_dir,
                         name=time.strftime("drive_v3_%Y-%m-%d_%H-%M-%S.jsonl"))
@@ -1221,6 +1306,7 @@ def main() -> int:
                  dry_run=bool(a.dry_run), floor_z=("tracked" if a.floor_z is None
                                                    else float(a.floor_z)),
                  vel_from_wheels=ctl.vel_from_wheels,
+                 vel_source=a.vel_source,
                  scan_on_start=a.scan, **cfg.snapshot())
 
     server = TankServer(ctl.snapshots, ctl.commands, map_source=ctl.map_source,

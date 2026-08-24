@@ -422,7 +422,7 @@ def build_snapshot(*, t: float, mode: str, pose, vel, wheels, goal, path,
                    waypoints, rays, ray_valid, ray_low, cfg: Dict[str, Any],
                    safety_state: str, safety_reasons, explore=None,
                    battery_mv=None, map_rev: int = 0, phase: str = "",
-                   note: str = "") -> Dict[str, Any]:
+                   note: str = "", vsrc: str = "") -> Dict[str, Any]:
     """One serialisable frame, matching CONTROL_API.md.
 
     Rounded on the way out. A 32-float ray array at full double precision is
@@ -439,7 +439,12 @@ def build_snapshot(*, t: float, mode: str, pose, vel, wheels, goal, path,
         "phase": phase,
         "pose": {"x": round(float(pose[0]), 3), "y": round(float(pose[1]), 3),
                  "yaw": round(float(pose[2]), 4)},
-        "vel": {"v": round(float(vel[0]), 3), "w": round(float(vel[1]), 3)},
+        # `vsrc` is WHERE v and w came from this step, "encoder" or "model".
+        # It rides with them deliberately: a velocity reading whose source
+        # you cannot see is how an open-loop estimate of the tank's own
+        # command passed for a measurement for four months (CLAUDE.md 17.3).
+        "vel": {"v": round(float(vel[0]), 3), "w": round(float(vel[1]), 3),
+                "src": vsrc},
         "wheels": {"left": round(float(wheels[0]), 2),
                    "right": round(float(wheels[1]), 2)},
         "goal": goal,

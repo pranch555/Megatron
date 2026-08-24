@@ -885,6 +885,18 @@ function paintHud(st) {
   }
   $('hud-v').textContent = fmt(st.vel && st.vel.v, 2);
   $('hud-w').textContent = fmt(st.vel && st.vel.w, 2);
+
+  // WHERE v AND w CAME FROM, on the face of the gauge that reports them.
+  // Until 2026-08-23 they were an open-loop model of the tank's own command
+  // and nothing on this page said so, which is most of why it went
+  // unnoticed for four months (CLAUDE.md 17.3). A reading whose provenance
+  // is invisible is a reading nobody checks.
+  const src = (st.vel && st.vel.src) || '';
+  const wKey = $('hud-w-key');
+  if (wKey) {
+    wKey.textContent = src ? `Turn - ${src}` : 'Turn';
+    setTone(wKey, src === 'model' ? 'warn' : '');
+  }
   $('hud-wheels').textContent =
     `${fmt(st.wheels.left, 1)} / ${fmt(st.wheels.right, 1)}`;
 
@@ -910,6 +922,9 @@ function paintHud(st) {
   if (st.scan && !st.scan.done) {
     bits.push(`scanning ${Math.round(st.scan.rotation_deg)} deg, ` +
               `coverage ${(st.scan.coverage * 100).toFixed(0)}%`);
+  }
+  if (src === 'model') {
+    bits.push('velocity from the COMMAND MODEL, not the encoders');
   }
   if (st.battery_mv) bits.push((st.battery_mv / 1000).toFixed(2) + ' V');
   $('task-hint').textContent = bits.join(' - ');

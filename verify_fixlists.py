@@ -668,6 +668,55 @@ check("17.6", "and the windowed read is long enough to beat the board's "
       f"{MB.MotorBridge.SPEED_WINDOW_S*1000:.0f} ms; per tick 17.3% of "
       f"reads showed BOTH tracks stopped during a pivot that delivered 96%")
 
+
+
+class _DriveableBridge:
+    """A board that WOULD drive if anything wrote to it."""
+    speed_window_ok = True
+
+    def __init__(self):
+        self.writes = []
+        self.stops = 0
+
+    def set_wheel_speeds(self, wl, wr):
+        self.writes.append((wl, wr))
+
+    def read_wheel_speeds_windowed(self, w=0.15):
+        return (1.9, 2.1)
+
+    def read_wheel_speeds(self):
+        return (1.9, 2.1)
+
+    def stop(self):
+        self.stops += 1
+        return True
+
+
+_rb = _DriveableBridge()
+_ro = _CN.ReadOnlyActuator(_rb, vel_source="encoder")
+import time as _time
+for _ in range(5):
+    _ro.set_wheel_speeds(6.0, -6.0)
+    _time.sleep(0.01)
+    _rov, _row = _ro.wheel_speeds()
+check("17.8", "a DRY RUN never commands a speed, however hard it is asked",
+      len(_rb.writes) == 0 and _ro.refused == 5,
+      f"{len(_rb.writes)} writes after 5 full-speed commands")
+check("17.8", "but it DOES read the encoders, so vsrc/enc are live before "
+      "the motors are armed",
+      _ro.vel_source_live == "encoder" and abs(_rov - 1.9) < 1e-6,
+      "reading is not driving; the old NullActuator opened no I2C at all, "
+      "so the one bench check worth doing was impossible without arming")
+check("17.8", "and it stops the board ONCE at startup",
+      _rb.stops == 1 and _ro.stopped_at_start,
+      "the board holds its last command forever (16.12), so a dry run that "
+      "writes nothing at all would let a latched command keep driving while "
+      "reporting motors disabled")
+_ab = _DriveableBridge()
+_CN.BridgeActuator(_ab, vel_source="encoder").set_wheel_speeds(6.0, -6.0)
+check("17.8", "while the ARMED path still writes, untouched",
+      len(_ab.writes) == 1, f"{_ab.writes}")
+
 check("17.7", "the odom watchdog is set from the MEASURED publish rate",
       SAFE.SafetyConfig().odom_max_age > 0.41,
       f"{SAFE.SafetyConfig().odom_max_age} s against a measured median gap "

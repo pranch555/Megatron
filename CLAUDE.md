@@ -2878,6 +2878,40 @@ biased, and each covers the other's weakness.
 > the arithmetic.** `tests/test_steering_response.py` now pins all five
 > verdicts against synthetic data, including the scatter case this run was.
 
+### 17.10c THE DRY RUN COULD NOT CHECK THE THING IT EXISTS TO CHECK
+
+Found the moment Pranav tried to use it. Section 17.14 said "dry run, confirm
+`vsrc` reads encoder". It came back `"enc":null,"vsrc":null,"i2c":null`, on
+every step, and the instruction was impossible to follow.
+
+`--dry-run` used `NullActuator`, which **does not open I2C at all**. So the
+one bench check worth doing before arming the motors - is the encoder
+velocity path actually working - could only be done by arming the motors.
+That is exactly backwards.
+
+**READING IS NOT DRIVING.** The encoder registers are read-only; polling them
+cannot turn a wheel. `ReadOnlyActuator` now subclasses `BridgeActuator` for
+the whole READ path - windowed differencing, health check, fallback - and
+overrides only the write, which it counts and discards. `--no-board` keeps the
+old open-nothing behaviour for desk work, and an unplugged board falls back to
+it automatically rather than killing the run.
+
+It also **stops the board once at startup**, which `NullActuator` never did
+and should have. The board's speed controller holds its last command forever,
+no timeout and no deadman (16.12), so a previous run that ended badly can
+leave it latched and driving. A dry run that writes nothing at all would let
+that continue while printing "motors disabled".
+
+`verify_fixlists` 17.8 pins all four properties behaviourally, against a fake
+board that would happily drive: no writes however hard it is asked, encoders
+still read, exactly one stop at startup, and the ARMED path untouched.
+
+> **A check that cannot be run in the mode you told someone to run it in is
+> not a check. Follow your own instructions once before writing them down.**
+
+**Confirmed working armed, 2026-08-23:** `vsrc` reads `encoder` on a real
+drive. The proprioception fix of 17.3 is live on the tank.
+
 ### 17.11 THE EXPERT GATE ON THE NEW DYNAMICS - PASSED, and it VALIDATES
 
 Re-run in full after all four changes, 64 envs, 64 episodes per level, Mac
@@ -3027,11 +3061,11 @@ NOT verified, and it is the whole hardware side:
    (which is whether step 2 below is even measuring the right thing), and
    whether it turns the right way. The whole 17.1 story rests on two data
    points until this is run. Add `--phase ca` for the wheel-level sweep too.
-2. **Bench step 2 with `--vel-source encoder`.** Confirm `vsrc` says
-   `encoder`, and that `w` in the log tracks the wheels when you turn the
-   tank by hand. This is the change most likely to fix the driving on its own,
-   and it needs no retrain: `model_1999` was trained on TRUE `w`, and the
-   encoders are far closer to true than the command model is.
+2. ~~**Bench step 2 with `--vel-source encoder`.**~~ **DONE 2026-08-23**:
+   `vsrc` reads `encoder` on an armed drive, and phase C measured
+   encoders/tape at 1.05, so they represent the chassis. The proprioception
+   fix is live. (A dry run now checks this too - see 17.10c - which it could
+   not do when this item was written.)
 3. **A short armed drive, same goals as before.** Send the log. It will carry
    `vsrc` and `i2c` for the first time.
 4. **Then retrain.** **BOTH GATES ARE ALREADY GREEN** (17.11, 17.12), so this
