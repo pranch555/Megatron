@@ -83,6 +83,18 @@ MARK_BINS = 720                   # azimuth bins for visibility marking
 MARK_MAX_M = 4.0                  # half the 8 m window; beyond this nothing
                                   # in the observation can reference a cell
 
+# THE CHASSIS FOOTPRINT, for clear_footprint(). Mirrored from
+# sim/tank_spec_sim.py rather than imported, because this module is on the
+# Jetson's deployment path and must import without the sim package present.
+# The BARE body length, not LENGTH_M 0.3048: that figure is the collision
+# envelope and includes the LiDAR extension, which is up in the air. What is
+# provably standing on the floor is the bare box, and clearing is the one
+# operation where being conservative means clearing LESS.
+BODY_LENGTH_M = 0.2700            # S.BARE_BODY_LENGTH_M
+BODY_WIDTH_M = 0.1905             # S.WIDTH_M
+BODY_OFFSET_X_M = -0.0325         # S.BODY_OFFSET_X_M, chassis centre behind
+                                  # the rotation centre
+
 
 def _shift2d(a: np.ndarray, dx: int, dy: int, fill) -> np.ndarray:
     """Roll a grid by whole cells and clear what rolled in. Matches
@@ -161,7 +173,106 @@ class OccupancyGridV2(OccupancyGrid):
             self.observed |= seen_now
         used = super().update(points, robot_xy, seen=seen_now)
         self._accumulate_low(points, robot_xy, seen_now)
+        self.clear_footprint(robot_xy, yaw)
         return used
+
+    # ------------------------------------------------------------------
+    # A FIX THAT WAS WRITTEN HERE AND REVERTED, 2026-08-23. Recorded so it
+    # is not re-attempted, because the reasoning was sound and the
+    # conclusion was still wrong.
+    #
+    # The bug is real: the PAINT gate is `r from the ROBOT CENTRE >= 0.20`
+    # (ray_extractor.SELF_RADIUS) and the CLEAR gate is `r from the SENSOR
+    # >= 0.36` (SENSOR_DEAD_ZONE_M, used by _visibility), so between the two
+    # surfaces a cell can be marked and never unmarked. 82% of the sub-0.30 m
+    # returns in drive_v3_2026-08-23_20-26-18 fell in that band.
+    #
+    # The reverted fix made the paint gate match the clear gate: refuse to
+    # paint what cannot be cleared. It closes the leak and it BLINDS THE
+    # TANK, because 0.36 m is not the sensor's blind radius. Pranav, from
+    # driving it: "its a lot less than .36m its more like .1 or maybe even
+    # less depending on how tall the object in front is. if the object is
+    # 18cm tall then it will be able to detect it even if its right in front
+    # of the tank."
+    #
+    # The geometry agrees. The L2 sits about 0.25 m up, tilted 29.719 deg
+    # down (tank_level_calib.json). A beam depressed d is at height
+    # h - r*tan(d), so it can strike an object of height z from
+    # r = (h - z)/tan(d) outward:
+    #
+    #     object 0.07 m (the band floor)   blind to 0.32 m
+    #     object 0.18 m                    blind to 0.12 m
+    #     object 0.22 m                    blind to 0.05 m
+    #
+    # SENSOR_DEAD_ZONE_M 0.36 is the WORST CASE - the shortest thing in the
+    # band - applied as though it were a universal circle. Refusing to paint
+    # inside it would discard true returns from anything tall at 0.15-0.36 m,
+    # which is the obstacle class that matters most when it is close.
+    #
+    # THE BLIND ZONE IS NOT A CIRCLE, IT IS A FUNCTION OF OBJECT HEIGHT.
+    # Any real fix has to respect that. The two candidates are to lower the
+    # clear gate toward the tall-object value so decay can reach in, or to
+    # make both gates height-aware off the same formula. Which is right
+    # depends on a measurement that sweeps object HEIGHT, not just range -
+    # see measure_dead_zone.py.
+    # ------------------------------------------------------------------
+
+    def clear_footprint(self, robot_xy, yaw: float) -> int:
+        """Erase the cells the robot's own body is standing on.
+
+        WHY THIS HAS TO EXIST, and it is not a tidy-up. Decay only touches
+        cells in the `seen` mask, and `_visibility` builds that mask with
+        `t >= SENSOR_DEAD_ZONE_M` - the near-field disc is deliberately
+        excluded, because nothing can be seen there. So a cell that becomes
+        occupied inside 0.36 m of the sensor can NEVER decay and can NEVER
+        be re-observed. It is permanent, and because the robot drives, it
+        follows the robot around the map.
+
+        Measured, drive_v3_2026-08-23_20-26-18: over five goal legs the
+        nearest return fell 0.62 -> 0.40 -> 0.35 -> 0.23 -> 0.30 m and the
+        p05 reached 0.10 m, which is inside the tank's own 0.208 m swept
+        radius. 45% of AUTO steps had something inside the 0.30 m safety
+        stop distance, spread over fifteen different bearings from -148 to
+        +131 deg - so not the LiDAR seeing its own mount, which would be one
+        fixed sector. Rotation per metre went 58 -> 205 -> 340 -> 682 as it
+        got worse. The tank was being told it was boxed in by its own
+        memory, and it never recovered because nothing could clear it.
+
+        THE ROBOT'S BODY IS POSITIVE EVIDENCE OF FREE SPACE. Everywhere else
+        the grid reasons from absence of evidence, and the docstring on
+        `_accumulate_low` is right that fading what you cannot see is losing
+        information. This is the one place that argument does not apply: the
+        robot is physically there, so nothing else can be, and that is a
+        measurement rather than a guess.
+
+        The RECTANGLE, not the bounding circle. The circle is 0.1906 m and
+        the chassis is 0.3302 x 0.1905, so the circle covers corners the
+        robot does not occupy and could erase a real obstacle alongside it.
+        Returns the number of cells cleared.
+        """
+        half_l = 0.5 * BODY_LENGTH_M
+        half_w = 0.5 * BODY_WIDTH_M
+        reach = math.hypot(half_l, half_w) + self.res
+        k = int(math.ceil(reach / self.res))
+        cx, cy = float(robot_xy[0]), float(robot_xy[1])
+        # the CHASSIS centre, which is not the rotation centre
+        bx = cx + BODY_OFFSET_X_M * math.cos(yaw)
+        by = cy + BODY_OFFSET_X_M * math.sin(yaw)
+        d = (np.arange(-k, k + 1) * self.res).astype(np.float32)
+        gx, gy = np.meshgrid(d, d, indexing="xy")
+        c, sn = math.cos(-yaw), math.sin(-yaw)
+        rx = gx * c - gy * sn
+        ry = gx * sn + gy * c
+        body = (np.abs(rx) <= half_l) & (np.abs(ry) <= half_w)
+        ix, iy, inside = self._cells(bx + gx, by + gy)
+        m = body & inside
+        if not m.any():
+            return 0
+        yy, xx = iy[m], ix[m]
+        self.grid[yy, xx] = 0.0
+        self.low[yy, xx] = 0.0
+        self.observed[yy, xx] = True     # it is not unknown, it is empty
+        return int(m.sum())
 
     def _accumulate_low(self, points, robot_xy, seen_now) -> None:
         """Fold returns BELOW the band floor into the low grid.
