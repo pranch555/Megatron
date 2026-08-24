@@ -3971,6 +3971,39 @@ which is 20.1b's lesson applied before making the mistake instead of after.
 Over-leading is measured benign (20.4's last row), so the current 0.26 is
 safe on a healthy loop in the meantime.
 
+### 20.12 `spot_check.py` - is this patch of floor clear enough to test on
+
+The open-floor 180 only measures the heading loop if the policy is not ALSO
+steering around furniture; otherwise avoidance and overshoot land in one
+number and neither can be read. "Is there enough space" is a judgement call
+by eye and a MEASUREMENT by sensor, and the sensor is the one that agrees
+with what the policy sees.
+
+```
+./run_tank.sh          # no --drive, let it sit 15 s, Ctrl-C
+python3 spot_check.py
+```
+
+Prints the nearest return per 30 deg sector from the last ~100 scans (the min
+over a second or two, not one frame: a thin object is grazed about one scan
+in four by `S.THIN_HIT_PROB`, so a single frame under-reports a chair leg by
+design). One of its bars is anchored rather than chosen:
+
+```
+   >= 0.70 m   FINE - measured. The first AUTO leg of
+               drive_v3_2026-08-24_01-45-18 drove a straight line at
+               51 deg/m with the nearest return at 0.68-0.72 m.
+   0.45-0.70   usable, but some of the heading error will be avoidance
+   < 0.45 m    move. stop_distance is 0.30 m from the SENSOR so `blocked`
+               fires mid-turn and strips the forward command, and under
+               SWEPT_RADIUS_M + SENSOR_FORWARD_OFFSET_M = 0.27 m a pivot
+               cannot clear it at all.
+```
+
+**And the goal does not have to be far.** A goal 1.2 m behind demands exactly
+the same 180 deg of heading change as one 2 m behind, and needs much less
+clear floor. The test is about the ANGLE, not the distance.
+
 ### 20.8 VERIFIED, AND WHAT IS NOT
 
 Green: `run_all_tests.py` 10 passed, `verify_fixlists.py` **102/102** (18 new
