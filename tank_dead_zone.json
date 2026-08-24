@@ -1,0 +1,46 @@
+{
+  "floor_z": -0.198,
+  "rows": [
+    {
+      "bearing_deg": 0.0,
+      "object_height_m": 0.18,
+      "range_from_front_m": 0.0,
+      "range_from_sensor_m": 0.045,
+      "points_in_wedge": 10305,
+      "closest_any_m": 0.023,
+      "closest_in_band_m": 0.15,
+      "points_on_object": 0,
+      "range_tol_m": 0.06,
+      "seen": false
+    },
+    {
+      "bearing_deg": 0.0,
+      "object_height_m": 0.18,
+      "range_from_front_m": 0.05,
+      "range_from_sensor_m": 0.095,
+      "points_in_wedge": 10095,
+      "closest_any_m": 0.022,
+      "closest_in_band_m": 0.173,
+      "points_on_object": 0,
+      "range_tol_m": 0.06,
+      "seen": false
+    },
+    {
+      "bearing_deg": 0.0,
+      "object_height_m": 0.18,
+      "range_from_front_m": 0.1,
+      "range_from_sensor_m": 0.145,
+      "points_in_wedge": 10084,
+      "closest_any_m": 0.023,
+      "closest_in_band_m": 0.207,
+      "points_on_object": 0,
+      "range_tol_m": 0.06,
+      "seen": false
+    }
+  ],
+  "code_dead_zone_m": 0.36,
+  "band": [
+    0.07,
+    0.35
+  ]
+}
