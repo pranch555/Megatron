@@ -4192,6 +4192,233 @@ design). One of its bars is anchored rather than chosen:
 the same 180 deg of heading change as one 2 m behind, and needs much less
 clear floor. The test is about the ANGLE, not the distance.
 
+### 20.20 THE RING IS PHANTOM, PROVEN WITH GEOMETRY AND THE ENCODERS ALONE
+
+`drive_v3_2026-08-24_02-20-43` is the drive after 20.9's fix. The cage came
+back: nearest fan ray 0.68 m before 1 m driven, **0.10 m - the ray-march
+floor - after 6 m**, and it held 0.15 m over 1073 steps while STOPPED.
+
+The proof needs no sensor model and no threshold. Over the 53 s the tank
+spent wedged at (-2.4, +1.9):
+
+```
+   total rotation                                    1103 deg (net +479)
+   position spread                            74 x 91 cm, the whole time
+   `blocked` steps                                     114 of 1450
+   distinct cells called obstacles INSIDE the
+     0.208 m swept radius                                       77
+   of those, cells the CHASSIS RECTANGLE drove over
+     during that same window                             57  (74%)
+```
+
+**A body cannot pivot through a solid object.** Two supporting measurements:
+39.2% of near returns were inside the swept circle AT THE SAME INSTANT, and
+2.2% were inside the chassis rectangle itself.
+
+> **The rule: to prove a return is a phantom, do not argue about the sensor -
+> show the robot was standing there. The chassis is the one instrument on
+> this vehicle that cannot be wrong about occupancy.**
+
+The first version of this test asked whether the chassis had EVER covered the
+cell, over the whole drive, and got 89.2%. That number is nearly guaranteed
+by construction: a tank rotating inside a 40 cm patch sweeps everything
+within 0.6 m of it. Same-instant is the version that means anything.
+
+**Pose slip is measured and is the likely painter, but is NOT established as
+the dominant one.** Compared over 1 s windows (per-step is meaningless - odom
+arrives at 12.5 Hz into a 50 Hz loop, the 15.8 trap), the pose NET
+displacement exceeds the encoder PATH length in 30 windows, by up to 13 cm,
+clustered in the rotation-heavy stretch just before the phantoms appear. Net
+can never exceed path for honest motion, so that is unexplained motion.
+
+### 20.21 THE FIX: `clear_swept`, and A FAILED EXPERIMENT BESIDE IT
+
+**`OccupancyGridV2.clear_swept` claims the whole path the chassis swept since
+the last call, at the CONTROL rate.** `clear_footprint` already made the
+strongest claim the robot has - "the body is here, so nothing else is" - but
+only about one pose, at the 10 Hz scan cadence. A tank pivoting at W_MAX
+turns 11.5 deg between scans and its rear corner travels 4.2 cm, and that
+sliver is where the ring lives. The claim needs no cloud, so there was never
+a reason to make it at the scan rate. Cost measured at 0.1 ms per step.
+
+Be honest about what sampling poses can do: it sub-samples, so a cell the
+body only grazes with a corner tip for under one substep can still be missed.
+Measured over a 30 deg pivot, 10% of such grazes survive even at 32
+substeps. They are not the failure this exists for.
+
+**AND A FIX THAT WAS WRITTEN, TESTED AND REVERTED THE SAME HOUR.** Recorded
+because the measurement behind it is real and someone will find it again.
+
+The measurement stands: a bearing bin with no anchor is never marched, and
+OUTSIDE the live 200 deg FOV no bin ever has an anchor. Probed on the real
+class - phantom at HIT_MAX, 60 scans, tank still - it decays normally at
+every bearing inside +/-100 deg and sits at **exactly 5.00 at 110, 135, 180
+and -135 deg, at EVERY range from 0.15 to 1.00 m**. Since the robot rotates,
+every bearing eventually passes through that arc, so an occupied cell out
+there is immortal. That is a one-way ratchet.
+
+The fix was to march the blind bearings into the FADE mask, returning expired
+cells to UNKNOWN rather than to free. **`test_retrain_fixes` section 9 killed
+it within minutes.** The FOV gate on decay is itself a measured fix: before
+it, "stare at a barrier, turn away, and at 4.7 s the planner routes straight
+back through it." Fading the blind arc reinstates exactly that.
+
+> **The error is CLAUDE.md 16.13 arriving for the second time: a rule does
+> not have one job. "Do not fade what you cannot see" was judged only on the
+> phantoms it preserves and never on the walls it exists to keep. Blindness
+> cannot distinguish a phantom from a real wall behind the tank, so no
+> threshold on it ever will.**
+
+What DOES distinguish them is where the phantoms actually were - inside the
+swept radius, on cells the body drove over - which is what `clear_swept`
+targets, with no sensor model and no real information discarded. What still
+bounds a genuine rear phantom is `clear_swept` plus recentring, which clears
+anything leaving the 8 m window.
+
+### 20.22 SOMETHING FINALLY WATCHES THE GEODESIC (16.11 item 3, closed)
+
+`stall_watch.py`. `control_node_v3` has computed `plan.geodesic_m`, logged it
+every step and shipped it to the console since the wavefront landed, and
+nothing ever asked whether it was falling.
+
+**Why the geodesic and not speed, position or contact.** The measured wedge
+defeats all three: it was moving, so a speed test says fine; it was turning
+1103 deg, so a yaw test says fine; `blocked` fired on 7.9% of steps, so a
+contact test says fine. The only thing that had stopped happening was getting
+closer to the goal THROUGH THE MAP.
+
+**And the first version scored ZERO on that wedge.** It gated on the
+commanded motion, and **930 of the 2288 AUTO steps were `no_goal`** - the
+route kept vanishing, the command went to zero with it, and every one of
+those steps reset the clock. The longest unbroken run of "finite geodesic and
+actually driving" was 6.7 s, under the 8 s window.
+
+> **A ROUTE THAT KEEPS DISAPPEARING IS THE STALL, not an excuse for one. It
+> is what a map full of phantoms does to the planner, and gating the
+> detector on "are the wheels turning" makes it blind to precisely the
+> failure it was built for.**
+
+The gate is now `wants_to_move` - there is a goal and it has not been reached
+- which is about the TASK. A goal that was NEVER routable is still not a
+stall: that is an unreachable goal, already reported and already stopped, and
+backing up blindly would not help it.
+
+Replayed through the real class:
+
+```
+   drive_v3_2026-08-24_02-20-43   6 stalls, 4 of them at the wedge
+   drive_v3_2026-08-24_01-45-18   1 stall, near the end - where the
+                                  operator reported it starting to overturn
+   drive_v3_2026-08-23_20-26-18   7 stalls  (the pre-fix caged drive)
+```
+
+**The escape is deliberately timid, and the constraint that makes it so is
+worth knowing: `safety.py` guards the FORWARD arc only, and the sensor is
+blind over 157.5 deg behind.** A reverse is therefore unguarded by the safety
+layer AND unobserved. It is bounded to 0.18 m - under `SWEPT_RADIUS_M`
+0.2080, so a lying rear map means a touch rather than a crash - at 0.10 m/s,
+with a 4 s deadline, then a 60 deg pivot. It refuses to reverse at all on a
+VALID rear return inside 0.45 m, and goes anyway on an INVALID one, because
+the rear returns to unknown seconds after the tank stops looking and refusing
+on unknown would mean never escaping.
+
+### 20.23 THE POSE LEAD IS TWO TERMS, AND ONLY ONE IS A CONSTANT
+
+20.11 said instrument first, then tune. The instrument (`oage`) has now
+produced data, so this is the tune.
+
+```
+   2026-08-23_23-35-45   total pose age 273-330 ms   84% watchdog_odom
+   2026-08-24_01-45-18   total pose age 160-174 ms   states 97% ok
+   2026-08-24_02-20-43   ARRIVAL age median 18 ms, p90 134, max 198
+```
+
+`POSE_LEAD_S` is now **0.24**, FAST-LIO's internal lag alone (0.26 measured
+total minus the 18 ms median arrival age), and the node ADDS the arrival age
+it measures at that step. **That is also the answer to "what if a read takes
+300 ms" - a 300 ms arrival age produces a 300 ms larger lead by
+construction**, with nobody choosing a number for it. Clamped at
+`POSE_LEAD_CEILING_S` 0.5, and the `POSE_LEAD_MAX_RAD`/`_MAX_M` caps are now
+priced against the CEILING rather than the nominal, or they would clip
+exactly the stale-message case the dynamic term exists to serve.
+`--pose-lead 0` still disables the whole correction byte for byte.
+
+**A NEW INSTANCE OF THE 15.4 KILLER, caught before it shipped.** `_odom_age`
+first used `time.monotonic()`. `SimSource` stamps `t_odom` with the tank's
+SIM clock, so the difference would have been the loop's real-time deficit -
+which only ever grows - pinning the lead at its ceiling and predicting half a
+second ahead against a source with no lag at all. It now ages on
+`self._clock`, the same clock the safety layer was given for the same reason.
+
+> **The rule, third time: two clocks that get compared have to be the same
+> clock. Every new field that ages a timestamp is a fresh chance to get it
+> wrong, and nothing in the type system says which clock a float came from.**
+
+### 20.24 THE LOOP IS INSTRUMENTED AT LAST (17.7, still open but measurable)
+
+Every stage is timed and logged as `tms`: poll, grid, rays, world, sweep,
+plan, policy, act, log, pub, and the loop step itself. About 3 us a step.
+
+17.7 measured stalls recurring at ~6 Hz, lasting ~115 ms and eating 36-45% of
+wall time, and could not say WHERE because nothing was timed. It also
+DISPROVED the standing explanation - 16.11 item 2 blames replans, and replan
+steps measured FASTER than average. `analyse_drive.py` section 6 reads the
+breakdown, reports what dominates the slow steps, and reports the
+UNACCOUNTED remainder separately, because a large remainder means the stall
+is not in the stages at all. On a log without `tms` it says so rather than
+inventing a breakdown.
+
+The last pre-instrumentation figure, for comparison: median 15.7 ms, p95
+140.1, max 190.8, **19.1% of steps over 40 ms**.
+
+### 20.25 DETECTION WAS NEVER GATED AT 0.36 m
+
+Asked directly, and worth pinning because the two numbers are constantly
+confused. They have DIFFERENT ORIGINS as well as different jobs:
+
+```
+  SELF_RADIUS        0.20 m from the ROTATION CENTRE   may I PAINT this cell
+  SENSOR_DEAD_ZONE_M 0.36 m from the SENSOR            may I call it FREE
+```
+
+Measured on the real grid - a solid object dead ahead, 12 scans, then read
+the fan:
+
+```
+   range from sensor    0.12   0.15   0.20   0.25   0.30   0.35   0.40
+   ray 24 reads         1.90   0.15   0.20   0.25   0.30   0.35   0.40
+   cell painted           no    YES    YES    YES    YES    YES    YES
+```
+
+**Detection works from 0.143 m dead ahead** - the `SELF_RADIUS` floor
+expressed from the sensor - and the ray reports the true range throughout.
+0.36 has never blocked a detection; it blocks CLAIMING FREE SPACE, which is
+the conservative direction. 19.7 item 3's point stands unchanged: 0.36 was
+never a measurement, it is `0.3302/2 - 0.0575` off a chassis length 11.1
+superseded. It is now much less urgent, since the 20.3 fade no longer waits
+on it.
+
+### 20.26 THIRTEEN BENCH SCRIPTS SENT YOU TO A RETIRED TREE
+
+Found while answering "what is the command to run that". Every calibration
+and measurement script's usage block said `cd /mnt/ssd/simTankJetson` and
+`.venv/bin/python`, against the live `/mnt/ssd/Megatron` and
+`/mnt/ssd/tank_venv`. `measure_yaw_align.py`, `measure_tilt.py`,
+`characterize.py`, `verify_geometry.py` and nine others.
+
+This is 15.3 item 4 (`run_tank.sh` pointing at `simTankJetson101`, whose
+`SENSOR_DEAD_ZONE_M` is 0.15 and whose runtime still takes the world-frame
+`req_heading`) and 18.1 (two stale checkpoint defaults) for the third time.
+CLAUDE.md section 1 says commands are copy-pasted verbatim, so a stale one
+either fails loudly or - far worse - runs the OLD tree's copy of the script
+against the OLD tree's constants.
+
+`verify_fixlists` 20.19 now parses every top-level script's docstring and
+fails on either token. **It found five more the moment it was written**
+(`measure_fall_tau.py`, `measure_floor.py`, `motor_calibrate.py`,
+`motor_drive_test.py`, `run_all_tests.py`), which is the whole argument for
+making it a check instead of a careful afternoon.
+
 ### 20.8 VERIFIED, AND WHAT IS NOT
 
 Green: `run_all_tests.py` 10 passed, `verify_fixlists.py` **102/102** (18 new
@@ -4205,6 +4432,20 @@ and the closed-loop drives above.
 and the first two goals of that drive were driven properly. What survived is
 the heading overshoot, which 20.10 budgets to 68 deg against 63 measured,
 with the pose lag as only 21% of it.
+
+**AND THE NEXT DRIVE CAGED AGAIN, WHICH 20.20 TO 20.26 ANSWER.** The ring is
+now PROVEN phantom with geometry and the encoders alone - 57 of the 77 cells
+the tank called obstacles inside its own swept radius were cells its chassis
+had driven over, while it rotated 1103 deg without being in contact.
+`clear_swept` is the fix; a blind-arc fade was written, tested, and reverted
+the same hour (20.21). `stall_watch.py` closes 16.11 item 3, the pose lead is
+adaptive (20.23), and every loop stage is timed (20.24).
+
+Green after all of it: `run_all_tests.py` **11 passed**,
+`verify_fixlists.py` **121/121**, all 5 `sim/tests`, `test_map_hygiene`,
+`test_floor_plane`, `test_retrain_fixes`, `test_runtime_v3`,
+`test_runtime_v2`, plus closed-loop drives through the real node arriving at
+112-115 deg/m on two seeds. **NOT driven on hardware since.**
 
 **THE RETRAIN IS NOW THE ANSWER AND IT IS THE ONLY ITEM IN FRONT OF IT.**
 Both gates are green (17.11, 17.12), all four defects are modelled as of

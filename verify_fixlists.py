@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import inspect
 import math
+import ast
 import os
 import sys
 
@@ -727,9 +728,18 @@ check("17.8", "while the ARMED path still writes, untouched",
 # a heading error that old is the overshoot. See control_node_v3.POSE_LEAD_S.
 class _P:
     """A controller stub carrying only what _lead_pose reads."""
-    def __init__(self, lead):
+    class _Src:
+        t_odom = None
+
+    def __init__(self, lead, odom_age=None):
         self.pose_lead_s = lead
+        self._clock = _time.monotonic
+        self.src = _P._Src()
+        if odom_age is not None:
+            self.src.t_odom = _time.monotonic() - odom_age
+        self._lead_used = 0.0
     _lead_pose = _CN.TankController._lead_pose
+    _odom_age = _CN.TankController._odom_age
 
 _off = _P(0.0)
 _pose = (1.0, 2.0, 0.5)
@@ -740,12 +750,41 @@ check("20.1", "--pose-lead 0 returns the measured pose BYTE FOR BYTE",
 _on = _P(_CN.POSE_LEAD_S)
 _lx, _ly, _lyaw = _on._lead_pose((0.0, 0.0, 0.0), 0.0, 2.0)
 check("20.1", "turning at W_MAX, the lead pose is AHEAD in yaw by w x lead",
-      abs(_lyaw - 2.0 * _CN.POSE_LEAD_S) < 1e-9 and _lyaw > 0.5,
+      abs(_lyaw - 2.0 * _CN.POSE_LEAD_S) < 1e-9
+      and _lyaw > math.radians(20.0),
       f"yaw {math.degrees(_lyaw):.1f} deg of rotation the raw pose had not "
       f"reported yet, against a measured clean-map overshoot of 21 deg")
 check("20.1", "and it leads the OTHER way when the tank turns the other way",
-      _on._lead_pose((0.0, 0.0, 0.0), 0.0, -2.0)[2] < -0.5,
+      _on._lead_pose((0.0, 0.0, 0.0), 0.0, -2.0)[2] < -math.radians(20.0),
       "a lead that only ever advances is a bias, not a prediction")
+
+# 20.11  THE LEAD IS NOW TWO TERMS, and only one of them is a constant.
+_fresh = _P(_CN.POSE_LEAD_S, odom_age=0.0)
+# 0.15 s, not 0.30: 0.24 + 0.30 hits the ceiling, and the point of THIS
+# check is the addition, not the clamp - the clamp has its own check below.
+_stale = _P(_CN.POSE_LEAD_S, odom_age=0.15)
+_fresh._lead_pose((0.0, 0.0, 0.0), 0.0, 1.0)
+_stale._lead_pose((0.0, 0.0, 0.0), 0.0, 1.0)
+check("20.11", "a STALE odom message leads further, by exactly its own age",
+      abs((_stale._lead_used - _fresh._lead_used) - 0.15) < 0.02,
+      f"{_fresh._lead_used:.3f} s fresh, {_stale._lead_used:.3f} s after a "
+      f"150 ms arrival gap. The total pose age is FAST-LIO's internal lag "
+      f"plus how long ago the message arrived, and only the first is a "
+      f"constant - measured total was 273-330 ms on a sick loop and "
+      f"160-174 ms on a healthy one, so a flat number is wrong on both")
+check("20.11", "and the total is still clamped at the ceiling",
+      _P(_CN.POSE_LEAD_S, odom_age=9.0)._odom_age()
+      <= _CN.POSE_LEAD_CEILING_S,
+      f"a dead source cannot ask for an unbounded prediction; ceiling "
+      f"{_CN.POSE_LEAD_CEILING_S} s")
+check("20.11", "the caps are priced against the CEILING, not the nominal",
+      abs(_CN.POSE_LEAD_MAX_RAD - S.W_MAX * _CN.POSE_LEAD_CEILING_S) < 1e-9,
+      f"{_CN.POSE_LEAD_MAX_RAD:.3f} rad. Pricing them against the nominal "
+      f"would clip exactly the stale-message case the dynamic term exists "
+      f"to serve")
+check("20.11", "and --pose-lead 0 still disables the whole thing",
+      _P(0.0, odom_age=0.30)._lead_pose(_pose, 0.3, 2.0) == _pose,
+      "the arrival age is added to the constant, not to zero")
 _sx, _sy, _syaw = _on._lead_pose((0.0, 0.0, 0.0), 0.3, 0.0)
 check("20.1", "driving straight, it leads in POSITION and not in yaw",
       abs(_syaw) < 1e-9 and abs(_sx - 0.3 * _CN.POSE_LEAD_S) < 1e-9
@@ -850,26 +889,217 @@ check("20.3", "a REAL near obstacle that keeps returning stays solid",
       _cell(_g2, _R)[0] >= RX.OCCUPIED_AT,
       f"grid {_cell(_g2, _R)[0]:.2f} after 40 scans: HIT_INCREMENT 1.0 per "
       f"scan against DECAY 0.98 does not move")
+# The fade must NOT be a blanket. A near object that BLOCKS the beam leaves
+# its bearing bin with no anchor, and "no anchor" is ambiguous - occluded,
+# or nothing in the band - so the memory has to survive. This is the
+# property that made the 2026-08-23 attempt wrong and it still holds. It is
+# ALSO what makes the blind arc remember, which is deliberate: see the
+# reverted-fix note at the top of ray_extractor_v2, and test_retrain_fixes
+# section 9, which measured a tank forgetting a wall it turned away from.
 _g3 = RX.OccupancyGridV2()
 for _ in range(6):
-    _g3.update(_np.concatenate([_ring(span=0.5), _blob(0.30, bearing=math.pi)]),
-               (0.0, 0.0), 0.0)
+    _g3.update(_np.concatenate([_ring(span=0.5),
+                                _blob(0.30, bearing=math.pi)]), (0.0, 0.0), 0.0)
 _rear_before, _ = _cell(_g3, 0.30, math.pi)
 for _ in range(120):
     _g3.update(_ring(span=0.5), (0.0, 0.0), 0.0)
 _rear_after, _ = _cell(_g3, 0.30, math.pi)
-check("20.3", "the BLIND ARC still remembers - a bearing with no returns "
-      "does not fade",
+check("20.3", "a bearing with no returns does not fade - the fade is not a "
+      "blanket",
       _rear_before >= RX.OCCUPIED_AT and _rear_after >= RX.OCCUPIED_AT,
-      f"{_rear_before:.2f} -> {_rear_after:.2f} over 120 front-only scans. "
-      f"The fade mask is built from the same per-bearing ray stops, so it "
-      f"is not a blanket: a near object that BLOCKS the beam leaves its bin "
-      f"with no anchor and is not faded")
+      f"{_rear_before:.2f} -> {_rear_after:.2f} over 120 scans that never "
+      f"anchored that bearing. Marching the structurally blind bearings into "
+      f"the fade mask was tried on 2026-08-24 and REVERTED: blindness cannot "
+      f"tell a phantom from a real wall behind the tank, and forgetting the "
+      f"wall is the worse error. clear_swept is what bounds the phantoms")
 for _ in range(80):
     _g3.update(_ring(span=math.pi), (0.0, 0.0), 0.0)
 check("20.3", "and it fades as soon as the tank looks that way again",
       _cell(_g3, 0.30, math.pi)[0] < RX.OCCUPIED_AT,
       f"{_cell(_g3, 0.30, math.pi)[0]:.2f}")
+
+# 20.17  THE SWEPT PATH, not one rectangle at one pose. A pivot at W_MAX
+# turns 11.5 deg between 10 Hz scans and the rear corner travels 4.2 cm, so
+# the sliver it swept through was never claimed - and that sliver is where
+# the phantom ring lives.
+def _plant(g, x, y):
+    """Set one cell solid and return its index."""
+    ix = int(math.floor(x / g.res)) - g._ox
+    iy = int(math.floor(y / g.res)) - g._oy
+    g.grid[iy, ix] = RX.HIT_MAX
+    return iy, ix
+
+def _swept_case(clear, x, y):
+    """Pivot 30 deg past a planted cell using `clear`, return what is left."""
+    g = RX.OccupancyGridV2()
+    g.update(_ring(), (0.0, 0.0), 0.0)
+    iy, ix = _plant(g, x, y)
+    getattr(g, clear)((0.0, 0.0), 0.0)
+    getattr(g, clear)((0.0, 0.0), math.radians(30.0))
+    return float(g.grid[iy, ix])
+
+# Find a cell that is OUTSIDE the chassis rectangle at both endpoints of a
+# 30 deg pivot and INSIDE it partway through. Searched, not hand-picked, so
+# the test cannot quietly stop exercising the property it names.
+_hl, _hw = 0.5 * RX.BODY_LENGTH_M, 0.5 * RX.BODY_WIDTH_M
+
+def _in_body(px, py, yaw):
+    c, sn = math.cos(yaw), math.sin(yaw)
+    bx, by = RX.BODY_OFFSET_X_M * c, RX.BODY_OFFSET_X_M * sn
+    dx, dy = px - bx, py - by
+    return (abs(dx * c + dy * sn) <= _hl) and (abs(-dx * sn + dy * c) <= _hw)
+
+_A = math.radians(30.0)
+_sx = _sy = None
+for _gx in _np.arange(-0.25, 0.2501, 0.01):
+    for _gy in _np.arange(-0.25, 0.2501, 0.01):
+        if _in_body(_gx, _gy, 0.0) or _in_body(_gx, _gy, _A):
+            continue
+        # inside for a MEANINGFUL part of the pivot, not a corner graze:
+        # sub-sampled poses cannot catch a tip that is inside for 0.15 deg,
+        # and that is not the failure clear_swept exists for
+        _f = [f for f in _np.linspace(0, 1, 201)
+              if _in_body(_gx, _gy, _A * f)]
+        if _f and (max(_f) - min(_f)) * _A > math.radians(3.0):
+            _sx, _sy = float(_gx), float(_gy)
+            break
+    if _sx is not None:
+        break
+check("20.17", "clear_swept claims the whole path the chassis swept, not "
+      "just the endpoints",
+      _sx is not None
+      and _swept_case("clear_swept", _sx, _sy) == 0.0
+      and _swept_case("clear_footprint", _sx, _sy) > 0.0,
+      f"the cell at ({_sx:+.3f}, {_sy:+.3f}) is inside the chassis rectangle "
+      f"partway through a 30 deg pivot and outside it at both ends. "
+      f"Measured on drive_v3_2026-08-24_02-20-43: wedged for 53 s the tank "
+      f"rotated 1103 deg inside a 74 x 91 cm patch, and 57 of the 77 cells "
+      f"it called obstacles inside its own 0.208 m swept radius were cells "
+      f"its own chassis had driven over in that same window, while "
+      f"`blocked` fired on 114 of 1450 steps. A body cannot pivot through "
+      f"a solid object, so those are phantoms with no sensor model in the "
+      f"argument")
+check("20.17", "and it runs at the CONTROL rate, not the scan rate",
+      "clear_swept" in open(_CN.__file__).read(),
+      "the claim is made of the pose and the chassis rectangle and needs no "
+      "cloud, so there is no reason to make it at the 10 Hz scan cadence")
+check("20.17", "a real obstacle ALONGSIDE the tank is not erased by it",
+      _swept_case("clear_swept", FAN.SENSOR_FORWARD_OFFSET_M, 0.30) > 0.0,
+      f"0.30 m to the side is outside the {_hw:.4f} m half-width, so no "
+      f"pivot reaches it. This is why the claim is made with the RECTANGLE "
+      f"and not the bounding circle - the circle covers corners the robot "
+      f"never occupies")
+
+# 20.18  SOMETHING FINALLY WATCHES THE GEODESIC. CLAUDE.md 11.8 named a
+# stuck-escape in 2026-08-08 and 16.11 item 3 carried it open ever since:
+# the node computed plan.geodesic_m, logged it every step and shipped it to
+# the console, and nothing ever asked whether it was falling.
+import stall_watch as _SW
+
+_w = _SW.StallWatch()
+_fired = False
+for _i in range(3000):                       # 60 s of steady approach
+    _fired |= _w.update(_i * 0.02, max(0.0, 6.0 - _i * 0.002),
+                        wants_to_move=True)
+check("20.18", "honest progress is never called a stall",
+      not _fired,
+      "a check that false-alarms is worse than no check, because people "
+      "learn to ignore it (CLAUDE.md 16.12)")
+
+_w = _SW.StallWatch()
+_at = None
+for _i in range(3000):                       # route existed, then vanished
+    if _w.update(_i * 0.02, 3.4 if _i < 100 else float("inf"),
+                 wants_to_move=True) and _at is None:
+        _at = _i * 0.02
+check("20.18", "a route that EXISTED and then vanished IS a stall",
+      _at is not None,
+      f"fired at {_at:.1f} s. This is the case a command-gated version "
+      f"skipped, and it is 41% of the AUTO steps in the measured wedge - "
+      f"930 of 2288 on drive_v3_2026-08-24_02-20-43 were `no_goal`, so "
+      f"gating on 'are the wheels turning' scored ZERO stalls on 53 s of "
+      f"being stuck")
+
+_w = _SW.StallWatch()
+_fired = False
+for _i in range(3000):
+    _fired |= _w.update(_i * 0.02, float("inf"), wants_to_move=True)
+check("20.18", "but a goal that was NEVER routable is not",
+      not _fired,
+      "unreachable is a different fault, already reported and already "
+      "stopped, and backing up blindly would not help it")
+
+_e = _SW.Escape()
+_e.begin(0.0, (0.0, 0.0, 0.0))
+_t, _p = 0.0, [0.0, 0.0, 0.0]
+while _e.active and _t < 30.0:
+    _v, _om, _ph = _e.step(_t, tuple(_p))
+    _p[0] += _v * 0.02
+    _p[2] += _om * 0.02
+    _t += 0.02
+check("20.18", "the escape is bounded in distance AND in time",
+      not _e.active and abs(_p[0]) <= _e.dist_m + 0.02,
+      f"backed {abs(_p[0]):.3f} m in {_t:.1f} s, limits {_e.dist_m} m / "
+      f"{_e.max_s} s. safety.py guards the FORWARD arc only and the sensor "
+      f"is blind over 157.5 deg behind, so a reverse is unguarded by the "
+      f"safety layer AND unobserved - it stays under SWEPT_RADIUS_M "
+      f"{S.SWEPT_RADIUS_M:.4f} so a lying rear map means a touch")
+_e2 = _SW.Escape()
+_e2.begin(0.0, (0.0, 0.0, 0.0))
+_t = 0.0
+while _e2.active and _t < 30.0:              # wheels turn, tank does not move
+    _e2.step(_t, (0.0, 0.0, 0.0))
+    _t += 0.02
+check("20.18", "and a tank that cannot move still gives up",
+      not _e2.active,
+      f"{_t:.1f} s - an escape that could get stuck would be the same bug "
+      f"one level up")
+check("20.18", "the node actually calls it, on BOTH the routed and the "
+      "no-route path",
+      open(_CN.__file__).read().count("_stall_tick") >= 3,
+      "the no-route path is the one that matters: it is where the measured "
+      "wedge lived")
+
+# 17.7  THE LOOP STALL CAN NOW BE LOCALISED.
+check("17.7", "every loop stage is timed and logged",
+      '"tms"' in open(_CN.__file__).read()
+      or "tms=self._stage_ms()" in open(_CN.__file__).read(),
+      "stalls recur at ~6 Hz, last ~115 ms and eat 36-45% of wall time. "
+      "16.11 item 2 blames replans and 17.7 measured replan steps as FASTER "
+      "than average, so the standing explanation is already disproved and "
+      "nothing else was measured. Now: poll, grid, rays, world, sweep, "
+      "plan, policy, act, log, pub, and the loop step itself")
+
+# 20.19  NO RUNNABLE USAGE LINE MAY NAME A RETIRED TREE. CLAUDE.md 15.3
+# item 4 records run_tank.sh pointing at /mnt/ssd/simTankJetson101 - a tree
+# whose SENSOR_DEAD_ZONE_M is 0.15 and whose runtime still takes the
+# world-frame req_heading - and 18.1 records two stale checkpoint defaults.
+# Neither raises. A stale name is still a valid name.
+import glob as _glob
+
+_STALE = ("simTankJetson", ".venv/bin/python")
+_RETIRED = {"control_node.py",       # the v1 node, superseded by v3
+            "step_logger.py"}        # a docstring example, not an invocation
+_bad = []
+for _f in sorted(_glob.glob(os.path.join(HERE, "*.py"))):
+    if os.path.basename(_f) in _RETIRED:
+        continue
+    try:
+        _doc = ast.get_docstring(ast.parse(open(_f).read())) or ""
+    except SyntaxError:
+        continue
+    for _tok in _STALE:
+        if _tok in _doc:
+            _bad.append(f"{os.path.basename(_f)}: {_tok}")
+check("20.19", "no bench script's usage block sends you to a retired tree "
+      "or venv",
+      not _bad,
+      "13 of them did until 2026-08-24 - every calibration and measurement "
+      "script said `cd /mnt/ssd/simTankJetson` and `.venv/bin/python`, "
+      "against the live /mnt/ssd/Megatron and /mnt/ssd/tank_venv. These are "
+      "copy-pasted verbatim (CLAUDE.md 1), so a stale one either fails "
+      "loudly or, worse, runs the OLD tree's copy"
+      if not _bad else "; ".join(_bad))
 
 # 20.4  THE FORWARD STOP DISTANCE. 16.3 decided 0.30 and the robot ran 0.25
 # for two months because RuntimeConfig shadows SafetyConfig.
