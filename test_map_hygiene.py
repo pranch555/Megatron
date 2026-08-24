@@ -205,8 +205,16 @@ check("3.2 m wall (inside the gate) still paints",
       f"gate={INTEGRATE_MAX_M} m")
 
 print("== 7. the low grid follows the same rules ==")
-g = OccupancyGridV2()
-sock = np.tile(np.array([[0.8, 0.0, 0.045]], dtype=np.float32), (30, 1))
+# low_enabled=True EXPLICITLY: the channel ships OFF since 2026-08-24 because
+# it was reading the floor (see ray_extractor_v2.LOW_Z_MIN_M and
+# tests/test_low_channel.py). This group tests the accumulate-and-confirm
+# RULES, which are unchanged, so it turns the channel on to reach them.
+g = OccupancyGridV2(low_enabled=True)
+# 0.055 m, not 0.045. LOW_Z_MIN_M is 0.050 and the comparison is strict, so
+# the old height sat exactly ON the gate. 0.055 is inside the window the
+# channel can actually serve - above the floor's 2 sigma and below the main
+# band's 0.070 floor - which is the class this channel exists for.
+sock = np.tile(np.array([[0.8, 0.0, 0.055]], dtype=np.float32), (30, 1))
 g.update(np.concatenate([wall_points(), sock]), (0.0, 0.0), 0.0)
 low1 = float(g.extract_low_rays((0.0, 0.0), 0.0)[0])
 for k in range(3):

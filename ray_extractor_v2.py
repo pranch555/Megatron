@@ -79,6 +79,140 @@ OBSERVED_FRACTION = 0.9           # sim_grid.OBSERVED_FRACTION
 LOW_RAY_MAX = 1.5                 # S.LOW_RAY_MAX_M, the honest edge of the
                                   # sensor for something lying on the floor
 
+# ---------------------------------------------------------------------------
+# THE LOW BAND'S FLOOR - and why it may not be 0.0
+# ---------------------------------------------------------------------------
+# `_accumulate_low` used to keep every return with `0.0 < z < BAND_Z_MIN`.
+# Since the floor plane is fitted to z = 0 every scan, that band's floor sat
+# at the exact centre of the floor's own noise distribution, so HALF OF EVERY
+# FLOOR RETURN landed in it. One scan, one vote, OCCUPIED_AT 3.0: three
+# consecutive scans and the entire visible floor is a confirmed low obstacle.
+#
+# MEASURED, 2026-08-24, on the real extractor with a synthetic EMPTY room -
+# flat floor, nothing else in it, no tilt:
+#
+#     floor noise      fan rays reporting a low obstacle    median reading
+#        0 mm                     0.0%                          none
+#        5 mm                   100.0%                         0.300 m
+#       15 mm                   100.0%                         0.300 m
+#
+# Five millimetres of noise is enough. The measured floor RMS on this robot
+# is 0.023 m (floor_plane.RANSAC_TOL_M's own comment), and the residual mount
+# tilt was 1.56-1.82 deg on 2026-08-24 (CLAUDE.md 20.14), either of which
+# saturates the channel on its own.
+#
+# On the real drive logs the channel therefore fired on 80-96% of fan
+# readings, median 0.525 m, on 98-100% of the dead-ahead rays, and it
+# PERSISTED WITH THE TANK PARKED. 45% of firings had no main-band return at
+# all within 3 m: open floor reported as a low hazard 0.5 m away, in every
+# direction, permanently. The mode of the distribution, 0.42-0.55 m, is
+# exactly where CLAUDE.md 19.5 and 20.13 measured the floor first returning.
+#
+# The simulator has no floor - `world_gen.low_visible()` returns only the
+# low boxes it placed - so in training the channel reads "nothing low within
+# 1.5 m" on 97.3% of fan rays. Fifty of the 258 observation dims are a
+# CONSTANT in training and a dense near-field signal on the robot, and an
+# ablation on the real observations measured them worth 0.39-0.43 rad/s rms
+# of yaw command. That is CLAUDE.md 12.3 inverted: not a term reading
+# -0.0000, but a channel reading nothing in training and shouting on the
+# robot.
+#
+# THE GATE. Two conditions, because either alone fails:
+#
+#   LOW_Z_MIN_M      a return must clear the floor's own scatter. Set to
+#                    2 sigma of the measured floor RMS and rounded to the
+#                    ground clearance boundary: below GROUND_CLEARANCE the
+#                    tank drives over it anyway, so nothing the tank needs
+#                    is lost. The class this channel exists for is
+#                    0.033-0.070 m - tall enough to stop the tank, short
+#                    enough to be invisible to the main band.
+#   LOW_MIN_POINTS   how many returns must land in the SAME cell in ONE
+#                    scan. `hit = flat > 0` accepted a single point, and
+#                    with ~20k points per cloud a 2-sigma tail still paints
+#                    everywhere. A real 5 cm object returns many points in
+#                    one 5 cm cell; floor noise returns one.
+#
+# Measured on the same synthetic empty room, and against real low objects:
+#
+#     z_lo  minpts | empty floor  +1.8 deg tilt | 40mm  50mm  60mm object
+#        0       1 |     100.0%         100.0%  |  no    no    no
+#       35       3 |      88.0%         100.0%  |  no    no    no
+#       45       3 |       0.0%          94.0%  |  no   YES   YES
+#       55       3 |       0.0%           0.0%  |  no    no   YES
+#
+# ONE SEED IS NOT A MEASUREMENT - CLAUDE.md 13.6b, and it caught this one.
+# At z_lo 45 the single-seed 0.0% above is a coincidence: over TWELVE seeds
+# at the measured 23 mm RMS it fires on 5 of them, worst case 8.0%. Swept
+# properly, empty floor, 12 seeds, against what each setting can still see:
+#
+#     z_lo  minpts | worst  mean  seeds firing | 55mm  60mm  70mm object
+#       45       3 |  8.0%  2.7%      5 of 12  |  YES   YES   YES
+#       50       3 |  0.0%  0.0%      0 of 12  |  YES   YES   YES   <- set
+#       55       3 |  0.0%  0.0%      0 of 12  |  YES   YES   YES
+#       60       3 |  0.0%  0.0%      0 of 12  |   no   YES   YES
+#
+# 50 mm is 2.17 sigma. Below 2 sigma the tail paints and it does so
+# seed-dependently, which is exactly the flake CLAUDE.md 13.6b describes:
+# a single draw that reads as clean and fails one run in three.
+#
+# AND NOW THE PART THAT KILLS THE GATE, found by review and confirmed here.
+# EVERY SWEEP ABOVE LEVELS THE FLOOR AS z ~ N(0, sigma) - zero-mean about the
+# plane. THE ROBOT DOES NOT DO THAT. `floor_plane.FloorPlane` fits to the
+# PER-PATCH MINIMUM (floor_plane.py:36-40, `_lowest_per_patch`), and that is
+# deliberate: an object on the floor can only push a return UP, so a minimum
+# is the one estimator heavy clutter cannot bias. The cost is that it is a
+# LOWER ENVELOPE of the floor's own noise, so after levelling the floor's
+# returns are centred WELL ABOVE zero. Measured, real FloorPlane, flat floor,
+# sigma 23 mm:
+#
+#     cloud points   mean levelled height   p99.5    above the 50 mm gate
+#         2 000            +10.4 mm         +69 mm         4.3%
+#         5 000            +23.8            +85          13.1%
+#        10 000            +33.4            +91          23.8%
+#        20 000            +42.9           +102          37.8%     <- typical
+#        40 000            +48.4           +108          47.1%
+#
+# So LOW_Z_MIN_M 0.050 is about +0.3 sigma above the true post-levelling
+# mean, NOT 2.17 sigma, and end to end with the real levelling in the loop
+# the shipped gate fires on 100% of fan rays at the measured floor RMS -
+# unchanged from before the fix. The 12-seed sweep above is correct about a
+# distribution the robot never emits.
+#
+# AND THE BIAS SCALES WITH CLOUD DENSITY - 10 mm at 2k points, 48 mm at 40k -
+# so no FIXED height threshold can work here at all. This is not a number
+# that needs re-tuning; it is the wrong shape of fix.
+#
+# THE UNDERLYING CONFLICT, which is the thing to carry forward: the floor
+# plane is deliberately a lower envelope SO THAT SMALL THINGS STANDING ON THE
+# FLOOR CANNOT BIAS IT. The low channel's whole job is to detect small things
+# standing on the floor. It is asking a clutter-rejecting estimator to
+# discriminate at exactly the scale the estimator exists to be blind to.
+# Re-enabling the channel needs a SECOND, mean-or-median floor reference
+# computed for this purpose, not a different constant.
+#
+# What is left even if that is built: the window is 0.050 to 0.070 m above a
+# correct floor, 20 mm wide, and ground clearance is 0.033 m - so obstacles
+# between 33 and 50 mm stop the tank and are invisible to both channels.
+# `measure_floor_noise.py` exists to produce the post-levelling distribution
+# and HAS NEVER BEEN RUN; its output is the input to any real fix.
+#
+# Read the "no" column of the FIRST row before reaching for a bigger gate:
+# at the shipped setting the channel does not detect real low obstacles
+# EITHER, because the phantom floor at 0.30 m is always nearer than the
+# object. The channel as shipped has no detection value at all, only cost.
+#
+# AND NOTE THE TILT COLUMN. At 1.8 deg of residual mount tilt no threshold
+# inside the band works, because the floor genuinely climbs 4.7 cm over
+# 1.5 m. The gate is necessary and NOT sufficient: the mount has to be
+# fixed too (CLAUDE.md 20.14 already asks for threadlock rather than a
+# third tightening). That is why LOW_ENABLED defaults to False - see
+# `low_enabled` on the constructor.
+LOW_Z_MIN_M = 0.050               # NOT SUFFICIENT against the real levelling
+                                  # chain - see the block above. Kept as a
+                                  # floor under a channel that ships OFF.
+LOW_MIN_POINTS = 3                # returns in one cell in one scan
+LOW_ENABLED_DEFAULT = False       # see above; --low-channel on to re-enable
+
 MARK_BINS = 720                   # azimuth bins for visibility marking
 MARK_MAX_M = 4.0                  # half the 8 m window; beyond this nothing
                                   # in the observation can reference a cell
@@ -169,7 +303,15 @@ def _shift2d(a: np.ndarray, dx: int, dy: int, fill) -> np.ndarray:
 class OccupancyGridV2(OccupancyGrid):
     """Rolling grid that also remembers what it has actually looked at."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, low_enabled: bool = LOW_ENABLED_DEFAULT,
+                 **kwargs):
+        # The low channel is OFF by default and then reports "nothing low
+        # within LOW_RAY_MAX" on every ray - which is what the simulator
+        # shows the policy on 97.3% of fan rays, so an off channel is IN the
+        # training distribution and the shipped one was not. See LOW_Z_MIN_M
+        # for the measurements and for what has to be true before it goes
+        # back on.
+        self.low_enabled = bool(low_enabled)
         super().__init__(*args, **kwargs)
         self.observed = np.zeros((self.n, self.n), dtype=bool)
         # last pose handed to clear_swept, so the sweep between two calls can
@@ -400,8 +542,12 @@ class OccupancyGridV2(OccupancyGrid):
     def _accumulate_low(self, points, robot_xy, seen_now, fade=None) -> None:
         """Fold returns BELOW the band floor into the low grid.
 
-        Same accumulate-and-decay rule as the main grid, so a low reading
-        means the same kind of thing a main reading does. Only cells the scan
+        The decay rule is the main grid's; the CONFIRMATION rule is NOT.
+        The main grid paints on `flat > 0` - one return in a cell - while
+        this one needs LOW_MIN_POINTS in one scan, because a single return
+        above the height gate is the tail of the floor's noise and with
+        ~20k points per cloud that tail paints everywhere. So a low reading
+        means something STRICTER than a main reading, not the same thing. Only cells the scan
         actually looked through fade, for the same reason the main grid does:
         the tank is blind behind itself and fading what it cannot see is not
         forgetting, it is losing information.
@@ -411,6 +557,13 @@ class OccupancyGridV2(OccupancyGrid):
         leaving it out would have left an immortal phantom ring in the low
         channel after the main one was fixed. See _visibility.
         """
+        if not self.low_enabled:
+            # Nothing is folded in and nothing decays, so `low` stays all
+            # zeros and extract_low_rays reports LOW_RAY_MAX on every ray -
+            # the "nothing low within 1.5 m" the simulator shows the policy
+            # on 97.3% of fan rays. Returning early rather than zeroing the
+            # grid keeps a hand-installed test scene intact.
+            return
         if fade is None:
             fade = seen_now
         if self.decay < 1.0:
@@ -423,7 +576,11 @@ class OccupancyGridV2(OccupancyGrid):
         keep = np.zeros(len(p), dtype=bool)
         if len(p):
             z = p[:, 2]
-            keep = (z > 0.0) & (z < self.z_min)      # under the main band
+            # LOW_Z_MIN_M, not 0.0. The floor plane is fitted to z = 0, so a
+            # floor of 0.0 sits in the middle of the floor's own 0.023 m
+            # scatter and half of every floor return lands in the band. See
+            # LOW_Z_MIN_M for the empty-room measurement.
+            keep = (z > LOW_Z_MIN_M) & (z < self.z_min)   # under the main band
             if self.self_radius > 0.0:
                 dx = p[:, 0] - float(robot_xy[0])
                 dy = p[:, 1] - float(robot_xy[1])
@@ -442,7 +599,13 @@ class OccupancyGridV2(OccupancyGrid):
         # One scan, one vote per cell, and pending evidence expires unless it
         # keeps arriving - the same consecutive-evidence rule as the main
         # grid. See UNCONFIRMED_DECAY in ray_extractor.py.
-        hit = flat.reshape(self.n, self.n) > 0
+        #
+        # LOW_MIN_POINTS, not 1. A single return above the height gate is
+        # the tail of the floor's noise distribution, and with ~20k points
+        # per cloud that tail paints everywhere; a real object 5 cm across
+        # puts many returns in one 5 cm cell. Measured: at one point the
+        # empty-room false-fire rate is 100%, at three it is 0%.
+        hit = flat.reshape(self.n, self.n) >= LOW_MIN_POINTS
         self._fade_unconfirmed(self.low, hit, seen_now)
         self.low += hit.astype(np.float32)
         np.clip(self.low, 0.0, HIT_MAX, out=self.low)
@@ -675,5 +838,6 @@ class OccupancyGridV2(OccupancyGrid):
 __all__ = ["OccupancyGridV2", "N_RAYS", "RAY_MAX", "OBSERVED_FRACTION",
            "CELL_UNKNOWN", "CELL_FREE", "CELL_OCCUPIED", "CELL_LOW",
            "SENSOR_FORWARD_OFFSET_M", "BAND_Z_MIN", "BAND_Z_MAX", "LOW_RAY_MAX",
+           "LOW_Z_MIN_M", "LOW_MIN_POINTS", "LOW_ENABLED_DEFAULT",
            "RESOLUTION", "WINDOW_M", "OCCUPIED_AT", "SELF_RADIUS", "RAY_MIN_M",
            "HIT_INCREMENT", "HIT_MAX", "DECAY"]

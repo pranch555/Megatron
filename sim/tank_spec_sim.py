@@ -356,6 +356,48 @@ BAND_Z_MAX = 0.35               # total height is 0.3048 m, not 0.50
 # tank through a bag on 2026-08-17.
 LOW_RAY_MAX_M = 1.5
 
+# ---------------------------------------------------------------------------
+# THE LOW CHANNEL IS OFF, AND IT MUST MATCH THE ROBOT (2026-08-24)
+# ---------------------------------------------------------------------------
+# The deployed low channel was reading the FLOOR. `_accumulate_low` kept every
+# return with 0.0 < z < BAND_Z_MIN, and the floor plane is fitted to z = 0, so
+# half of every floor return landed in the band; three scans confirmed it and
+# the whole visible floor became a low obstacle. Measured on the real drive
+# logs it fired on 80-96% of fan readings, median 0.525 m, on 98-100% of the
+# dead-ahead rays, and it kept firing with the tank PARKED.
+#
+# THIS SIMULATOR HAS NO FLOOR - `world_gen.low_visible()` returns only the low
+# boxes it placed - so in training the channel read "nothing low within 1.5 m"
+# on 97.3% of fan rays. Fifty of the 258 observation dims were therefore a
+# CONSTANT in training and a permanent all-around near-field hazard on the
+# robot. Ablated on the real observations they were worth 0.39-0.43 rad/s rms
+# of yaw command; closed loop on an open floor with a goal 2 m straight ahead,
+# same policy and same timing, model_3000 rotated 15 deg with the channel
+# silent and 169 deg with the measured floor profile.
+#
+# The robot's channel is now OFF by default (ray_extractor_v2.LOW_Z_MIN_M),
+# and this flag has to track it, because a policy trained against a channel
+# the robot does not send is the whole fault repeating with the sign flipped.
+# `verify_fixlists` asserts the two agree; they cannot be a shared import
+# because ray_extractor_v2 has to load on the Jetson without the sim package.
+#
+# TO TURN IT BACK ON, in this order:
+#   1. fix the LiDAR mount so the residual floor tilt is under 0.5 deg
+#      (CLAUDE.md 20.14 - it has now drifted twice and wants threadlock),
+#      and confirm it with dump_near_field.py
+#   2. run the robot with --low-channel and check spot_check/dump_near_field
+#      report an empty channel on an EMPTY floor
+#   3. raise LOW_HEIGHT_M here: the channel can only serve 0.050-0.070 m
+#      (above the floor's 2 sigma, below the main band's floor), and the
+#      current 0.004-0.030 m boxes are ALL below what the sensor can
+#      resolve, so training on them teaches a discrimination that does not
+#      physically exist
+#   4. model the floor's false-positive residual here, or the sim is once
+#      again cleaner than the robot
+#   5. set this True and retrain
+LOW_CHANNEL_ENABLED = False
+
+
 # THIN-OBSTACLE DETECTION PROBABILITY, added 2026-08-20.
 #
 # The simulator marches rays against ground truth, so a chair leg in front

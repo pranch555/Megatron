@@ -1176,6 +1176,150 @@ check("17.7", "the odom watchdog is set from the MEASURED publish rate",
       f"of 80 ms and a maximum of 410; 0.15 zeroed the wheels on up to "
       f"17.5% of steps")
 
+# ---------------------------------------------------------------------------
+# 21.9  THE LOW CHANNEL WAS READING THE FLOOR
+# ---------------------------------------------------------------------------
+# `_accumulate_low` kept every return with 0.0 < z < BAND_Z_MIN. The floor
+# plane is fitted to z = 0, so half of every floor return landed in the band
+# and three scans confirmed it. On the real drive logs it fired on 80-96% of
+# fan readings, median 0.525 m, on 98-100% of the dead-ahead rays, and it kept
+# firing with the tank PARKED. The simulator has no floor and showed the
+# policy an empty channel on 97.3% of fan rays, so 50 of the 258 observation
+# dims were a constant in training and a permanent near-field hazard on the
+# robot. Closed loop, open floor, goal 2 m straight ahead, same policy and
+# timing: 15 deg of rotation with the channel silent, 169 deg with the
+# measured floor profile.
+import ray_extractor_v2 as _RX2
+import sensor_fan as _FANX
+
+_g_off = _RX2.OccupancyGridV2()
+check("21.9", "the low channel ships OFF, so obs O_LOW..O_REAR match the "
+      "simulator instead of shouting the floor",
+      _g_off.low_enabled is False and _RX2.LOW_ENABLED_DEFAULT is False,
+      f"low_enabled={_g_off.low_enabled}. It reported 80-96% of fan readings "
+      f"as a low obstacle on the real logs, median 0.525 m, and kept "
+      f"reporting them with the tank parked")
+
+# An EMPTY ROOM must produce an EMPTY channel. This is the test that never
+# existed: every earlier low-channel test built its scene out of explicit
+# obstacles, which is a world the fault cannot appear in.
+_rngf = _np.random.default_rng(11)
+_spec = tuple(_FANX.all_angles_rad())
+_g_on = _RX2.OccupancyGridV2(low_enabled=True)
+for _k in range(15):
+    # A FRESH DRAW PER SCAN, because that is what a LiDAR does. Replaying one
+    # cloud 15 times makes every above-gate cell re-confirm deterministically,
+    # which tests a sensor that does not exist and fails a gate that works.
+    # Range is sampled with a near bias (r = rmin + span*u^2): the mount is
+    # 32 deg down, so most returns land on the near floor, and a uniform disc
+    # understates exactly the density that saturates the channel.
+    _n = 20000
+    _r = 0.35 + 2.65 * _rngf.random(_n) ** 2
+    _th = _rngf.uniform(-_math.pi, _math.pi, _n)
+    _floor = _np.stack([_r * _np.cos(_th), _r * _np.sin(_th),
+                        _rngf.normal(0.0, 0.023, _n)], 1).astype(_np.float32)
+    _g_on.update(_floor, (0.0, 0.0), 0.0)
+_lowf = _g_on.extract_low_rays((0.0, 0.0), 0.0, _spec)[:_FANX.N_FAN]
+check("21.9", "and with it ON, a flat EMPTY floor at the measured 23 mm RMS "
+      "no longer paints a low obstacle",
+      float(_np.mean(_lowf < _RX2.LOW_RAY_MAX - 0.01)) == 0.0,
+      f"{_np.mean(_lowf < _RX2.LOW_RAY_MAX - 0.01):.1%} of fan rays fired "
+      f"(was 100% at any floor noise above 5 mm, median 0.300 m)")
+
+# BEHAVIOURAL, BOTH SIDES. The first version of this asserted
+# `LOW_Z_MIN_M >= 0.050 and LOW_MIN_POINTS >= 3`, and a mutation test broke
+# it open: setting them to 0.500 and 300 - values that make the channel
+# structurally incapable of detecting anything at all - still printed ALL
+# CHECKS PASSED. That is a grep in Python clothing, which is exactly what
+# CLAUDE.md 14.10 exists to prevent. A one-sided ">=" on a tuning constant
+# can only ever catch it moving DOWN. Exercise the gate instead: it must
+# reject a return below it AND accept one above it.
+_gz = _RX2.OccupancyGridV2(low_enabled=True)
+_pts_lo = _np.zeros((3000, 3), dtype=_np.float32)
+_pts_lo[:, 0] = 0.8
+_pts_lo[:, 1] = _np.random.default_rng(7).uniform(-0.05, 0.05, 3000)
+_pts_lo[:, 2] = _RX2.LOW_Z_MIN_M - 0.005
+for _k in range(15):
+    _gz.update(_pts_lo, (0.0, 0.0), 0.0)
+_under = float(_gz.extract_low_rays((0.0, 0.0), 0.0, _spec)[:_FANX.N_FAN].min())
+_gz2 = _RX2.OccupancyGridV2(low_enabled=True)
+_pts_hi = _pts_lo.copy()
+_pts_hi[:, 2] = _RX2.LOW_Z_MIN_M + 0.005
+for _k in range(15):
+    _gz2.update(_pts_hi, (0.0, 0.0), 0.0)
+_over = float(_gz2.extract_low_rays((0.0, 0.0), 0.0, _spec)[:_FANX.N_FAN].min())
+# and one return in a cell must not be enough, LOW_MIN_POINTS must
+_g1 = _RX2.OccupancyGridV2(low_enabled=True)
+_one = _np.array([[0.8, 0.0, _RX2.LOW_Z_MIN_M + 0.005]], dtype=_np.float32)
+for _k in range(30):
+    _g1.update(_one, (0.0, 0.0), 0.0)
+_single = float(_g1.extract_low_rays((0.0, 0.0), 0.0, _spec)[:_FANX.N_FAN].min())
+check("21.9", "the gate is BEHAVIOURAL on both sides: it rejects below "
+      "LOW_Z_MIN_M, accepts above it, and refuses a single return",
+      _under == _RX2.LOW_RAY_MAX and _over < _RX2.LOW_RAY_MAX
+      and _single == _RX2.LOW_RAY_MAX,
+      f"{(_RX2.LOW_Z_MIN_M-0.005)*1000:.0f} mm -> {_under:.2f} m (no hit); "
+      f"{(_RX2.LOW_Z_MIN_M+0.005)*1000:.0f} mm -> {_over:.2f} m (hit); "
+      f"1 return at the same height -> {_single:.2f} m (no hit). A ">=" "
+      f"assertion here passed with LOW_Z_MIN_M=0.500 and LOW_MIN_POINTS=300")
+
+# THE TWO SIDES MUST AGREE. They cannot be a shared import - ray_extractor_v2
+# has to load on the Jetson without the sim package - so the coupling is
+# asserted here instead. A policy trained against a channel the robot does
+# not send is this same fault with the sign flipped.
+check("21.9", "the simulator's low channel and the robot's agree, so a "
+      "retrain cannot re-open the gap from the other side",
+      bool(S.LOW_CHANNEL_ENABLED) == bool(_RX2.LOW_ENABLED_DEFAULT),
+      f"sim LOW_CHANNEL_ENABLED={S.LOW_CHANNEL_ENABLED}, robot "
+      f"LOW_ENABLED_DEFAULT={_RX2.LOW_ENABLED_DEFAULT}. Turn them on "
+      f"together or not at all")
+
+# ---------------------------------------------------------------------------
+# 22.9  THE POSE LEAD AND THE SIM'S POSE LAG MUST BE DERIVED TOGETHER
+# ---------------------------------------------------------------------------
+# Nothing tied them. control_node_v3 contains no reference to POSE_LAG,
+# believed_pose or tank_task; sim/tank_spec_sim contains no reference to the
+# lead; and test_runtime_v3's 3e-8 parity contract FEEDS the runtime the sim's
+# own believed_pose(), so it pins the observation builder and never the node's
+# pose pipeline. The consequence was a live justification for a retired
+# checkpoint: the lead was argued from "the sim has no pose lag", which was
+# true for model_1999 and expired 15 hours before model_3000 was trained.
+#
+# Measured with the lead live on drive_v3_2026-08-24_01-45-18: the pose
+# reaching the policy is 13-15 ms old against a trained band of 40-400 ms, so
+# the robot is OVER-LED, not under-led. That is benign - a sim sweep says less
+# lag is monotonically better for both checkpoints - but it is a distribution
+# gap that nothing could see, which is the point of this check.
+_lead_ms = 1000.0 * _CN.POSE_LEAD_S
+_lag_lo_ms = 1000.0 * S.POSE_LAG_STEPS_RANGE[0] / S.CONTROL_HZ
+_lag_hi_ms = 1000.0 * S.POSE_LAG_STEPS_RANGE[1] / S.CONTROL_HZ
+check("22.9", "the deployed pose LEAD is inside the band of pose LAG the sim "
+      "trains, so the two are at least the same order",
+      _lag_lo_ms <= _lead_ms <= _lag_hi_ms,
+      f"lead {_lead_ms:.0f} ms against a trained lag band of "
+      f"{_lag_lo_ms:.0f}-{_lag_hi_ms:.0f} ms. If this ever fails, ONE OF THE "
+      f"TWO MOVED and the pair has to be re-derived - do not just widen the "
+      f"check")
+
+# And the rationale itself must not name a retired checkpoint as its reason.
+#
+# THIS ONE IS DELIBERATELY A TEXT CHECK, which CLAUDE.md 14.10 normally
+# forbids ("a grep tests the prose, only running the code tests the code").
+# Here the prose IS the artefact under test: the defect was a comment that
+# justified a live constant from a checkpoint retired 15 hours before the
+# current one was trained. There is no behaviour to exercise - the constant
+# is correct, its stated REASON was not - so prose is the only thing to
+# check, and the check above already covers the numeric half.
+_cn_src = open(os.path.join(HERE, "control_node_v3.py")).read()
+_lead_para = _cn_src[:_cn_src.index("POSE_LEAD_S = ")]
+check("22.9", "and the lead's written rationale names the CURRENT checkpoint's "
+      "training distribution, not a retired one",
+      "model_3000" in _lead_para and "EXPIRED" in _lead_para,
+      "the paragraph above POSE_LEAD_S argued from model_1999's simulator, "
+      "which had no pose lag at all; model_3000 trained WITH it. A reason "
+      "that names an artefact goes stale exactly as silently as a path does "
+      "(CLAUDE.md 18.1)")
+
 print("\n" + "=" * 74)
 if FAILED:
     print(f"FAILED: {len(FAILED)} of {N} checks")

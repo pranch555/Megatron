@@ -3,9 +3,27 @@
 Autonomous tracked tank: LiDAR navigation via hierarchical RL trained in Isaac Lab,
 deploying to a Jetson Orin Nano.
 
-> **START A NEW SESSION BY READING SECTION 21 OF THIS FILE**, then 20, then
-> 19. Section 21 (2026-08-24 evening) is the newest state and it is the one
+> **START A NEW SESSION BY READING SECTION 22 OF THIS FILE**, then 21, then
+> 20. Section 22 (2026-08-24 evening) is the newest state and it is the one
 > that matters.
+>
+> **THE LOW-OBSTACLE CHANNEL WAS READING THE FLOOR, AND THAT IS THE
+> OVERTURNING.** Fifty of the 258 observation dims report "nothing low
+> within 1.5 m" on 97.3% of fan rays in TRAINING and fire on 80-96% of them
+> on the ROBOT, median 0.525 m, on 98-100% of the dead-ahead rays, and they
+> keep firing with the tank PARKED. `_accumulate_low` kept every return with
+> `0.0 < z < 0.07` while the floor plane is fitted to z = 0 and the measured
+> floor RMS is 0.023 m, so half of every floor return was folded in and
+> three scans confirmed it. Closed loop, open floor, goal 2 m STRAIGHT
+> AHEAD, only this channel changed: **`model_3000` rotates 15 deg with it
+> silent and 169 deg with the real profile.** `model_1999` goes 52 -> 53 and
+> barely notices, because the retrain made the heading loop 2.17x stiffer -
+> which is why the newer, better policy drives worse. **FIXED in
+> `ray_extractor_v2`, no retrain needed, NOT YET DRIVEN** (22.7 item 1).
+>
+> Section 21's planner block, the pose lead and the waypoint stream were all
+> ELIMINATED by controlled experiment (22.5). The planner block is real and
+> still worth fixing; it is not the spin.
 >
 > **THE RETRAIN LANDED AND THE TANK STILL OVERTURNS.**
 > `checkpoints/2026-08-24_10-37-12/model_3000.pt` is the best policy this
@@ -4762,3 +4780,615 @@ NOT verified:
   triggered an escape.
 - **The open-floor 180 has still never been taken.**
 
+
+---
+
+## 22. THE LOW CHANNEL WAS READING THE FLOOR (2026-08-24 evening)
+
+Pranav drove `model_3000` and reported it is WORSE than `model_1999`: it
+overturns, and it now does so **even for a goal in a straight line in front**.
+That last clause is the one that mattered, because it is fatal to every
+standing hypothesis - at a heading error of zero there is nothing for a pose
+lag, a planner block or a yaw-gain error to act on.
+
+### 22.0 THE SHORT VERSION
+
+**Fifty of the 258 observation dimensions - the LOW-obstacle channel - are a
+CONSTANT in training and a permanent, all-around, near-field hazard field on
+the robot. The robot's low channel is reading the FLOOR.**
+
+```
+   fan LOW readings          SIMULATOR (levels 0-4)      REAL ROBOT (AUTO)
+   reporting "nothing"            97.3%                       17.7%
+   below 1.0 m                     1.7%                       76.2%
+   below 0.5 m                     0.7%                       43.1%
+   median                          1.5 m (the max)            0.525 m
+```
+
+Closed loop, open floor, goal 2.0 m STRAIGHT AHEAD, same policy, same
+timing, same everything - **only this channel changed**:
+
+```
+                                    total rotation      deg per metre
+   low channel silent (as trained)        15 deg              8
+   low channel as the robot sends it     169 deg             71     11x
+```
+
+**That 11x is the BEST-CASE construction and must not be quoted alone.** An
+independent replication reproduced it closely in its own from-scratch
+open-floor loop (12 deg against 185) and then measured the effect in the
+REAL `TankTask` across 5 levels, 3 seeds and 15 of 15 cells, where it is
+**2.3 to 2.5x more rotation per metre**. Both are true: the open floor is
+where the channel has nothing to compete with, and a cluttered room is
+where it has plenty. The honest range is 2.3x in a real room to 11x on the
+open floor the operator was actually testing on.
+
+**AND IT CANNOT BE THE WHOLE STORY, BY ITS OWN EVIDENCE.** `model_1999`
+barely responds to the phantom field (52 -> 53 deg on the same test) and
+`model_1999` overturned too. So the low channel explains why `model_3000`
+is WORSE and why an open-floor straight-line goal fails now - it does NOT
+explain the overturning that predates it. At least one other cause is
+still out there, and 22.7 items 2 and 4 are where to look.
+
+**And it is why the retrain made it worse.** On the same test `model_1999`
+goes 52 -> 53 deg and barely notices. `model_3000` has a heading loop
+**2.17x stiffer** (22.4), so it reacts 11x harder to the same phantom field.
+The retrain did not break the policy; it sharpened a policy that is being
+fed a lie.
+
+**FIXED, no retrain needed.** `ray_extractor_v2` now gates the low band and
+ships it OFF; `sim/tank_spec_sim.LOW_CHANNEL_ENABLED` matches, so the two
+sides cannot drift apart again. `verify_fixlists` 125/125,
+`run_all_tests` 12/12, all 5 `sim/tests`.
+
+### 22.1 THE MECHANISM, in three lines of code
+
+`ray_extractor_v2._accumulate_low` kept every return with:
+
+```python
+   keep = (z > 0.0) & (z < self.z_min)          # z_min = BAND_Z_MIN = 0.07
+```
+
+**The floor plane is fitted to z = 0 every scan** (12.2's structural fix,
+which is right and stays). So that band's floor sat at the exact CENTRE of
+the floor's own noise distribution and **half of every floor return landed
+in it**. One scan one vote, `OCCUPIED_AT` 3.0, and three scans later the
+whole visible floor is a confirmed low obstacle.
+
+The measured floor RMS on this robot is **0.023 m** - it is written in
+`floor_plane.RANSAC_TOL_M`'s own comment and has been there since August 19.
+The band's floor was one sigma below it.
+
+Measured on the real extractor with a synthetic EMPTY room, flat floor,
+nothing else in it, no tilt:
+
+```
+   floor noise    fan rays reporting a low obstacle    median reading
+      0 mm                    0.0%                        nothing
+      5 mm                  100.0%                        0.300 m
+     15 mm                  100.0%                        0.300 m
+```
+
+**Five millimetres is enough.** The real sensor's own range noise is 14.5 mm
+(`S.RAY_NOISE_STD_M`) before the floor fit's residual is added.
+
+### 22.2 THE PROOF IT IS THE FLOOR AND NOT PRANAV'S ROOM
+
+Six independent readings off the real drive logs, and each one on its own
+rules out furniture:
+
+```
+   fires on 80-96% of all fan readings              a room is not that full
+   fires on 98-100% of the DEAD-AHEAD rays          a permanent feature
+   mode of the distribution 0.42-0.55 m             19.5 and 20.13 measured
+                                                    the floor first returning
+                                                    at 0.40-0.45 m
+   keeps firing with the tank PARKED (84%)          it is not being approached
+   31-45% of firings have no band return            open floor called a hazard
+     within 1.5 m; 14% have the band at its
+     3.0 m maximum, i.e. genuinely open floor
+   nearer than the band return on 74% of cases      always between the tank
+     (median 0.52 m vs 1.20 m)                      and the real wall
+```
+
+The per-ray fire rate is 0.98-1.00 across the centre of the fan and falls
+only at the EDGES (0.21-0.46), which is exactly where a 32 deg downward
+mount's floor coverage thins. Nothing about that shape is furniture.
+
+> **The rule: a channel that fires on 98% of its dead-ahead rays and keeps
+> firing with the robot PARKED is not detecting anything. The parked control
+> costs nothing and it is decisive - it is 20.1's same-place test applied to
+> a sensor channel instead of a map.**
+
+### 22.3 WHY IT SURVIVED, and it is a new SHAPE of the old failure
+
+CLAUDE.md 12.3's rule is "a term that reads -0.0000 is not behaving, it is
+not measuring". This is that rule **inverted**: a channel that reads nothing
+in TRAINING and shouts on the ROBOT. Both are the same instruction - measure
+the actual distribution - and only one half of it had ever been run.
+
+Three reasons nobody caught it:
+
+- **The simulator has no floor.** `world_gen.low_visible()` returns only the
+  low boxes the generator placed, so there is no surface for the fault to
+  appear on. The sim could not have shown it however long it ran.
+- **Every existing low-channel test builds its scene out of explicit
+  obstacles**, which is a world the fault cannot exist in. No test had ever
+  handed this module a FLOOR. That is 14.1's rule one level out: a
+  unit-circle assertion does not test a frame, and an obstacle test does not
+  test an empty room.
+- **`test_runtime_v3`'s 3e-8 parity contract does not cover it.** It feeds
+  the deployment twin the SIM's own rays, valid and low arrays, so it pins
+  the observation BUILDER and never the two things that produce the
+  observation. Two implementations agreeing on arithmetic says nothing about
+  them being fed the same distribution.
+
+> **The rule: parity between a simulator and a robot is not a property of
+> the code that builds the observation. It is a property of the NUMBERS in
+> it. Print the distribution of every channel from a real log beside the
+> same channel from a rollout, and look at the two columns. It took one
+> table to find this and the table had never been made.**
+
+### 22.4 THE RETRAIN DOUBLED THE HEADING GAIN, which is why it got worse
+
+Measured by replaying `logs/drive_v3_2026-08-24_01-45-18.jsonl` through both
+networks. **The replay is validated**: rebuilding the observation from the
+log and running `model_1999` reproduces the log's own commands to a median
+|cmd_w| error of 0.031 rad/s against a median command of 0.55, and 0.0018
+m/s on cmd_v. So this is an instrument, not an argument.
+
+On byte-identical REAL observations:
+
+```
+                              model_1999    model_3000
+   mean |cmd_w|                  0.773        1.258      1.63x
+   steps commanding |w| > 1       30.3%        63.5%
+   mean cmd_v                     0.154        0.155     unchanged
+```
+
+And the control law itself, on open floor:
+
+```
+   proportional gain d(w_target)/d(bearing)      1.005       1.709
+   self-feedback    d(w_target)/d(cmd_w)         0.254       0.424
+   EFFECTIVE steady gain  Kp/(1-Kc)              1.35        2.97     2.2x
+   damping          d(w_target)/d(w_measured)   -0.194      -0.196   unchanged
+```
+
+**The retrain more than doubled the proportional gain and left the damping
+where it was.** An ablation on the real observations puts the whole change in
+one place: the waypoint block's influence on the yaw command went 0.430 ->
+0.933 rms, a factor of 2.17, while the ray channels went slightly DOWN.
+
+That is not a defect by itself - with a clean input `model_3000` is the
+better policy, and with the low channel silenced it drives the straight-ahead
+goal in 15 deg of rotation against `model_1999`'s 52. A stiffer loop is only
+dangerous when the input is lying, which is exactly the situation it was
+deployed into.
+
+### 22.5 WHAT WAS ELIMINATED, and these were the leading suspects
+
+All three were killed by controlled experiment, not by argument. Recording
+them so they are not re-chased.
+
+**THE LOOP TIMING AND THE PLANNER BLOCK ARE NOT THE CAUSE OF THIS.** A
+closed-loop heading test - the real policy, the real `TankDynamics`, an open
+floor, the measured robot cycle of one 138.6 ms replan iteration plus four
+of 3.5-9.1 ms - is STABLE for both checkpoints at every goal:
+
+```
+   goal straight ahead 2.0 m          model_1999   model_3000
+     SIM contract, 50 Hz, 12.5 Hz decisions    28 deg/m      9 deg/m
+     ROBOT as measured, 6.1 Hz decisions       28            8
+     ROBOT with the block removed              25            8
+```
+
+Overshoot is 0.0 deg in every one of those rows. **21.4's finding is real
+and worth fixing - the decision rate really is 6.1 Hz against a trained 12.5,
+and the board really does hold one command for 82% of every cycle - but it
+is not what makes the tank spin.** 21.4 says so itself: "it is NOT proven to
+be the whole story". It is now measured not to be.
+
+**THE POSE LEAD IS FINE AND MUST STAY ON.** The double-compensation is real
+and measured - the sim trains a pose 40-400 ms late, the lead leaves the
+robot's at 25-27 ms - but its sign is UNDERSHOOT (+12 to +17 deg at
+w = 1.5 rad/s), and a sim sweep with the lag pinned is monotone in the other
+direction for both checkpoints: `model_3000` scores 10.3 deg median overshoot
+and 1.80 flips/m at zero lag against 17.8 and 2.12 at 400 ms. **`--pose-lead 0`
+would make it worse.** And a straight-ahead goal has w ~ 0, so the whole
+`w x tau` term vanishes and the hypothesis cannot explain the reported
+symptom at all.
+
+**THE WAYPOINT STREAM IS SOUND.** Measured over 534 refreshes in AUTO: the
+unexplained bearing jump is 0.8-1.6 deg median, 6.7-9.3 deg p90, ZERO jumps
+above 60 deg, and wp0 never collapses toward the robot (min 0.29 m against a
+0.5 m lookahead). It agrees with the goal bearing to 0.6-3.1 deg median. The
+sim's own stream is noisier.
+
+**THE PLANT IS RIGHT.** Feeding the logged wheel commands into the sim's own
+`TankDynamics` and comparing against FAST-LIO: the real tank rotates
+0.77-0.87x of what the sim predicts, i.e. an effective yaw gain inside
+`RAND_YAW_GAIN` (0.8, 1.25). The sim does not think the tank turns less than
+it does.
+
+### 22.6 THE FIX, and what it can and cannot do
+
+`ray_extractor_v2`:
+
+- **`LOW_Z_MIN_M = 0.050`**, not 0.0. That is 2.17 sigma of the measured
+  0.023 m floor RMS. **One seed is not a measurement** and it caught this
+  one: the first value tried, 0.045 (1.96 sigma), reads 0.0% on a single
+  draw and fires on 5 of 12 seeds.
+- **`LOW_MIN_POINTS = 3`**, not 1. `hit = flat > 0` accepted a single
+  return, and with ~20k points per cloud a 2 sigma tail paints everywhere.
+  A real 5 cm object puts many returns in one 5 cm cell.
+- **`LOW_ENABLED_DEFAULT = False`**, with `--low-channel` to turn it on.
+
+Swept over 12 seeds, gate 50 mm and 3 points, against what each setting can
+still see:
+
+```
+   floor RMS   tilt    worst   mean   seeds firing
+     20 mm     0.0      0%     0.0%      0 of 12
+     23 mm     0.0      0%     0.0%      0 of 12    <- the MEASURED value
+     26 mm     0.0      6%     0.5%      1 of 12
+     30 mm     0.0     40%    31.5%     12 of 12
+     23 mm     0.9      0%     0.0%      0 of 12
+     23 mm     1.8     32%    21.0%     12 of 12
+     23 mm     3.0     96%    84.7%     12 of 12
+```
+
+**THE GATE IS NECESSARY AND NOT SUFFICIENT, and that is why the channel
+ships OFF rather than merely re-tuned.** Two reasons, both measured:
+
+1. **The mount tilt breaks it.** 20.14 measured the residual at 1.56-1.82
+   deg on 2026-08-24, and at 1.8 deg the floor genuinely climbs 4.7 cm over
+   1.5 m - no threshold inside a 7 cm band can reject that. At 0.9 deg the
+   gate is clean. So the mount must be under about 1 deg first, which is
+   MECHANICAL. 20.14 already asks for threadlock rather than a third
+   tightening; this is the second thing waiting on it.
+2. **The usable window is 20 mm wide.** Above the floor's noise is 0.050 m,
+   below the main band's floor is 0.070 m. Ground clearance is 0.033 m, so
+   **obstacles between 33 and 50 mm stop the tank and are invisible to BOTH
+   channels.** That gap is not closable by moving a threshold; it needs a
+   better floor estimate.
+
+**Turning the channel off loses nothing that currently works.** At the
+shipped setting it did not detect real low obstacles either - the phantom
+floor at 0.30 m is always nearer than the object, so the nearest-hit
+extractor returned the floor every time. The channel had no detection value
+and a large cost. Off is a strict improvement.
+
+`sim/tank_spec_sim.LOW_CHANNEL_ENABLED = False` mirrors it, because a policy
+trained against a channel the robot does not send is this same fault with
+the sign flipped. They cannot be a shared import - `ray_extractor_v2` has to
+load on the Jetson without the sim package - so `verify_fixlists` 21.9
+asserts the pair agrees instead.
+
+`tests/test_low_channel.py` (new, in `run_all_tests`) pins all of it, and
+group 1 is the test that would have caught it: **an EMPTY ROOM must give an
+EMPTY CHANNEL.**
+
+### 22.7 WHAT IS STILL OPEN, in the order it is worth doing
+
+1. **DRIVE IT.** No hardware has been touched. The one command:
+
+   ```
+   cd /mnt/ssd/Megatron && ./run_tank.sh
+   ```
+
+   The banner now prints `LOW CHAN  : OFF` and the drive log's `config`
+   event carries `low_channel`, so a log can say which observation contract
+   it ran under - 17.3's `vsrc` lesson, and the reason this fault went
+   unnoticed for two weeks.
+
+   **Take the open-floor 180 first** (19.1b asked for it, 20.12 built
+   `spot_check.py` for it, and it has still never been taken). Nothing
+   within two metres, `spot_check.py` reporting >= 0.70 m in every sector,
+   then a goal about 1.2 m BEHIND the tank. That isolates the heading loop,
+   which no drive on this robot has ever done.
+
+2. **Move the planner off the control thread** (21.7 item 1). Still real,
+   still worth it, now known NOT to be the spin: the decision rate is 6.1 Hz
+   against a trained 12.5 and the board latches one command for 82% of every
+   cycle. Cheapest version is not a thread at all - **91-98% of `_replan` is
+   `wp.build_field`, and the descent that must stay anchored to the robot is
+   0.4-1.4 ms.** The sim rebuilds its field every 1.92 s and descends at
+   10 Hz; the robot rebuilds it every 163 ms. Cache the field, re-descend
+   every 5 steps, and the robot becomes MORE like the simulator.
+
+3. **Fix the LiDAR mount properly.** Threadlock, not a third tightening
+   (20.14). It gates the low channel coming back and it is 12.2's fifth
+   silent killer still compensated rather than cured.
+
+4. **Four reward asymmetries, all measured, none of them the primary cause.**
+   The reward does NOT pay for spinning - driving out-earns spinning by
+   +0.93 per second and geodesic `progress` is exactly 0.00000 for pure
+   rotation - but it is close to indifferent:
+   - **`reverse_blind` prices a reverse at 3.4-8.9x a full-speed forward run
+     while a pivot is free at any rate.** The largest asymmetry in the set.
+     16.13 records that deleting it broke the policy, so this is a
+     re-pricing question, not a deletion one: scale it by how LONG the rear
+     has been unswept rather than firing at full strength from step 1.
+   - **No `|w|` penalty exists anywhere.** Spinning at W_MAX for a whole
+     60 s episode costs 2.92 more than standing still, which is 0.49 cm of
+     progress per second. W_MAX tripled to 2.0 on 2026-08-20 and the three
+     anti-parking defences were last validated before that; none of them
+     distinguishes parking from spinning.
+   - **`approach`'s observability gate is a hard boolean at +/-75 deg**
+     worth up to 1.61x the entire progress reward, crossable by yaw with
+     zero translation, and 16.6% of near-obstacle steps at level 4 sit
+     within 15 deg of it. A cosine roll-off removes the cliff without
+     changing the intent.
+   - **`yaw_rate` scores R^2 = 0.029** against the observation - statistically
+     the same as the 0.026 that 12.3 records for the clearance penalty that
+     had to be rewritten. It is charged on the TRUE `w` at 50 Hz while the
+     policy sees `w` 100-240 ms late, gain-scaled, at 12.5 Hz. It
+     demonstrably worked in sim (2.54 flips/m, the best on this task), so
+     this is a transfer concern, not evidence it failed.
+
+5. ~~Two stale diagnostics that will mislead the next session.~~
+   **CLOSED, see 22.9.**
+
+6. ~~**`DESCENT_STEPS = 24`** costs up to 25 deg of bearing bias.~~
+   **CHECKED AND WITHDRAWN. DO NOT CHANGE IT.**
+
+   The asymmetry is real in the code - `sim/tank_task.py:145` caps the
+   string-pull candidate walk at 24 cells while `wavefront.descend` walks
+   `4*(h+w)` - and a cross-implementation harness on 300 cluttered scenes
+   measured p90 11.5 deg and max 25.2 deg of disagreement, growing with room
+   size. **In the worlds the simulator actually generates it is worth
+   nothing.** Measured here, identical seeds and identical worlds, only the
+   constant changed, waypoint-0 bearing as the policy reads it:
+
+   ```
+     levels    samples   median   p90    p99    max   frac > 5 deg
+     0-4 mix    12800     0.00   0.00   0.66   0.70      0.0%
+     2          12800     0.00   0.00   0.00   0.00      0.0%
+     3          12800     0.00   0.00   2.24   3.30      0.0%
+     4          12800     0.00   0.00   2.72   2.72      0.0%
+   ```
+
+   The reason is the one the constant's own comment already gives: **the
+   GOAL is always a candidate too.** Training rooms are 160 cells x 0.05 m =
+   8 m, so 24 steps of route plus the goal covers every case; the harness
+   that found 25 deg used 16 m grids, which the sim never builds. And 128
+   costs **10% of env.step()** (1184 -> 1301 ms at 512 envs), which is one
+   to three hours of a Colab run, for a measured zero.
+
+   > **The rule, and it is 16.7's for the seventh time: a number measured in
+   > a regime the system never enters is not a finding about the system. The
+   > harness was right about the algorithm and wrong about the world. Check
+   > the constant in the worlds it actually runs in before spending a
+   > retrain on it.**
+
+7. Level 4 touching at 13.5% (21.2), and phase 2. Note one thing before
+   treating phase 2 as unrelated: **levels 5-7 are the only place in the
+   curriculum where anything can hit a STATIONARY tank**, so the level-4
+   ceiling removed the only feature that makes standing still dangerous, and
+   ~80% of the retrain ran at the static level with the highest measured
+   spin-favouring exposure.
+
+### 22.9 THE DIAGNOSTIC WAS MEASURING THE WRONG POSE, and could not see the right one
+
+Found while auditing the pose lead, and fixed, because a tool that answers
+confidently and wrongly is how this project loses days (20.1b).
+
+`analyse_drive.py` section 4 is titled **"HOW OLD IS THE POSE THE POLICY
+STEERS ON?"** and read `yaw` - FAST-LIO's raw output. The policy, the planner
+and the arrival check all steer on `yawp`, the LED pose
+(`control_node_v3._lead_pose`). Worse, its cross-correlation swept
+`range(0, 31)` - **non-negative lags only** - so a pose predicted FORWARD past
+the encoder rate could not register as anything but 0 ms with a mediocre
+correlation. **The tool structurally could not see the thing it exists to
+measure.**
+
+That is where 21.3's "measured 152 to 381 ms, so the measured value sits
+inside what `model_3000` learned against" came from. It is the RAW pose.
+Re-measured on the same log with a signed sweep, both poses side by side:
+
+```
+   drive_v3_2026-08-24_01-45-18, pose_lead_s 0.26, vel_source encoder
+
+     segment      RAW pose (`yaw`)        LED pose (`yawp`, the policy's)
+     44-52 s       +99 ms  corr 0.950      -62 ms  corr 0.953
+     61-70 s       +85 ms  corr 0.975      -60 ms  corr 0.971
+     74-97 s      +367 ms  AT BOUNDARY    +367 ms  AT BOUNDARY  (rejected)
+
+     RAW pose age    160 to 174 ms      what the lead has to cancel
+     LED pose age     13 to  15 ms      what the POLICY actually reads
+     sim trains       40 to 400 ms      S.POSE_LAG_STEPS_RANGE
+```
+
+**The robot is OVER-LED, not under-led.** The pose reaching the policy is
+fresher than anything the simulator ever showed it. Section 4 now prints both
+blocks, labels which is which, and says `OVER-LED` when the led age falls
+below the trained minimum.
+
+**Do NOT respond by setting `--pose-lead 0`.** A sim sweep with the lag pinned
+is monotone in the other direction for BOTH checkpoints - `model_3000` scores
+10.3 deg median overshoot and 1.80 flips/m at zero lag against 17.8 and 2.12
+at 400 ms - so less lag is strictly better and the lead is helping. The lag is
+a difficulty the sim adds, not a phase the policy learned to rely on. The
+algebra says the lead breaks training parity; the sweep says the lead wins.
+**The sweep wins.**
+
+**And the constant's written justification had gone stale.** The paragraph
+above `POSE_LEAD_S` argued the lead from "`model_1999`'s simulator had no pose
+lag, so predicting forward moves the robot TOWARD the training distribution".
+Provable from git:
+
+```
+   model_1999    trained 2026-08-23 04:00   sim had NO pose lag
+   POSE_LAG      added to the sim  18:54    (4f1c1c9)
+   POSE_LEAD_S   added to the node 2026-08-24 01:21   (c75b347)
+   model_3000    trained           10:37    WITH the lag
+```
+
+`DEFAULT_CKPT` is `model_3000`, so that reason expired 15 hours before the
+checkpoint it is now applied to existed. **This is 18.1 one level in: a
+default that names a specific artefact goes stale silently, and so does a
+REASON that names one.** Nothing could catch it - `control_node_v3` contains
+no reference to `POSE_LAG`, `believed_pose` or `tank_task`; `tank_spec_sim`
+none to the lead; and `test_runtime_v3`'s 3e-8 parity contract FEEDS the
+runtime the sim's own `believed_pose()`, so it pins the observation builder
+and never the node's pose pipeline.
+
+`verify_fixlists` 22.9 now ties `POSE_LEAD_S` to `S.POSE_LAG_STEPS_RANGE`
+numerically, and asserts the rationale names the current checkpoint. The
+second is deliberately a TEXT check, which 14.10 normally forbids: here the
+prose IS the artefact under test, because the constant was right and only its
+stated reason was wrong. **127/127.**
+
+### 22.10 THE ADVERSARIAL PASS FOUND FIVE REAL DEFECTS IN 22.1-22.8
+
+Five skeptics were run against section 22, each told to default to REFUTED,
+each followed by an independent checker. **Three of the five never ran - the
+session hit its rate limit - so THIS VERIFICATION IS INCOMPLETE.** What did
+run:
+
+```
+   is it really the floor?          NOT refuted, high confidence, checker HOLDS
+   does it cause the spin?          NOT refuted, high confidence, checker did not run
+   is turning it off safe?          NEVER RAN
+   is the shipped code correct?     REFUTED - five defects, checker did not run
+   is there a better explanation?   NEVER RAN
+```
+
+The diagnosis survives. **The code I shipped for it did not, and the review
+was right on every count I could re-measure.**
+
+**DEFECT 1, and it kills the gate's justification.** Every sweep behind
+`LOW_Z_MIN_M` levelled the floor as `z ~ N(0, sigma)` - zero-mean about the
+plane. **The robot does not do that.** `floor_plane.FloorPlane` fits to the
+PER-PATCH MINIMUM, deliberately, because an object on the floor can only push
+a return UP and a minimum is the one estimator clutter cannot bias. The price
+is that it is a LOWER ENVELOPE of the floor's own noise. Re-measured here
+with the real `FloorPlane` in the loop, flat floor, sigma 23 mm:
+
+```
+   cloud points   mean levelled height   p99.5    above the 50 mm gate
+       2 000            +10.4 mm         +69 mm         4.3%
+      20 000            +42.9 mm        +102 mm        37.8%    <- typical
+      40 000            +48.4 mm        +108 mm        47.1%
+```
+
+So the gate sits **+0.3 sigma above the true post-levelling mean, not 2.17**,
+and end to end the shipped gate fires on 100% of fan rays at the measured
+floor RMS - unchanged from before the fix. **And the bias scales with cloud
+density**, so no fixed height threshold can work at all.
+
+> **The deeper conflict, and it is the thing to carry: the floor plane is a
+> lower envelope SO THAT SMALL THINGS STANDING ON THE FLOOR CANNOT BIAS IT.
+> The low channel's entire job is to detect small things standing on the
+> floor. It asks a clutter-rejecting estimator to discriminate at exactly the
+> scale the estimator exists to be blind to. That needs a SECOND,
+> mean-or-median floor reference - not a different constant.**
+
+None of this changes the shipping decision: the channel is OFF and the OFF
+path is bit-exact. It changes what happens to anyone who follows 22.6's
+instructions to turn it back on. `tests/test_low_channel.py` group 8 now puts
+the real estimator in the loop and asserts the limitation.
+
+**DEFECT 2: my own test had the 13.6b flake its docstring claims to avoid.**
+Group 5 asserted `== 0.0` over 4 seeds at 0.9 deg of tilt - which is INSIDE
+the knee. Swept over 40 seeds: 0.5 deg 0/40, 0.7 deg 0/40, **0.9 deg 2/40**,
+1.3 deg 24/40, 1.8 deg 40/40. So the honest mount bound is **0.5 deg**, not
+the "about 1 deg" I wrote and 22.6 repeated. The assertion is now on the two
+ENDS, which are 0/40 and 40/40 and cannot flake; the knee is documented
+rather than asserted, because asserting inside a knee is what went wrong.
+
+**DEFECT 3: turning the sim channel off blinded the policy to SOLID
+obstacles.** `world_gen.low_visible()` is `height > 0 AND height < band_lo`,
+and `band_lo` is randomised to **0.25 m** - so it covered the solid
+33-250 mm class, not just the crossable 4-30 mm clutter my justification
+described. Measured at level 4, 128 envs: **28.9 cells/env in 87.5% of
+rooms**, every one previously visible only via the low channel, 0% of them
+crossable. Expert gate, same seed: bump 12.3 -> 17.8% at level 2, 21.1 ->
+25.0% at level 4; stuck 3.1 -> 9.6% and 7.0 -> 12.5%. Charging collision for
+an obstacle in NEITHER channel is 12.3 with the sign flipped - not a term
+reading -0.0000, but a penalty with no observable antecedent at all.
+
+**The fix needed a split I got wrong on the first attempt**, and the split is
+the useful part:
+
+```
+   0.033-0.070 m   the TRAP. BAND_Z_MIN is 0.070, so the REAL robot really
+                   is blind to it. A real hazard, 30% of FREE_HEIGHT_BANDS
+                   on purpose, and with the channel off what it teaches is
+                   RECOVERY rather than avoidance.        LEFT ALONE.
+   >= 0.070 m      visible on the robot; invisible here ONLY because band_lo
+                   is randomised past it. A SIM ARTEFACT.  LIFTED into band.
+```
+
+My first version lifted both and deleted the trap curriculum outright -
+`sim/tests/test_world_gen.py` caught it within a minute ("well over a quarter
+of rooms hold a trap-window object"). After the split: 18.4 of the 28.9 cells
+go back into the band, the 10.5 that remain are **100% the real trap**, and
+trap-window rooms read 78% against a 28% bar.
+
+**DEFECT 4: neither training gate has been re-run**, and 14.7 makes the
+64-env sanity run mandatory on exactly this trigger - the observation
+changed. 22.8's verified list contains neither. **Do both before the next
+retrain.**
+
+**DEFECT 5: my `verify_fixlists` check was a grep in Python clothing.** It
+asserted `LOW_Z_MIN_M >= 0.050 and LOW_MIN_POINTS >= 3`. Mutation-tested by
+the reviewer and re-confirmed here: setting them to **0.500 and 300** -
+values that make the channel structurally incapable of detecting anything -
+still printed ALL CHECKS PASSED. A one-sided `>=` on a tuning constant can
+only catch it moving one way. It now exercises the gate on both sides
+(rejects below, accepts above, refuses a single return) and the same mutation
+FAILS it.
+
+> **Any `>=` assertion on a tuning constant has this shape. Assert the
+> behaviour on both sides.**
+
+**Stale numbers corrected**: `_accumulate_low`'s docstring claimed "the same
+rule as the main grid" (the main grid paints on one return, this one needs
+three); `test_map_hygiene` said 0.045; `tank_spec_sim` said 0.046-0.070 and
+"0.5 deg" against the test's "1 deg". `sim_server.py` had no `--low-channel`
+flag, so the ON case was unreachable through the console sim; it has one now.
+
+**AND TWO OF MY OWN CLAIMS IN 22.1-22.8 WERE OVERSTATED**, both now corrected
+in place: the "11x" is the best-case open-floor construction and the real
+`TankTask` figure is **2.3-2.5x**; and "45% of firings have no band return
+out to 3 m" conflated two criteria - it is 31-45% within 1.5 m and **14%**
+with the band at its full 3.0 m.
+
+**The single most important qualification, from the replication:** `model_1999`
+barely responds to the phantom field and `model_1999` overturned too.
+**So the low channel explains why `model_3000` is worse and why an
+open-floor straight-line goal fails - it does NOT explain the overturning
+that predates it.** At least one cause is still out there.
+
+### 22.8 VERIFIED, AND WHAT IS NOT
+
+Green after every change, INCLUDING after the 22.10 corrections:
+`run_all_tests.py` **12 passed** (including the new `test_low_channel.py`,
+now 12 groups), `verify_fixlists.py` **127/127** (6 new behavioural
+checks, 4 on the low channel and 2 on the pose-lead coupling), all 5
+`sim/tests`, `test_map_hygiene`, `test_floor_plane`, `test_retrain_fixes`,
+`test_runtime_v3`, `test_runtime_v2` 26/26. `analyse_drive.py` re-run clean on
+all three recent logs, including a pre-`yawp` one so both branches are
+exercised.
+
+Verified by measurement, not by reading: the empty-room false-fire rate
+before and after, through the REAL extractor; the real-log distributions of
+every observation channel against a sim rollout at the trained levels; the
+replay fidelity of 0.031 rad/s that makes the two-checkpoint comparison an
+instrument; the closed-loop before/after on three goals.
+
+**NOT verified: nothing has been driven.** The whole finding is from the
+existing logs, the real extractor and the real policies, on this Mac. The
+drive is item 1.
+
+**And be honest about the size of the claim.** The low channel is measured
+to take a straight-ahead goal from 169 deg of rotation to 15. It is the
+largest measured cause and it explains the specific symptom that was
+reported. It is NOT proven to be the only one - 105 deg of median overshoot
+was measured on carpet and the timing items in 22.7 are real and untouched.
+Five hypotheses on this project have already been killed by a measurement
+after a log pointed the wrong way (15.9 killed three, 16.7 a fourth, 20.13 a
+fifth), and 21.4's own caution applies here unchanged: fix it, drive again,
+re-measure before declaring victory.

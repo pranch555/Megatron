@@ -49,7 +49,7 @@ import world_planner as wp
 import sensor_fan as FAN
 from stall_watch import Escape, StallWatch
 from ray_extractor_v2 import (BAND_Z_MAX, BAND_Z_MIN, N_RAYS, RAY_MAX,
-                              OccupancyGridV2)
+                              OccupancyGridV2, LOW_ENABLED_DEFAULT)
 from safety import STATE_OK, SafetyConfig, SafetyLayer
 from startup_scan import PivotScan
 from step_logger import StepLogger
@@ -116,11 +116,35 @@ DEFAULT_CKPT = "checkpoints/2026-08-24_10-37-12/model_3000.pt"
 # different fault entirely - see ray_extractor_v2._visibility. Do not read
 # the caged number as evidence for this constant.)
 #
-# AND IT IS NOT WHAT model_1999 TRAINED ON. That checkpoint's simulator
-# handed the policy the TRUE pose plus 0.63 deg of drift per episode -
-# noisy, never late (CLAUDE.md 17.2). Predicting the pose forward therefore
-# moves the robot TOWARD the training distribution, not away from it. The
-# pose lag was added to the sim AFTER this checkpoint was trained.
+# WHAT THE TRAINING DISTRIBUTION ACTUALLY IS, and this paragraph has now
+# been wrong once, so read the dates.
+#
+#   model_1999   trained 2026-08-23 04:00, against a sim whose
+#                believed_pose() was the TRUE pose plus 0.63 deg of drift per
+#                episode - noisy, NEVER LATE.
+#   POSE_LAG     added to the sim 2026-08-23 18:54 (S.POSE_LAG_STEPS_RANGE,
+#                40 to 400 ms).
+#   POSE_LEAD_S  added here 2026-08-24 01:21.
+#   model_3000   trained 2026-08-24 10:37, WITH the lag.
+#
+# So the original justification for this constant - "the sim has no lag, so
+# leading moves the robot toward the training distribution" - was true for
+# model_1999 and EXPIRED the moment model_3000 was trained. DEFAULT_CKPT is
+# model_3000. Measured on drive_v3_2026-08-24_01-45-18 with the lead live,
+# the pose reaching the policy is 13-15 ms old against a trained band of 40
+# to 400: the robot is now OVER-LED relative to training, not under-led.
+#
+# KEEP THE LEAD ON ANYWAY, and this is measured rather than argued. A sim
+# sweep with the lag pinned is monotone in the same direction for BOTH
+# checkpoints - model_3000 scores 10.3 deg median overshoot and 1.80
+# flips/m at zero lag against 17.8 and 2.12 at 400 ms - so less lag is
+# strictly better and `--pose-lead 0` would move the wrong way. The lag is a
+# difficulty the sim adds, not a phase the policy learned to rely on.
+#
+# This is CLAUDE.md 18.1 one level in: a default that names a specific
+# artefact goes stale silently, and so does a REASON that names one.
+# `verify_fixlists` 22.9 now ties this constant to S.POSE_LAG_STEPS_RANGE so
+# that moving either one has to re-derive the pair.
 # THE LEAD IS TWO TERMS, AND ONLY ONE OF THEM IS A CONSTANT. The pose the
 # node holds is late by (FAST-LIO's own internal estimator lag) + (how long
 # ago that message ARRIVED). The second half varies enormously with the
@@ -229,6 +253,7 @@ class TankController:
                  scan_on_start: bool = False,
                  scan_kw: Optional[Dict[str, Any]] = None,
                  clock: Callable[[], float] = time.monotonic,
+                 low_channel: bool = LOW_ENABLED_DEFAULT,
                  log: Optional[Callable[[str], None]] = None):
         self.src = source
         self.act = actuator
@@ -248,7 +273,22 @@ class TankController:
         self.commands = CommandQueue()
         self.snapshots = SnapshotBuffer()
         self.arbiter = ModeArbiter()
-        self.grid = OccupancyGridV2(z_min=BAND_Z_MIN, z_max=BAND_Z_MAX)
+        # THE LOW CHANNEL IS OFF BY DEFAULT, 2026-08-24. It was reading the
+        # FLOOR: the band's floor was 0.0 against a measured 0.023 m floor
+        # RMS, so half of every floor return was folded in and three scans
+        # confirmed it. Measured on the real drive logs it fired on 80-96%
+        # of fan readings, median 0.525 m, on 98-100% of the dead-ahead rays,
+        # and it persisted with the tank PARKED. The simulator has no floor
+        # and shows the policy "nothing low within 1.5 m" on 97.3% of fan
+        # rays, so 50 of the 258 observation dims were a constant in
+        # training and a permanent all-around near-field hazard on the
+        # robot. Closed loop on an open floor, goal 2 m straight ahead,
+        # everything else identical: model_3000 rotated 15 deg with the
+        # channel silent and 169 deg with the measured floor profile.
+        # See ray_extractor_v2.LOW_Z_MIN_M.
+        self.low_channel = bool(low_channel)
+        self.grid = OccupancyGridV2(z_min=BAND_Z_MIN, z_max=BAND_Z_MAX,
+                                    low_enabled=self.low_channel)
         c = self.cfg.snapshot()
         # THE SAFETY LAYER MUST AGE TIMESTAMPS ON THE SAME CLOCK THAT MADE
         # THEM. On the robot both are wall time and the default is right. In
@@ -1576,6 +1616,21 @@ def main() -> int:
                          "at W_MAX is 30 deg of rotation the policy cannot "
                          "see, against a measured clean-map overshoot past "
                          "the waypoint bearing of 17 deg median.")
+    ap.add_argument("--low-channel", action="store_true",
+                    help="re-enable the LOW-obstacle channel (obs indices "
+                         "O_LOW..O_REAR, 50 of the 258 dims). OFF by default "
+                         "since 2026-08-24: it was reading the FLOOR. The "
+                         "band's floor was 0.0 against a measured 0.023 m "
+                         "floor RMS, so it fired on 80-96% of fan readings "
+                         "and on 98-100% of the dead-ahead rays, and it kept "
+                         "firing with the tank PARKED, while the simulator "
+                         "shows the policy an empty channel on 97.3% of rays. "
+                         "It is now gated at LOW_Z_MIN_M with a per-cell "
+                         "point count, which is clean on a LEVEL floor and "
+                         "still 94% false at the 1.8 deg of residual mount "
+                         "tilt measured on 2026-08-24. FIX THE MOUNT FIRST, "
+                         "confirm the residual with dump_near_field.py, and "
+                         "only then turn this on.")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--log-dir", default="logs")
     a = ap.parse_args()
@@ -1698,6 +1753,7 @@ def main() -> int:
     logger = StepLogger(a.log_dir,
                         name=time.strftime("drive_v3_%Y-%m-%d_%H-%M-%S.jsonl"))
     ctl = TankController(src, actuator, policy, config=cfg, world=world,
+                         low_channel=a.low_channel,
                          logger=logger, vel_from_wheels=not a.pose_velocity,
                          pose_lead_s=a.pose_lead,
                          scan_on_start=a.scan, log=log)
@@ -1709,11 +1765,27 @@ def main() -> int:
     else:
         log("POSE LEAD : OFF - the policy steers on a pose 139-407 ms old. "
             "See CLAUDE.md 17.2 / POSE_LEAD_S.")
+    if ctl.low_channel:
+        log("LOW CHAN  : ON - gated at LOW_Z_MIN_M with a per-cell point "
+            "count. It is clean on a LEVEL floor and still")
+        log("            94% false at the 1.8 deg residual mount tilt "
+            "measured 2026-08-24. Confirm the residual first.")
+    else:
+        log("LOW CHAN  : OFF - obs O_LOW..O_REAR read 'nothing low within "
+            "1.5 m', which is what the sim shows on 97.3%")
+        log("            of rays. It was reading the FLOOR: 80-96% of fan "
+            "readings, and it fired with the tank PARKED.")
     logger.event("config", node="v3", checkpoint=a.checkpoint,
                  dry_run=bool(a.dry_run), floor_z=("tracked" if a.floor_z is None
                                                    else float(a.floor_z)),
                  vel_from_wheels=ctl.vel_from_wheels,
                  vel_source=a.vel_source, pose_lead_s=ctl.pose_lead_s,
+                 # WHICH observation contract this drive ran under. A log
+                 # that cannot say whether 50 of its 258 input dims were
+                 # live cannot be used to judge the driving - the same
+                 # lesson `vsrc` records in CLAUDE.md 17.3, and the reason
+                 # the floor-in-the-low-channel fault survived unnoticed.
+                 low_channel=ctl.low_channel,
                  scan_on_start=a.scan, **cfg.snapshot())
 
     server = TankServer(ctl.snapshots, ctl.commands, map_source=ctl.map_source,

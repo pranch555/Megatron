@@ -485,6 +485,55 @@ class WorldGen:
             self.map[e] = torch.from_numpy(mp).to(self.device)
             # a fresh calibration error for this episode
             self.band_lo[e] = float(self.rng.uniform(*BAND_LO_RANGE_M))
+            if not S.LOW_CHANNEL_ENABLED:
+                # NOTHING SOLID MAY HIDE UNDER THE BAND WHEN THE LOW CHANNEL
+                # IS OFF. `visible()` is `height >= band_lo`, and band_lo is
+                # randomised up to 0.25 m, so a 70-200 mm "low box" routinely
+                # falls out of the main band. The LOW channel was the
+                # designed mitigation for exactly that - low_visible() is
+                # "anything present but below the band" and its docstring
+                # names the 0.033-0.070 m class that stops the tank dead.
+                #
+                # Switching the channel off without this leaves those cells
+                # SOLID and in NEITHER observation. Measured at level 4, 128
+                # envs: 28.9 cells/env in 87.5% of rooms, every one of them
+                # previously visible only via the low channel, heights 33% in
+                # 33-70 mm, 47% in 70-150, 20% in 150-250 - not one crossable.
+                # Expert gate, same seed: bump 12.3 -> 17.8% at level 2 and
+                # 21.1 -> 25.0% at level 4, stuck 3.1 -> 9.6% and 7.0 ->
+                # 12.5%. After the split below, 18.4 of those 28.9 cells are
+                # lifted back into the band and the 10.5 that remain are
+                # 100% the real 33-70 mm trap.
+                #
+                # Charging collision for an obstacle in neither channel is
+                # CLAUDE.md 12.3 with the sign flipped: not a term that reads
+                # -0.0000, but a penalty with NO observable antecedent at
+                # all. It is unlearnable by construction, so it is variance,
+                # not curriculum. Lifting the cell to band_lo keeps the
+                # obstacle exactly where it is and makes it perceivable;
+                # crossable clutter (below GROUND_CLEARANCE_M) is untouched
+                # because it is harmless.
+                # ONLY THE SIM-ONLY HALF. The split matters and the first
+                # version of this got it wrong by lifting both.
+                #
+                #   0.033-0.070 m   the TRAP. The robot's band floor is
+                #                   BAND_Z_MIN 0.070, so this class is
+                #                   genuinely invisible to the real main fan.
+                #                   It is a real hazard the real robot really
+                #                   cannot see, it is 30% of FREE_HEIGHT_BANDS
+                #                   on purpose, and what it teaches with the
+                #                   low channel off is RECOVERY rather than
+                #                   avoidance. LEFT ALONE.
+                #   >= 0.070 m      visible on the robot, and invisible here
+                #                   only because band_lo is randomised up to
+                #                   0.25 m. That is a SIM ARTEFACT, and with
+                #                   the low channel off nothing can see it at
+                #                   all. LIFTED into the band.
+                h = self.height_static[e]
+                hide = (h >= S.BAND_Z_MIN) & (h < self.band_lo[e])
+                if bool(hide.any()):
+                    self.height_static[e] = torch.where(
+                        hide, torch.full_like(h, float(self.band_lo[e])), h)
             self.room[e] = torch.tensor(room, dtype=torch.long,
                                         device=self.device)
 

@@ -131,6 +131,19 @@ class Drive:
         self.mode = np.array([s.get("mode", "") for s in steps])
         self.state = np.array([s.get("state", "") for s in steps])
         self.uyaw = np.unwrap(self.yaw)
+        # THE POSE THE POLICY ACTUALLY STEERS ON. `yaw` is FAST-LIO's raw
+        # output; `yawp` is that advanced by POSE_LEAD_S plus the measured
+        # odom arrival age, and it is `yawp` that reaches the policy, the
+        # planner and the arrival check (control_node_v3._lead_pose). Section
+        # 4 used to measure `yaw` while its own title said it measured the
+        # pose the policy steers on, and CLAUDE.md 21.3 then concluded the
+        # pose age was "inside what model_3000 learned against" from the
+        # wrong number. Both are reported now, and which is which is stated.
+        _yp = [s.get("yawp") for s in steps]
+        self.has_yawp = any(z is not None for z in _yp)
+        self.uyawp = (np.unwrap(np.array([self.yaw[i] if z is None else z
+                                          for i, z in enumerate(_yp)], float))
+                      if self.has_yawp else None)
         self.v_cmd = 0.5 * (self.wl + self.wr) * R_WHEEL
         self.w_cmd = (self.wr - self.wl) * R_WHEEL / TRACK
         n_fan = FAN.N_FAN
@@ -173,11 +186,15 @@ class Drive:
         # centred yaw rate from the pose: unbiased in TIME, unlike a trailing
         # difference, which matters for the lag estimate in section 4
         self.w_pose = np.full(len(steps), np.nan)
+        self.w_pose_led = np.full(len(steps), np.nan)
         h = 5
         for i in range(h, len(steps) - h):
             dt = self.t[i + h] - self.t[i - h]
             if 0.0 < dt < 1.0:
                 self.w_pose[i] = (self.uyaw[i + h] - self.uyaw[i - h]) / dt
+                if self.uyawp is not None:
+                    self.w_pose_led[i] = ((self.uyawp[i + h]
+                                           - self.uyawp[i - h]) / dt)
 
     def auto_segments(self, min_len=100):
         idx = np.where((self.mode == "AUTO") | (self.mode == "EXPLORE"))[0]
@@ -391,6 +408,59 @@ def sec_overshoot(d, clean=0.35):
                   f"the deg/m in the header.")
 
 
+def _lag_scan(d, wa, max_lag_steps, label):
+    """Cross-correlate the encoder rate against a pose-differenced rate over a
+    SIGNED lag sweep, and report per segment.
+
+    THE SWEEP RUNS NEGATIVE, and that is not cosmetic. It used to be
+    `range(max_lag_steps + 1)`, so it could only ever find the pose LAGGING
+    the encoder. Since 2026-08-24 the node predicts the pose FORWARD
+    (POSE_LEAD_S plus the measured arrival age), which can leave it FRESHER
+    than the encoder rate - a negative lag - and a one-sided sweep reports
+    that as 0 ms with a mediocre correlation instead of as an over-lead. The
+    tool could not see the thing it exists to measure.
+    """
+    print(f"\n     {label}")
+    print("     segment            peak lead   corr   gain   verdict")
+    good = []
+    for a, b in d.auto_segments():
+        wo, w_a = d.w[a:b + 1], wa[a:b + 1]
+        lags = list(range(-max_lag_steps, max_lag_steps + 1))
+        cs = []
+        for lag in lags:
+            # lag > 0: the pose trails the encoder. lag < 0: it leads.
+            if lag >= 0:
+                o, aa = wo[:len(wo) - lag] if lag else wo, w_a[lag:] if lag else w_a
+            else:
+                m = -lag
+                o, aa = wo[m:], w_a[:len(w_a) - m]
+            k = ~np.isnan(aa) & ~np.isnan(o)
+            cs.append(np.corrcoef(o[k], aa[k])[0, 1] if k.sum() > 100
+                      else np.nan)
+        cs = np.array(cs)
+        if np.all(np.isnan(cs)):
+            continue
+        pi = int(np.nanargmax(cs))
+        p = lags[pi]
+        dt = np.median(np.diff(d.t[a:b + 1]))
+        interior = 0 < pi < len(lags) - 1
+        if p >= 0:
+            o, aa = wo[:len(wo) - p] if p else wo, w_a[p:] if p else w_a
+        else:
+            m = -p
+            o, aa = wo[m:], w_a[:len(w_a) - m]
+        kk = ~np.isnan(aa) & ~np.isnan(o)
+        gain = np.polyfit(o[kk], aa[kk], 1)[0] if kk.sum() > 100 else np.nan
+        ms = p * dt * 1000.0
+        verdict = "usable" if interior and cs[pi] > 0.85 else (
+            "AT BOUNDARY - artefact" if not interior else "corr too low")
+        print(f"     {d.t[a]:6.0f}-{d.t[b]:<6.0f}s      {ms:6.0f} ms  "
+              f"{cs[pi]:.3f}  {gain:5.2f}   {verdict}")
+        if verdict == "usable":
+            good.append(ms)
+    return good
+
+
 def sec_pose_lag(d, max_lag_steps=30):
     print("\n4. HOW OLD IS THE POSE THE POLICY STEERS ON?")
     print("   obs 14 is the encoder rate, ~75 ms old. The pose-differenced")
@@ -398,44 +468,48 @@ def sec_pose_lag(d, max_lag_steps=30):
     print("   that 75 ms. A peak at the EDGE of the sweep is a window")
     print("   artefact - a steady spin correlates at every lag - and is")
     print("   reported as untrustworthy rather than used.")
-    print("\n     segment            peak lead   corr   gain   verdict")
-    good = []
-    for a, b in d.auto_segments():
-        wo, wa = d.w[a:b + 1], d.w_pose[a:b + 1]
-        cs = []
-        for lag in range(max_lag_steps + 1):
-            o = wo[:len(wo) - lag] if lag else wo
-            aa = wa[lag:] if lag else wa
-            k = ~np.isnan(aa)
-            cs.append(np.corrcoef(o[k], aa[k])[0, 1] if k.sum() > 100
-                      else np.nan)
-        cs = np.array(cs)
-        if np.all(np.isnan(cs)):
-            continue
-        p = int(np.nanargmax(cs))
-        dt = np.median(np.diff(d.t[a:b + 1]))
-        interior = 0 < p < max_lag_steps
-        k = ~np.isnan(wa)
-        o = wo[:len(wo) - p] if p else wo
-        aa = wa[p:] if p else wa
-        kk = ~np.isnan(aa)
-        gain = np.polyfit(o[kk], aa[kk], 1)[0] if kk.sum() > 100 else np.nan
-        ms = p * dt * 1000.0
-        verdict = "usable" if interior and cs[p] > 0.85 else (
-            "AT BOUNDARY - artefact" if not interior else "corr too low")
-        print(f"     {d.t[a]:6.0f}-{d.t[b]:<6.0f}s      {ms:6.0f} ms  "
-              f"{cs[p]:.3f}  {gain:5.2f}   {verdict}")
-        if verdict == "usable":
-            good.append(ms)
+    print("   TWO POSES ARE MEASURED. `yaw` is FAST-LIO raw; `yawp` is what")
+    print("   the policy, the planner and the arrival check actually read")
+    print("   (control_node_v3._lead_pose). Reading `yaw` and calling it the")
+    print("   pose the policy steers on is how CLAUDE.md 21.3 concluded the")
+    print("   pose age was in-distribution when the led pose is far fresher.")
+    good = _lag_scan(d, d.w_pose, max_lag_steps,
+                     "RAW pose (`yaw`) - what FAST-LIO published:")
+    if d.has_yawp:
+        led = _lag_scan(d, d.w_pose_led, max_lag_steps,
+                        "LED pose (`yawp`) - WHAT THE POLICY STEERS ON:")
+        if led:
+            lo = min(led) + S_WINDOW * 500
+            hi = max(led) + S_WINDOW * 500
+            print(f"\n     => POSE AGE AT THE POLICY, after the lead: "
+                  f"{lo:.0f} to {hi:.0f} ms")
+            print(f"        Compare S.POSE_LAG_STEPS_RANGE, the band the sim "
+                  f"TRAINS: 40 to 400 ms.")
+            if hi < 40.0:
+                print(f"        OVER-LED: the policy is being handed a pose "
+                      f"FRESHER than anything it")
+                print(f"        trained on. Benign in sim (less lag measures "
+                      f"strictly better) but it is")
+                print(f"        a distribution gap, and a one-sided sweep "
+                      f"could not have shown it.")
+    else:
+        print("\n     (no `yawp` in this log - pre-2026-08-24. The number "
+              "below is the RAW pose,")
+        print("      which is NOT what the policy steers on if a pose lead "
+              "was in force.)")
     if good:
-        print(f"\n     usable leads {', '.join(f'{m:.0f}' for m in good)} ms, "
-              f"+ half the {S_WINDOW * 1000:.0f} ms encoder window")
-        print(f"     => POSE AGE AT THE POLICY "
+        print(f"\n     RAW usable leads {', '.join(f'{m:.0f}' for m in good)} "
+              f"ms, + half the {S_WINDOW * 1000:.0f} ms encoder window")
+        # LABELLED "RAW", not "at the policy". This is FAST-LIO's own
+        # lateness, which is the right input for FITTING POSE_LEAD_S and the
+        # wrong number to compare against S.POSE_LAG_STEPS_RANGE. The led
+        # block above is the one to compare.
+        print(f"     => RAW POSE AGE (what the lead has to cancel) "
               f"{min(good) + S_WINDOW * 500:.0f} to "
               f"{max(good) + S_WINDOW * 500:.0f} ms")
         print(f"        at W_MAX {S.W_MAX} rad/s that is "
               f"{math.degrees(S.W_MAX * (np.mean(good) / 1000 + S_WINDOW / 2)):.0f}"
-              f" deg of rotation it cannot see")
+              f" deg of rotation FAST-LIO is behind by")
     else:
         print("\n     no segment gave a trustworthy peak. Do not read a lag "
               "out of this log.")

@@ -389,6 +389,10 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--token", default="")
     ap.add_argument("--speed", type=float, default=1.0)
+    ap.add_argument("--low-channel", action="store_true",
+                    help="enable the LOW-obstacle channel. OFF by default, "
+                         "matching the node: on the robot it was reading the "
+                         "FLOOR. See ray_extractor_v2.LOW_Z_MIN_M.")
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--no-scan", action="store_true",
                     help="skip the startup pivot scan (starts with a blank map)")
@@ -432,6 +436,12 @@ def main() -> int:
     cfg = RuntimeConfig(speed_scale=a.speed)
     ctl = TankController(src, act, policy, config=cfg, world=world,
                          vel_from_wheels=True,
+                         # Same switch as the node, so the console sim can
+                         # reproduce the ON case. Without it the ON path was
+                         # unreachable here and every console run silently
+                         # got an empty low channel while the node had a
+                         # flag for it. See ray_extractor_v2.LOW_Z_MIN_M.
+                         low_channel=a.low_channel,
                          # THE POSE LEAD MUST MATCH THE POSE'S ACTUAL AGE,
                          # and here it is known exactly rather than measured.
                          # SimSource publishes the CURRENT pose at ODOM_HZ,

@@ -1358,9 +1358,19 @@ class TankTask:
         # already at max range and simply re-clips.
         rs = self.range_scale.unsqueeze(1)
         r = (r * rs / S.RAY_MAX_M).clamp(0.0, 1.0)
-        lo = self.grid.low_rays(self.dyn.x, self.dyn.y, self.dyn.yaw,
-                                self._angles)
-        lo = (lo * rs / S.LOW_RAY_MAX_M).clamp(0.0, 1.0)
+        if S.LOW_CHANNEL_ENABLED:
+            lo = self.grid.low_rays(self.dyn.x, self.dyn.y, self.dyn.yaw,
+                                    self._angles)
+            lo = (lo * rs / S.LOW_RAY_MAX_M).clamp(0.0, 1.0)
+        else:
+            # "nothing low within LOW_RAY_MAX", which is what the robot's
+            # extractor now reports on every ray. The channel is OFF on both
+            # sides because the deployed one was reading the FLOOR; see
+            # S.LOW_CHANNEL_ENABLED for the measurements and for the ordered
+            # list of what has to be true before it comes back. Built here
+            # rather than skipped so the observation LAYOUT never changes and
+            # every checkpoint stays loadable.
+            lo = torch.ones_like(r)
         if self.ray_noise_std > 0.0:
             noise = torch.randn_like(r) * (self.ray_noise_std / S.RAY_MAX_M)
             r = torch.where(r < 1.0, (r + noise).clamp(0.0, 1.0), r)
