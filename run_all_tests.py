@@ -1,10 +1,10 @@
 """Run every verification suite and report a single verdict.
 
 On the dev machine (Windows, plain python with torch):
-    python C:/simTankJetson/run_all_tests.py
+    python C:/Megatron/run_all_tests.py
 
 On the Jetson, after copying the tree over:
-    python3 ~/simTankJetson/run_all_tests.py
+    python3 ~/Megatron/run_all_tests.py
 
 Nothing here needs Isaac Sim to be running, but test_runtime.py and
 test_integration.py DO need C:/tank_rl on the same machine (they compare
@@ -43,6 +43,9 @@ TESTS = [
      "the browser half: assets, JS syntax, map decoder vs python", []),
     ("test_steering_response.py",
      "bench script: encoder maths, and deadband vs gain vs slip", []),
+    ("test_stall_watch.py",
+     "stall detection and the bounded escape, replayed against real drives",
+     []),
 ]
 
 
