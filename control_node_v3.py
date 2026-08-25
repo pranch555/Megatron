@@ -47,6 +47,7 @@ import numpy as np
 
 import world_planner as wp
 import sensor_fan as FAN
+from cloud_map import CloudMap, VOXEL_M as CLOUD_VOXEL_M
 from stall_watch import Escape, StallWatch
 from ray_extractor_v2 import (BAND_Z_MAX, BAND_Z_MIN, N_RAYS, RAY_MAX,
                               OccupancyGridV2, LOW_ENABLED_DEFAULT)
@@ -255,6 +256,7 @@ class TankController:
                  scan_kw: Optional[Dict[str, Any]] = None,
                  clock: Callable[[], float] = time.monotonic,
                  low_channel: bool = LOW_ENABLED_DEFAULT,
+                 cloud_map: Optional[CloudMap] = None,
                  log: Optional[Callable[[str], None]] = None):
         self.src = source
         self.act = actuator
@@ -293,6 +295,16 @@ class TankController:
         self._route_t = -1e9
         self.grid = OccupancyGridV2(z_min=BAND_Z_MIN, z_max=BAND_Z_MAX,
                                     low_enabled=self.low_channel)
+        # THE LIDAR'S OWN MAP, FOR A HUMAN, AND FOR NOTHING ELSE. The grid
+        # above keeps the 0.07-0.35 m band and throws the rest of every scan
+        # away, which is right for the policy and useless for a person: a
+        # room is legible from its floor, its ceiling, the tops of its
+        # tables and the whole of the person standing in it. CloudMap keeps
+        # all of that, in 3-D, and NOTHING STEERS ON IT - it is read by the
+        # web server and by no other caller in this file. `None` disables it
+        # outright (--no-cloud), which is the switch to reach for if the
+        # `cloudm` stage in the `tms` table ever costs more than it is worth.
+        self.cloud = cloud_map
         c = self.cfg.snapshot()
         # THE SAFETY LAYER MUST AGE TIMESTAMPS ON THE SAME CLOCK THAT MADE
         # THEM. On the robot both are wall time and the default is right. In
@@ -353,15 +365,28 @@ class TankController:
 
     # -- what the web server reads ------------------------------------------
 
-    def map_source(self) -> List[Tuple[int, Dict[str, Any], bytes]]:
+    def map_source(self, cursors: Optional[Dict[str, int]] = None
+                   ) -> List[Tuple[int, Dict[str, Any], bytes]]:
         """Every map layer that has something new, newest revision each.
 
         A LIST, not the single tuple this used to return. webserver.py accepts
         either and keys its "already sent" bookkeeping on header["layer"], so
         an older caller passing a bare tuple still works.
+
+        `cursors` is THIS CLIENT'S {layer: last_rev_sent}, which webserver.py
+        passes because this method declares a parameter for it. The two grid
+        layers ignore it and ship whole; the CLOUD layer is append-only and
+        megabytes, so it ships the tail this client is missing. Everything
+        after the first frame is a few hundred voxels.
         """
         with self._map_lock:
-            return list(self._map_cache.values())
+            out = list(self._map_cache.values())
+        if self.cloud is not None:
+            cur = 0 if not cursors else int(cursors.get("cloud", 0))
+            d = self.cloud.delta(cur)
+            if d is not None:
+                out.append(d)
+        return out
 
     def _refresh_map_cache(self) -> None:
         if self.world.rev != self._map_cached_rev:
@@ -460,8 +485,20 @@ class TankController:
 
                 cloud = self.src.take_cloud()
                 self._stage["grid"] = self._stage["rays"] = 0.0
-                self._stage["world"] = 0.0
+                self._stage["world"] = self._stage["cloudm"] = 0.0
                 if cloud is not None:
+                    # DISPLAY ONLY, and it is a HANDOFF, not the work: this
+                    # copies the scan and wakes a daemon thread. Folding it
+                    # in costs 2-3 ms, which is a seventh of a control period
+                    # spent on something no policy reads, and this loop has
+                    # already been ruined once by a display-irrelevant 100 ms
+                    # on the control thread (CLAUDE.md 21.4). Measured here at
+                    # 0.024 ms median, 0.12 ms worst. Nothing downstream reads
+                    # self.cloud.
+                    if self.cloud is not None:
+                        _t = _mark()
+                        self.cloud.submit(cloud, (x, y))
+                        self._stage["cloudm"] = _mark() - _t
                     _t = _mark()
                     self.grid.update(cloud, (x, y), yaw)
                     self._obs_rev += 1
@@ -1164,6 +1201,14 @@ class TankController:
             self._map_cached_rev = -1
             self._note = "map cleared"
             return Ack(True, name)
+        if name == "clear_cloud":
+            if self.cloud is None:
+                return Ack(False, name, reason="the cloud layer is off")
+            # Bumps the epoch, so every connected console is told to throw
+            # its copy away rather than splicing the new room onto the old.
+            self.cloud.clear()
+            self._note = "point cloud cleared"
+            return Ack(True, name)
         if name == "import_cloud":
             return self._cmd_import_cloud(cmd)
 
@@ -1374,6 +1419,26 @@ def robot_caps() -> Dict[str, Any]:
         "speed_scale": {"min": MIN_SPEED_SCALE, "max": MAX_SPEED_SCALE},
         "modes": list(MODES),
     }
+
+
+def cloud_caps(cloud: Optional[CloudMap]) -> Dict[str, Any]:
+    """What the console needs to know about the point-cloud layer.
+
+    Same rule as the rest of `hello`: the browser is told the voxel size, the
+    height clamps and the cap rather than assuming them, because a frontend
+    that assumes a resolution draws a room the right shape and the wrong size
+    and looks entirely normal doing it (CLAUDE.md 13.7 item 4).
+
+    `enabled: false` is a real answer and the console must render it as one:
+    an empty 3-D view with no explanation is indistinguishable from a LiDAR
+    that has stopped publishing.
+    """
+    if cloud is None:
+        return {"enabled": False}
+    return {"enabled": True, "voxel_m": cloud.res,
+            "z_min_m": cloud.z_min, "z_max_m": cloud.z_max,
+            "max_range_m": cloud.max_range_m,
+            "min_hits": cloud.min_hits, "max_voxels": cloud.max_voxels}
 
 
 # ---------------------------------------------------------------------------
@@ -1685,6 +1750,18 @@ def main() -> int:
                          "tilt measured on 2026-08-24. FIX THE MOUNT FIRST, "
                          "confirm the residual with dump_near_field.py, and "
                          "only then turn this on.")
+    ap.add_argument("--no-cloud", action="store_true",
+                    help="do not build the 3-D LiDAR point cloud the console "
+                         "can switch to. It is DISPLAY ONLY - nothing steers "
+                         "on it - and it is the one thing in this loop that "
+                         "exists purely to be looked at, so it is the first "
+                         "thing to turn off if the `cloudm` stage in the "
+                         "`tms` table ever costs more than it is worth.")
+    ap.add_argument("--cloud-voxel", type=float, default=CLOUD_VOXEL_M,
+                    help=f"point-cloud voxel size in metres (default "
+                         f"{CLOUD_VOXEL_M}). Halving it QUADRUPLES the voxel "
+                         "count for the same room, so it costs memory and "
+                         "wire, not just detail.")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--log-dir", default="logs")
     a = ap.parse_args()
@@ -1806,8 +1883,9 @@ def main() -> int:
 
     logger = StepLogger(a.log_dir,
                         name=time.strftime("drive_v3_%Y-%m-%d_%H-%M-%S.jsonl"))
+    cloud_map = None if a.no_cloud else CloudMap(res=a.cloud_voxel)
     ctl = TankController(src, actuator, policy, config=cfg, world=world,
-                         low_channel=a.low_channel,
+                         low_channel=a.low_channel, cloud_map=cloud_map,
                          logger=logger, vel_from_wheels=not a.pose_velocity,
                          pose_lead_s=a.pose_lead,
                          scan_on_start=a.scan, log=log)
@@ -1829,7 +1907,14 @@ def main() -> int:
             "1.5 m', which is what the sim shows on 97.3%")
         log("            of rays. It was reading the FLOOR: 80-96% of fan "
             "readings, and it fired with the tank PARKED.")
+    if ctl.cloud is not None:
+        log(f"CLOUD MAP : ON at {ctl.cloud.res * 100:.0f} cm voxels - the "
+            "console's third layer, DISPLAY ONLY. Nothing steers on it.")
+    else:
+        log("CLOUD MAP : OFF (--no-cloud). The console's Cloud view will be "
+            "empty and will say so.")
     logger.event("config", node="v3", checkpoint=a.checkpoint,
+                 cloud_voxel_m=(ctl.cloud.res if ctl.cloud else None),
                  dry_run=bool(a.dry_run), floor_z=("tracked" if a.floor_z is None
                                                    else float(a.floor_z)),
                  vel_from_wheels=ctl.vel_from_wheels,
@@ -1844,7 +1929,8 @@ def main() -> int:
 
     server = TankServer(ctl.snapshots, ctl.commands, map_source=ctl.map_source,
                         host=a.host, port=a.port, token=a.token,
-                        caps=dict(robot_caps(), policy=policy_kind), log=log)
+                        caps=dict(robot_caps(), policy=policy_kind,
+                                  cloud=cloud_caps(ctl.cloud)), log=log)
     server.start()
     print(f"\n  OPEN THIS ON YOUR LAPTOP OR PHONE:  {server.url}\n")
     # NOT A STATUS. This is a one-shot banner printed before the loop even
@@ -1860,6 +1946,8 @@ def main() -> int:
     finally:
         server.stop()
         logger.close()
+        if ctl.cloud is not None:
+            ctl.cloud.close()
         src.shutdown()
     print(f"\n  stopped: {reason} after {ctl.step} steps")
     return 0

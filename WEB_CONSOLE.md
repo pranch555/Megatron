@@ -64,10 +64,20 @@ doorway; click anywhere and the tank drives there.
 **What is real in that and what is not.** Real: `TankController`, the mode
 arbiter, `RuntimeConfig`, the whole command set, `world_map`, `world_planner`,
 `ray_extractor_v2`, `safety.py`, the web server and every byte of the
-frontend. Fake: the room, the LiDAR (a 2D ray cast that does model the
-157.5 deg rear blind arc), and the chassis (first-order wheel lag into the
-measured yaw gain). **It proves the software works end to end. It says nothing
-about how the policy behaves on a real floor.**
+frontend. Fake: the room, the LiDAR (a 2D ray cast extruded to the height of
+whatever it hit, which does model the 157.5 deg rear blind arc), and the
+chassis (first-order wheel lag into the measured yaw gain). **It proves the
+software works end to end. It says nothing about how the policy behaves on a
+real floor.**
+
+The fake LiDAR returns full-height structure and the floor between here and
+there, so the **Cloud** view can be exercised without carrying a tank into a
+room. Every one of those extra points falls outside the 0.07 to 0.35 m band
+that both `OccupancyGridV2.update` and `_visibility` filter on, so the policy
+path is unaffected - and `tests/test_cloud_map.py` group 9 asserts that by
+running the grid both ways on the same seed and comparing the codes, the rays,
+the validity flags and the low channel bit for bit, rather than by saying so
+here.
 
 **The pilot is the real policy.** `sim_server.py` defaults `--checkpoint` to
 `tank_api.DEPLOYED_CKPT`, the same 258-dim policy `control_node_v3.py` drives
@@ -105,6 +115,8 @@ ros2 launch fast_lio mapping.launch.py config_file:=unilidar_l2.yaml
 --no-scan                      skip the startup pivot
 --dry-run                      run everything, drive nothing
 --pose-velocity                differentiate the pose instead of the wheels
+--no-cloud                     do not build the 3-D LiDAR point cloud layer
+--cloud-voxel 0.04             its resolution; halving it quadruples the count
 ```
 
 Everything else an operator might change is **not** a flag, deliberately. Per
@@ -174,6 +186,53 @@ the map file. This is the main containment for testing.
 
 The "never looked at" colour matters more than it sounds. Drawing unobserved
 space as clear is how an operator sends the tank into a wall it has not seen.
+
+### The third map: what the LiDAR actually sees
+
+**Map / Cloud**, top right. The two grids above are the tank's OPINIONS - one
+says where it may drive, the other says what its rays read right now. Both are
+2-D, both keep only the 0.07 to 0.35 m band, and both throw away the floor, the
+ceiling, the tops of the tables and everything above knee height.
+
+The **Cloud** view is the raw thing: every return the LiDAR has made, at every
+height, voxelised at 4 cm and kept. It is what rviz shows, and it is the
+quickest way to answer "is the sensor seeing the room at all", because it is
+the only view with nothing filtered out of it.
+
+**Nothing steers on it.** It is built on its own thread, read by the web server
+and by nothing else, and no policy, planner or safety check has ever seen it.
+Do not read a good cloud as evidence that the tank can drive.
+
+| | |
+|---|---|
+| drag | orbit |
+| two fingers, or shift-drag | slide across the floor |
+| pinch or scroll | zoom |
+| tap | set a goal, on the floor under your finger |
+| **Top** | straight down - the same orientation as the map, x right, y up |
+| **Side** | eye level |
+| **Ceiling** | hide everything above a height. This is the one to reach for: looking down at a room whose ceiling is mapped shows you the ceiling |
+
+Colour is height above the floor, with the key bottom left. The point size,
+the colour mode, **Fit** and **Forget the cloud** are on the Map tab.
+
+Three things it is worth knowing:
+
+- **It only grows.** Nothing decays, because it is not a driving map and a
+  smear that has been driven through is still evidence of where the tank has
+  been. `Forget the cloud` is the reset.
+- **A voxel needs two scans.** One return can be a dust mote or a reflection
+  off a glossy floor, and nothing here ever expires, so speckle would
+  accumulate forever. Two scans costs a tenth of a second.
+- **It is streamed as a tail, not re-sent.** A published voxel is never
+  unpublished, so each browser is sent only what it does not have. A room
+  costs a couple of hundred kB once; after that it is a few hundred voxels a
+  frame. A phone joining an hour in pays for the room once.
+
+`--no-cloud` turns it off on either the robot or the simulator, and the view
+then says so rather than showing an empty black rectangle. `--cloud-voxel`
+changes the resolution; halving it QUADRUPLES the voxel count for the same
+room, so it costs memory and wire, not just detail.
 
 ### Two maps, and why you want both on screen
 
@@ -295,12 +354,14 @@ New:
 |---|---|
 | `tank_api.py` | the boundary: modes, `RuntimeConfig`, `CommandQueue`, `ModeArbiter`, snapshots. Pure stdlib, no numpy or torch |
 | `world_map.py` | the persistent dock-frame map, RLE wire format, `.npz` persistence, `.pcd` / `.ply` / `.npy` / `.xyz` readers |
+| `cloud_map.py` | the LiDAR's own 3-D map: voxel accumulation on a worker thread, the append-only wire format, and the epoch that makes a stale cursor unrepresentable |
 | `world_planner.py` | routes over the whole map, every refusal with a reason, frontier picking |
 | `webserver.py` | RFC 6455 and static files, python standard library only |
 | `control_node_v3.py` | the loop, rebuilt to the seams |
 | `sim_server.py` | the whole thing against a fake tank, on any laptop |
 | `web/` | the console: `index.html`, `style.css`, `app.js`, manifest, service worker, icons |
 | `tests/test_web_console.py` | arbiter, config, map, planner, websocket |
+| `tests/test_cloud_map.py` | the cloud layer, and the proof that none of it reaches the policy |
 | `tests/test_frontend.py` + `tests/js_harness.mjs` | assets, JS syntax, and the browser's decoder against python's encoder |
 
 Unchanged: `control_node_v2.py`, `control_node.py`, `safety.py`,
@@ -314,8 +375,8 @@ web server uses none of them.
 
 ## 8. What was verified here, and what was not
 
-Verified on this machine, `python run_all_tests.py`, **10 suites, 0 failures**,
-including the six that already existed:
+Verified on this machine, `python run_all_tests.py`, **14 suites, 0 failures**,
+plus `verify_fixlists.py` at **140/140**:
 
 - the mode arbiter: estop latches and refuses transitions, the manual
   heartbeat expires to zero, clearing an estop lands in IDLE not MANUAL
@@ -333,7 +394,23 @@ including the six that already existed:
   reassembled, client pings ponged, bad JSON answered not fatal, path
   traversal blocked, the token enforced on both endpoints
 - **the browser's own `app.js`, run under node with a stub DOM, decoding a map
-  python encoded**, cells and image row order both exact
+  python encoded**, cells and image row order both exact - and the same for
+  the point cloud, whose decoder agrees with `cloud_map.decode_vox16` to under
+  0.1 mm. Its silent failure is the half voxel: an index is a corner and a
+  point is a centre, and a decoder that forgets the `+ 0.5` draws the whole
+  room 2 cm south-west of where it is, at every zoom, looking entirely correct
+- **the cloud layer end to end over a real socket**: 44 frames, 17 255 voxels
+  sent against a robot total of 17 255, so **zero duplicates** - the
+  append-only tail is exact - and a z range of -0.02 to 1.98 m, which is the
+  room's real height rather than the 28 cm band
+- **the cloud layer is off the control thread**: `submit()` measured at
+  0.024 ms median and 0.12 ms worst against 2.7 ms to fold the same 20 000
+  point scan in. A display feature does not get to spend a seventh of a
+  control period (CLAUDE.md 21.4)
+- **the console rendered in a real browser**, laptop and phone viewports: the
+  cloud view orbits, zooms, frames the room on entry, clips at the ceiling
+  slider, and a tap on the floor in the 3-D view set a goal at (3.13, 0.95),
+  planned, drove it and arrived. No page errors in any pass
 - controller arbitration against a fake robot: the startup pivot outranks IDLE
   (it did not at first, so the scan silently never ran and the "Spin and scan"
   button silently did nothing), ESTOP outranks the pivot, plain IDLE drives
@@ -356,9 +433,19 @@ Not verified here, and it needs the robot:
 
 ## 9. Known limits, stated rather than discovered later
 
-- **The map is sent whole, not as deltas.** A room-sized map RLEs to a couple
-  of kB and at 2 Hz that is nothing on a LAN. A 40 m warehouse would want
-  deltas, and they are not built.
+- **The two GRID layers are sent whole, not as deltas.** A room-sized map RLEs
+  to a couple of kB and at 2 Hz that is nothing on a LAN. A 40 m warehouse
+  would want deltas for those two, and they are not built. The cloud layer is
+  the exception and had to be: it is megabytes, so it streams as a tail.
+- **The cloud never decays and has a hard cap.** 400 000 voxels, about four
+  times what a room this size settles at. Reaching it is reported - the panel
+  says how many were refused - and it means something is wrong upstream, not
+  that the room is large: a drifting estimator or a loose LiDAR mount smears
+  the same wall across dozens of positions. `Forget the cloud` and look at the
+  mount.
+- **The browser holds the cloud on the GPU and nowhere else.** One buffer,
+  allocated for the robot's whole cap, addressed by voxel ordinal. A browser
+  with no WebGL gets a message saying so rather than an empty rectangle.
 - **No authentication by default.** `--token` is a shared secret checked on
   both the websocket and the REST endpoints. It is not TLS and does not
   pretend to be. Turn it on the moment the Jetson is on a network with anyone

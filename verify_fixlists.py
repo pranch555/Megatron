@@ -1430,6 +1430,128 @@ check("22.11", "the node's field cadence IS the simulator's, so the robot's "
       f"node {_CN.FIELD_REBUILD_S} s, sim REPLAN_PERIOD_S "
       f"{S.REPLAN_PERIOD_S} s. Not a new constant - an imported one")
 
+# ---------------------------------------------------------------------------
+# 24.1  THE LIDAR CLOUD LAYER - display only, and off the control thread
+# ---------------------------------------------------------------------------
+# A third console layer: every LiDAR return, at every height, voxelised and
+# kept, which is what rviz shows and what the two driving grids deliberately
+# throw away. Two properties have to hold and neither is readable from the
+# prose: it must not cost the control thread, and it must not be able to reach
+# the policy.
+import cloud_map as _CM
+import webserver as _WS
+
+head("24.1  the LiDAR cloud layer")
+
+_cm_v = _CM.CloudMap(res=0.05, min_hits=1)
+_cm_v.add(_np.array([[1.01, 2.02, 0.50], [1.02, 2.01, 0.51]], _np.float32))
+_pt_v = _cm_v.points()[0]
+check("24.1", "a voxel decodes to its CENTRE at both ends of the wire",
+      abs(_pt_v[0] - 1.025) < 1e-6 and abs(_pt_v[1] - 2.025) < 1e-6,
+      "an index is a corner and a point is a centre; dropping the half voxel "
+      "draws the whole room 2 cm south-west of where it is, at every zoom, "
+      "looking entirely correct")
+
+# THE CONTROL THREAD. Folding a 20 000-point scan in costs 2-3 ms - a seventh
+# of a 20 ms period - on a robot whose worst measured driving fault was 100 ms
+# of planner on the control thread with the motor board latched (CLAUDE.md
+# 21.4, 22.12). submit() must hand it off, not do it.
+_scan_v = _np.random.default_rng(2).normal(0, 1.0, (20000, 3)).astype(_np.float32)
+_scan_v[:, 2] = _np.abs(_scan_v[:, 2]) * 0.5
+_cm_t = _CM.CloudMap(res=0.05, min_hits=1)
+_t_sub = 0.0
+for _k in range(8):
+    _t0 = _time.perf_counter()
+    _cm_t.submit(_scan_v, (0.0, 0.0))
+    _t_sub = max(_t_sub, _time.perf_counter() - _t0)
+    _time.sleep(0.008)
+_t_inl = _time.perf_counter()
+_cm_t.add(_scan_v, (0.0, 0.0))
+_t_inl = _time.perf_counter() - _t_inl
+_cm_t.close()
+check("24.1", "the cloud layer is OFF the control thread - submit() hands "
+      "the scan over and returns",
+      _t_sub < 1e-3 and _t_sub < _t_inl,
+      f"submit {_t_sub * 1e3:.2f} ms against {_t_inl * 1e3:.2f} ms to fold "
+      f"the same scan in. A display layer does not get to spend a control "
+      f"period")
+
+# THE POLICY. The sim's LiDAR now returns full-height structure so the 3-D
+# view can be exercised without hardware, and that array is handed to the
+# occupancy grid on the same call. Every added point must fall outside the
+# band both the grid and _visibility filter on.
+import sim_server as _SIM
+
+_room_v, _start_v = _SIM.default_room()
+_rngv = _np.random.default_rng(5)
+_tank_v = _SIM.SimTank(_room_v, _start_v, _rngv)
+_src_v = _SIM.SimSource(_tank_v, _rngv)
+_src_v.poll()
+_cl_v = _src_v.take_cloud()
+_z_v = _cl_v[:, 2]
+_in_v = (_z_v >= _RX2.BAND_Z_MIN) & (_z_v <= _RX2.BAND_Z_MAX)
+
+
+def _run_v(band_only):
+    room, start = _SIM.default_room()
+    rng = _np.random.default_rng(11)
+    tank = _SIM.SimTank(room, start, rng)
+    src = _SIM.SimSource(tank, rng)
+    g = _RX2.OccupancyGridV2(z_min=_RX2.BAND_Z_MIN, z_max=_RX2.BAND_Z_MAX,
+                             low_enabled=True)
+    for _ in range(120):
+        tank.cmd = (2.0, 1.2)
+        tank.integrate(0.02)
+        tank.t += 0.02
+        src.poll()
+        p = src.take_cloud()
+        if p is None:
+            continue
+        if band_only:
+            z = p[:, 2]
+            p = p[(z >= _RX2.BAND_Z_MIN) & (z <= _RX2.BAND_Z_MAX)]
+        g.update(p, (tank.x, tank.y), tank.yaw)
+    spec = FAN.all_angles_rad()
+    rays, valid = g.extract_rays_v2((tank.x, tank.y), tank.yaw, spec)
+    return (g.codes(), rays, valid,
+            g.extract_low_rays((tank.x, tank.y), tank.yaw, spec))
+
+
+_full_v, _band_v = _run_v(False), _run_v(True)
+check("24.1", "and it CANNOT reach the policy: the grid, the rays, the "
+      "validity flags and the low channel are bit-identical with the "
+      "full-height cloud and with the band alone",
+      all(_np.array_equal(a, b) for a, b in zip(_full_v, _band_v))
+      and int((~_in_v).sum()) > 1000,
+      f"{int((~_in_v).sum())} of {_cl_v.shape[0]} points per scan are outside "
+      f"the 0.07-0.35 m band and every one of them is filtered twice, by "
+      f"OccupancyGridV2.update and by _visibility")
+
+# THE CURSOR. An append-only layer is only correct if each client's tail is
+# computed from what THAT client has, and if forgetting the cloud invalidates
+# every cursor rather than splicing two rooms together.
+_cm_c = _CM.CloudMap(res=0.05, min_hits=1)
+_cm_c.add(_np.array([[i * 0.1, 0.0, 0.5] for i in range(20)], _np.float32))
+_cur_c = _cm_c.delta(0)[0]
+_cm_c.clear()
+_cm_c.add(_np.array([[i * 0.1, 3.0, 0.5] for i in range(25)], _np.float32))
+_d_c = _cm_c.delta(_cur_c)
+check("24.1", "a cursor from before the cloud was forgotten is answered with "
+      "a RESET, even when the new map has already grown past it",
+      _d_c is not None and _d_c[1]["reset"] and _d_c[1]["base"] == 0
+      and _d_c[1]["count"] == 25,
+      "the cursor carries an epoch as well as a count; a count-only cursor "
+      "would read 25 > 20, send voxels 20..25, and splice the new room onto "
+      "the old one with no error and no visible seam")
+
+check("24.1", "webserver.py offers the cursor to a source that declares one, "
+      "and calls an older source the old way",
+      _WS._accepts_one_arg(_CN.TankController.map_source) is True
+      and _WS._accepts_one_arg(lambda: None) is False,
+      "decided once by introspection rather than by calling and catching "
+      "TypeError, which would swallow a TypeError raised INSIDE the source "
+      "and leave a delta layer that never advances, with no error anywhere")
+
 print("\n" + "=" * 74)
 if FAILED:
     print(f"FAILED: {len(FAILED)} of {N} checks")

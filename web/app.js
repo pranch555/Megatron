@@ -71,6 +71,8 @@ const S = {
   state: null,
   map: null,            // {header, cells, canvas} - the PLANNER's map
   obsMap: null,         // the same, for the fast-decaying OBSERVATION grid
+  cloud: null,          // the LiDAR's own 3-D map; see section 3b
+  viewMode: 'map',      // 'map' | 'cloud'
   pending: null,        // a clicked goal, awaiting GO
   fence: null,          // {mode:'circle'|'polygon', ...} while drawing
   cmdId: 1,
@@ -154,6 +156,9 @@ function retry() {
 function setLink(text, cls) {
   $('link-text').textContent = text;
   $('link-dot').className = 'dot ' + cls;
+  // The cloud panel's text depends on whether there is a robot at all, and
+  // "no points yet" is a very different sentence when nothing is connected.
+  updateCloudHint();
 }
 
 function send(cmd, onAckFn) {
@@ -193,6 +198,7 @@ function onHello(msg) {
     bits.push('No policy loaded - manual driving only.');
   }
   banner(bits.join(' '));
+  applyCloudCaps();
   $('build-hint').textContent =
     `protocol ${msg.protocol}, state ${msg.state_hz} Hz, map ${msg.map_hz} Hz` +
     (S.caps.n_rays ? `, ${S.caps.n_rays} rays to ${S.caps.ray_max_m} m` : '');
@@ -220,6 +226,16 @@ function onMapFrame(buf) {
   try {
     header = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 8, hlen)));
   } catch (err) { return; }
+
+  // Which CODEC? Three layers ride this one channel and two of them are
+  // run-length-encoded grids; the third is a voxel cloud, which is neither a
+  // grid nor whole - it arrives as a tail. Dispatch on what the header SAYS
+  // it is rather than on which layer it claims to be, so a new layer in a
+  // known format needs nothing here.
+  if (header.encoding === 'vox16') {
+    onCloudFrame(header, new Uint8Array(buf, 8 + hlen));
+    return;
+  }
 
   const n = header.width * header.height;
   const cells = new Uint8Array(n);
@@ -288,6 +304,706 @@ function buildMapCanvas(header, cells, layer) {
   return c;
 }
 
+/* ----------------------------------------------------------------- 3b */
+
+/* THE LIDAR'S OWN MAP.
+ *
+ * The two grid layers above are the tank's OPINIONS: the planner map is where
+ * it believes it may drive, the observation grid is what its rays read right
+ * now. Both are 2-D, both keep only the 0.07-0.35 m band, and both throw away
+ * the floor, the ceiling, the tops of the tables and everything above knee
+ * height - which is right for a policy and useless for a person, because that
+ * discarded majority is exactly what makes a room legible.
+ *
+ * This layer is the raw thing: every return the LiDAR has made, at every
+ * height, voxelised and kept. It is what rviz shows. NOTHING STEERS ON IT,
+ * and the console says so, because a view that looks authoritative and is not
+ * consulted by the robot is a good way to misread a drive.
+ *
+ * THE WIRE FORMAT IS APPEND-ONLY. A published voxel is never unpublished, so
+ * each frame carries `base` - the ordinal of its first voxel - and the client
+ * writes it at that offset in one pre-allocated GPU buffer. Two consequences
+ * worth knowing: a repeated frame overwrites its own slots rather than
+ * duplicating them, and the browser never needs a CPU copy of a quarter of a
+ * million points. `epoch` changes when the robot forgets the cloud, and that
+ * is the only thing that ever invalidates what is already drawn.
+ *
+ * cloud_map.decode_vox16 in python is the same decoder; tests/test_frontend.py
+ * checks the two against each other, for the reason the RLE pair is checked -
+ * one binary format with two implementations is the pairing that silently
+ * draws a plausible room that is not the room. */
+
+const cloudCanvas = $('cloud-canvas');
+
+const CLOUD_DEFAULTS = { voxel_m: 0.04, max_voxels: 400000, z_max_m: 4.0 };
+
+function newCloudState() {
+  return {
+    res: CLOUD_DEFAULTS.voxel_m,
+    n: 0,              // voxels drawn, i.e. the high-water ordinal
+    total: 0,          // what the robot says it has
+    epoch: -1,
+    dropped: 0,
+    full: false,
+    over: 0,           // voxels past the GPU buffer, so it can be said out loud
+    z0: Infinity, z1: -Infinity,
+    x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity,
+    last: null,        // most recent decoded batch: tests, and debugging
+  };
+}
+
+/* int16 voxel indices -> world metres, at the CENTRE of each voxel. The +0.5
+ * is the whole of the contract with python's decode_vox16; dropping it draws
+ * the room half a voxel south-west of where it is and looks entirely fine. */
+function decodeVox16(header, body) {
+  const n = header.count | 0;
+  const res = header.res;
+  const out = new Float32Array(n * 3);
+  const dv = new DataView(body.buffer, body.byteOffset, body.byteLength);
+  const want = n * 6;
+  const have = Math.min(want, body.byteLength);
+  for (let b = 0, o = 0; b + 6 <= have; b += 6, o += 3) {
+    out[o] = (dv.getInt16(b, true) + 0.5) * res;
+    out[o + 1] = (dv.getInt16(b + 2, true) + 0.5) * res;
+    out[o + 2] = (dv.getInt16(b + 4, true) + 0.5) * res;
+  }
+  return out;
+}
+
+function onCloudFrame(header, body) {
+  let c = S.cloud;
+  // Start over, in place. NOT by re-entering this function: `header.reset` is
+  // still true on the way back in, so that recurses until the stack goes -
+  // and the frame that sets it is the one the robot sends after "Forget the
+  // cloud", which is the likeliest button on the panel.
+  if (!c || header.reset || header.epoch !== c.epoch) {
+    c = S.cloud = newCloudState();
+    c.epoch = header.epoch;
+    glResetCloud();
+  }
+  c.res = header.res;
+  c.total = header.total | 0;
+  c.dropped = header.dropped | 0;
+  c.full = !!header.full;
+
+  const pts = decodeVox16(header, body);
+  c.last = pts;
+  for (let i = 0; i < pts.length; i += 3) {
+    const x = pts[i], y = pts[i + 1], z = pts[i + 2];
+    if (x < c.x0) c.x0 = x;
+    if (x > c.x1) c.x1 = x;
+    if (y < c.y0) c.y0 = y;
+    if (y > c.y1) c.y1 = y;
+    if (z < c.z0) c.z0 = z;
+    if (z > c.z1) c.z1 = z;
+  }
+  // `base`, not `+= count`. The robot owns the ordinal; taking its word for
+  // it means a resend lands on its own slots instead of being appended twice.
+  const base = header.base | 0;
+  const written = glUploadCloud(base, pts);
+  c.over += (header.count | 0) - written;
+  c.n = Math.max(c.n, base + written);
+  updateCloudHint();
+}
+
+function cloudMax() {
+  const cc = S.caps.cloud || {};
+  return cc.max_voxels || CLOUD_DEFAULTS.max_voxels;
+}
+
+function updateCloudHint() {
+  const c = S.cloud;
+  const cc = S.caps.cloud || {};
+  const bar = $('cloud-count');
+  if (cc.enabled === false) {
+    $('cloudmap-hint').textContent =
+      'The robot is building no point cloud (--no-cloud). Nothing to show.';
+    bar.textContent = 'cloud off';
+    return;
+  }
+  if (!c || !c.n) {
+    // NOT the same sentence when there is nothing on the other end. "No
+    // points yet" reads as a robot that is looking and has not found any,
+    // which is a sensing problem; a page served without a backend has no
+    // robot to be reporting on.
+    $('cloudmap-hint').textContent = S.connected
+      ? 'No points yet. The cloud fills in as the LiDAR sweeps the room.'
+      : 'Not connected to a robot, so there is nothing to show here.';
+    bar.textContent = S.connected ? 'no points' : 'offline';
+    return;
+  }
+  $('cloud-z0').textContent = c.z0.toFixed(2) + ' m';
+  $('cloud-z1').textContent = c.z1.toFixed(2) + ' m';
+  const bits = [`${c.n.toLocaleString()} points at ${Math.round(c.res * 100)} cm`,
+                `${(c.z1 - c.z0).toFixed(1)} m tall`];
+  if (c.dropped) bits.push(`${c.dropped.toLocaleString()} dropped - the robot's cap is full`);
+  if (c.over) bits.push(`${c.over.toLocaleString()} past this browser's buffer`);
+  $('cloudmap-hint').textContent = bits.join(', ') + '.';
+  bar.textContent = `${c.n.toLocaleString()} pts`;
+}
+
+/* -- the camera ---------------------------------------------------------
+ *
+ * One orbit camera, and `pitch` at its ceiling is looking straight down - so
+ * the Top preset gives the same x-right, y-up orientation as the 2-D map and
+ * switching views does not rotate the room under the operator. */
+
+const PITCH_MAX = 1.5533;              // 89 deg. At 90 the up vector degenerates.
+const PITCH_MIN = -0.35;
+
+const cam = {
+  tx: 0, ty: 0, tz: 0.45,
+  dist: 8, yaw: -Math.PI / 2, pitch: 0.62,
+  fov: 52 * Math.PI / 180,
+  follow: true,
+  placed: false,        // has the view been framed on the room yet
+  ceil: CLOUD_DEFAULTS.z_max_m,
+  ceilTouched: false,   // has the operator moved the ceiling slider
+  size: 4,
+  flat: 0,
+};
+
+function camEye() {
+  const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+  return [cam.tx + cam.dist * cp * Math.cos(cam.yaw),
+          cam.ty + cam.dist * cp * Math.sin(cam.yaw),
+          cam.tz + cam.dist * sp];
+}
+
+function m4Perspective(fovy, aspect, near, far) {
+  const f = 1 / Math.tan(fovy / 2), nf = 1 / (near - far);
+  return new Float32Array([f / aspect, 0, 0, 0,
+                           0, f, 0, 0,
+                           0, 0, (far + near) * nf, -1,
+                           0, 0, 2 * far * near * nf, 0]);
+}
+
+function m4LookAt(eye, tgt, up) {
+  let zx = eye[0] - tgt[0], zy = eye[1] - tgt[1], zz = eye[2] - tgt[2];
+  let l = Math.hypot(zx, zy, zz) || 1; zx /= l; zy /= l; zz /= l;
+  let xx = up[1] * zz - up[2] * zy, xy = up[2] * zx - up[0] * zz,
+      xz = up[0] * zy - up[1] * zx;
+  l = Math.hypot(xx, xy, xz) || 1; xx /= l; xy /= l; xz /= l;
+  const yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+  return new Float32Array([
+    xx, yx, zx, 0,
+    xy, yy, zy, 0,
+    xz, yz, zz, 0,
+    -(xx * eye[0] + xy * eye[1] + xz * eye[2]),
+    -(yx * eye[0] + yy * eye[1] + yz * eye[2]),
+    -(zx * eye[0] + zy * eye[1] + zz * eye[2]), 1]);
+}
+
+function m4Mul(a, b) {
+  const o = new Float32Array(16);
+  for (let c = 0; c < 4; c++) {
+    for (let r = 0; r < 4; r++) {
+      o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1]
+                   + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+    }
+  }
+  return o;
+}
+
+function camMVP() {
+  const eye = camEye();
+  const proj = m4Perspective(cam.fov, Math.max(W, 1) / Math.max(H, 1),
+                             0.05, 200);
+  return m4Mul(proj, m4LookAt(eye, [cam.tx, cam.ty, cam.tz], [0, 0, 1]));
+}
+
+/* World point -> screen pixels, or null if it is behind the camera. Every
+ * overlay in the cloud view goes through this, so the tank, the route and the
+ * points cannot disagree about where anything is. */
+function project(mvp, x, y, z) {
+  const w = mvp[3] * x + mvp[7] * y + mvp[11] * z + mvp[15];
+  if (w <= 1e-4) return null;
+  const cx = (mvp[0] * x + mvp[4] * y + mvp[8] * z + mvp[12]) / w;
+  const cy = (mvp[1] * x + mvp[5] * y + mvp[9] * z + mvp[13]) / w;
+  return { x: (cx * 0.5 + 0.5) * W, y: (0.5 - cy * 0.5) * H, w: w };
+}
+
+/* Screen pixel -> the point on the FLOOR under it, or null when the ray never
+ * reaches z = 0. Built from the camera basis rather than by inverting the
+ * matrix: fewer places for a transpose to hide. */
+function unprojectToFloor(sx, sy) {
+  const eye = camEye();
+  const fx = cam.tx - eye[0], fy = cam.ty - eye[1], fz = cam.tz - eye[2];
+  let l = Math.hypot(fx, fy, fz) || 1;
+  const f = [fx / l, fy / l, fz / l];
+  // right = normalize(forward x world-up), and world-up is +Z, so the cross
+  // collapses to (fy, -fx, 0). The camera's own up is then right x forward,
+  // which is the same basis m4LookAt builds - they have to agree or the
+  // overlays land somewhere the points are not.
+  let rx = f[1], ry = -f[0], rz = 0;
+  l = Math.hypot(rx, ry, rz) || 1; rx /= l; ry /= l; rz /= l;
+  const ux = ry * f[2] - rz * f[1], uy = rz * f[0] - rx * f[2],
+        uz = rx * f[1] - ry * f[0];
+  const ndcx = (2 * sx / Math.max(W, 1)) - 1;
+  const ndcy = 1 - (2 * sy / Math.max(H, 1));
+  const th = Math.tan(cam.fov / 2), aspect = Math.max(W, 1) / Math.max(H, 1);
+  const dx = f[0] + ndcx * th * aspect * rx + ndcy * th * ux;
+  const dy = f[1] + ndcx * th * aspect * ry + ndcy * th * uy;
+  const dz = f[2] + ndcx * th * aspect * rz + ndcy * th * uz;
+  if (Math.abs(dz) < 1e-6) return null;
+  const t = -eye[2] / dz;
+  if (t <= 0 || t > 400) return null;
+  return { x: eye[0] + t * dx, y: eye[1] + t * dy };
+}
+
+/* -- WebGL --------------------------------------------------------------
+ *
+ * Raw GL, no library, same rule as the rest of this page: the Jetson serves
+ * these files from python's own http.server and there is nothing to build.
+ * A quarter of a million points is precisely what gl.POINTS is for; the same
+ * loop on the 2-D canvas is a per-point fillRect and a phone would not hold
+ * 30 fps. If the context cannot be created the view says so in words rather
+ * than showing an empty black rectangle. */
+
+const CLOUD_VS = `
+attribute vec3 aPos;
+uniform mat4 uMVP;
+uniform float uSize;
+uniform float uZLo;
+uniform float uZSpan;
+uniform float uCeil;
+varying float vT;
+void main() {
+  if (aPos.z > uCeil) {                 // clipped away, cheaply
+    gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+    gl_PointSize = 0.0;
+    vT = 0.0;
+    return;
+  }
+  vec4 p = uMVP * vec4(aPos, 1.0);
+  gl_Position = p;
+  gl_PointSize = clamp(uSize / max(p.w, 0.08), 1.0, 18.0);
+  vT = clamp((aPos.z - uZLo) / max(uZSpan, 0.001), 0.0, 1.0);
+}`;
+
+/* Height ramp: deep blue at the floor through cyan and green to a warm top.
+ * It is the same idea as rviz's axis colouring and it is what makes a flat
+ * grey wall of points read as a room. `uFlat` blends it out for anyone who
+ * would rather see one colour. */
+const CLOUD_FS = `
+precision mediump float;
+varying float vT;
+uniform float uFlat;
+vec3 ramp(float t) {
+  vec3 a = vec3(0.18, 0.33, 0.62);
+  vec3 b = vec3(0.24, 0.72, 0.85);
+  vec3 c = vec3(0.42, 0.86, 0.58);
+  vec3 d = vec3(0.95, 0.82, 0.44);
+  vec3 e = vec3(0.93, 0.55, 0.42);
+  if (t < 0.25) return mix(a, b, t / 0.25);
+  if (t < 0.50) return mix(b, c, (t - 0.25) / 0.25);
+  if (t < 0.75) return mix(c, d, (t - 0.50) / 0.25);
+  return mix(d, e, (t - 0.75) / 0.25);
+}
+void main() {
+  vec2 q = gl_PointCoord - vec2(0.5);
+  if (dot(q, q) > 0.25) discard;        // round points, not squares
+  vec3 col = mix(ramp(vT), vec3(0.66, 0.74, 0.88), uFlat);
+  gl_FragColor = vec4(col, 1.0);
+}`;
+
+let gl = null, glProg = null, glBuf = null, glCap = 0, glFailed = '';
+const glLoc = {};
+
+function initGL() {
+  if (gl || glFailed) return !!gl;
+  if (!cloudCanvas || !cloudCanvas.getContext) { glFailed = 'no canvas'; return false; }
+  try {
+    gl = cloudCanvas.getContext('webgl', { antialias: true, alpha: false,
+                                           depth: true });
+  } catch (err) { gl = null; }
+  if (!gl) { glFailed = 'this browser would not give us a WebGL context'; return false; }
+  const vs = glShader(gl.VERTEX_SHADER, CLOUD_VS);
+  const fs = glShader(gl.FRAGMENT_SHADER, CLOUD_FS);
+  if (!vs || !fs) { gl = null; glFailed = 'the point shader would not compile'; return false; }
+  glProg = gl.createProgram();
+  gl.attachShader(glProg, vs);
+  gl.attachShader(glProg, fs);
+  gl.bindAttribLocation(glProg, 0, 'aPos');
+  gl.linkProgram(glProg);
+  if (!gl.getProgramParameter(glProg, gl.LINK_STATUS)) {
+    glFailed = 'the point shader would not link';
+    gl = null;
+    return false;
+  }
+  ['uMVP', 'uSize', 'uZLo', 'uZSpan', 'uCeil', 'uFlat'].forEach((k) => {
+    glLoc[k] = gl.getUniformLocation(glProg, k);
+  });
+  // ONE buffer, allocated for the robot's whole cap, because the wire format
+  // addresses voxels by ordinal. Growing it later would mean either keeping a
+  // CPU copy of every point or losing the ones already uploaded.
+  glCap = cloudMax();
+  glBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, glBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, glCap * 12, gl.DYNAMIC_DRAW);
+  gl.enable(gl.DEPTH_TEST);
+  return true;
+}
+
+function glShader(kind, src) {
+  const s = gl.createShader(kind);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    console.error('cloud shader:', gl.getShaderInfoLog(s));
+    return null;
+  }
+  return s;
+}
+
+/* Returns how many points actually landed, which is not always what was
+ * offered: a browser buffer smaller than the robot's cap has to say so rather
+ * than silently drawing three quarters of a room. */
+function glUploadCloud(base, pts) {
+  const count = pts.length / 3;
+  if (!gl && !initGL()) return count;      // no GL: nothing to upload, and the
+                                           // decode still ran, so the counters
+                                           // and the tests stay honest
+  if (base >= glCap) return 0;
+  const n = Math.min(count, glCap - base);
+  const view = n === count ? pts : pts.subarray(0, n * 3);
+  gl.bindBuffer(gl.ARRAY_BUFFER, glBuf);
+  gl.bufferSubData(gl.ARRAY_BUFFER, base * 12, view);
+  return n;
+}
+
+function glResetCloud() {
+  if (gl && glBuf) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, glBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, glCap * 12, gl.DYNAMIC_DRAW);
+  }
+}
+
+/* The GL clear colour, read from the stylesheet's own --bg rather than typed
+ * here. A second copy of a colour is the mildest form of the failure
+ * CLAUDE.md 12.2 generalises, and it shows up as a seam down the edge of the
+ * canvas the day someone restyles the page. */
+let glBg = null;
+
+function glClear() {
+  if (glBg) return glBg;
+  let hex = '';
+  try {
+    hex = getComputedStyle(document.documentElement)
+      .getPropertyValue('--bg').trim();
+  } catch (err) { hex = ''; }
+  const m = /^#([0-9a-f]{6})$/i.exec(hex);
+  glBg = m
+    ? [parseInt(m[1].slice(0, 2), 16) / 255,
+       parseInt(m[1].slice(2, 4), 16) / 255,
+       parseInt(m[1].slice(4, 6), 16) / 255, 1.0]
+    : [0.09, 0.106, 0.133, 1.0];
+  return glBg;
+}
+
+function drawCloudGL(mvp) {
+  if (!gl && !initGL()) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+  gl.viewport(0, 0, cloudCanvas.width, cloudCanvas.height);
+  gl.clearColor(...glClear());
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  const c = S.cloud;
+  if (!c || !c.n) return;
+  const lo = Number.isFinite(c.z0) ? c.z0 : 0;
+  const hi = Number.isFinite(c.z1) ? c.z1 : 2.5;
+  gl.useProgram(glProg);
+  gl.uniformMatrix4fv(glLoc.uMVP, false, mvp);
+  gl.uniform1f(glLoc.uSize, cam.size * dpr * 0.9);
+  gl.uniform1f(glLoc.uZLo, lo);
+  gl.uniform1f(glLoc.uZSpan, Math.max(0.2, hi - lo));
+  gl.uniform1f(glLoc.uCeil, cam.ceil);
+  gl.uniform1f(glLoc.uFlat, cam.flat);
+  gl.bindBuffer(gl.ARRAY_BUFFER, glBuf);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+  gl.drawArrays(gl.POINTS, 0, Math.min(c.n, glCap));
+}
+
+/* -- the cloud view -----------------------------------------------------
+ *
+ * GL paints the points; everything an operator has to act on is drawn here in
+ * 2-D through the SAME matrix, so the tank cannot end up somewhere the points
+ * are not. */
+
+function drawCloudScene() {
+  const st = S.state;
+  if (cam.follow && st && st.pose) { cam.tx = st.pose.x; cam.ty = st.pose.y; }
+  const mvp = camMVP();
+  drawCloudGL(mvp);
+
+  ctx.clearRect(0, 0, W, H);
+  if (!gl) {
+    cloudMessage(glFailed || 'starting the 3D view...');
+    return;
+  }
+  drawFloorGrid(mvp);
+  if (st && st.pose) {
+    if (S.show.path) drawPath3(mvp, st);
+    drawGoal3(mvp, st);
+    drawTank3(mvp, st);
+  }
+  drawCloudPending(mvp);
+  const cc = S.caps.cloud || {};
+  if (cc.enabled === false) {
+    cloudMessage('This robot is building no point cloud (--no-cloud).');
+  } else if (!S.cloud || !S.cloud.n) {
+    cloudMessage('No LiDAR points yet.');
+  }
+  // The radar is its own canvas in the drive panel and shows what the tank
+  // sees RIGHT NOW; it is not part of either map and must keep running in
+  // both views, or switching to the cloud silently freezes it.
+  drawRadar();
+  markStale();
+}
+
+function cloudMessage(text) {
+  ctx.save();
+  ctx.font = '500 15px ' + (getComputedStyle(document.body).fontFamily || 'sans-serif');
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(243,245,249,0.72)';
+  ctx.fillText(text, W / 2, H / 2);
+  ctx.restore();
+}
+
+/* A one-metre floor graticule, projected. Without a ground reference an orbit
+ * camera over a sparse cloud gives no sense of scale or of which way is up. */
+function drawFloorGrid(mvp) {
+  const half = 8;
+  const cx = Math.round(cam.tx), cy = Math.round(cam.ty);
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255,255,255,0.07)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let i = -half; i <= half; i++) {
+    seg3(mvp, cx + i, cy - half, 0, cx + i, cy + half, 0);
+    seg3(mvp, cx - half, cy + i, 0, cx + half, cy + i, 0);
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
+/* One segment, dropped entirely if either end is behind the camera. Clipping
+ * properly would be more correct and this is a graticule. */
+function seg3(mvp, x0, y0, z0, x1, y1, z1) {
+  const a = project(mvp, x0, y0, z0), b = project(mvp, x1, y1, z1);
+  if (!a || !b) return;
+  ctx.moveTo(a.x, a.y);
+  ctx.lineTo(b.x, b.y);
+}
+
+function drawPath3(mvp, st) {
+  const pts = st.path || [];
+  if (pts.length < 2) return;
+  ctx.save();
+  ctx.strokeStyle = 'rgba(134,227,192,0.85)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (let i = 1; i < pts.length; i++) {
+    seg3(mvp, pts[i - 1][0], pts[i - 1][1], 0.02, pts[i][0], pts[i][1], 0.02);
+  }
+  ctx.stroke();
+  ctx.fillStyle = 'rgba(134,227,192,0.95)';
+  (st.waypoints || []).forEach((p) => {
+    const s = project(mvp, p[0], p[1], 0.03);
+    if (!s) return;
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, 4, 0, Math.PI * 2);
+    ctx.fill();
+  });
+  ctx.restore();
+}
+
+function drawGoal3(mvp, st) {
+  if (!st.goal) return;
+  const r = (st.config && st.config.arrival_radius) || 0.25;
+  const ok = st.goal.reachable !== false;
+  ring3(mvp, st.goal.x, st.goal.y, r,
+        ok ? 'rgba(242,162,192,0.9)' : 'rgba(255,111,111,0.9)');
+  // A second, small ring at the centre: at a shallow orbit angle the arrival
+  // circle foreshortens into a line and the goal would otherwise vanish.
+  ring3(mvp, st.goal.x, st.goal.y, 0.05, ok ? '#f2a2c0' : '#ff6f6f');
+}
+
+function drawCloudPending(mvp) {
+  if (!S.pending) return;
+  ring3(mvp, S.pending.x, S.pending.y, 0.22, 'rgba(143,176,255,0.95)');
+}
+
+function ring3(mvp, x, y, r, stroke) {
+  ctx.save();
+  ctx.strokeStyle = stroke;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  let prev = null;
+  for (let i = 0; i <= 28; i++) {
+    const a = i * Math.PI * 2 / 28;
+    const s = project(mvp, x + r * Math.cos(a), y + r * Math.sin(a), 0.015);
+    if (s && prev) { ctx.moveTo(prev.x, prev.y); ctx.lineTo(s.x, s.y); }
+    prev = s;
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
+/* The chassis as a box, at the measured size, with the nose face filled so
+ * heading is readable from any orbit angle. Same dimensions the 2-D view uses
+ * and the same source: the robot's own `hello`. */
+function drawTank3(mvp, st) {
+  const ch = S.caps.chassis || {};
+  const L = (ch.length_m || 0.3048) / 2;
+  const Wd = (ch.width_m || 0.1905) / 2;
+  const Ht = ch.height_m || 0.3048;
+  const { x, y, yaw } = st.pose;
+  const c = Math.cos(yaw), s = Math.sin(yaw);
+  const at = (fx, fy, fz) => project(mvp, x + fx * c - fy * s,
+                                     y + fx * s + fy * c, fz);
+  const P = [at(-L, -Wd, 0), at(L, -Wd, 0), at(L, Wd, 0), at(-L, Wd, 0),
+             at(-L, -Wd, Ht), at(L, -Wd, Ht), at(L, Wd, Ht), at(-L, Wd, Ht)];
+  const estop = st.mode === 'ESTOP';
+  const lit = estop ? '255,111,111' : '143,176,255';
+  const EDGES = [[0, 1], [1, 2], [2, 3], [3, 0],
+                 [4, 5], [5, 6], [6, 7], [7, 4],
+                 [0, 4], [1, 5], [2, 6], [3, 7]];
+  ctx.save();
+  // The nose face, filled, so which end is the front never has to be guessed.
+  if (P[1] && P[2] && P[6] && P[5]) {
+    ctx.fillStyle = `rgba(${lit},0.30)`;
+    ctx.beginPath();
+    ctx.moveTo(P[1].x, P[1].y);
+    ctx.lineTo(P[2].x, P[2].y);
+    ctx.lineTo(P[6].x, P[6].y);
+    ctx.lineTo(P[5].x, P[5].y);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.strokeStyle = `rgba(${lit},0.95)`;
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  EDGES.forEach(([i, j]) => {
+    if (!P[i] || !P[j]) return;
+    ctx.moveTo(P[i].x, P[i].y);
+    ctx.lineTo(P[j].x, P[j].y);
+  });
+  ctx.stroke();
+  ctx.restore();
+}
+
+/* Frame the room. Returns whether it actually had a room to frame, which is
+ * what stops the first entry into the view from counting as "placed" when the
+ * cloud is still empty - otherwise the one automatic fit is spent on nothing
+ * and the operator arrives at an empty screen once the points turn up. */
+function fitCloud() {
+  const c = S.cloud;
+  if (!c || !c.n || !Number.isFinite(c.x0)) {
+    // Nothing to frame yet. Sit on the tank and KEEP following it, so the
+    // first points to arrive appear in view rather than somewhere off screen.
+    if (S.state && S.state.pose) { cam.tx = S.state.pose.x; cam.ty = S.state.pose.y; }
+    cam.dist = 6;
+    cam.follow = true;
+    $('cloud-follow').checked = true;
+    return false;
+  }
+  {
+    cam.tx = (c.x0 + c.x1) / 2;
+    cam.ty = (c.y0 + c.y1) / 2;
+    // AIM LOW, not at the middle of the height range. The room is mostly
+    // floor and the floor is what carries its shape; targeting mid-height
+    // pushes the near floor edge off the bottom of the screen.
+    cam.tz = c.z0 + Math.min(0.6, 0.3 * (c.z1 - c.z0));
+    const span = Math.max(c.x1 - c.x0, c.y1 - c.y0, 1.0);
+    // 1.6, not the 1/(2 tan) the geometry alone gives: a tilted camera sees
+    // the near half of the floor much larger than the far half, so the naive
+    // fit clips the edge nearest the viewer.
+    cam.dist = clamp(span / (2 * Math.tan(cam.fov / 2)) * 1.6, 1.5, 60);
+  }
+  cam.follow = false;
+  $('cloud-follow').checked = false;
+  return true;
+}
+
+/* Slide the orbit target across the FLOOR, so a drag moves the room with the
+ * finger. The vertical component is divided by sin(pitch) because at a
+ * shallow angle a pixel of screen is many metres of ground, and without that
+ * a near-horizon drag throws the camera into the next room. */
+function camPan(g, dx, dy) {
+  const mpp = 2 * cam.dist * Math.tan(cam.fov / 2) / Math.max(H, 1);
+  const rx = -Math.sin(cam.yaw), ry = Math.cos(cam.yaw);       // screen right
+  const gx = -Math.cos(cam.yaw), gy = -Math.sin(cam.yaw);      // screen up, on the floor
+  const fore = mpp / Math.max(Math.sin(cam.pitch), 0.25);
+  cam.tx = g.tx0 - dx * mpp * rx + dy * fore * gx;
+  cam.ty = g.ty0 - dx * mpp * ry + dy * fore * gy;
+  cam.follow = false;
+  const el = $('cloud-follow');
+  if (el) el.checked = false;
+}
+
+function paintCloudOutputs() {
+  cam.size = Number($('cloud-size').value);
+  cam.ceil = Number($('cloud-ceil').value) / 100;
+  $('cloud-size-out').textContent = String(cam.size);
+  $('cloud-ceil-out').textContent = cam.ceil.toFixed(2) + ' m';
+  cam.follow = $('cloud-follow').checked;
+  updateCloudHint();
+}
+
+/* The ceiling slider's TOP has to be the robot's own z clamp, not a number
+ * typed here: a slider that stops below the tallest voxel silently hides the
+ * top of the room and looks like a sensing fault. Same rule as every other
+ * constant on this page - it comes from `hello`. */
+function applyCloudCaps() {
+  const cc = S.caps.cloud || {};
+  const zmax = cc.z_max_m || CLOUD_DEFAULTS.z_max_m;
+  const el = $('cloud-ceil');
+  el.max = String(Math.round(zmax * 100));
+  // Only move the handle if the operator has not. `hello` arrives again on
+  // every reconnect, and a wifi blip that silently slides the ceiling back to
+  // the top mid-session is a control that undoes itself.
+  if (!cam.ceilTouched) {
+    el.value = el.max;
+    cam.ceil = zmax;
+    $('cloud-ceil-out').textContent = cam.ceil.toFixed(2) + ' m';
+  }
+  if (cc.enabled === false && S.viewMode === 'cloud') setViewMode('map');
+  updateCloudHint();
+}
+
+function setViewMode(mode) {
+  S.viewMode = (mode === 'cloud') ? 'cloud' : 'map';
+  const on = S.viewMode === 'cloud';
+  cloudCanvas.hidden = !on;
+  $('cloud-bar').hidden = !on;
+  $('view-map').classList.toggle('seg-on', !on);
+  $('view-cloud').classList.toggle('seg-on', on);
+  $('view-map').setAttribute('aria-pressed', String(!on));
+  $('view-cloud').setAttribute('aria-pressed', String(on));
+  // The map view's zoom chips do nothing to an orbit camera and the reverse;
+  // keeping them live would be a control that silently does not apply.
+  $('btn-follow').hidden = on;
+  // The map legend names four CELL STATES, and the cloud has none of them.
+  // Leaving it up would label the view with the wrong vocabulary; the scale
+  // bar is worse, because in a perspective view a bar of fixed pixel length
+  // is not a fixed number of metres anywhere.
+  $('map-legend').hidden = on;
+  $('cloud-legend').hidden = !on;
+  $('scalebar').hidden = on;
+  if (on) {
+    initGL();
+    resize();
+    // FRAME THE ROOM ON THE WAY IN. An orbit camera dropped at a default
+    // distance in a metre-scale world usually lands looking at nothing, and
+    // an empty view is indistinguishable from a LiDAR that has stopped
+    // publishing. Only the first time, so returning to the view keeps
+    // whatever the operator was looking at.
+    if (!cam.placed) cam.placed = fitCloud();
+  }
+  updateCloudHint();
+}
+
 /* ------------------------------------------------------------------ 4 */
 
 let W = 0, H = 0;
@@ -300,6 +1016,13 @@ function resize() {
   canvas.width = Math.round(W * dpr);
   canvas.height = Math.round(H * dpr);
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  // The GL canvas backs the same CSS box. It takes no 2-D transform: the
+  // shader works in device pixels and the projection carries the aspect.
+  if (cloudCanvas) {
+    cloudCanvas.width = Math.round(W * dpr);
+    cloudCanvas.height = Math.round(H * dpr);
+  }
 
   const rr = radar.getBoundingClientRect();
   radar.width = Math.round(Math.max(1, rr.width) * dpr);
@@ -360,6 +1083,12 @@ function observedBounds() {
 function draw() {
   requestAnimationFrame(draw);
   if (!W) return;
+
+  // The two views share this canvas and share nothing else. In Cloud view the
+  // 2-D canvas paints NO background - that is what lets the GL canvas
+  // underneath show through - and every overlay is projected instead of
+  // orthographic. Map view is byte for byte what it was.
+  if (S.viewMode === 'cloud') { drawCloudScene(); return; }
 
   ctx.clearRect(0, 0, W, H);
   ctx.fillStyle = groundFill();
@@ -987,7 +1716,13 @@ canvas.addEventListener('pointerdown', (e) => {
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
   if (pointers.size === 1) {
     gesture = { kind: 'maybe-tap', x0: e.clientX, y0: e.clientY,
-                t0: performance.now(), cx: view.cx, cy: view.cy, moved: 0 };
+                t0: performance.now(), cx: view.cx, cy: view.cy, moved: 0,
+                // The orbit camera's state at the start of the drag, for the
+                // same reason view.cx/cy are captured: a gesture must be
+                // absolute against where it began, or it accelerates.
+                yaw0: cam.yaw, pitch0: cam.pitch,
+                tx0: cam.tx, ty0: cam.ty,
+                pan: e.shiftKey || e.button === 1 };
     if (S.fence && S.fence.mode === 'circle') {
       const r = canvas.getBoundingClientRect();
       S.fence.cx = invX(e.clientX - r.left);
@@ -998,7 +1733,9 @@ canvas.addEventListener('pointerdown', (e) => {
   } else if (pointers.size === 2) {
     const [a, b] = [...pointers.values()];
     gesture = { kind: 'pinch', d0: Math.hypot(a.x - b.x, a.y - b.y),
-                ppm0: view.ppm };
+                ppm0: view.ppm, dist0: cam.dist,
+                mx0: (a.x + b.x) / 2, my0: (a.y + b.y) / 2,
+                tx0: cam.tx, ty0: cam.ty };
   }
 });
 
@@ -1010,6 +1747,17 @@ canvas.addEventListener('pointermove', (e) => {
   if (gesture.kind === 'pinch' && pointers.size === 2) {
     const [a, b] = [...pointers.values()];
     const d = Math.hypot(a.x - b.x, a.y - b.y);
+    if (S.viewMode === 'cloud') {
+      // Pinch dollies the orbit camera, and the midpoint slides it. Two
+      // fingers is the only pan gesture on a phone here, because one finger
+      // is already orbiting.
+      if (gesture.d0 > 10) {
+        cam.dist = clamp(gesture.dist0 * (gesture.d0 / d), 0.4, 80);
+      }
+      camPan(gesture, (a.x + b.x) / 2 - gesture.mx0,
+             (a.y + b.y) / 2 - gesture.my0);
+      return;
+    }
     if (gesture.d0 > 10) {
       view.ppm = clamp(gesture.ppm0 * (d / gesture.d0), 6, 400);
     }
@@ -1018,6 +1766,21 @@ canvas.addEventListener('pointermove', (e) => {
   const dx = e.clientX - gesture.x0;
   const dy = e.clientY - gesture.y0;
   gesture.moved = Math.max(gesture.moved, Math.hypot(dx, dy));
+
+  if (S.viewMode === 'cloud' && gesture.kind !== 'fence-circle') {
+    if (gesture.moved > 8) {
+      gesture.kind = 'orbit';
+      if (gesture.pan) {
+        camPan(gesture, dx, dy);
+      } else {
+        cam.yaw = gesture.yaw0 - dx * 0.006;
+        cam.pitch = clamp(gesture.pitch0 + dy * 0.006, PITCH_MIN, PITCH_MAX);
+        cam.follow = false;
+        $('cloud-follow').checked = false;
+      }
+    }
+    return;
+  }
 
   if (gesture.kind === 'fence-circle') {
     const r = canvas.getBoundingClientRect();
@@ -1048,8 +1811,18 @@ function endPointer(e) {
   if (g.moved > 8 || performance.now() - g.t0 > 700) return;
 
   const r = canvas.getBoundingClientRect();
-  const wx = invX(e.clientX - r.left);
-  const wy = invY(e.clientY - r.top);
+  let wx, wy;
+  if (S.viewMode === 'cloud') {
+    // A tap in a 3-D view has to mean something on the FLOOR, since that is
+    // the only surface a goal can sit on. A ray that never reaches z = 0 -
+    // tapping the sky above the horizon - is not a goal and is ignored.
+    const hit = unprojectToFloor(e.clientX - r.left, e.clientY - r.top);
+    if (!hit) return;
+    wx = hit.x; wy = hit.y;
+  } else {
+    wx = invX(e.clientX - r.left);
+    wy = invY(e.clientY - r.top);
+  }
 
   if (S.fence && S.fence.mode === 'polygon') {
     S.fence.points.push([wx, wy]);
@@ -1067,6 +1840,10 @@ canvas.addEventListener('pointercancel', endPointer);
 
 canvas.addEventListener('wheel', (e) => {
   e.preventDefault();
+  if (S.viewMode === 'cloud') {
+    cam.dist = clamp(cam.dist * (e.deltaY < 0 ? 1 / 1.15 : 1.15), 0.4, 80);
+    return;
+  }
   const r = canvas.getBoundingClientRect();
   const mx = e.clientX - r.left, my = e.clientY - r.top;
   const wx = invX(mx), wy = invY(my);
@@ -1279,14 +2056,63 @@ $('unknown').addEventListener('change', () => { controlsTouched = performance.no
   $('show-' + k).addEventListener('change', (e) => { S.show[k] = e.target.checked; });
 });
 
+/* the cloud view ------------------------------------------------------- */
+
+$('view-map').onclick = () => setViewMode('map');
+$('view-cloud').onclick = () => setViewMode('cloud');
+$('cloud-view').onclick = () => setViewMode('cloud');
+$('cloud-fit').onclick = () => { setViewMode('cloud'); fitCloud(); };
+
+$('cloud-top').onclick = () => {
+  // Straight down, and yaw due north, which is the SAME orientation as the
+  // 2-D map: x to the right, y up. Switching views must not rotate the room.
+  cam.pitch = PITCH_MAX;
+  cam.yaw = -Math.PI / 2;
+};
+$('cloud-side').onclick = () => { cam.pitch = 0.16; };
+
+$('cloud-ceil').addEventListener('input', (e) => {
+  cam.ceilTouched = true;
+  cam.ceil = Number(e.target.value) / 100;
+  $('cloud-ceil-out').textContent = cam.ceil.toFixed(2) + ' m';
+});
+$('cloud-size').addEventListener('input', (e) => {
+  cam.size = Number(e.target.value);
+  $('cloud-size-out').textContent = String(cam.size);
+});
+$('cloud-colour').addEventListener('change', (e) => {
+  cam.flat = e.target.value === 'flat' ? 1 : 0;
+});
+$('cloud-follow').addEventListener('change', (e) => { cam.follow = e.target.checked; });
+$('cloud-clear').onclick = () => {
+  send({ cmd: 'clear_cloud' }, (ack) => {
+    if (ack.ok) {
+      // The robot bumps its epoch, so the next frame arrives with reset set
+      // and rebuilds this from nothing. Clearing here as well only makes the
+      // button feel immediate.
+      S.cloud = null;
+      glResetCloud();
+      updateCloudHint();
+      toast('point cloud cleared');
+    } else {
+      toast(ack.reason || 'refused', 'bad');
+    }
+  });
+};
+
 /* geofence ------------------------------------------------------------- */
 
 $('fence-circle').onclick = () => {
+  // Drawing a fence is a FLOOR-PLAN operation - a drag on a tilted 3-D view
+  // has no radius in it - so the view goes back to the map rather than the
+  // drag quietly resolving against the wrong projection.
+  setViewMode('map');
   S.fence = { mode: 'circle', cx: 0, cy: 0, r: 0 };
   $('fence-close').hidden = true;
   $('fence-hint').textContent = 'Drag on the map from the centre outward.';
 };
 $('fence-poly').onclick = () => {
+  setViewMode('map');
   S.fence = { mode: 'polygon', points: [] };
   $('fence-close').hidden = true;
   $('fence-hint').textContent = 'Tap the corners on the map, then Finish area.';
@@ -1397,6 +2223,7 @@ document.querySelector('.rail').dataset.show = 'map';
 
 resize();
 paintSliderOutputs();
+paintCloudOutputs();
 fillMapList([]);
 connect();
 requestAnimationFrame(draw);

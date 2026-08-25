@@ -28,10 +28,18 @@ into, and pushes commands onto a `CommandQueue` the loop drains when it likes.
 A client that stops reading gets its own socket buffer filled and then dropped;
 the tank does not care.
 
-KNOWN, DELIBERATE LIMITATION: the map is sent WHOLE, not as deltas. A 16 x 16 m
-room at 5 cm run-length encodes to a few kB, which at 2 Hz is nothing on a LAN.
-Deltas are the right answer for a 40 m warehouse and are not built. Saying so
-here rather than discovering it at 40 m.
+KNOWN, DELIBERATE LIMITATION: the GRID layers are sent WHOLE, not as deltas. A
+16 x 16 m room at 5 cm run-length encodes to a few kB, which at 2 Hz is nothing
+on a LAN. Deltas are the right answer for a 40 m warehouse and are not built
+for those two. Saying so here rather than discovering it at 40 m.
+
+The CLOUD layer is the exception and it had to be: a voxelised LiDAR cloud is
+megabytes, not kilobytes, and re-sending it twice a second would saturate the
+link within seconds of the room filling in. It is append-only - a published
+voxel is never unpublished - so it is streamed as a tail: `map_source` may
+declare a parameter, and it is then handed this connection's
+{layer: last_rev_sent} dict and returns only what that client is missing. See
+cloud_map.py for why the cursor carries an epoch as well as a count.
 
 NO AUTHENTICATION BY DEFAULT. This is a robot on a lab LAN. `--token` adds a
 shared secret checked on both the WebSocket upgrade and the REST endpoints,
@@ -44,6 +52,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import inspect
 import json
 import mimetypes
 import os
@@ -193,14 +202,45 @@ class WSConnection:
 # the server
 # ---------------------------------------------------------------------------
 
+def _accepts_one_arg(fn: Optional[Callable]) -> bool:
+    """Does `fn` take a positional argument we may hand the cursor dict to?
+
+    Bound methods, plain functions and callables with __call__ all answer
+    correctly; anything introspection cannot read answers False, which is the
+    safe direction - the source is then called the old way and simply never
+    sees a cursor.
+    """
+    if fn is None:
+        return False
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    for p in params:
+        if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD):
+            return True
+        if p.kind is p.VAR_POSITIONAL:
+            return True
+    return False
+
+
 class TankServer:
     """Serves the console and bridges it to the control loop.
 
     `snapshots`  a tank_api.SnapshotBuffer the loop publishes into
     `commands`   a tank_api.CommandQueue the loop drains
-    `map_source` callable returning (rev, header_dict, rle_bytes) or None.
-                 Called at most at MAP_HZ and only from server threads, so it
-                 must take whatever lock it needs itself.
+    `map_source` callable returning (rev, header_dict, payload) or None, or a
+                 LIST of those - one per layer. Called at most at MAP_HZ and
+                 only from server threads, so it must take whatever lock it
+                 needs itself.
+
+                 If it declares a parameter, it is handed this connection's
+                 {layer: last_rev_sent} dict. That is what makes an
+                 APPEND-ONLY layer possible: the point cloud is far too big to
+                 re-send whole at MAP_HZ, and it never unpublishes anything,
+                 so each client is sent the tail it does not have. A source
+                 that takes no argument is unchanged and gets nothing, which
+                 is every caller that predates the cloud layer.
     """
 
     def __init__(self, snapshots, commands, map_source: Optional[Callable] = None,
@@ -211,6 +251,12 @@ class TankServer:
         self.snapshots = snapshots
         self.commands = commands
         self.map_source = map_source
+        # Decided ONCE, here, by asking the callable what it accepts. The
+        # alternative - call it with an argument and catch TypeError - would
+        # swallow a TypeError raised INSIDE the source and silently fall back
+        # to the cursor-less path forever, which is a delta layer that never
+        # advances and no error anywhere.
+        self._map_wants_cursor = _accepts_one_arg(map_source)
         # Robot constants the UI needs to draw and label correctly: chassis
         # size, V_MAX, ray count. They ride in `hello` rather than living in
         # the JavaScript, because a constant typed by a human into a second
@@ -522,7 +568,8 @@ class _TankHandler(BaseHTTPRequestHandler):
                         break
                 if tank.map_source is not None and now >= next_map:
                     next_map = max(now, next_map + map_dt)
-                    got = tank.map_source()
+                    got = (tank.map_source(sent_map_rev)
+                           if tank._map_wants_cursor else tank.map_source())
                     # A bare (rev, header, blob) is still accepted: older
                     # callers and test_web_console pass exactly that.
                     if got is not None and not isinstance(got, list):

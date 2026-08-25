@@ -209,17 +209,42 @@ def test_js_decoder():
                       coverage=round(float(g.observed.mean()), 4))
     obs_packed = _pack_map(obs_header, rle_encode(obs_codes))
 
+    # THE THIRD LAYER, and a different codec: int16 voxel indices rather than
+    # run-length cells. Its silent failure is the HALF VOXEL - an index is a
+    # corner and a point is a centre, and a decoder that forgets to add 0.5
+    # draws the whole room 2 cm south-west of where it is, consistently, at
+    # every zoom, looking entirely correct. Nothing but this comparison
+    # catches that.
+    from cloud_map import CloudMap, decode_vox16
+    cm = CloudMap(res=0.04, min_hits=1)
+    # A box with height, off-origin and partly NEGATIVE, so a sign error in
+    # the int16 round trip cannot hide in the first quadrant.
+    cloud_pts = []
+    for xx in np.arange(-0.60, 0.61, 0.05):
+        for zz in np.arange(0.0, 1.21, 0.05):
+            cloud_pts += [[xx, -0.80, zz], [xx, 0.90, zz]]
+    cm.add(np.array(cloud_pts, dtype=np.float32))
+    c_rev, c_header, c_body = cm.delta(0)
+    cloud_packed = _pack_map(c_header, c_body)
+    cloud_xyz = decode_vox16(c_header, c_body)
+
     with tempfile.TemporaryDirectory() as d:
         pk = os.path.join(d, "packed.bin")
         ex = os.path.join(d, "cells.bin")
         opk = os.path.join(d, "obs.bin")
         oex = os.path.join(d, "obs_cells.bin")
+        cpk = os.path.join(d, "cloud.bin")
+        cxyz = os.path.join(d, "cloud_xyz.bin")
+        open(cpk, "wb").write(cloud_packed)
+        open(cxyz, "wb").write(np.ascontiguousarray(cloud_xyz,
+                                                    dtype=np.float64).tobytes())
         open(pk, "wb").write(packed)
         open(ex, "wb").write(codes.astype(np.uint8).tobytes())
         open(opk, "wb").write(obs_packed)
         open(oex, "wb").write(obs_codes.astype(np.uint8).tobytes())
         r = subprocess.run(
-            [node, os.path.join(HERE, "js_harness.mjs"), pk, ex, opk, oex],
+            [node, os.path.join(HERE, "js_harness.mjs"), pk, ex, opk, oex,
+             cpk, cxyz],
             capture_output=True, text=True, timeout=120)
 
     line = (r.stdout or "").strip().splitlines()[-1] if r.stdout.strip() else ""
@@ -243,6 +268,18 @@ def test_js_decoder():
               bool(obs) and obs.get("cells") == obs_codes.size
               and obs.get("returns", 0) > 0,
               f"{obs.get('returns') if obs else '-'} live returns drawn")
+        cl = got.get("cloud")
+        check("app.js decodes the point cloud to the same METRES python does",
+              bool(cl) and cl.get("worst", 1.0) < 1e-4,
+              f"worst coordinate error {cl.get('worst') if cl else '-'} m")
+        check("and it takes every voxel of the frame",
+              bool(cl) and cl.get("n") == len(cloud_xyz),
+              f"{cl.get('n') if cl else '-'} vs {len(cloud_xyz)}")
+        # The height ramp and Fit both read these; an infinite box is a black
+        # screen, and a zero-span one is a single-colour cloud.
+        check("and it tracks the cloud's height range",
+              bool(cl) and (cl.get("z1", 0) - cl.get("z0", 0)) > 1.0,
+              f"z {cl.get('z0') if cl else '-'} .. {cl.get('z1') if cl else '-'}")
 
 
 # ---------------------------------------------------------------------------

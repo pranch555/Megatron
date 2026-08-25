@@ -18,8 +18,8 @@ WHAT IS REAL HERE AND WHAT IS NOT, because that distinction is the whole value:
          world_map, world_planner, ray_extractor_v2, safety.py, the web server
          and every byte of the frontend
   FAKE   the room (procedurally drawn, not a scan), the LiDAR (a 2D ray cast
-         emitting band-height points), and the chassis (first-order wheel lag
-         into the measured yaw gain)
+         extruded to the height of whatever it hit), and the chassis
+         (first-order wheel lag into the measured yaw gain)
 
 So this proves the SOFTWARE works end to end. It proves nothing about how the
 policy behaves on a real floor, and it is not an evaluation harness - play_v2.py
@@ -28,6 +28,14 @@ and sim/room_eval.py are. Do not read a good drive here as a good drive there.
 The LiDAR model does carry two real properties that matter to the UI, because
 without them the validity flags and the map look better than they ever are:
 the 157.5 deg REAR BLIND ARC of the 32 deg downward L2 mount, and range noise.
+
+It also returns the FULL HEIGHT of what it hits, plus the floor between here
+and there, because the console's cloud layer is a 3-D view and a room drawn as
+three horizontal slices at 10, 22 and 34 cm cannot exercise it. Every one of
+those extra points falls outside the 0.07-0.35 m band, which both
+`OccupancyGridV2.update` and `_visibility` filter on, so the policy path is
+unchanged - and tests/test_cloud_map.py asserts that rather than asserting it
+in prose. See SimSource._structure.
 """
 
 from __future__ import annotations
@@ -40,7 +48,8 @@ from typing import Optional, Tuple
 
 import numpy as np
 
-from control_node_v3 import (MAP_DIR, TankController, forward_arc,
+from cloud_map import CloudMap, VOXEL_M as CLOUD_VOXEL_M
+from control_node_v3 import (MAP_DIR, TankController, cloud_caps, forward_arc,
                              robot_caps)
 from ray_extractor_v2 import BAND_Z_MAX, BAND_Z_MIN
 from tank_api import RuntimeConfig, deployed_ckpt_path
@@ -61,6 +70,13 @@ ODOM_HZ = 12.0                     # FAST-LIO's real pose rate, not the loop's
 RANGE_SIGMA_M = 0.01
 SCAN_BEAMS = 540
 BAND_HEIGHTS = (0.10, 0.22, 0.34)  # the three slices the sim band uses
+
+# The cloud layer's half of the fake LiDAR. None of this reaches the policy:
+# every point it produces is outside the 0.07-0.35 m band that
+# OccupancyGridV2 and _visibility both filter on. See SimSource._structure.
+STRIPE_STEP_M = 0.12               # vertical spacing up a hit surface
+FLOOR_RANGES_M = (0.5, 0.8, 1.2, 1.7, 2.3, 3.0)
+FLOOR_NOISE_M = 0.008              # NOT the measured 0.023; see _structure
 
 
 # ---------------------------------------------------------------------------
@@ -145,9 +161,21 @@ def load_pilot(path: str, allow_stub: bool = True):
 # ---------------------------------------------------------------------------
 
 class SimRoom:
-    """A 2D occupancy bitmap with world coordinates. Walls are 2 m tall and
-    everything in it sits inside the sensing band, which is the assumption the
-    ray extractor is built on."""
+    """A 2D occupancy bitmap with world coordinates, plus a HEIGHT per cell.
+
+    Everything in it still spans the sensing band, which is the assumption the
+    ray extractor is built on and the reason the policy path is unaffected by
+    the height. The height exists for the CLOUD layer: a room drawn as three
+    horizontal slices at 10, 22 and 34 cm is a fine occupancy grid and a
+    useless point cloud, and a console feature that can only be exercised by
+    carrying a tank into a room gets exercised once (this file's own header).
+    """
+
+    # The occupancy grid does not know about height, so a cell that is solid
+    # and never had one assigned is a full-height wall rather than a 0 m
+    # nothing - a default of zero would silently make the whole room invisible
+    # to the cloud while leaving every other layer looking correct.
+    DEFAULT_HEIGHT_M = 2.0
 
     def __init__(self, width_m: float, height_m: float, res: float = 0.05,
                  origin=(-1.0, -1.0)):
@@ -156,13 +184,28 @@ class SimRoom:
         self.w = int(round(width_m / res))
         self.h = int(round(height_m / res))
         self.occ = np.zeros((self.h, self.w), dtype=bool)
+        self.top = np.zeros((self.h, self.w), dtype=np.float32)
 
-    def rect(self, x0, y0, x1, y1) -> None:
+    def rect(self, x0, y0, x1, y1, height: float = DEFAULT_HEIGHT_M) -> None:
         i0, j0 = self._cell(x0, y0)
         i1, j1 = self._cell(x1, y1)
         i0, i1 = sorted((max(0, i0), min(self.w, i1)))
         j0, j1 = sorted((max(0, j0), min(self.h, j1)))
         self.occ[j0:j1, i0:i1] = True
+        self.top[j0:j1, i0:i1] = float(height)
+
+    def height_at(self, x, y):
+        """Height of whatever stands at (x, y), 0.0 where nothing does.
+
+        Vectorised: x and y may be arrays. Outside the bitmap reads as a
+        full-height wall, matching `solid_at`.
+        """
+        i = np.round((np.asarray(x) - self.ox) / self.res).astype(np.int32)
+        j = np.round((np.asarray(y) - self.oy) / self.res).astype(np.int32)
+        outside = (i < 0) | (i >= self.w) | (j < 0) | (j >= self.h)
+        np.clip(i, 0, self.w - 1, out=i)
+        np.clip(j, 0, self.h - 1, out=j)
+        return np.where(outside, self.DEFAULT_HEIGHT_M, self.top[j, i])
 
     def clear_rect(self, x0, y0, x1, y1) -> None:
         i0, j0 = self._cell(x0, y0)
@@ -170,6 +213,7 @@ class SimRoom:
         i0, i1 = sorted((max(0, i0), min(self.w, i1)))
         j0, j1 = sorted((max(0, j0), min(self.h, j1)))
         self.occ[j0:j1, i0:i1] = False
+        self.top[j0:j1, i0:i1] = 0.0
 
     def _cell(self, x, y) -> Tuple[int, int]:
         return (int(round((x - self.ox) / self.res)),
@@ -224,10 +268,13 @@ def default_room() -> Tuple[SimRoom, Tuple[float, float, float]]:
     room.rect(3.2, 0.0, 3.2 + t, 5.0)           # partition
     room.clear_rect(3.2, 1.9, 3.2 + t, 2.8)     # 0.9 m doorway
 
-    room.rect(0.8, 3.4, 1.7, 4.3)               # a desk
-    room.rect(1.9, 0.6, 2.3, 1.1)               # a box
-    room.rect(4.4, 3.6, 5.5, 4.1)               # a shelf
-    room.rect(4.6, 0.7, 5.0, 1.1)               # a bin
+    # Heights are for the CLOUD layer only - every one of these spans the
+    # 0.07-0.35 m band, so the occupancy grid, the rays and the policy see
+    # exactly what they saw before this argument existed.
+    room.rect(0.8, 3.4, 1.7, 4.3, height=0.75)  # a desk
+    room.rect(1.9, 0.6, 2.3, 1.1, height=0.45)  # a box
+    room.rect(4.4, 3.6, 5.5, 4.1, height=1.70)  # a shelf
+    room.rect(4.6, 0.7, 5.0, 1.1, height=0.90)  # a bin
     return room, (1.0, 1.0, 0.0)
 
 
@@ -333,15 +380,68 @@ class SimSource:
         hit = d < 5.99
 
         ax, ay = np.cos(ang[hit]) * d[hit], np.sin(ang[hit]) * d[hit]
+        hx, hy = sx + ax, sy + ay
         pts = []
         for z in BAND_HEIGHTS:
             block = np.empty((ax.size, 3), dtype=np.float64)
-            block[:, 0] = sx + ax
-            block[:, 1] = sy + ay
+            block[:, 0] = hx
+            block[:, 1] = hy
             block[:, 2] = z
             pts.append(block)
+
+        # THE THREE BAND SLICES ABOVE ARE UNCHANGED AND STAY FIRST. What
+        # follows is strictly additional and strictly OUTSIDE the band, so
+        # `OccupancyGridV2.update` and `_visibility` both drop every one of
+        # these points on their `z_min <= z <= z_max` filter and the policy
+        # path is bit-identical. It exists for the cloud layer, which is the
+        # only thing in the stack that keeps a full-height return.
+        pts.extend(self._structure(hx, hy, ang[hit], d[hit], sx, sy))
         self._cloud = np.concatenate(pts, axis=0) if pts else None
         self.t_cloud = now
+
+    def _structure(self, hx, hy, ang, d, sx, sy):
+        """The rest of the room: wall stripes above and below the band, and
+        the floor between the sensor and each hit. Display only."""
+        out = []
+        # A vertical stripe up each hit surface to its own height. Real
+        # returns come from a rosette of rings, not an even ladder, but the
+        # thing a person reads off a cloud is SHAPE and the ladder gets the
+        # shape right at a tenth of the arithmetic.
+        tops = self.tank.room.height_at(hx, hy)
+        zs = np.arange(0.02, 2.61, STRIPE_STEP_M, dtype=np.float64)
+        for z in zs:
+            m = tops > z
+            if not m.any():
+                continue
+            blk = np.empty((int(m.sum()), 3), dtype=np.float64)
+            blk[:, 0] = hx[m]
+            blk[:, 1] = hy[m]
+            blk[:, 2] = z + self.rng.normal(0.0, RANGE_SIGMA_M, blk.shape[0])
+            out.append(blk)
+
+        # Floor returns along each beam. The L2 is mounted 32 deg down, so
+        # most of what it sees near the tank IS the floor - which is the
+        # whole of CLAUDE.md 22 - and a cloud without it reads as walls
+        # hanging in a void.
+        for t in FLOOR_RANGES_M:
+            m = d > (t + 0.10)
+            if not m.any():
+                continue
+            k = int(m.sum())
+            blk = np.empty((k, 3), dtype=np.float64)
+            blk[:, 0] = sx + np.cos(ang[m]) * t
+            blk[:, 1] = sy + np.sin(ang[m]) * t
+            # NOT the measured 0.023 m floor RMS, deliberately. On the robot
+            # the floor plane is fitted to a per-patch MINIMUM, which biases
+            # the levelled heights UP by tens of millimetres (CLAUDE.md 22.10
+            # defect 1); this sim has no FloorPlane in the loop, so a
+            # faithful sigma here would sit on the wrong side of
+            # LOW_Z_MIN_M and manufacture a low-channel fault the real gate
+            # is not tuned against. Reproducing CLAUDE.md 22.1 honestly needs
+            # the estimator, not a bigger number here.
+            blk[:, 2] = self.rng.normal(0.0, FLOOR_NOISE_M, k)
+            out.append(blk)
+        return out
 
     def take_cloud(self):
         c, self._cloud = self._cloud, None
@@ -394,6 +494,11 @@ def main() -> int:
                     help="enable the LOW-obstacle channel. OFF by default, "
                          "matching the node: on the robot it was reading the "
                          "FLOOR. See ray_extractor_v2.LOW_Z_MIN_M.")
+    ap.add_argument("--no-cloud", action="store_true",
+                    help="do not build the 3-D LiDAR point cloud layer")
+    ap.add_argument("--cloud-voxel", type=float, default=CLOUD_VOXEL_M,
+                    help=f"point-cloud voxel size in metres (default "
+                         f"{CLOUD_VOXEL_M})")
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--no-scan", action="store_true",
                     help="skip the startup pivot scan (starts with a blank map)")
@@ -435,8 +540,9 @@ def main() -> int:
         print(f"  map       : prefilled, {world.coverage():.0%} observed")
 
     cfg = RuntimeConfig(speed_scale=a.speed)
+    cloud_map = None if a.no_cloud else CloudMap(res=a.cloud_voxel)
     ctl = TankController(src, act, policy, config=cfg, world=world,
-                         vel_from_wheels=True,
+                         vel_from_wheels=True, cloud_map=cloud_map,
                          # Same switch as the node, so the console sim can
                          # reproduce the ON case. Without it the ON path was
                          # unreachable here and every console run silently
@@ -462,7 +568,8 @@ def main() -> int:
 
     server = TankServer(ctl.snapshots, ctl.commands, map_source=ctl.map_source,
                         host=a.host, port=a.port, token=a.token,
-                        caps=dict(robot_caps(), simulated=True, policy=kind),
+                        caps=dict(robot_caps(), simulated=True, policy=kind,
+                                  cloud=cloud_caps(ctl.cloud)),
                         log=lambda m: None)
     server.start()
     os.makedirs(MAP_DIR, exist_ok=True)
@@ -474,6 +581,8 @@ def main() -> int:
         reason = ctl.run(max_seconds=a.max_seconds)
     finally:
         server.stop()
+        if ctl.cloud is not None:
+            ctl.cloud.close()
     print(f"\n  stopped: {reason} after {ctl.step} steps, "
           f"{tank.collisions} contacts")
     return 0

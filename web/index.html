@@ -38,6 +38,11 @@
 
 <main class="stage">
   <section class="mapwrap" aria-label="Room map">
+    <!-- The point cloud lives on its own WebGL canvas UNDER the 2D one. A
+         quarter of a million points is what GL is for, and keeping it
+         separate means the map view costs exactly what it always did: in Map
+         view this canvas is hidden and never drawn. -->
+    <canvas id="cloud-canvas" aria-hidden="true" hidden></canvas>
     <canvas id="map-canvas" tabindex="0"
             aria-label="Top-down map of the room. Click or tap a spot to choose a goal."></canvas>
 
@@ -75,18 +80,49 @@
     </div>
 
     <div class="overlay-tr">
+      <div class="seg" role="group" aria-label="Which map to show">
+        <button id="view-map" class="chip seg-on" type="button"
+                aria-pressed="true">Map</button>
+        <button id="view-cloud" class="chip" type="button"
+                aria-pressed="false">Cloud</button>
+      </div>
       <button id="btn-follow" class="chip" type="button" aria-pressed="true">Follow</button>
       <button id="btn-zoom-in" class="chip square" type="button" aria-label="Zoom in">+</button>
       <button id="btn-zoom-out" class="chip square" type="button" aria-label="Zoom out">&minus;</button>
       <button id="btn-fit" class="chip" type="button">Fit</button>
     </div>
 
-    <div class="overlay-bl legend" aria-hidden="true">
+    <!-- Only in Cloud view. Top/Side snap the orbit, the ceiling slider is
+         the one that earns its place: looking down at a room whose ceiling
+         is mapped shows you the ceiling. -->
+    <div id="cloud-bar" class="cloudbar" hidden>
+      <button id="cloud-top" class="chip" type="button">Top</button>
+      <button id="cloud-side" class="chip" type="button">Side</button>
+      <label class="chip slider-chip">
+        <span>Ceiling</span>
+        <input id="cloud-ceil" type="range" min="10" max="400" value="400" step="5">
+        <output id="cloud-ceil-out">-</output>
+      </label>
+      <span id="cloud-count" class="chip flat">-</span>
+    </div>
+
+    <div id="map-legend" class="overlay-bl legend" aria-hidden="true">
       <span><i class="sw sw-free"></i>clear</span>
       <span><i class="sw sw-occ"></i>obstacle</span>
       <span><i class="sw sw-unk"></i>not seen</span>
       <span><i class="sw sw-low"></i>low hazard</span>
       <span><i class="sw sw-live"></i>live return</span>
+    </div>
+
+    <!-- The cloud's own key. The map legend names four CELL STATES and none
+         of them exist in the cloud, so showing it there would label the view
+         with the wrong vocabulary. This one names the only thing the colour
+         means: height above the floor. -->
+    <div id="cloud-legend" class="overlay-bl legend cloud-legend" aria-hidden="true" hidden>
+      <span id="cloud-z0">0.00 m</span>
+      <i class="ramp"></i>
+      <span id="cloud-z1">-</span>
+      <span class="legend-note">height above the floor</span>
     </div>
 
     <div id="scalebar" class="scalebar" aria-hidden="true"><span></span><b>1 m</b></div>
@@ -189,6 +225,35 @@
       <p class="hint">
         A .pcd, .ply, .npy or .xyz file <em>on the robot</em>, floor-levelled to
         z = 0. The walls become obstacles and the room around the tank is filled in.
+      </p>
+    </section>
+
+    <section class="panel" data-tab="map">
+      <h2>LiDAR cloud</h2>
+      <p class="hint" id="cloudmap-hint">-</p>
+      <div class="row">
+        <button id="cloud-view" class="btn" type="button">Open the 3D view</button>
+        <button id="cloud-fit" class="btn ghost" type="button">Fit</button>
+      </div>
+      <div class="row">
+        <select id="cloud-colour" aria-label="Point colour">
+          <option value="height" selected>Colour by height</option>
+          <option value="flat">One colour</option>
+        </select>
+      </div>
+      <label class="slider">
+        <span class="slider-label">Point size <output id="cloud-size-out">4</output></span>
+        <input id="cloud-size" type="range" min="1" max="12" step="1" value="4">
+      </label>
+      <label class="check">
+        <input id="cloud-follow" type="checkbox" checked><span>Keep the tank centred</span>
+      </label>
+      <button id="cloud-clear" class="btn ghost wide" type="button">Forget the cloud</button>
+      <p class="hint">
+        Every LiDAR return, at every height, kept forever and voxelised - the
+        floor, the ceiling and the tops of the furniture that the driving map
+        throws away. <b>Nothing steers on it.</b> Drag to orbit, pinch or
+        scroll to zoom, two fingers to slide, tap to set a goal.
       </p>
     </section>
 

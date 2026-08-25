@@ -52,6 +52,9 @@ TESTS = [
     ("test_low_channel.py",
      "the LOW channel must not report the floor - an EMPTY room must give "
      "an EMPTY channel", []),
+    ("test_cloud_map.py",
+     "the LiDAR cloud layer: voxels, the append-only wire, and that none of "
+     "it can reach the policy", []),
 ]
 
 

@@ -11,6 +11,7 @@
  *
  *     node tests/js_harness.mjs <packed-map.bin> <expected-cells.bin>
  *                                 [<packed-obs.bin> <expected-obs-cells.bin>]
+ *                                 [<packed-cloud.bin> <expected-xyz.bin>]
  *
  * The optional third and fourth arguments check the SECOND map layer. There
  * are two maps (CLAUDE.md 13.5) and they travel over one channel tagged by
@@ -19,13 +20,20 @@
  * which would quietly hide the planner's map underneath it and defeat the
  * entire point of drawing both.
  *
+ * The fifth and sixth check the THIRD layer, the LiDAR point cloud, whose
+ * codec is different again: int16 voxel indices, append-only, addressed by
+ * ordinal. Its silent failure is the half-voxel one - drop the `+ 0.5` that
+ * turns an index into a centre and the room is drawn 2 cm south-west of
+ * where it is, at every scale, looking entirely correct.
+ *
  * Prints JSON on stdout: {"ok": bool, "reason": str, ...}
  */
 
 import { readFileSync } from 'node:fs';
 import { createContext, runInContext } from 'node:vm';
 
-const [packedPath, expectedPath, obsPath, obsCellsPath] = process.argv.slice(2);
+const [packedPath, expectedPath, obsPath, obsCellsPath,
+       cloudPath, cloudXyzPath] = process.argv.slice(2);
 const appSrc = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
 
 /* -- the smallest DOM that lets app.js finish loading -------------------- */
@@ -63,7 +71,14 @@ function el(tag = 'div') {
     removeChild() {}, remove() {},
     querySelector: () => el(), querySelectorAll: () => [],
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 300, height: 300 }),
-    getContext() { return (this._ctx ||= makeCtx2d()); },
+    // 2d ONLY. Returning the 2-D stub for a 'webgl' request would hand
+    // app.js an object that answers truthily and then explodes on the first
+    // gl call; null is what a browser without WebGL actually does, and it is
+    // the path the cloud decoder has to survive anyway.
+    getContext(kind) {
+      if (kind && kind !== '2d') return null;
+      return (this._ctx ||= makeCtx2d());
+    },
     hasPointerCapture: () => true, setPointerCapture() {},
     matches: () => false, focus() {},
   };
@@ -92,7 +107,8 @@ const sandbox = {
   requestAnimationFrame() {},      // never actually paint
   setTimeout() {}, clearTimeout() {}, setInterval() {}, clearInterval() {},
   TextDecoder, URLSearchParams, Math, JSON, console,
-  Uint8Array, Uint8ClampedArray, DataView, Number, Map, Set, String, Array,
+  Uint8Array, Uint8ClampedArray, Int16Array, Float32Array,
+  DataView, Number, Map, Set, String, Array, Boolean,
   WebSocket: class {
     constructor() { this.readyState = 0; }
     send() {} close() {}
@@ -104,7 +120,7 @@ sandbox.globalThis = sandbox;
 const ctx = createContext(sandbox);
 // Expose what the test needs. app.js declares these as function statements and
 // `S` as a const, so the const has to be handed out explicitly.
-runInContext(appSrc + '\n;globalThis.__t = { onMapFrame, S, COLOR, OBS_COLOR };', ctx,
+runInContext(appSrc + '\n;globalThis.__t = { onMapFrame, S, COLOR, OBS_COLOR, cam, decodeVox16 };', ctx,
              { filename: 'app.js' });
 
 /* -- the actual check ---------------------------------------------------- */
@@ -204,8 +220,51 @@ try {
     obs = { cells: om.cells.length, returns: opaqueSeen, layer: om.header.layer };
   }
 
+  /* -- the THIRD layer: the point cloud --------------------------------- */
+  let cloud = null;
+  if (cloudPath && cloudXyzPath) {
+    const cp = readFileSync(cloudPath);
+    // python wrote float64 xyz triples, voxel CENTRES in metres
+    const xb = readFileSync(cloudXyzPath);
+    const want = new Float64Array(xb.buffer.slice(xb.byteOffset,
+                                                 xb.byteOffset + xb.byteLength));
+    sandbox.__t.onMapFrame(cp.buffer.slice(cp.byteOffset,
+                                           cp.byteOffset + cp.byteLength));
+    const c = sandbox.__t.S.cloud;
+    if (!c) out({ ok: false, reason: 'the cloud layer decoded into nothing' });
+    // ROUTING: a cloud frame is not a grid and must not land in either grid.
+    if (sandbox.__t.S.map.header.layer === 'cloud'
+        || (sandbox.__t.S.obsMap && sandbox.__t.S.obsMap.header.layer === 'cloud')) {
+      out({ ok: false, reason: 'a cloud frame overwrote a grid layer' });
+    }
+    const got3 = c.last;
+    if (!got3 || got3.length !== want.length) {
+      out({ ok: false, reason: `cloud decoded ${got3 ? got3.length : 0} floats, `
+                               + `python wrote ${want.length}` });
+    }
+    // float32 against python's float64: the wire is int16 * res, so the only
+    // error possible is the scale or the half-voxel offset, and both are far
+    // bigger than a float32 rounding.
+    let worst = 0, at = -1;
+    for (let i = 0; i < want.length; i++) {
+      const d = Math.abs(got3[i] - want[i]);
+      if (d > worst) { worst = d; at = i; }
+    }
+    if (worst > 1e-4) {
+      out({ ok: false, reason: `cloud xyz[${at}] js ${got3[at]} vs python `
+                               + `${want[at]} (worst ${worst})` });
+    }
+    // The running bounds are what "Fit" and the height ramp both read, so an
+    // empty or infinite box is a black screen with no explanation.
+    if (!Number.isFinite(c.z0) || !Number.isFinite(c.z1) || c.z1 < c.z0) {
+      out({ ok: false, reason: `cloud z bounds are ${c.z0}..${c.z1}` });
+    }
+    cloud = { n: c.n, total: c.total, res: c.res, worst,
+              z0: c.z0, z1: c.z1, epoch: c.epoch };
+  }
+
   out({ ok: true, cells: got.length, width: w, height: h,
-        header: map.header.rev, obs });
+        header: map.header.rev, obs, cloud });
 } catch (err) {
   out({ ok: false, reason: `${err.name}: ${err.message}` });
 }
