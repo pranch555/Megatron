@@ -1371,6 +1371,65 @@ check("22.9", "and the lead's written rationale names the CURRENT checkpoint's "
       "that names an artefact goes stale exactly as silently as a path does "
       "(CLAUDE.md 18.1)")
 
+# ---------------------------------------------------------------------------
+# 22.11  THE PLANNER IS OFF THE CONTROL THREAD
+# ---------------------------------------------------------------------------
+# Measured on drive_v3_2026-08-24_19-33-51, 80 s of real driving with
+# model_3000 and the low channel already fixed: the plan stage cost a median
+# 103.5 ms while every other stage was under 1.4 ms, the policy decided at
+# 6.6 Hz against a trained 12.5, and the board held ONE command for 74% of
+# driving time in gaps longer than the entire 80 ms decision period. 97% of
+# that is the geodesic flood from the GOAL, which does not depend on where the
+# robot is; the descent that does is 0.14 ms.
+import world_planner as _WPL
+
+_w_pc = _WM.WorldMap()
+_rng_pc = _np.random.default_rng(0)
+_pts_pc = _np.stack([_rng_pc.uniform(-4, 4, 40000),
+                     _rng_pc.uniform(-4, 4, 40000),
+                     _rng_pc.uniform(0.1, 0.3, 40000)], 1).astype(_np.float32)
+_g_pc = _RX2.OccupancyGridV2()
+for _k in range(6):
+    _g_pc.update(_pts_pc, (0.0, 0.0), 0.0)
+_w_pc.integrate_grid(_g_pc, (0.0, 0.0))
+
+# BEHAVIOURAL: the cached descent must be identical to a fresh full plan, or
+# this is a behaviour change wearing a performance change's clothes.
+_rf_pc, _ = _WPL.build_route(_w_pc, (3.0, 2.0))
+_diff = 0
+for _rx in (-3.0, -1.5, 0.0, 1.5, 3.0):
+    for _ry in (-3.0, -1.5, 0.0, 1.5, 3.0):
+        _a = _WPL.plan_to(_w_pc, (_rx, _ry), (3.0, 2.0))
+        _b = _WPL.route_from(_rf_pc, (_rx, _ry))
+        if (_a.waypoints != _b.waypoints or _a.reason != _b.reason
+                or _a.path != _b.path):
+            _diff += 1
+check("22.11", "a cached geodesic field gives the SAME plan as a full replan "
+      "at every robot position",
+      _diff == 0,
+      f"{25 - _diff} of 25 positions identical. The cache is a cost change, "
+      f"not a behaviour change")
+
+# and the key has to notice the map moving under it
+_k_pc = _WPL.route_key(_w_pc, (3.0, 2.0), None, True)
+_g_pc2 = _RX2.OccupancyGridV2()
+_far = _np.stack([_rng_pc.uniform(8, 12, 20000), _rng_pc.uniform(8, 12, 20000),
+                  _rng_pc.uniform(0.1, 0.3, 20000)], 1).astype(_np.float32)
+for _k in range(6):
+    _g_pc2.update(_far, (10.0, 10.0), 0.0)
+_w_pc.integrate_grid(_g_pc2, (10.0, 10.0))
+check("22.11", "and the cache key invalidates when the world map pads and "
+      "recentres, which moves every cell index",
+      _k_pc != _WPL.route_key(_w_pc, (3.0, 2.0), None, True),
+      "world_map.py:215 moves _ox as the tank explores; a field cached across "
+      "that would index the wrong cells")
+
+check("22.11", "the node's field cadence IS the simulator's, so the robot's "
+      "plan is exactly as fresh as the one the policy trained against",
+      _CN.FIELD_REBUILD_S == S.REPLAN_PERIOD_S,
+      f"node {_CN.FIELD_REBUILD_S} s, sim REPLAN_PERIOD_S "
+      f"{S.REPLAN_PERIOD_S} s. Not a new constant - an imported one")
+
 print("\n" + "=" * 74)
 if FAILED:
     print(f"FAILED: {len(FAILED)} of {N} checks")

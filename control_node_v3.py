@@ -199,7 +199,12 @@ V2_FORWARD_ARC = (0, 1, 2, 3, 4, 28, 29, 30, 31)   # legacy 32-ray full circle
 
 FORWARD_ARC_HALF_DEG = 45.0        # +/-45 deg, the same span both literals meant
 
-WAYPOINT_EVERY = 5          # replan at 10 Hz, matches sim/tank_task.py
+WAYPOINT_EVERY = 5          # re-anchor the waypoints at 10 Hz, as sim does
+# How long a cached geodesic field may be reused before the wavefront is run
+# again. NOT a new number: it is the simulator's own plan-field cadence, so
+# the robot's plan is exactly as fresh as the one the policy trained against.
+# See TankController._replan for what it costs when this is 0.
+FIELD_REBUILD_S = S.REPLAN_PERIOD_S
 PUBLISH_HZ = 10.0
 # CONSOLE MAP REDRAW RATE. Display only - the policy never reads the console,
 # and nothing here reaches the sim or the training contract.
@@ -283,6 +288,9 @@ class TankController:
         # channel silent and 169 deg with the measured floor profile.
         # See ray_extractor_v2.LOW_Z_MIN_M.
         self.low_channel = bool(low_channel)
+        # the cached geodesic field, and when it was built. See _replan.
+        self._route = None
+        self._route_t = -1e9
         self.grid = OccupancyGridV2(z_min=BAND_Z_MIN, z_max=BAND_Z_MAX,
                                     low_enabled=self.low_channel)
         c = self.cfg.snapshot()
@@ -763,19 +771,54 @@ class TankController:
     # -- planning -----------------------------------------------------------
 
     def _replan(self, robot_xy) -> None:
+        """Re-anchor the waypoints to where the tank is standing NOW.
+
+        THE GEODESIC FIELD IS CACHED, and that is the whole point. Measured on
+        drive_v3_2026-08-24_19-33-51, 80 s of real driving:
+
+            plan stage            median 103.5 ms, p95 140, max 148
+            every other stage     under 1.4 ms
+            659 replans, 69.9 s spent inside the planner
+            POLICY DECISIONS      6.6 Hz against a trained 12.5 Hz
+            board holding ONE command   74% of driving time, in gaps > 80 ms
+
+        The loop ran four fast iterations then stalled 103-148 ms, so the
+        board latched its last command through the stall while the tank kept
+        turning - about 13 deg of rotation nobody asked for, then a correction
+        computed from sensor data sampled BEFORE the stall. That is the
+        overturning loop, and none of it is the policy.
+
+        97% of that cost is `wf.distance_field_m` flooding the geodesic from
+        the GOAL, which does not depend on where the robot is. Measured on a
+        real 8 m map: build_route 22.5 ms, route_from 0.14 ms - 158x. So the
+        field is rebuilt on a timer and the descent runs every call.
+
+        THIS MAKES THE ROBOT MORE LIKE TRAINING, NOT LESS. sim/tank_task
+        rebuilds its plan field every S.REPLAN_PERIOD_S (2.0 s) and descends
+        at WAYPOINT_EVERY (10 Hz). The robot was rebuilding it at 6 Hz and
+        paying for it on the control thread. FIELD_REBUILD_S is that same
+        constant, imported rather than retyped.
+
+        The cache is invalidated by `wp.route_key`: the goal, the geofence,
+        the through-unknown flag, and the map's ORIGIN AND SHAPE - the world
+        map pads and recentres as the tank explores (world_map.py:215 moves
+        `_ox`), which would otherwise leave a cached field indexing the wrong
+        cells. EXPLORE rebuilds every call regardless, because its goal is
+        chosen from the frontier each time.
+        """
         c = self.cfg.snapshot()
         mode = self.arbiter.mode
         if mode not in (MODE_AUTO, MODE_EXPLORE) or self.goal is None:
             if mode != MODE_EXPLORE:
                 return
-        try:
-            field = wp.build_field(
-                self.world, geofence=self.cfg.geofence,
-                through_unknown=c["plan_through_unknown"])
-        except ValueError:
-            return
 
         if mode == MODE_EXPLORE:
+            try:
+                field = wp.build_field(
+                    self.world, geofence=self.cfg.geofence,
+                    through_unknown=c["plan_through_unknown"])
+            except ValueError:
+                return
             goal, status = wp.frontier_goal(self.world, robot_xy,
                                             geofence=self.cfg.geofence)
             self.explore_status = status
@@ -788,10 +831,25 @@ class TankController:
             self.goal = goal
         if self.goal is None:
             return
-        self.plan = wp.plan_to(self.world, robot_xy, self.goal,
-                               geofence=self.cfg.geofence,
-                               through_unknown=c["plan_through_unknown"],
-                               field=field, lookaheads=LOOKAHEADS_M)
+
+        key = wp.route_key(self.world, self.goal, self.cfg.geofence,
+                           c["plan_through_unknown"])
+        now = self._clock()
+        stale = (self._route is None or self._route.key != key
+                 or (now - self._route_t) >= FIELD_REBUILD_S)
+        if stale:
+            try:
+                rf, reason = wp.build_route(
+                    self.world, self.goal, geofence=self.cfg.geofence,
+                    through_unknown=c["plan_through_unknown"])
+            except ValueError:
+                return
+            if rf is None:
+                self._route = None
+                self.plan = wp.Plan(reason=reason)
+                return
+            self._route, self._route_t = rf, now
+        self.plan = wp.route_from(self._route, robot_xy, LOOKAHEADS_M)
 
     # -- who drives the wheels ----------------------------------------------
 

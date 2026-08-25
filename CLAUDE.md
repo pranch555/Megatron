@@ -5362,6 +5362,106 @@ barely responds to the phantom field and `model_1999` overturned too.
 open-floor straight-line goal fails - it does NOT explain the overturning
 that predates it.** At least one cause is still out there.
 
+### 22.12 THE PLANNER IS OFF THE CONTROL THREAD (21.7 item 1, closed)
+
+The 2026-08-24 19:33 drive is the first with the low channel fixed, and it
+answered two things at once. The fix works, and what is left is a CADENCE
+fault, exactly as Pranav guessed from watching the tank.
+
+**What the fix bought**, same model, same room, only the channel changed:
+
+```
+                             BEFORE 14:34      AFTER 19:33
+   low channel firing            89.9%             0.0%
+   rotation per metre         485 deg/m        225 deg/m
+   overshoot past the waypoint  121 deg           38 deg
+   goals reached                     0                3
+```
+
+2.2x on rotation, 3.2x on overshoot, and the best segment drove 1.91 m at
+**25 deg/m**, which is the first clean driving this project has recorded on
+hardware. That matches the 2.3-2.5x predicted for a real cluttered room.
+
+**WHAT WAS LEFT, and the operator's own words were the lead:** *"it is getting
+too many commands or commands it receives too quickly."* Measured over 80 s of
+contiguous AUTO driving, the direction is inverted and the effect is real:
+
+```
+   wheel writes             31.9 Hz    gap median 14 ms, p90 109, max 254
+   POLICY DECISIONS          6.6 Hz    against a trained 12.5 Hz
+   the board holds ONE command for 74% of driving time, in gaps over 80 ms
+```
+
+80 ms is the ENTIRE trained decision period. Four fast writes 14 ms apart,
+then a 103-148 ms silence in which the board latches its last command and the
+tank keeps turning: about **13 deg of rotation nobody asked for**, then a
+correction computed from sensor data sampled BEFORE the silence. That is the
+domino, and it is not the policy.
+
+Per-stage timing from that same log makes the cause unambiguous:
+
+```
+   poll  1.4 ms   grid 0.0   rays 0.0   world 0.0   sweep 0.4   policy 0.1
+   plan  103.5 ms median, p95 139.9, max 148.0
+   659 replans, 69.9 s spent inside the planner
+```
+
+**THE SPLIT THAT FIXES IT.** `wp.build_field` is NOT the cost - it is 0.73 ms.
+97% is `wf.distance_field_m` flooding the geodesic out from the GOAL, and that
+does not depend on where the robot is standing. The descent that does is
+**0.14 ms**. So `world_planner` is now two halves:
+
+```
+   build_route(world, goal)   -> RouteField   22.5 ms   CACHED, on a timer
+   route_from(rf, robot_xy)   -> Plan          0.14 ms  every control step
+```
+
+`plan_to` is kept as `build_route + route_from`, so all ten existing callers
+and every test are untouched.
+
+**THIS MAKES THE ROBOT MORE LIKE TRAINING, NOT LESS**, and that is the whole
+argument for it. `sim/tank_task` rebuilds its plan field every
+`S.REPLAN_PERIOD_S` (2.0 s) and re-descends at `WAYPOINT_EVERY` (10 Hz). The
+robot was rebuilding it at 6 Hz and paying for it on the control thread.
+`control_node_v3.FIELD_REBUILD_S` IS `S.REPLAN_PERIOD_S`, imported rather
+than retyped, so the robot's plan is exactly as fresh as the trained one.
+
+Loop budget per 5 iterations, measured at both map sizes the robot reaches:
+
+```
+     map     full replan    amortised     budget / 5 steps
+     8 m        21.4 ms       1.18 ms         73 -> 53 ms
+    16 m        26.5 ms       1.54 ms         79 -> 54 ms
+```
+
+The loop targets 20 ms and sleeps to hit it, so once nothing exceeds 20 ms it
+returns to 50 Hz and the policy decides at 12.5 Hz. Confirmed end to end:
+`sim_server` closed loop, 3000 steps in 60 s, **exactly 50.0 Hz**, 0 contacts.
+
+**THE CACHE KEY IS THE PART TO GET RIGHT.** `wp.route_key` covers the goal,
+the geofence, the through-unknown flag, AND the map's origin and shape,
+because `world_map.py:215` moves `_ox` when the map pads as the tank explores.
+A field cached across that would index the wrong cells silently. EXPLORE
+rebuilds every call regardless, since its goal comes from the frontier each
+time.
+
+`tests/test_plan_cache.py` (new, in `run_all_tests`) pins it, and group 1 is
+the one that matters: **a cached descent must be byte-identical to a fresh
+`plan_to` at every robot position** - 225 of 225 - or this is a behaviour
+change wearing a performance change's clothes.
+
+**Green:** `run_all_tests` **13 passed**, `verify_fixlists` **135/135**, all 5
+`sim/tests`, `test_map_hygiene`, `test_floor_plane`, `test_retrain_fixes`,
+`test_runtime_v3`.
+
+**NOT DRIVEN.** And note what this does NOT address: the reward still prices a
+reverse at 3.4-8.9x a forward run while a pivot is free, so a tank nose-on to
+an obstacle inside `stop_distance` still pivots rather than backing off, and
+pivoting cannot change the distance - measured mean 0.224 m, std 0.070, while
+stuck. Inside 0.35 m the policy commands 0.022 m/s and 1.28 rad/s and is
+driving on 14% of steps, which is 26% of the drive. That one needs the
+retrain, and it is the next thing to look at after this drive.
+
 ### 22.8 VERIFIED, AND WHAT IS NOT
 
 Green after every change, INCLUDING after the 22.10 corrections:

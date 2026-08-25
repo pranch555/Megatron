@@ -46,6 +46,9 @@ TESTS = [
     ("test_stall_watch.py",
      "stall detection and the bounded escape, replayed against real drives",
      []),
+    ("test_plan_cache.py",
+     "the geodesic field is cached, the descent is not - the planner is off "
+     "the control thread", []),
     ("test_low_channel.py",
      "the LOW channel must not report the floor - an EMPTY room must give "
      "an EMPTY channel", []),

@@ -154,12 +154,49 @@ def _nearest_free(field: PlanField, ix: int, iy: int,
     return best
 
 
-def plan_to(world: WorldMap, robot_xy, goal_xy, *,
-            footprint_m: float = FOOTPRINT_RADIUS_M, geofence=None,
-            through_unknown: bool = True, field: Optional[PlanField] = None,
-            lookaheads: Sequence[float] = (0.5, 1.2)) -> Plan:
-    """Route from the robot to a world-frame goal. Never raises on a bad goal;
-    it returns `ok=False` with a reason, which is what the UI shows."""
+@dataclass
+class RouteField:
+    """A goal-anchored geodesic field, and everything derived from the GOAL
+    rather than from where the robot is standing.
+
+    THIS EXISTS TO BE CACHED. `wf.distance_field_m` is 97% of the cost of a
+    replan (measured on a real 8 m map: build_field 0.73 ms, plan_to 22.2 ms)
+    and it depends only on the inflated grid and the goal - NOT on the robot.
+    The descent that has to follow the robot is 0.4-1.4 ms. Splitting them is
+    what lets the control loop re-anchor its waypoints every cycle without
+    paying for a wavefront every cycle, which is exactly what the simulator
+    already does: sim/tank_task rebuilds its plan field every
+    S.REPLAN_PERIOD_S (2.0 s) and descends at WAYPOINT_EVERY (10 Hz).
+
+    `key` is what the field is valid FOR. The map can pad and recentre under
+    a cached field (world_map.py:215 moves `_ox`), so the grid origin and
+    shape are part of it, not just the goal.
+    """
+    field: PlanField
+    dist: np.ndarray
+    goal_cell_xy: Tuple[float, float]
+    nudged: bool
+    key: tuple
+
+
+def route_key(world: WorldMap, goal_xy, geofence, through_unknown: bool
+              ) -> tuple:
+    """What a RouteField is valid for. Any change here invalidates the cache."""
+    ox, oy = world.origin
+    shape = world.codes().shape
+    fence = None if geofence is None else (
+        getattr(geofence, "type", "none"), repr(geofence))
+    return (round(float(goal_xy[0]), 4), round(float(goal_xy[1]), 4),
+            round(ox, 6), round(oy, 6), shape, fence, bool(through_unknown))
+
+
+def build_route(world: WorldMap, goal_xy, *,
+                footprint_m: float = FOOTPRINT_RADIUS_M, geofence=None,
+                through_unknown: bool = True,
+                field: Optional[PlanField] = None
+                ) -> Tuple[Optional[RouteField], str]:
+    """The EXPENSIVE half: inflate the map and flood the geodesic from the
+    goal. Returns (None, reason) for every way a goal can be unroutable."""
     if field is None:
         field = build_field(world, footprint_m=footprint_m, geofence=geofence,
                             through_unknown=through_unknown)
@@ -168,47 +205,77 @@ def plan_to(world: WorldMap, robot_xy, goal_xy, *,
     gx, gy = float(goal_xy[0]), float(goal_xy[1])
     if geofence is not None and getattr(geofence, "type", "none") != "none" \
             and not geofence.contains(gx, gy):
-        return Plan(reason="outside the geofence")
+        return None, "outside the geofence"
 
     gix, giy = spec.world_to_cell(gx, gy)
     if not spec.in_bounds(gix, giy):
-        return Plan(reason="outside the mapped area")
+        return None, "outside the mapped area"
 
     nudged = False
     if field.blocked[giy, gix]:
         alt = _nearest_free(field, gix, giy, GOAL_NUDGE_M)
         if alt is None:
-            return Plan(reason="that spot is inside an obstacle")
+            return None, "that spot is inside an obstacle"
         gix, giy = alt
         nudged = True
     goal_cell_xy = spec.cell_to_world(gix, giy)
 
+    dist = wf.distance_field_m(field.blocked, spec, [goal_cell_xy])
+    return RouteField(field=field, dist=dist, goal_cell_xy=goal_cell_xy,
+                      nudged=nudged,
+                      key=route_key(world, goal_xy, geofence,
+                                    through_unknown)), ""
+
+
+def route_from(rf: RouteField, robot_xy,
+               lookaheads: Sequence[float] = (0.5, 1.2)) -> Plan:
+    """The CHEAP half: read the geodesic under the robot and re-anchor the
+    waypoints to where it is standing NOW. Safe to call every control step."""
+    spec = rf.field.spec
     rx, ry = float(robot_xy[0]), float(robot_xy[1])
     rix, riy = spec.world_to_cell(rx, ry)
     if not spec.in_bounds(rix, riy):
         return Plan(reason="the robot is outside the mapped area")
 
-    dist = wf.distance_field_m(field.blocked, spec, [goal_cell_xy])
-    geo = float(dist[riy, rix])
+    geo = float(rf.dist[riy, rix])
     if not np.isfinite(geo):
         # The robot standing inside its own inflated footprint against a wall
         # is the common cause, and it reads identically to a walled-off goal.
-        if field.blocked[riy, rix]:
+        if rf.field.blocked[riy, rix]:
             return Plan(reason="the robot is boxed in; back it off manually")
         return Plan(reason="no route - it is walled off")
 
-    cells = wf.descend(dist, (rix, riy))
+    cells = wf.descend(rf.dist, (rix, riy))
     path = _decimate([spec.cell_to_world(cx, cy) for cx, cy in cells])
     # blocked enables the line-of-sight string pull: without it the octile
     # descent hands the follower a 45 deg dog-leg even in open space, up to
     # 35 deg off the true goal bearing (chnages.md section 1).
-    wps = wf.waypoints(dist, spec, (rx, ry), lookaheads,
-                       blocked=field.blocked)
+    wps = wf.waypoints(rf.dist, spec, (rx, ry), lookaheads,
+                       blocked=rf.field.blocked)
     if len(wps) < 2:
         # A route exists but is under one cell long: the tank is already there.
-        wps = [goal_cell_xy, goal_cell_xy]
+        wps = [rf.goal_cell_xy, rf.goal_cell_xy]
     return Plan(ok=True, waypoints=[tuple(p) for p in wps], path=path,
-                geodesic_m=geo, goal_xy=goal_cell_xy, nudged=nudged)
+                geodesic_m=geo, goal_xy=rf.goal_cell_xy, nudged=rf.nudged)
+
+
+def plan_to(world: WorldMap, robot_xy, goal_xy, *,
+            footprint_m: float = FOOTPRINT_RADIUS_M, geofence=None,
+            through_unknown: bool = True, field: Optional[PlanField] = None,
+            lookaheads: Sequence[float] = (0.5, 1.2)) -> Plan:
+    """Route from the robot to a world-frame goal. Never raises on a bad goal;
+    it returns `ok=False` with a reason, which is what the UI shows.
+
+    Kept as the one-shot form, and it is exactly build_route + route_from, so
+    every existing caller and test is unaffected. The control node uses the
+    two halves separately so it can cache the expensive one.
+    """
+    rf, reason = build_route(world, goal_xy, footprint_m=footprint_m,
+                             geofence=geofence,
+                             through_unknown=through_unknown, field=field)
+    if rf is None:
+        return Plan(reason=reason)
+    return route_from(rf, robot_xy, lookaheads)
 
 
 def _decimate(pts: List[Tuple[float, float]],
