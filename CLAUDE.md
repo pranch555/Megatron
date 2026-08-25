@@ -3,9 +3,32 @@
 Autonomous tracked tank: LiDAR navigation via hierarchical RL trained in Isaac Lab,
 deploying to a Jetson Orin Nano.
 
-> **START A NEW SESSION BY READING SECTION 22 OF THIS FILE**, then 21, then
-> 20. Section 22 (2026-08-24 evening) is the newest state and it is the one
+> **START A NEW SESSION BY READING SECTION 23 OF THIS FILE**, then 22, then
+> 21. Section 23 (2026-08-24 night) is the newest state and it is the one
 > that matters.
+>
+> **IT DRIVES. THE TWO-WEEK OVERTURNING IS FIXED, AND NEITHER FIX WAS A
+> RETRAIN.** `model_3000` unchanged, same weights that reached nothing at
+> 439 deg/m, now reaches **7 goals of 7 set** at 176 deg/m, 98.1% of AUTO
+> steps `ok`, **0.0% `blocked`**, best leg 83 deg/m. The two faults were
+> (1) the LOW channel reading the floor, section 22, and (2) the PLANNER
+> running on the control thread, 22.12 - median replan 115.6 ms -> 1.3 ms,
+> loop 30.1 -> 51.2 Hz, board latched 75.7% -> 12.2% of driving time.
+>
+> **THE OBSTACLE DEADLOCK WAS CADENCE, NOT THE REWARD, AND I CALLED IT
+> WRONG** (23.2). 22.12 said it needed the retrain because reverse is priced
+> at 3.4-8.9x a forward run. It resolved with a timing fix and no reward
+> change: inside 0.35 m the tank went from 20% driving at +0.026 m/s to
+> **90% driving at +0.151 m/s**. The reward asymmetry is real and was not
+> the binding constraint.
+>
+> The **stall watch fired on hardware for the first time** and the escape
+> worked (23.3). **Do NOT re-derive `POSE_LEAD_S` from one log** - 23.4
+> records a 311 ms "finding" that was a single-segment fit artefact, killed
+> by measuring the odom publish rate, which is flat at 39-41 Hz.
+>
+> **Before phase 2 of the retrain, re-run BOTH gates** - the observation
+> changed when the low channel went off (22.10 defect 4, 14.7).
 >
 > **THE LOW-OBSTACLE CHANNEL WAS READING THE FLOOR, AND THAT IS THE
 > OVERTURNING.** Fifty of the 258 observation dims report "nothing low
@@ -5492,3 +5515,207 @@ Five hypotheses on this project have already been killed by a measurement
 after a log pointed the wrong way (15.9 killed three, 16.7 a fourth, 20.13 a
 fifth), and 21.4's own caution applies here unchanged: fix it, drive again,
 re-measure before declaring victory.
+
+---
+
+## 23. IT DRIVES (2026-08-24 night)
+
+Pranav, after pulling `5e4a6c6`: *"it doesnt overturn as much now and doesnt
+freak out if tehres an obstacle in front of it. it goes to teh goal and gets
+tehre correctly withh no issue."*
+
+The log agrees, and it is the first drive in this project's history where
+every goal set was reached.
+
+### 23.0 THE SHORT VERSION
+
+```
+                                19:33     20:06     20:33
+                              low fix   low fix   low fix + PLANNER CACHE
+
+   goals set                       8         2         7
+   GOALS REACHED                   3         0         7      100%
+   AUTO steps `ok`              75.0%     83.0%     98.1%
+   AUTO steps `blocked`          7.4%      2.0%      0.0%
+   AUTO steps `no_goal`         17.3%     14.9%      1.9%
+   rotation per metre, whole      389       336       176
+   aimed within 45 deg of wp      43%       40%       72%
+   loop rate in AUTO                -    30.1 Hz   51.2 Hz
+   replan cost, median              -    115.6 ms    1.3 ms
+   planner blocking AUTO            -       69%        9%
+```
+
+Per-leg rotation in the 20:33 drive is **83 to 173 deg/m** against 194 to 439
+before any of this session's fixes, with net displacements of 0.67 to 2.33 m.
+The best leg drove 1.46 m at **83 deg/m**.
+
+### 23.1 THE PLANNER FIX IS THE HALF THAT IS NOT CONFOUNDED
+
+Three of the measurements above are direct mechanical consequences of the code
+change and cannot be explained by a different room, different goals or a
+kinder operator. They are the load-bearing evidence:
+
+```
+   replan cost           median 115.6 ms  ->  1.3 ms
+   loop rate in AUTO         30.1 Hz      ->  51.2 Hz     (target 50)
+   time the board spent latched on ONE command in gaps
+   longer than 80 ms, which is a whole trained decision
+                             75.7%        ->  12.2%
+   steps over 40 ms of accounted work
+                             6.0%         ->  0.2%
+```
+
+665 replans in the 20:33 drive against 225 in the shorter 20:06 one, and the
+new ones cost 1.3 ms because 97% of the work is now a cached geodesic field
+rebuilt on the same 2.0 s timer the simulator uses. **The robot's plan is now
+exactly as fresh as the trained one, and the control thread no longer pays for
+it.**
+
+The driving OUTCOMES (deg/m, arrivals, obstacle behaviour) could in principle
+be confounded by room layout. The reason they are not read that way here is
+that **two independent pre-cache drives** with the low channel already fixed
+scored 336 and 389 deg/m at a 0 of 2 and 3 of 8 goal rate, against 176 deg/m
+and 7 of 7 after. One drive would be an anecdote; the pair either side of a
+single commit is not.
+
+### 23.2 THE OBSTACLE DEADLOCK WAS CADENCE, NOT THE REWARD
+
+**This is the part I got wrong, and it is worth more than the part I got
+right.**
+
+CLAUDE.md 22.12 recorded the obstacle behaviour as needing the retrain: *"the
+reward still prices a reverse at 3.4-8.9x a forward run while a pivot is free,
+so a tank nose-on to an obstacle inside `stop_distance` still pivots rather
+than backing off... That one needs the retrain."* I told Pranav the planner fix
+would not touch it.
+
+It fixed it, with no reward change and no retrain:
+
+```
+   nearest fan ray under 0.35 m        20:06          20:33
+     samples                            165            260
+     mean forward speed             +0.026 m/s     +0.151 m/s
+     mean |yaw rate|                 0.58 rad/s     0.37 rad/s
+     steps actually driving (v>0.05)   20.0%          90.0%
+
+   sustained encounters inside 0.35 m
+     longest single run                 2.9 s          1.1 s
+     runs of 2 s or longer                  1              0
+     mean forward speed in the longest  -0.006 m/s    (none that long)
+```
+
+A mean forward speed of **-0.006 m/s over 2.9 s** is the deadlock: parked
+against something, pivoting, going nowhere. At 90% driving and no encounter
+lasting past 1.1 s, the tank now passes obstacles instead of stopping at them.
+`blocked` fired on **0.0% of AUTO steps** across the whole drive.
+
+**The mechanism, and why the reward was the wrong suspect.** Nose-on to an
+obstacle the policy needs to modulate its turn against a closing distance. At
+6 Hz decisions with the board latched 76% of the time it could not: it
+committed to a turn, held it 160 ms or more while the sensor data that
+justified it went stale, and re-decided from a position it had already left.
+Pivoting cannot change the distance to the obstacle, so that state has no exit.
+At 12.5 Hz it modulates and drives out.
+
+The reward asymmetry is still real in the code and still measures 3.4 to 8.9x.
+**What is now known is that it was not the binding constraint on hardware.**
+
+> **The rule, and it is 16.7's for the eighth time: a drive log tells you
+> SOMETHING is wrong, not WHAT. I read a behaviour (pivoting at obstacles),
+> found a reward term whose pricing predicted it, and attributed one to the
+> other without a controlled test. The story fit perfectly and it was wrong.
+> A reward attribution needs an experiment that changes the reward - not a
+> mechanism that sounds right.**
+
+### 23.3 THE STALL WATCH FIRED ON HARDWARE, AND THE ESCAPE WORKED
+
+CLAUDE.md 21.8 listed this as unverified: *"`stall_watch.py` has never fired
+on hardware."* It has now, once, and the tank reached the goal 7.5 s later.
+
+```
+   t 308.0-311.0   driving, geodesic falling 1.32 -> 1.02 m
+   t 311.03        geodesic stops falling at 1.02
+   t 311.21        `stall` fires, phase "back", geodesic_m 1.02
+   t 311.5-312.0   BOTH wheels -2.27 rad/s          the bounded reverse
+   t 312.5-313.5   -1.72 / +1.72 rad/s              the 60 deg pivot
+   t 313.69        `escape_end`, phase "escape_done"
+   t 314.0-318.6   driving, geodesic 1.11 -> 0.28 m
+   t 318.77        ARRIVED
+```
+
+The geodesic rising 1.02 -> 1.22 during the reverse is correct and expected:
+backing away from the goal costs distance, and it is the price of the exit.
+It then falls monotonically to arrival. That is the closed loop the wavefront
+was built for (16.11 item 3), working end to end for the first time.
+
+### 23.4 A FINDING I NEARLY REPORTED, KILLED BY THE OBVIOUS CONTROL
+
+`analyse_drive.py` section 4 put FAST-LIO's internal lag at **311 ms** in the
+20:06 drive and **126 ms** in the 20:33 one. The story wrote itself: a control
+thread spending 69% of its life inside the planner was starving the estimator
+of a CPU core, so fixing the planner made FAST-LIO faster too. Tidy, plausible,
+and it would have gone in this file.
+
+The control is one line - measure how often odom messages actually arrive:
+
+```
+   19:33   odom 11562 msgs   interval median 24.1 ms   41.4 Hz
+   20:06   odom  2070 msgs   interval median 25.4 ms   39.4 Hz
+   20:33   odom  8870 msgs   interval median 25.8 ms   38.8 Hz
+```
+
+**Flat.** FAST-LIO was never starved. The 311 ms figure rested on ONE usable
+correlation segment out of two in a short log; the 126 ms figure rests on six
+segments agreeing at 64 to 118 ms. The difference was the fit, not the robot.
+
+> **A cross-correlation lag from one segment is not a measurement, it is a
+> draw. 20.4 already added a boundary guard for exactly this class of error
+> and the guard passed both - the segment was usable, it was just alone.
+> Require agreement across segments before believing a lag, and when a
+> derived quantity changes, go and measure the thing it was derived from.**
+
+Note in passing, since it contradicts a number that is still in this file:
+**FAST-LIO now publishes at 39 to 41 Hz**, not the 12.5 Hz that 17.6 measured
+and sized the 0.45 s odom watchdog against. The watchdog is simply generous
+now. Nobody recorded that changing; do not size anything new off 17.6's rate.
+
+### 23.5 WHAT IS STILL OPEN
+
+1. **The pose lead is now fittable, and the tank is slightly OVER-LED.** Six
+   agreeing segments put FAST-LIO's internal lag at about 126 ms against the
+   240 ms `POSE_LEAD_S` assumes, and the led pose reaching the policy measures
+   **-84 to -5 ms**, i.e. very slightly in the future, against a sim that
+   trains 40 to 400 ms of lag. **Do not change it on this one log.** 22.9's
+   sim sweep is monotone - less lag measures strictly better - and this drive
+   is the best on record. It is a refinement with a real number behind it now,
+   not a fault.
+2. **Level 4 touching at 13.5% in sim** (21.2), and how much of it is
+   `THIN_HIT_PROB` rather than the policy. Unchanged.
+3. **Phase 2 of the retrain** (`--max_level 7`, movers and map lies), about
+   1500 iterations. **Both gates must be re-run first** - 22.10 defect 4: the
+   observation changed when the low channel went off, and 14.7 makes the
+   64-env sanity run mandatory on exactly that trigger. Expert gate is about
+   8 minutes on the Mac, sanity run about 6.
+4. **The LiDAR mount still wants threadlock**, not a fourth tightening
+   (20.14). It gates the low channel ever coming back, and the honest bound
+   from 22.10 defect 2 is **0.5 deg**, not the 1 deg written earlier.
+5. The low channel stays OFF, so the 33 to 70 mm class is unsensed. That is a
+   real limit of the band floor, not a tuning choice.
+6. The I2C harness still wants reseating, though `i2c` counters were all zero
+   on this drive as on the last three.
+
+### 23.6 WHAT ACTUALLY FIXED THE DRIVING, for the record
+
+Two changes, both deployment-side, neither a retrain:
+
+- **`ray_extractor_v2`: the low channel was reading the floor** (section 22).
+  Fifty of 258 observation dims were a constant in training and a permanent
+  near-field hazard field on the robot. Measured 89.9% firing -> 0.0%.
+- **`world_planner` / `control_node_v3`: the planner ran on the control
+  thread** (22.12). The geodesic field is now cached on the sim's own 2.0 s
+  timer and only the 0.14 ms descent runs per step.
+
+Neither was in the policy. `model_3000` is unchanged from the checkpoint that
+drove at 439 deg/m and reached nothing; the same weights now reach 7 of 7 at
+176 deg/m. **Both faults were the simulator and the robot disagreeing about
+what the policy was being shown and how often it was allowed to think.**
