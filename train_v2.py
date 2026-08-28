@@ -74,6 +74,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from rsl_rl.runners import OnPolicyRunner
 
+from sim import world_gen
 from sim.world_gen import N_LEVELS
 from tank_env_v2 import TankVecEnv
 
@@ -246,6 +247,16 @@ def main():
                         "promote/demote rule parks the fleet AT the ceiling, "
                         "so a cap of 4 gives a ~22%% equilibrium bump rate "
                         "instead of level 6's ~78%%. See tank_env_v2.")
+    p.add_argument("--room_min", type=float, default=world_gen.ROOM_MIN_M,
+                   help="shortest room side, metres. The real tank drives a "
+                        "2.44 m corridor; training rooms were never narrower "
+                        "than 3.0 m on either side until 2026-08-27, so every "
+                        "drive was out of distribution on the one dimension "
+                        "that decides how much room there is to turn around "
+                        "in. Below about 1.6 m the goal sampler starts "
+                        "failing to place goals at the required clearance.")
+    p.add_argument("--room_max", type=float, default=world_gen.ROOM_MAX_M,
+                   help="longest room side, metres")
     p.add_argument("--log_root", type=str, default="",
                    help="where the timestamped run folder goes. Empty means "
                         "auto: $TANK_LOG_ROOT, else C:/IsaacLab/logs/tank_v2 "
@@ -254,6 +265,20 @@ def main():
     args = p.parse_args()
 
     log_root = args.log_root or default_log_root()
+
+    # ROOM SIZE IS A RUN PARAMETER, not a constant somebody edited. Two runs
+    # trained at different room sizes produce checkpoints that are identical
+    # from the outside, and nothing in the run folder would say which was
+    # which - the mistake 17.3 records about vsrc and 20.16 about the
+    # curriculum ceiling, one level out. Set before the envs are built,
+    # because world_gen reads these at generation time.
+    if not (0.5 <= args.room_min <= args.room_max):
+        raise SystemExit(f"--room_min {args.room_min} / --room_max "
+                         f"{args.room_max}: need 0.5 <= min <= max")
+    world_gen.ROOM_MIN_M = float(args.room_min)
+    world_gen.ROOM_MAX_M = float(args.room_max)
+    print(f"[tank_v2] rooms {args.room_min:.2f} to {args.room_max:.2f} m "
+          f"per side")
 
     torch.manual_seed(args.seed)
 

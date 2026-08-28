@@ -39,6 +39,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from sim import tank_spec_sim as S               # noqa: E402
 from sim.tank_task import OBS_DIM, TankTask      # noqa: E402
+from sim import world_gen                        # noqa: E402
 from sim.world_gen import N_LEVELS               # noqa: E402
 
 
@@ -155,6 +156,14 @@ class TankVecEnv:
         # compared with one that had a different ceiling - the mistake 17.3
         # records about vsrc, applied to the curriculum.
         log["Curriculum / max_level"] = float(self.max_level)
+        # ROOM SIZE, for the same reason max_level is here: two runs at
+        # different room sizes produce checkpoints that look identical from
+        # the outside. Read from world_gen rather than stored, so it reports
+        # what the generator ACTUALLY used - a caller that set the module
+        # constants directly is recorded too, not just one that passed the
+        # train_v2 flags.
+        log["Curriculum / room_min_m"] = float(world_gen.ROOM_MIN_M)
+        log["Curriculum / room_max_m"] = float(world_gen.ROOM_MAX_M)
 
         done_idx = torch.nonzero(done, as_tuple=False).squeeze(-1)
         if done_idx.numel():

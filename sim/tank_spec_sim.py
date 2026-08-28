@@ -342,6 +342,46 @@ PLAN_RES_M = 0.10               # wavefront planning grid
 BAND_Z_MIN = 0.07
 BAND_Z_MAX = 0.35               # total height is 0.3048 m, not 0.50
 
+# ---------------------------------------------------------------------------
+# THE SAFETY VETO, MIRRORED FROM THE ROBOT (2026-08-27)
+# ---------------------------------------------------------------------------
+# On the tank a referee sits between the policy and the wheels. safety.py
+# case 5 (line 280) says: if any ray in the forward arc reads closer than
+# `stop_distance`, DELETE the forward component of the command and keep the
+# pivot. The policy is overruled and never told.
+#
+# The simulator had no such referee: whatever the policy asked for went
+# straight to the wheels. So the policy learned habits in a world where its
+# commands always execute, and deployed into one where they are silently
+# edited - and the specific failure that produces is the one measured all
+# through section 22.12. Nose-on to an obstacle the tank pivots and pivots
+# and never resolves, because it is asking for forward, forward is being
+# removed, and A PIVOT CANNOT CHANGE THE DISTANCE TO THE THING IN FRONT OF
+# IT. Measured inside 0.35 m before the planner fix: 20% of steps driving at
+# +0.026 m/s. The policy had no way to know the veto existed.
+#
+# This matters more at ROOM_MIN_M 1.8 than it ever did at 3.0: in a 7 m room
+# a wall is rarely inside 0.30 m, and in a 2.4 m corridor it is constantly.
+#
+# Both values are MIRRORS, not new numbers, and nothing imports across the
+# sim/deployment boundary in either direction (tank_spec_sim must load on the
+# Jetson without safety.py, and safety.py is deliberately dependency-free).
+# They are pinned equal to their originals by verify_fixlists, the same way
+# LOW_CHANNEL_ENABLED is - see CLAUDE.md 22.6.
+#
+#   STOP_DISTANCE_M       == tank_api.RuntimeConfig.stop_distance   (0.30)
+#                            which is what actually reaches the layer;
+#                            safety.SafetyConfig's own default is shadowed
+#                            every step (CLAUDE.md 20.7b)
+#   SAFETY_ARC_HALF_DEG   == control_node_v3.FORWARD_ARC_HALF_DEG   (45.0)
+#
+# The ARC ITSELF is derived from the ray angle table at import in
+# tank_task.py, never typed: a 16-ray literal survived into a 63-ray fan
+# once already and left the emergency stop watching the right flank while
+# the tank drove into a wall (CLAUDE.md 15.3 item 3).
+STOP_DISTANCE_M = 0.30
+SAFETY_ARC_HALF_DEG = 45.0
+
 # LOW-OBSTACLE CHANNEL, added 2026-08-17. A second set of rays reporting
 # the nearest thing on the floor that sits BELOW the main band's floor: cables
 # and socks the tank drives over, and the 0.033-0.07 m window of things that

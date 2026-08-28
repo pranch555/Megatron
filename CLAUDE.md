@@ -3,9 +3,29 @@
 Autonomous tracked tank: LiDAR navigation via hierarchical RL trained in Isaac Lab,
 deploying to a Jetson Orin Nano.
 
-> **START A NEW SESSION BY READING SECTION 23 OF THIS FILE**, then 22, then
-> 21. Section 23 (2026-08-24 night) is the newest state and it is the one
-> that matters.
+> **START A NEW SESSION BY READING SECTION 25 OF THIS FILE**, then 23, then
+> 22. Section 25 (2026-08-27) is the newest state; section 23 (2026-08-24
+> night) is the last state that was actually DRIVEN, and it is still the one
+> the hardware is in.
+>
+> **SECTION 25 IS UNVERIFIED CODE. NO SUITE HAS BEEN RUN AGAINST IT** - there
+> is no torch on the Mac it was written on - and twelve of its
+> `verify_fixlists` checks have never executed. Run `verify_fixlists.py` and
+> `run_all_tests.py` BEFORE anything else, expect **133** checks not 121, and
+> read 25.7 before quoting any of it. The ROOM finding is measured on both
+> sides; the other three changes are transfer hypotheses with mechanisms and
+> no measured effect on driving.
+>
+> **THE SIM AND THE ROBOT DISAGREED ABOUT THE ROOM.** Pranav watched it drive
+> in Isaac Sim, found it crisp where the real tank is not, and named the
+> cause: the real room is about 2.1 m. Measured, the space is a **2.44 x
+> 5.84 m corridor** while `ROOM_MIN_M` was **3.0**, so **no training room was
+> ever as narrow as any room this tank has driven**. `obs[10]` saturates on
+> 9.2% of sim steps and 0.0% of real ones; the median yaw rate is **24x**
+> higher on the robot. Rooms are now 1.8 to 7.5 m with the sides drawn short
+> then long, and 29.2% of them are at or under the real corridor width
+> against 0.0% before. Three more sim/robot gaps went in with it: the SAFETY
+> VETO, the BODY ERASER and a stale obs 15/16 on every mode change.
 >
 > **IT DRIVES. THE TWO-WEEK OVERTURNING IS FIXED, AND NEITHER FIX WAS A
 > RETRAIN.** `model_3000` unchanged, same weights that reached nothing at
@@ -5719,3 +5739,388 @@ Neither was in the policy. `model_3000` is unchanged from the checkpoint that
 drove at 439 deg/m and reached nothing; the same weights now reach 7 of 7 at
 176 deg/m. **Both faults were the simulator and the robot disagreeing about
 what the policy was being shown and how often it was allowed to think.**
+
+---
+
+## 25. THE SIM AND THE ROBOT DISAGREED ABOUT THE ROOM (2026-08-27)
+
+Pranav opened the tank in Isaac Sim to watch it drive and reported: *"it
+drives a lot better than the actual tank does. its 100% sure of how much to
+turn and is very crisp in how it moves. its on point everytime and looks like
+a robot with super high precision is driving the tank."* And he named a cause
+himself: *"the real tank runs in a way smaller room. i think the room i ran it
+on was around 2.1 m or even smaller."*
+
+He was right, it is the largest gap in the set, and looking for the others
+found three more. **Nothing has been trained and nothing has been driven.**
+
+### 25.0 THE SHORT VERSION
+
+Every fault in this section is the same shape, and it is the shape of section
+22: **the simulator and the robot show the policy different worlds.**
+
+```
+                         the ROBOT does           the SIM did
+   room                  2.44 x 5.84 m corridor   3.0 to 7.5 m per side
+   safety layer          deletes forward inside   obeys every command
+                         0.30 m, keeps the pivot
+   map                   erases cells the body    never erases
+                         has driven over
+   obs 15/16 on a stop   held a stale command     n/a
+```
+
+The room is the one Pranav found and it is the one with numbers behind it.
+The other three are transfer hypotheses with mechanisms, not measured causes -
+see 25.7 before quoting any of them as established.
+
+### 25.1 THE ROOM, MEASURED ON BOTH SIDES
+
+This is CLAUDE.md 22.3's rule applied to the rest of the observation:
+
+> **Print the distribution of every channel from a real log beside the same
+> channel from a rollout, and look at the two columns.**
+
+22.3 wrote that after the low channel, and did it for the low channel only.
+Doing it for the REST of the vector is what put a number on the room.
+
+Real column: `logs/drive_v3_2026-08-24_20-33-56.jsonl`, 3405 AUTO steps, the
+7-of-7 drive. Sim column: `model_3000`, level 3, 32 envs, 19200 env-steps,
+deterministic mean action, taken BEFORE any change in this section.
+
+```
+                              SIM (level 3)      ROBOT (AUTO)
+   fan ray, median                2.07 m            1.20 m
+   fan ray, p10                   0.85              0.55
+   fraction pinned at the
+     3.0 m clip                  24.8%             14.1%
+   forward 10 rays, median        2.10              1.35
+   goal distance, median          0.60              1.10
+   goal distance, p90             2.90              1.64
+   obs[10] SATURATED at its
+     3.0 m clip                   9.2%              0.0%
+   |w|, median                    0.02 rad/s        0.49 rad/s
+   |w|, p90                       0.40              1.06
+   driving (v > 0.05 m/s)        56.1%             84.5%
+   ray validity                   1.000             0.986
+```
+
+Two rows are worth more than the rest.
+
+**`obs[10]` saturates on 9.2% of sim steps and NEVER on the robot.** The goal
+distance is normalised by 3.0 m and clipped, so in a big room the policy
+regularly reads "the goal is at least 3 m away, direction unknown in
+magnitude" - and in the real corridor it never once does. That is not a small
+difference in a number, it is a channel that is live on one side and pinned on
+the other.
+
+**The median yaw rate is 24x higher on the robot** (0.49 against 0.02 rad/s).
+In an open sim room most of a leg is a straight run; in a 2.44 m corridor the
+tank is turning almost continuously. The policy's whole experience of "what
+fraction of my life is spent turning" is wrong.
+
+**The room itself**, from the pose extent of that drive:
+
+```
+   x  -0.34 .. 5.50 m     5.84 m long
+   y  -1.06 .. 1.38 m     2.44 m across
+   goal legs commanded    0.78, 1.53, 1.32, 1.55, 1.63, 2.20, 2.11 m
+                          median 1.55 m
+```
+
+Against `world_gen.ROOM_MIN_M` 3.0. **The narrowest room ever generated for
+training was wider than any room this tank has driven**, and the goal legs are
+about half the sim's own p90.
+
+**APPLIED.** `ROOM_MIN_M` 3.0 -> **1.8**, and the two sides are now drawn as a
+SHORT side and a LONG side rather than independently from one uniform.
+The second half matters as much as the first: over 1.8-7.5 drawn
+independently, a corridor is a coincidence of two dice.
+
+```
+                              old (3.0-7.5)   new
+   rooms with a side <= 2.5 m      0.0%       32.0%
+   rooms at or under the real
+     2.44 m corridor width         0.0%       29.2%
+   short side, median              n/a        2.90 m
+   aspect ratio, median            1.29       1.78
+```
+
+**Why 1.8 and not lower.** The tank has to be able to TURN in the narrowest
+room or it is a trap rather than training data. 1.8 m minus two 5 cm walls
+leaves 1.70 m of floor against a 0.416 m swept circle (2 x `SWEPT_RADIUS_M`),
+so it can pivot anywhere in it with 0.64 m to spare each side. Below about
+1.6 m the goal sampler starts failing to place goals at the
+`SWEPT_RADIUS_M + 0.05` clearance it requires.
+
+### 25.2 THE SAFETY VETO WAS NOT IN THE SIMULATOR
+
+On the robot a referee sits between the policy and the wheels. `safety.py`
+case 5, line 280: if any ray in the forward arc reads inside `stop_distance`
+(0.30 m), it removes `common = 0.5*(wl + wr)` and keeps
+`turn = 0.5*(wr - wl)`. For a differential drive that is exactly "v to zero, w
+untouched". **The policy is overruled and never told.**
+
+The simulator had no referee at all. Whatever the policy asked for went
+straight to the wheels.
+
+**The failure that produces is the one already in this file.** 22.12 measured
+it: nose-on to an obstacle inside 0.35 m, the tank drove on 14% of steps at
++0.022 m/s while commanding 1.28 rad/s of yaw. It was asking for forward,
+forward was being deleted, and **a pivot cannot change the distance to the
+thing in front of it**, so the state has no exit. 23.2 then showed the
+cadence fix resolved it on hardware - but the policy still has no idea the
+veto exists, because it has never met one.
+
+Applied in `tank_task._substep`, before the command becomes motion. Two
+details that are deliberate:
+
+- **Reverse is never vetoed.** The robot's `if common > 0.0` leaves a reverse
+  alone, because backing away is the one motion that resolves the state.
+  Dropping that clause would teach the policy that reverse does not work
+  either, and 16.13 records what happens when the reverse incentives are
+  disturbed - the policy stopped reaching goals entirely.
+- **The arc is DERIVED, never typed.** `TT.SAFETY_ARC` is built from
+  `sensor_fan.all_angles_rad()` by the same formula
+  `control_node_v3.forward_arc()` uses. Verified equal: 30 of 63 entries,
+  indices 10..39, -43.5..+43.5 deg, dead-ahead ray 24 included. A typed
+  literal has gone stale here twice already, and the 32-ray one watched
+  -73.5..-61.5 deg while missing dead ahead entirely (15.3).
+
+`S.STOP_DISTANCE_M` and `S.SAFETY_ARC_HALF_DEG` are MIRRORS of
+`tank_api.RuntimeConfig.stop_distance` and
+`control_node_v3.FORWARD_ARC_HALF_DEG`. They cannot be shared imports -
+`tank_spec_sim` has to load on the Jetson without `safety.py`, and `safety.py`
+is deliberately dependency-free - so `verify_fixlists` 25.2 pins the pairs
+equal, the same way 21.9 pins `LOW_CHANNEL_ENABLED`.
+
+**This matters more at `ROOM_MIN_M` 1.8 than it ever did at 3.0.** In a 7 m
+room a wall is rarely inside 0.30 m; in a 2.44 m corridor it is constantly.
+The two changes are coupled, which is why they went in together.
+
+### 25.3 THE BODY ERASER WAS NOT IN THE SIMULATOR EITHER
+
+`ray_extractor_v2.clear_footprint` and `clear_swept` are the robot's answer to
+the phantom cage of section 20, and they rest on the only unarguable claim in
+the whole stack:
+
+> **the body is physically there, so nothing else is.**
+
+Everywhere else the grid reasons from absence of evidence. This is positive
+evidence, it needs no cloud and no sensor model, and 20.20 proved the ring was
+phantom with it: 57 of the 77 cells the tank called obstacles inside its own
+swept radius were cells its chassis had driven over.
+
+`SimOccupancyGrid` had neither method. So the sim's map behaved differently
+from the robot's, the planner routed differently, and the policy read a
+waypoint stream it will not meet on hardware.
+
+Ported, with four things kept faithful:
+
+- **the RECTANGLE, not the bounding circle.** The circle is 0.1797 m and the
+  body is 0.3048 x 0.1905, so a circle covers corners the tank does not
+  occupy and would erase real obstacles alongside it.
+- **`plan_occ` is NOT written directly.** On the robot the planner's layer is
+  fed by votes from the observation grid, so a cleared cell reaches the plan
+  through the normal fold at the normal rate. Zeroing it here would make the
+  sim's planner forget FASTER than the robot's - the opposite of the point.
+- **a reset env cannot sweep a line from its previous room.**
+  `SimOccupancyGrid.reset_idx` invalidates the stored pose; without that,
+  every reset would erase a corridor across the new room.
+- **the sub-step count comes from the CONSTANTS, not from the batch.** Reading
+  the worst travel off the data would force a device sync every body step at
+  4096 envs, to answer a question the limits already settle: the fastest point
+  of the body is a corner at `SWEPT_RADIUS_M`, so one 50 Hz step moves it at
+  most `(V_MAX + W_MAX * SWEPT_RADIUS_M) * CONTROL_DT` = 0.0145 m, under the
+  0.025 m half-cell that guarantees consecutive rectangles overlap. **So it
+  evaluates to 1 at the body rate** and this reduces to one `clear_footprint`
+  call. The interpolation is kept anyway so the claim stays rate-independent.
+
+### 25.4 obs 15/16 WERE STALE ON EVERY MODE CHANGE (deployment)
+
+20.5 added the writeback that makes obs 15/16 describe the command that was
+APPLIED rather than the one the policy asked for, and gated it on
+`st.state != STATE_OK`.
+
+**That gate missed the commonest case by far.** Every zero-command early
+return in `_command_wheels` - `idle`, `manual`, `manual_stale`, `arrived`,
+`explore_hop`, `no_route`, `stalled` - sends (0, 0) through a safety layer
+that reports OK, because a stopped tank with a fresh estimator and a valid
+goal is not a safety event. So the sync never ran, and the EMA held whatever
+the policy last asked for, mid-turn, across the whole gap.
+
+It is not a rare path. In `drive_v3_2026-08-24_20-33-56` **every one of the 7
+goal legs is preceded by a MANUAL stretch**, and 20.5 measured one `no_goal`
+run at 744 steps - up to 8 s - after which the policy resumed filtering from a
+command it had issued a full spin earlier.
+
+Now gated on `st.state != STATE_OK or phase not in POLICY_PHASES`, where
+`POLICY_PHASES = ("auto", "explore")` is exactly what `_command_wheels`
+returns on the policy path. Ordinary `cmd_to_wheels` saturation is still
+deliberately NOT synced, for 20.5's original reason: the sim saturates
+identically while keeping `cmd_v`/`cmd_w` pre-saturation, so syncing there
+would OPEN the gap this closes.
+
+> **The rule: a gate written for one failure mode is not a gate on the
+> quantity. "Is the safety layer unhappy" and "did the policy choose this
+> command" are different questions, and only the second one is the one obs
+> 15/16 is about.**
+
+### 25.5 ROOM SIZE IS A RUN PARAMETER NOW
+
+`train_v2.py --room_min` / `--room_max`, logged as
+`Curriculum / room_min_m` and `room_max_m` beside `Curriculum / max_level`.
+
+Two runs trained at different room sizes produce checkpoints that are
+identical from the outside, and nothing in the run folder would say which was
+which. That is 17.3's `vsrc` lesson and 20.16's curriculum-ceiling lesson,
+one level out. The log reads `world_gen` directly rather than the flag, so a
+caller that sets the module constants some other way is recorded too.
+
+### 25.6 THE DITHER METER WAS COUNTING NOISE, AND MY FIRST TWO METRICS WERE WRONG
+
+Two throwaway metrics failed in this session before either produced a number
+worth keeping. Both are recorded because the failures are more useful than the
+metrics.
+
+**1. "Excess rotation" = actual turn / initial heading error.** It divides by
+about zero on a goal that is already dead ahead, and it reported **235x** on
+one real leg. Tracing that leg step by step, the tank was faithfully following
+a waypoint stream that legitimately S-curved around clutter. The metric was
+garbage; the driving was fine.
+
+**2. The flips-per-metre comparison was not comparing the same rule.** The sim
+side used `sign(dyn.w)` with no deadband and the log side used 0.05 rad/s,
+which inflated the sim by about 1.5x. With `obs[14]` and the same 0.05
+deadband on both sides:
+
+```
+   real tank                              1.21 flips/m
+   this policy, sim room its size         2.84 flips/m
+```
+
+**The real tank dithers LESS than the policy does in a sim room its own size,
+not more.** That inverts the reading the raw numbers first suggested.
+
+The rule mismatch is in the repo, not just in a scratchpad. `play_v2.py:340`
+counts `(dyn.w * prev_w) < 0` with no deadband, while `expert_gate.py:157` and
+`analyse_drive.py` both require `|w| > 0.05` on both sides of the reversal. So
+**a `play_v2` flips/m has never been comparable to an `expert_gate` one**, and
+the two sit in adjacent tables throughout this file.
+
+`play_v2_deadband.py` is a COPY of `play_v2.py` with the counter replaced by
+`expert_gate`'s, line for line - same variable (`dyn.w`), same threshold, same
+`last_sign` latch, same per-episode reset. **It is a copy on purpose:**
+`play_v2.py` is left alone so the historical figures in sections 18, 21 and 22
+stay reproducible with the tool that produced them.
+
+Expect every `play_v2_deadband` dither figure to come out roughly 2.6x lower
+than the `play_v2` one. `model_3000`'s 2.54 flips/m at level 3 should land
+near 1.0. **That is the same driving, counted honestly** - and the old numbers
+stay valid against EACH OTHER, since one rule produced all of them.
+
+> **The rule: two numbers in adjacent tables are not comparable because they
+> share a name. Check that they share a DEFINITION. This one differed by a
+> deadband for months, in two files that are run back to back.**
+
+### 25.7 VERIFIED, AND WHAT IS NOT - READ THIS BEFORE QUOTING ANY OF IT
+
+**Verified on this machine:**
+
+- every edited file compiles
+- the room draw, on the real formula: 29.2% of generated rooms are at or
+  under the real 2.44 m corridor width, against 0.0% before; aspect ratio
+  median 1.29 -> 1.78
+- the derived safety arc equals the node's: 30 rays, indices 10..39,
+  contiguous, -43.5..+43.5 deg, dead-ahead ray 24 included
+- the geometry of the 1.8 m floor: 1.70 m of floor against a 0.416 m swept
+  circle
+- the two real-versus-sim distribution columns in 25.1, from the real log and
+  a real `model_3000` rollout
+
+**NOT verified, and it is most of it. THERE IS NO TORCH ON THE MAC.** Every
+python on this machine was probed - Homebrew 3.9/3.11/3.14, `/usr/local`
+3.12/3.13, `/usr/bin/python3` - and none has it. So:
+
+- **no suite has been run.** Not `run_all_tests.py`, not `verify_fixlists.py`,
+  not `sim/tests`.
+- **`verify_fixlists` section 25 has never executed.** Twelve new checks
+  written in the file's style and run zero times, which by 14.10's own rule
+  makes them prose until they run. Expect the total to read **133**, not 121.
+  If one fails it is far more likely the check is wrong than the change is;
+  the three most fragile are the `_veto_probe` helper (it calls `_substep`
+  directly), the `WorldGen._one` unpacking in 25.1, and the reset case in
+  25.3.
+- **nothing has been trained and nothing has been driven.**
+
+**And be honest about the size of the claim.** The ROOM is measured on both
+sides and the fix is measured on the generator. The safety veto, the body
+eraser and the obs 15/16 gate are **transfer hypotheses with mechanisms**:
+each is a real difference between the sim and the robot, each has a plausible
+path to the reported behaviour, and **none of them has been shown to change
+how the tank drives.** Six hypotheses on this project have already been killed
+by a measurement after a story fitted perfectly (15.9 killed three, 16.7 a
+fourth, 20.13 a fifth, 23.2 a sixth - and the sixth was mine). Train, drive,
+re-measure.
+
+### 25.8 WHAT TO DO NEXT, in order
+
+1. **Run the suites**, on the machine that has torch. This is not optional
+   and it is the first thing, because twelve of the checks have never run:
+
+   ```
+   cd /Users/pranav/Downloads/Megatron
+   python3 verify_fixlists.py
+   python3 run_all_tests.py
+   ```
+
+2. **Re-run BOTH gates.** 22.10 defect 4 and 14.7 make this mandatory - the
+   observation changed when the low channel went off and neither gate has run
+   since, and now the rooms have changed too.
+
+   ```
+   python3 expert_gate.py --num_envs 64 --episodes 64 --device cpu
+   python3 train_v2.py --num_envs 64 --max_iterations 200 --device cpu
+   ```
+
+   **The expert gate's path ratio is the load-bearing number**, not its
+   success rates: 0.86 to 0.94 at every level in the last four tables. If it
+   drops, the narrow rooms broke the waypoint stream and nothing else in this
+   section matters until that is fixed. Watch the bump rate at levels 2-4 as
+   well - a 1.8 m room with clutter in it is genuinely harder, and some
+   increase is the point rather than a regression.
+
+3. **Grade `model_3000` with the corrected dither meter**, so the retrain has
+   a like-for-like baseline to beat:
+
+   ```
+   python3 play_v2_deadband.py --level 3 --num_envs 16 --episodes 16 \
+       --device cpu --checkpoint checkpoints/2026-08-24_10-37-12/model_3000.pt
+   ```
+
+4. **Push, then phase 1 on Colab.** ~1500 iterations, not 2000 - the last run
+   was flat from about iteration 1800 and gained nothing measurable after it.
+
+   ```
+   python train_v2.py --num_envs 4096 --max_iterations 1500 --max_level 4
+   ```
+
+5. **Then drive it, and take the open-floor 180 first.** 19.1b asked for it,
+   20.12 built `spot_check.py` for it, and it has STILL never been taken.
+
+**STILL OPEN, and deliberately not touched here:**
+
+- **The arrival contract disagrees between the two sides.** The sim needs
+  distance AND `|v| < 0.05` AND `|w| < 0.2` held for 10 steps, plus the
+  arrival-facing bonus; `control_node_v3` arrives on DISTANCE ALONE. Either
+  add the settle and facing test to the node or drop `W_ARRIVAL_HEADING` from
+  the task. **This changes what the policy is trained to do, so it is a
+  decision to make BEFORE training, and it is Pranav's to make.**
+- The RealSense camera work - using it to scan and command the tank out of a
+  stuck state, among other uses. Explicitly deferred by Pranav to a later
+  session; `stall_watch.py` already owns the detection half (23.3).
+- Level 4 touching at 13.5% in sim (21.2), and how much of it is
+  `THIN_HIT_PROB` rather than the policy.
+- The LiDAR mount still wants threadlock rather than a fourth tightening
+  (20.14). The honest bound for the low channel ever coming back is 0.5 deg
+  of residual (22.10 defect 2).
+- The I2C harness still wants reseating.

@@ -129,6 +129,19 @@ OBS_DIM = O_REAR_LOW + N_REAR       # 258 with the current 50 + 13 geometry
 FWD_SECTORS = FAN.FWD_SECTORS
 CENTER_LEFT = FAN.CENTER_LEFT
 CENTER_RIGHT = FAN.CENTER_RIGHT
+
+# THE SAFETY LAYER'S FORWARD ARC, derived from the same angle table
+# control_node_v3.forward_arc() reads, by the same formula. 30 of the 63
+# entries at the current geometry, -43.5..+43.5 deg, INCLUDING dead ahead.
+# Derived and not typed: safety.FORWARD_ARC (16-ray) and V2_FORWARD_ARC
+# (32-ray) both went stale into the 63-ray fan, and the second one watched
+# -73.5..-61.5 deg while missing dead ahead entirely (CLAUDE.md 15.3).
+SAFETY_ARC = tuple(
+    i for i, _a in enumerate(FAN.all_angles_rad())
+    if abs(math.degrees(math.atan2(math.sin(_a), math.cos(_a))))
+    <= S.SAFETY_ARC_HALF_DEG)
+assert SAFETY_ARC, "no rays within the safety arc"
+
 # reverse_blind reads ONLY the sectors beyond the live FOV: the flank
 # sectors sit inside it and would pin rear_known well above zero on a
 # completely unswept rear, permanently weakening the penalty.
@@ -550,6 +563,11 @@ class TankTask:
         self.valid = torch.zeros_like(self.rays)
         # 1.0 = "nothing low within 1.5 m", the correct boot state
         self.low = torch.full_like(self.rays, 1.0)
+        # Whether the safety veto stripped forward motion on the last body
+        # step. Not an observation - the robot does not tell the policy
+        # either - but readable for logging and for tests.
+        self.safety_blocked = torch.zeros(self.n, dtype=torch.bool,
+                                          device=self.device)
         # Measured cloud noise, applied at each refresh. Tests set it to 0.
         self.ray_noise_std = S.RAY_NOISE_STD_M
 
@@ -1557,6 +1575,27 @@ class TankTask:
                             a[:, 0] * abs(S.V_MIN))
         w_cmd = a[:, 1] * S.W_MAX
 
+        # -- THE SAFETY VETO, exactly as safety.filter case 5 applies it ---
+        # Forward arc inside STOP_DISTANCE_M: strip the FORWARD component,
+        # keep the pivot. On the robot this is done on the wheel pair
+        # (common = 0.5*(wl+wr) removed, turn = 0.5*(wr-wl) kept), which for
+        # a differential drive is exactly "v to zero, w untouched".
+        #
+        # Only forward is vetoed. The robot's `if common > 0.0` leaves a
+        # REVERSE command alone, which is deliberate - backing away is the
+        # one motion that can resolve the state - and dropping that clause
+        # here would train the policy that reverse does not work either.
+        #
+        # stop_persistence is 1 on the robot, so a single blocked sample
+        # acts and there is no counter to reproduce.
+        #
+        # self.rays is NORMALISED by RAY_MAX_M; the threshold is in metres.
+        fwd_min = (self.rays[:, list(SAFETY_ARC)].min(dim=1).values
+                   * S.RAY_MAX_M)
+        self.safety_blocked = fwd_min < S.STOP_DISTANCE_M
+        v_cmd = torch.where(self.safety_blocked & (v_cmd > 0.0),
+                            torch.zeros_like(v_cmd), v_cmd)
+
         # Pose BEFORE the step, so a move into geometry can be refused.
         px, py = self.dyn.x.clone(), self.dyn.y.clone()
         self.dyn.step(v_cmd, w_cmd)
@@ -1642,6 +1681,14 @@ class TankTask:
         # the per-episode delay is the D 3.4 latency model.
         if self._tick % S.RAY_HOLD_STEPS == 0:
             self._refresh()
+
+        # THE BODY ERASER, at the control rate, exactly where
+        # control_node_v3 puts it: after the scan has been folded and the
+        # rays extracted, every step rather than every scan, because the
+        # claim needs no cloud. TRUE pose, matching grid.update above - the
+        # sim registers its scan from the true pose and delivers it late,
+        # which is what the LiDAR physically does (CLAUDE.md 17.2).
+        self.grid.clear_swept(self.dyn.x, self.dyn.y, self.dyn.yaw)
 
         rew, done, info = self._reward(a, a_raw)
         # AFTER the reward, or the term reads zero on every step.

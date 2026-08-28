@@ -1552,6 +1552,198 @@ check("24.1", "webserver.py offers the cursor to a source that declares one, "
       "TypeError, which would swallow a TypeError raised INSIDE the source "
       "and leave a delta layer that never advances, with no error anywhere")
 
+# ---------------------------------------------------------------------------
+# 25.1  THE ROOM THE TANK ACTUALLY DRIVES IN
+# ---------------------------------------------------------------------------
+# Training rooms were 3.0 to 7.5 m per side, chosen to bracket the scanned
+# room. The space the tank actually drives is a CORRIDOR: pose extent over
+# drive_v3_2026-08-24_20-33-56 is 2.44 m across and 5.84 m long, and the
+# operator reports the width as about 2.1 m. So every drive this project has
+# ever taken was out of distribution on the one dimension that decides how
+# much room there is to turn around in.
+head("25.1  ROOM SIZE")
+
+check("25.1", "the real corridor width is INSIDE the training distribution",
+      WG.ROOM_MIN_M <= 2.44,
+      f"ROOM_MIN_M is {WG.ROOM_MIN_M} m; the measured corridor is 2.44 m "
+      f"wide and the operator reports about 2.1 m. At 3.0 the narrowest "
+      f"training room was wider than any room the tank has driven")
+
+# The floor has to leave the tank able to TURN, or the narrow rooms are not
+# training data, they are traps. Swept circle is 2 x SWEPT_RADIUS_M.
+_clear_m = WG.ROOM_MIN_M - 2 * WG.WALL_CELLS * S.GRID_RES_M
+check("25.1", "and the narrowest room still lets the tank pivot in place",
+      _clear_m > 2 * S.SWEPT_RADIUS_M + 0.20,
+      f"{WG.ROOM_MIN_M} m room minus its walls leaves {_clear_m:.2f} m of "
+      f"floor against a {2*S.SWEPT_RADIUS_M:.3f} m swept circle. Below about "
+      f"1.6 m the goal sampler also starts failing to place goals at "
+      f"SWEPT_RADIUS_M + 0.05 clearance")
+
+# Both sides are drawn as a SHORT side and a LONG side, so a corridor is in
+# every sample rather than a coincidence. Measured behaviourally on the real
+# generator rather than argued from the constants.
+_rg = WG.WorldGen(1, n_cells=160, res=S.GRID_RES_M, device="cpu", seed=17)
+_narrow = 0
+for _i in range(400):
+    _occ, _map, _room, _h, _t = _rg._one(0)
+    _x0, _y0, _x1, _y1 = (int(v) for v in _room)
+    _narrow += min(_x1 - _x0, _y1 - _y0) * S.GRID_RES_M <= 2.5
+check("25.1", "and a NARROW room is common, not a coincidence of two dice",
+      _narrow >= 60,
+      f"{_narrow} of 400 generated rooms have a side <= 2.5 m. Drawing both "
+      f"sides from one uniform over 1.8-7.5 gives about 6%; drawing a short "
+      f"side then a long side above it gives about 30%. The old 3.0-7.5 "
+      f"range gave ZERO")
+
+# ---------------------------------------------------------------------------
+# 25.2  THE SAFETY VETO IS IN THE SIMULATOR
+# ---------------------------------------------------------------------------
+# safety.py case 5 strips the FORWARD component of the command when the
+# forward arc reads inside stop_distance, and keeps the pivot. The sim had no
+# such referee, so the policy trained in a world where its commands always
+# execute and deployed into one where they are silently edited. The failure
+# that produces is the one measured in CLAUDE.md 22.12: nose-on to an
+# obstacle the tank pivots and never resolves, because it is asking for
+# forward, forward is being removed, and a pivot cannot change the distance.
+head("25.2  THE SAFETY VETO")
+
+check("25.2", "the sim's stop distance IS the one that reaches the robot's "
+      "safety layer",
+      abs(S.STOP_DISTANCE_M - _TA.RuntimeConfig().stop_distance) < 1e-9,
+      f"sim {S.STOP_DISTANCE_M} against RuntimeConfig "
+      f"{_TA.RuntimeConfig().stop_distance}. RuntimeConfig is what actually "
+      f"binds - control_node_v3 rewrites SafetyConfig from it every step, "
+      f"which is how 16.3's raise sat dead for two months (CLAUDE.md 20.7b)")
+
+check("25.2", "and the sim's forward ARC is the identical ray set the node "
+      "derives, dead ahead included",
+      TT.SAFETY_ARC == _CN.forward_arc(),
+      f"sim {len(TT.SAFETY_ARC)} rays, node {len(_CN.forward_arc())}. Both "
+      f"are DERIVED from the angle table: a 16-ray literal and a 32-ray one "
+      f"both survived into the 63-ray fan, and the second watched "
+      f"-73.5..-61.5 deg while missing dead ahead entirely (CLAUDE.md 15.3)")
+
+_ACT_FWD = torch.zeros((2, 2))
+_ACT_FWD[:, 0] = 1.0            # full forward
+_ACT_FWD[:, 1] = 0.5            # and turning, so the pivot half is testable
+
+
+def _veto_probe(ray_norm: float, action: torch.Tensor):
+    """One body step with every safety-arc ray pinned at `ray_norm`."""
+    tk = TT.TankTask(2, n_cells=60, res=S.GRID_RES_M, device="cpu", seed=9)
+    tk.reset_idx(torch.arange(2))
+    tk.dyn.v[:] = 0.0
+    tk.dyn.w[:] = 0.0
+    tk.rays[:] = 1.0
+    tk.rays[:, list(TT.SAFETY_ARC)] = ray_norm
+    tk._substep(action, action)
+    return float(tk.dyn.v[0]), float(tk.dyn.w[0]), bool(tk.safety_blocked[0])
+
+
+_clear_v, _clear_w, _clear_b = _veto_probe(1.0, _ACT_FWD)
+_blk_v, _blk_w, _blk_b = _veto_probe(
+    0.5 * S.STOP_DISTANCE_M / S.RAY_MAX_M, _ACT_FWD)
+
+check("25.2", "with the arc clear the tank accelerates forward as commanded",
+      _clear_v > 0.0 and not _clear_b,
+      f"v {_clear_v:.4f} m/s, blocked={_clear_b}. If this fails the veto is "
+      f"firing on open floor and the policy can never drive")
+
+check("25.2", "with the arc BLOCKED the forward command is removed",
+      _blk_b and abs(_blk_v) < 1e-9,
+      f"v {_blk_v:.6f} m/s, blocked={_blk_b}; the robot removes "
+      f"common = 0.5*(wl+wr) and keeps turn = 0.5*(wr-wl), which for a "
+      f"differential drive is exactly v to zero")
+
+check("25.2", "and the PIVOT survives it, which is the whole point of "
+      "case 5",
+      abs(_blk_w) > 1e-6 and abs(_blk_w - _clear_w) < 1e-6,
+      f"w blocked {_blk_w:.4f} against clear {_clear_w:.4f} rad/s. A veto "
+      f"that also killed the turn would leave the tank with no way out at "
+      f"all")
+
+_ACT_REV = torch.zeros((2, 2))
+_ACT_REV[:, 0] = -1.0
+_rev_v, _rev_w, _rev_b = _veto_probe(
+    0.5 * S.STOP_DISTANCE_M / S.RAY_MAX_M, _ACT_REV)
+check("25.2", "REVERSE is never vetoed, because backing away is the one "
+      "motion that resolves the state",
+      _rev_b and _rev_v < 0.0,
+      f"v {_rev_v:.4f} m/s. The robot's `if common > 0.0` leaves a reverse "
+      f"alone; dropping that clause here would teach the policy that "
+      f"reverse does not work either, and 16.13 records what happens when "
+      f"the reverse incentives are disturbed")
+
+# ---------------------------------------------------------------------------
+# 25.3  THE BODY ERASER IS IN THE SIMULATOR
+# ---------------------------------------------------------------------------
+# The robot clears every cell its own chassis has swept through - the one
+# place in the whole stack that reasons from positive evidence rather than
+# from absence of it. The sim's grid had neither clear_footprint nor
+# clear_swept, so its map behaved differently from the robot's, the planner
+# routed differently, and the policy read a waypoint stream it will not meet
+# on hardware.
+head("25.3  THE BODY ERASER")
+
+_g = SG.SimOccupancyGrid(2, n_cells=60, res=S.GRID_RES_M, device="cpu")
+_gx = torch.full((2,), 1.0)
+_gy = torch.full((2,), 1.0)
+_gyaw = torch.zeros(2)
+_g.grid[:] = 5.0
+_g.low_grid[:] = 5.0
+_g.clear_footprint(_gx, _gy, _gyaw)
+_ix, _iy = _g.world_to_cell(_gx, _gy)
+_i0, _j0 = int(_ix[0]), int(_iy[0])
+
+check("25.3", "the cells under the body are erased, and marked OBSERVED "
+      "rather than left unknown",
+      float(_g.grid[0, _i0, _j0]) == 0.0
+      and float(_g.low_grid[0, _i0, _j0]) == 0.0
+      and bool(_g.observed[0, _i0, _j0]),
+      "the body is physically there, so nothing else is - that is a "
+      "measurement, not a guess, and 'empty' is a stronger claim than "
+      "'unknown'")
+
+check("25.3", "a cell a metre away is untouched",
+      float(_g.grid[0, _i0 + 20, _j0]) == 5.0,
+      "an eraser with too wide a reach deletes real obstacles, which is "
+      "strictly worse than the phantoms it removes")
+
+# THE RECTANGLE, NOT THE CIRCLE. Half width is 0.0953 m and the bounding
+# radius is 0.1797, so a cell 0.15 m off the flank is inside the circle and
+# OUTSIDE the body. Clearing it would erase an obstacle the tank is driving
+# past, not one it is standing on.
+check("25.3", "and it clears the RECTANGLE, not the bounding circle",
+      float(_g.grid[0, _i0, _j0 + 3]) == 5.0,
+      f"a cell 0.15 m off the flank is inside the {S.FOOTPRINT_RADIUS_M:.4f} "
+      f"m bounding circle and outside the {S.WIDTH_M:.4f} m wide body")
+
+# plan_occ is fed by votes from the observation grid on the robot, so
+# clearing here must reach the planner through the normal fold and at the
+# normal rate. Zeroing it directly would make the sim's planner forget
+# faster than the robot's does - the mismatch this port exists to remove.
+_g2 = SG.SimOccupancyGrid(2, n_cells=60, res=S.GRID_RES_M, device="cpu")
+_g2.plan_occ[:] = 5.0
+_g2.clear_footprint(_gx, _gy, _gyaw)
+check("25.3", "the PLANNER's layer is not written directly",
+      float(_g2.plan_occ[0, _i0, _j0]) == 5.0,
+      "on the robot the plan map is a separate layer fed by votes; a direct "
+      "write here would make the sim's planner forget faster than the "
+      "robot's, which is exactly the gap being closed")
+
+# A freshly reset env must not sweep a line from the room it used to be in.
+_g3 = SG.SimOccupancyGrid(2, n_cells=60, res=S.GRID_RES_M, device="cpu")
+_g3.clear_swept(torch.full((2,), 0.4), torch.full((2,), 1.0), torch.zeros(2))
+_g3.reset_idx(torch.arange(2))
+_g3.grid[:] = 5.0
+_g3.clear_swept(_gx, _gy, _gyaw)
+_mx, _my = _g3.world_to_cell(torch.tensor([0.7]), torch.tensor([1.0]))
+check("25.3", "and a RESET env does not sweep a line from its previous room",
+      float(_g3.grid[0, int(_mx[0]), int(_my[0])]) == 5.0,
+      "the midpoint between the pre-reset pose and the current one must "
+      "survive; without invalidating the stored pose, every reset would "
+      "erase a corridor across the new room")
+
 print("\n" + "=" * 74)
 if FAILED:
     print(f"FAILED: {len(FAILED)} of {N} checks")

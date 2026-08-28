@@ -51,8 +51,21 @@ import torch
 
 from . import tank_spec_sim as S
 
-# Room sizes bracket the real scanned room (4.53 x 6.20 m) and go larger.
-ROOM_MIN_M = 3.0
+# ROOM SIZES. Were 3.0 to 7.5, chosen to "bracket the real scanned room
+# (4.53 x 6.20 m) and go larger". That bracket was measured against the wrong
+# room. The space the tank actually drives, from the pose extent of
+# drive_v3_2026-08-24_20-33-56, is a CORRIDOR 2.44 m wide and 5.84 m long,
+# and the operator reports the width as about 2.1 m. Nothing in the training
+# set was ever narrower than 3.0 m on either side, so every drive has been
+# out of distribution on the one dimension that decides how much room there
+# is to turn around in.
+#
+# 1.8 m is the floor because the tank needs to be able to turn: the swept
+# circle is 2 x SWEPT_RADIUS_M = 0.416 m across, and a 1.8 m room minus two
+# 0.05 m walls leaves 1.70 m, so the tank can pivot anywhere in it with
+# 0.64 m to spare on each side. Below about 1.6 m the goal sampler starts
+# failing to place goals at SWEPT_RADIUS_M + 0.05 clearance.
+ROOM_MIN_M = 1.8
 ROOM_MAX_M = 7.5
 WALL_CELLS = 1                      # a wall is one 5 cm cell thick
 
@@ -368,9 +381,21 @@ class WorldGen:
         n = self.n
         occ = np.zeros((n, n), dtype=bool)
 
-        # room rectangle, centred with a little jitter
-        wm = float(rng.uniform(ROOM_MIN_M, ROOM_MAX_M))
-        hm = float(rng.uniform(ROOM_MIN_M, ROOM_MAX_M))
+        # ROOM RECTANGLE, centred with a little jitter. The two sides are
+        # drawn as a SHORT side and a LONG side rather than independently
+        # from one uniform, because independent draws make a corridor a
+        # coincidence: over 1.8 to 7.5 only about 6% of rooms come out
+        # narrower than 2.5 m on either side, while the real tank drives a
+        # 2.44 m corridor every single time. Drawing the short side first
+        # and the long side above it puts a narrow room in EVERY sample and
+        # keeps the large open rooms the old range covered.
+        short_m = float(rng.uniform(ROOM_MIN_M, min(4.0, ROOM_MAX_M)))
+        long_m = float(rng.uniform(max(short_m, 2.5), ROOM_MAX_M))
+        # which axis is the long one, so the corridor is not always x
+        if rng.random() < 0.5:
+            wm, hm = short_m, long_m
+        else:
+            wm, hm = long_m, short_m
         wc = min(n - 4, int(wm / self.res))
         hc = min(n - 4, int(hm / self.res))
         x0 = int(rng.integers(1, max(2, n - wc - 1)))

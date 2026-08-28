@@ -55,6 +55,9 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import sensor_fan as FAN                    # noqa: E402
 
+from . import tank_spec_sim as S            # noqa: E402
+from .footprint import box_sdf, to_body_frame   # noqa: E402
+
 # Copied from ray_extractor.py. Changing either without the other breaks the
 # guarantee that sim rays and robot rays are the same measurement.
 # SYNCED 2026-08-20 to the 2026-08-19 map-hygiene fix on the robot (the
@@ -103,6 +106,9 @@ PIVOT_HEADINGS = 16
 PIVOT_PASSES = 4
 RAY_MAX = 3.0
 RESOLUTION = 0.05
+# Bounds the cost of one clear_swept call, same value and same job as
+# ray_extractor_v2.MAX_SWEEP_SUBSTEPS.
+MAX_SWEEP_SUBSTEPS = 16
 # The planner-map mirror (see plan_occ in __init__): world_map's vote rules,
 # rate-scaled from its ~2 Hz fold cadence to this grid's 12.5 Hz updates.
 PLAN_VOTE_UP = 1.0
@@ -226,6 +232,52 @@ class SimOccupancyGrid:
         self.plan_occ = torch.zeros(shape, dtype=torch.float32,
                                     device=self.device)
 
+        # -- THE BODY ERASER, ported from ray_extractor_v2 (CLAUDE.md 20.21)
+        # The robot clears every cell its own chassis has swept through:
+        # `clear_footprint` for the pose it is at, `clear_swept` for the
+        # strip between two poses. That claim needs no cloud and no sensor
+        # model - the body is physically there, so nothing else is - and it
+        # is what stopped the tank caging itself in phantom obstacles.
+        #
+        # The simulator's grid had neither, so its map behaved differently
+        # from the robot's, which means the planner routed differently,
+        # which means the policy read a different waypoint stream than the
+        # one it will meet on hardware.
+        #
+        # Window sized to the BODY, not to footprint.py's 0.60 m clearance
+        # window: only cells the rectangle can actually cover matter here,
+        # which is 13 x 13 rather than 35 x 35, about 7x less work per call.
+        self._body_half_len = 0.5 * S.LENGTH_M
+        self._body_half_wid = 0.5 * S.WIDTH_M
+        self._body_offset_x = S.BODY_OFFSET_X_M
+        reach = (math.hypot(self._body_half_len, self._body_half_wid)
+                 + abs(self._body_offset_x) + self.res)
+        kb = int(math.ceil(reach / self.res))
+        kk = 2 * kb + 1
+        _b_off = torch.arange(-kb, kb + 1, dtype=torch.long,
+                              device=self.device)
+        self._sw_off_x = _b_off.view(1, kk, 1).expand(1, kk, kk).reshape(1, -1)
+        self._sw_off_y = _b_off.view(1, 1, kk).expand(1, kk, kk).reshape(1, -1)
+        # Sub-steps per clear_swept call, from the WORST CASE the dynamics
+        # allow rather than from the data. Reading it off the batch would
+        # force a device sync every body step at 4096 envs, to answer a
+        # question the constants already settle: the fastest point of the
+        # body is a corner at SWEPT_RADIUS_M, so one 50 Hz step can move it
+        # at most (V_MAX + W_MAX * SWEPT_RADIUS_M) * CONTROL_DT = 0.0145 m,
+        # which is under the half-cell 0.025 m that guarantees consecutive
+        # rectangles overlap. So this evaluates to 1 at the body rate, and
+        # only grows if the step rate or the speed limits ever change.
+        _max_travel = ((S.V_MAX + S.W_MAX * S.SWEPT_RADIUS_M) * S.CONTROL_DT)
+        self._sweep_substeps = int(min(
+            MAX_SWEEP_SUBSTEPS,
+            max(1, math.ceil(_max_travel / (0.5 * self.res)))))
+        # last pose each env was cleared at, and whether it is meaningful
+        # (a freshly reset env must not sweep a line from its old room)
+        self._last_swept = torch.zeros((self.n_envs, 3), dtype=torch.float32,
+                                       device=self.device)
+        self._swept_valid = torch.zeros(self.n_envs, dtype=torch.bool,
+                                        device=self.device)
+
         # Sensor ray angles, relative to the robot's heading.
         half = 0.5 * self.fov
         self.sensor_angles = torch.linspace(
@@ -265,6 +317,9 @@ class SimOccupancyGrid:
         self.low_grid[idx] = 0.0
         self.plan_occ[idx] = 0.0
         self.observed[idx] = False          # writes through the flat view
+        # A reset env is somewhere else now. Without this the next
+        # clear_swept would erase a straight line between two rooms.
+        self._swept_valid[idx] = False
 
     # -------------------------------------------------------------- update
 
@@ -491,6 +546,98 @@ class SimOccupancyGrid:
                             env_mask=env_mask)
 
     # ---------------------------------------------------------- extraction
+
+    # ------------------------------------------------------- body eraser
+
+    def clear_footprint(self, x: torch.Tensor, y: torch.Tensor,
+                        yaw: torch.Tensor) -> None:
+        """Erase the cells the chassis rectangle is standing on.
+
+        THE ROBOT'S BODY IS POSITIVE EVIDENCE OF FREE SPACE. Everywhere else
+        this grid reasons from absence of evidence; this is the one place
+        that argument does not apply, because the robot is physically there.
+
+        The RECTANGLE, not the bounding circle: the circle is 0.1906 m and
+        the chassis is 0.3048 x 0.1905, so a circle covers corners the body
+        does not occupy and would erase real obstacles alongside it. Same
+        rule, same shape and same three writes as
+        ray_extractor_v2.clear_footprint - occupancy and low go to zero, and
+        the cell is marked OBSERVED, because it is not unknown, it is empty.
+
+        plan_occ is deliberately NOT written. On the robot the planner's map
+        is a separate layer fed by votes from this one, so clearing a cell
+        here reaches the plan through the normal fold and at the normal
+        rate. Zeroing it directly would make the sim's planner forget faster
+        than the robot's does, which is the mismatch this port exists to
+        remove.
+        """
+        b = self.n_envs
+        ix = torch.floor((x - self.origin_x) / self.res).long().view(b, 1)
+        iy = torch.floor((y - self.origin_y) / self.res).long().view(b, 1)
+        cx = ix + self._sw_off_x
+        cy = iy + self._sw_off_y
+        inside = (cx >= 0) & (cx < self.n) & (cy >= 0) & (cy < self.n)
+
+        px = self.origin_x + (cx.float() + 0.5) * self.res
+        py = self.origin_y + (cy.float() + 0.5) * self.res
+        dx, dy = to_body_frame(px, py, x.view(b, 1), y.view(b, 1),
+                               yaw.view(b, 1))
+        dx = dx - self._body_offset_x       # into the RECTANGLE's frame
+        under = inside & (box_sdf(dx, dy, self._body_half_len,
+                                  self._body_half_wid) < 0.0)
+        if not bool(under.any()):
+            return
+
+        # Linear index into the flat (B*n*n) buffers. The clamp only ever
+        # touches entries that are already out of `inside`, and those are
+        # masked out, so no clamped duplicate can race a real write.
+        env = torch.arange(b, device=self.device).view(b, 1)
+        lin = (env * (self.n * self.n)
+               + cx.clamp(0, self.n - 1) * self.n
+               + cy.clamp(0, self.n - 1))
+        sel = lin[under]
+        self.grid.view(-1)[sel] = 0.0
+        self.low_grid.view(-1)[sel] = 0.0
+        self._obs_flat[sel] = True          # empty, not unknown
+
+    def clear_swept(self, x: torch.Tensor, y: torch.Tensor,
+                    yaw: torch.Tensor) -> None:
+        """Clear the whole strip the chassis swept since the last call.
+
+        `clear_footprint` asserts the strongest evidence the robot has, but
+        only about ONE pose. A tank pivoting at W_MAX turns 2.3 deg between
+        50 Hz body steps and its rear corner travels 0.83 cm; on the robot,
+        where this ran at the 10 Hz scan rate, that sliver was 4.2 cm and it
+        was exactly where the phantom ring lived (CLAUDE.md 20.20).
+
+        Called at the BODY rate here, which is the robot's control rate, so
+        `_sweep_substeps` is 1 in the current configuration and this reduces
+        to one clear_footprint call. The interpolation is kept anyway
+        because it is what makes the claim rate-independent: raise W_MAX or
+        drop the step rate and the sub-stepping starts doing real work
+        without anyone having to notice.
+        """
+        prev = self._last_swept
+        pv = self._swept_valid.float().view(-1, 1)
+        # An env with no valid previous pose sweeps from where it is now,
+        # which degenerates to clear_footprint - never a line from its
+        # previous room.
+        px = torch.lerp(x, prev[:, 0], pv.view(-1))
+        py = torch.lerp(y, prev[:, 1], pv.view(-1))
+        pyaw = torch.where(self._swept_valid, prev[:, 2], yaw)
+
+        dyaw = torch.atan2(torch.sin(yaw - pyaw), torch.cos(yaw - pyaw))
+        n = self._sweep_substeps
+        for i in range(1, n + 1):
+            f = i / n
+            self.clear_footprint(px + (x - px) * f,
+                                 py + (y - py) * f,
+                                 pyaw + dyaw * f)
+
+        self._last_swept[:, 0] = x
+        self._last_swept[:, 1] = y
+        self._last_swept[:, 2] = yaw
+        self._swept_valid[:] = True
 
     def occupied_mask(self) -> torch.Tensor:
         return self.grid >= OCCUPIED_AT

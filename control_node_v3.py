@@ -200,6 +200,14 @@ V2_FORWARD_ARC = (0, 1, 2, 3, 4, 28, 29, 30, 31)   # legacy 32-ray full circle
 
 FORWARD_ARC_HALF_DEG = 45.0        # +/-45 deg, the same span both literals meant
 
+# The phases in which the WHEELS CARRY THE POLICY'S OWN COMMAND. Everything
+# else - idle, manual, the startup scan, an escape, an arrival, a missing
+# route, a stall - drives the tank from somewhere other than the policy, so
+# the policy's idea of its own command (obs 15/16) has to be resynced or it
+# keeps filtering from a command that was never applied. `_command_wheels`
+# returns `mode.lower()` on the policy path, which is exactly these two.
+POLICY_PHASES = ("auto", "explore")
+
 WAYPOINT_EVERY = 5          # re-anchor the waypoints at 10 Hz, as sim does
 # How long a cached geodesic field may be reused before the wavefront is run
 # again. NOT a new number: it is the simulator's own plan-field cadence, so
@@ -579,12 +587,29 @@ class TankController:
                 self.act.set_wheel_speeds(st.wl, st.wr)
                 self._stage["act"] = _mark() - _t
                 # obs 15/16 MUST describe the command that was applied, not
-                # the one the policy asked for. Gated on `ok` so the normal
-                # path - including ordinary cmd_to_wheels saturation, which
-                # the simulator does identically while keeping cmd_v/cmd_w
-                # pre-saturation - is byte-identical. See
-                # TankPolicyV3.set_command.
-                if self.policy is not None and st.state != STATE_OK:
+                # the one the policy asked for. Ordinary cmd_to_wheels
+                # saturation is deliberately NOT synced: the simulator
+                # saturates identically while keeping cmd_v/cmd_w
+                # pre-saturation, so syncing there would OPEN the gap this
+                # closes. See TankPolicyV3.set_command.
+                #
+                # THE PHASE TEST, added 2026-08-27. `st.state != STATE_OK`
+                # alone missed the commonest case by far. Every zero-command
+                # early return in _command_wheels - idle, manual,
+                # manual_stale, arrived, explore_hop, no_route, stalled -
+                # sends (0, 0) through a safety layer that reports OK,
+                # because a stopped tank with a fresh estimator and a valid
+                # goal is not a safety event. So the sync never ran and the
+                # EMA held whatever the policy last asked for, mid-turn,
+                # across the whole gap. Measured on
+                # drive_v3_2026-08-24_20-33-56: every one of the 7 goal legs
+                # is preceded by a MANUAL stretch, and one no_goal run in
+                # the 2026-08-23 logs lasted 8 s - after which the policy
+                # resumed filtering from a command it issued a full spin
+                # earlier.
+                stale_cmd = (st.state != STATE_OK
+                             or phase not in POLICY_PHASES)
+                if self.policy is not None and stale_cmd:
                     half = 0.5 * S.TRACK_WIDTH_EFF_M
                     av = 0.5 * (st.wl + st.wr) * S.WHEEL_RADIUS_M
                     aw = 0.5 * (st.wr - st.wl) * S.WHEEL_RADIUS_M / half
