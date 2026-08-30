@@ -192,8 +192,20 @@ class SmiSampler:
                      "--format=csv,noheader,nounits"],
                     capture_output=True, text=True, timeout=2.0).stdout
                 u, m = out.strip().split("\n")[0].split(",")
-                self.samples.append(float(u))
-                self.mem.append(float(m))
+                # PARSED INDEPENDENTLY, because on unified-memory parts
+                # (GB10 / DGX Spark) `memory.used` returns [N/A] while
+                # `utilization.gpu` is a normal number. One try block around
+                # both appended the utilisation, threw on the memory, and
+                # left `samples` non-empty with `mem` empty - which then hit
+                # `max([])` in measure_rate and killed the whole scan.
+                try:
+                    self.samples.append(float(u))
+                except ValueError:
+                    pass
+                try:
+                    self.mem.append(float(m))
+                except ValueError:
+                    pass
             except Exception:
                 pass
             self._stop.wait(self.period)
@@ -241,7 +253,9 @@ def measure_rate(fleet: Fleet, actor, gen, steps: int) -> Dict[str, float]:
     if smi.samples:
         out["smi_util_mean"] = sum(smi.samples) / len(smi.samples)
         out["smi_util_max"] = max(smi.samples)
-        out["smi_mem_mb"] = max(smi.mem)
+        # nan rather than an exception: a card that does not report memory
+        # still reports utilisation, and utilisation is what this measures.
+        out["smi_mem_mb"] = max(smi.mem) if smi.mem else float("nan")
     return out
 
 
@@ -469,9 +483,12 @@ def main() -> None:
     print(f"  implied rsl_rl collection time: {24 * r['step_ms'] / 1e3:.2f} s "
           f"per iteration of 24 steps")
     if "smi_util_mean" in r:
+        _mem = r.get("smi_mem_mb", float("nan"))
+        _memtxt = ("memory not reported (unified memory)"
+                   if _mem != _mem else f"memory {_mem / 1024:.1f} GB")
         print(f"  nvidia-smi utilization.gpu over the window: "
               f"mean {r['smi_util_mean']:.0f}%, max {r['smi_util_max']:.0f}%, "
-              f"memory {r['smi_mem_mb'] / 1024:.1f} GB")
+              f"{_memtxt}")
 
     print()
     print(f"PROFILE at {args.num_envs} envs")

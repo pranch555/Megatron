@@ -11,7 +11,7 @@ deploying to a Jetson Orin Nano.
 > **SECTION 25 IS UNVERIFIED CODE. NO SUITE HAS BEEN RUN AGAINST IT** - there
 > is no torch on the Mac it was written on - and twelve of its
 > `verify_fixlists` checks have never executed. Run `verify_fixlists.py` and
-> `run_all_tests.py` BEFORE anything else, expect **133** checks not 121, and
+> `run_all_tests.py` BEFORE anything else, expect **154** checks, and
 > read 25.7 before quoting any of it. The ROOM finding is measured on both
 > sides; the other three changes are transfer hypotheses with mechanisms and
 > no measured effect on driving.
@@ -6045,11 +6045,27 @@ python on this machine was probed - Homebrew 3.9/3.11/3.14, `/usr/local`
   not `sim/tests`.
 - **`verify_fixlists` section 25 has never executed.** Twelve new checks
   written in the file's style and run zero times, which by 14.10's own rule
-  makes them prose until they run. Expect the total to read **133**, not 121.
-  If one fails it is far more likely the check is wrong than the change is;
-  the three most fragile are the `_veto_probe` helper (it calls `_substep`
-  directly), the `WorldGen._one` unpacking in 25.1, and the reset case in
-  25.3.
+  makes them prose until they run. **RUN 2026-08-30 on the DGX: 153 of 154
+  passed.** The count is 154, not the 133 predicted here - section 24's
+  cloud-map work had already taken the baseline from 121 to 142, and that
+  was never written down, which is this file's own recurring failure showing
+  up in this file.
+
+  **The one failure was mine and it was the check, not the change**, exactly
+  as predicted: 25.2's "the PIVOT survives it" asserted the blocked and clear
+  yaw rates were EQUAL to 1e-6. They are not, and should not be. The sim's
+  yaw is `yaw_gain * (wr - wl) + yaw_pull * v`, so zeroing v removes the
+  MECH_PULL_DEG_PER_M term outright, and it also moves both wheel targets
+  toward zero where `_quantise` rounds to different integer counts and
+  `_stiction` attenuates. Three physical mechanisms, all intended. The check
+  now asserts what case 5 actually claims - the turn SURVIVES: same sign,
+  over half the magnitude - and `_veto_probe` calls `set_nominal()` so the
+  per-episode dynamics randomisation cannot make it seed-dependent.
+
+  > **A test that pins an EQUALITY where the system only promises
+  > PRESERVATION will fail on the first real machine that runs it. Assert
+  > the property the code claims, not the strongest thing that happened to
+  > be true when you wrote it.**
 - **nothing has been trained and nothing has been driven.**
 
 **And be honest about the size of the claim.** The ROOM is measured on both

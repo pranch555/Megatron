@@ -1629,9 +1629,16 @@ _ACT_FWD[:, 1] = 0.5            # and turning, so the pivot half is testable
 
 
 def _veto_probe(ray_norm: float, action: torch.Tensor):
-    """One body step with every safety-arc ray pinned at `ray_norm`."""
+    """One body step with every safety-arc ray pinned at `ray_norm`.
+
+    set_nominal() pins the per-episode dynamics randomisation (stiction
+    fraction and knee, yaw gain, time constants) to its measured centre, so
+    the two probes differ ONLY in the ray field and this cannot flake on a
+    seed.
+    """
     tk = TT.TankTask(2, n_cells=60, res=S.GRID_RES_M, device="cpu", seed=9)
     tk.reset_idx(torch.arange(2))
+    tk.set_nominal()
     tk.dyn.v[:] = 0.0
     tk.dyn.w[:] = 0.0
     tk.rays[:] = 1.0
@@ -1655,12 +1662,30 @@ check("25.2", "with the arc BLOCKED the forward command is removed",
       f"common = 0.5*(wl+wr) and keeps turn = 0.5*(wr-wl), which for a "
       f"differential drive is exactly v to zero")
 
+# NOT bit-equality, and the first version of this check asserted it and
+# FAILED on the DGX. The robot's case 5 preserves turn = 0.5*(wr - wl)
+# exactly IN WHEEL SPACE, but the sim's yaw is not a function of that
+# differential alone:
+#
+#   w = yaw_gain * (wr - wl) + yaw_pull * v      (tank_dynamics.step)
+#
+# so removing v removes the MECH_PULL_DEG_PER_M term outright, and it also
+# moves both wheel targets closer to zero, where _quantise rounds them to
+# different integer counts and _stiction attenuates them. All three are
+# physical and all three are meant to be there - the real tank's pull and
+# stiction do not vanish because the safety layer edited the command.
+#
+# The claim worth asserting is the one case 5 actually makes: the turn
+# SURVIVES. Same direction, same order of magnitude. A veto that killed the
+# pivot would read near zero, not within a few percent.
 check("25.2", "and the PIVOT survives it, which is the whole point of "
       "case 5",
-      abs(_blk_w) > 1e-6 and abs(_blk_w - _clear_w) < 1e-6,
+      abs(_blk_w) > 1e-6
+      and (_blk_w * _clear_w) > 0.0
+      and abs(_blk_w) > 0.5 * abs(_clear_w),
       f"w blocked {_blk_w:.4f} against clear {_clear_w:.4f} rad/s. A veto "
       f"that also killed the turn would leave the tank with no way out at "
-      f"all")
+      f"all. These two are NOT expected to be equal - see the note above")
 
 _ACT_REV = torch.zeros((2, 2))
 _ACT_REV[:, 0] = -1.0
