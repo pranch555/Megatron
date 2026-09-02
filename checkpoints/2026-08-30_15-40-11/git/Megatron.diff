@@ -1,0 +1,1671 @@
+--- git status ---
+On branch main
+Your branch is up to date with 'origin/main'.
+
+Changes not staged for commit:
+  (use "git add/rm <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	deleted:    logs/drive_2026-08-08_21-19-43.jsonl
+	deleted:    logs/drive_2026-08-08_21-21-15.jsonl
+	deleted:    logs/drive_2026-08-08_21-22-03.jsonl
+	deleted:    logs/drive_2026-08-08_21-24-38.jsonl
+	deleted:    logs/drive_2026-08-08_21-28-43.jsonl
+	deleted:    logs/drive_2026-08-08_21-34-21.jsonl
+	deleted:    logs/drive_2026-08-08_21-35-02.jsonl
+	deleted:    logs/drive_2026-08-08_21-43-06.jsonl
+	deleted:    logs/drive_2026-08-08_21-44-09.jsonl
+	deleted:    logs/drive_2026-08-08_21-44-48.jsonl
+	deleted:    logs/drive_2026-08-08_21-49-25.jsonl
+	deleted:    logs/drive_2026-08-08_21-53-02.jsonl
+	deleted:    logs/drive_2026-08-08_21-54-46.jsonl
+	deleted:    logs/drive_2026-08-08_21-55-40.jsonl
+	deleted:    logs/drive_2026-08-08_22-01-41.jsonl
+	deleted:    logs/drive_2026-08-08_22-02-25.jsonl
+	deleted:    logs/drive_2026-08-08_22-04-57.jsonl
+	deleted:    logs/drive_2026-08-12_17-13-26.jsonl
+	deleted:    logs/drive_2026-08-12_17-44-59.jsonl
+	deleted:    logs/drive_2026-08-12_18-04-40.jsonl
+	deleted:    logs/drive_2026-08-12_18-07-16.jsonl
+	deleted:    logs/drive_2026-08-12_18-07-52.jsonl
+	deleted:    logs/drive_2026-08-17_17-04-50.jsonl
+	deleted:    logs/drive_v2_2026-08-17_17-22-54.jsonl
+	deleted:    logs/drive_v2_2026-08-17_17-26-17.jsonl
+	deleted:    logs/drive_v2_2026-08-17_17-29-32.jsonl
+	deleted:    logs/drive_v3_2026-08-19_12-20-27.jsonl
+	deleted:    logs/drive_v3_2026-08-19_12-26-53.jsonl
+	deleted:    logs/drive_v3_2026-08-19_12-49-32.jsonl
+	deleted:    logs/drive_v3_2026-08-19_14-52-09.jsonl
+	deleted:    logs/drive_v3_2026-08-19_15-20-14.jsonl
+	deleted:    logs/drive_v3_2026-08-19_15-21-43.jsonl
+	deleted:    logs/drive_v3_2026-08-19_15-51-19.jsonl
+	deleted:    logs/drive_v3_2026-08-21_13-11-06.jsonl
+	deleted:    logs/drive_v3_2026-08-21_15-10-21.jsonl
+	deleted:    logs/drive_v3_2026-08-21_15-16-46.jsonl
+	deleted:    logs/drive_v3_2026-08-21_16-32-39.jsonl
+	deleted:    logs/drive_v3_2026-08-22_21-37-24.jsonl
+	deleted:    logs/drive_v3_2026-08-22_21-38-40.jsonl
+	deleted:    logs/drive_v3_2026-08-22_21-47-30.jsonl
+	deleted:    logs/drive_v3_2026-08-22_21-56-07.jsonl
+	deleted:    logs/drive_v3_2026-08-22_21-58-22.jsonl
+	deleted:    logs/drive_v3_2026-08-23_17-26-26.jsonl
+	deleted:    logs/drive_v3_2026-08-23_20-21-16.jsonl
+	deleted:    logs/drive_v3_2026-08-23_20-26-18.jsonl
+	deleted:    logs/drive_v3_2026-08-23_21-58-49.jsonl
+	deleted:    logs/drive_v3_2026-08-23_22-10-13.jsonl
+	deleted:    logs/drive_v3_2026-08-23_22-18-58.jsonl
+	deleted:    logs/drive_v3_2026-08-23_23-12-40.jsonl
+	deleted:    logs/drive_v3_2026-08-23_23-28-13.jsonl
+	deleted:    logs/drive_v3_2026-08-23_23-28-46.jsonl
+	deleted:    logs/drive_v3_2026-08-23_23-35-45.jsonl
+	deleted:    logs/drive_v3_2026-08-24_01-27-44.jsonl
+	deleted:    logs/drive_v3_2026-08-24_01-43-57.jsonl
+	deleted:    logs/drive_v3_2026-08-24_01-45-18.jsonl
+	deleted:    logs/drive_v3_2026-08-24_02-20-43.jsonl
+	deleted:    logs/drive_v3_2026-08-24_02-46-03.jsonl
+	deleted:    logs/drive_v3_2026-08-24_14-34-47.jsonl
+	deleted:    logs/drive_v3_2026-08-24_19-33-51.jsonl
+	deleted:    logs/drive_v3_2026-08-24_20-06-44.jsonl
+	deleted:    logs/drive_v3_2026-08-24_20-33-56.jsonl
+	deleted:    logs/fastlio_2026-08-19_12-20-12.log
+	deleted:    logs/fastlio_2026-08-19_12-26-35.log
+	deleted:    logs/fastlio_2026-08-19_12-49-16.log
+	deleted:    logs/fastlio_2026-08-19_14-51-52.log
+	deleted:    logs/fastlio_2026-08-19_15-19-58.log
+	deleted:    logs/fastlio_2026-08-19_15-21-29.log
+	deleted:    logs/fastlio_2026-08-19_15-51-05.log
+	deleted:    logs/fastlio_2026-08-21_11-55-24.log
+	deleted:    logs/fastlio_2026-08-21_13-10-49.log
+	deleted:    logs/fastlio_2026-08-21_15-10-04.log
+	deleted:    logs/fastlio_2026-08-21_15-16-29.log
+	deleted:    logs/fastlio_2026-08-21_16-32-19.log
+	deleted:    logs/fastlio_2026-08-22_21-37-08.log
+	deleted:    logs/fastlio_2026-08-22_21-38-25.log
+	deleted:    logs/fastlio_2026-08-22_21-47-12.log
+	deleted:    logs/fastlio_2026-08-22_21-55-51.log
+	deleted:    logs/fastlio_2026-08-22_21-58-08.log
+	deleted:    logs/fastlio_2026-08-23_17-07-15.log
+	deleted:    logs/fastlio_2026-08-23_17-26-09.log
+	deleted:    logs/fastlio_2026-08-23_20-21-03.log
+	deleted:    logs/fastlio_2026-08-23_20-26-00.log
+	deleted:    logs/fastlio_2026-08-23_21-54-46.log
+	deleted:    logs/fastlio_2026-08-23_21-56-43.log
+	deleted:    logs/fastlio_2026-08-23_21-58-34.log
+	deleted:    logs/fastlio_2026-08-23_22-09-58.log
+	deleted:    logs/fastlio_2026-08-23_22-18-43.log
+	deleted:    logs/fastlio_2026-08-23_22-52-02.log
+	deleted:    logs/fastlio_2026-08-23_23-12-24.log
+	deleted:    logs/fastlio_2026-08-23_23-27-58.log
+	deleted:    logs/fastlio_2026-08-23_23-28-31.log
+	deleted:    logs/fastlio_2026-08-23_23-35-25.log
+	deleted:    logs/fastlio_2026-08-24_01-27-25.log
+	deleted:    logs/fastlio_2026-08-24_01-43-41.log
+	deleted:    logs/fastlio_2026-08-24_01-45-03.log
+	deleted:    logs/fastlio_2026-08-24_02-20-28.log
+	deleted:    logs/fastlio_2026-08-24_02-45-47.log
+	deleted:    logs/fastlio_2026-08-24_14-34-30.log
+	deleted:    logs/fastlio_2026-08-24_19-33-31.log
+	deleted:    logs/fastlio_2026-08-24_20-06-11.log
+	deleted:    logs/fastlio_2026-08-24_20-06-26.log
+	deleted:    logs/fastlio_2026-08-24_20-33-38.log
+	deleted:    logs/lidar_2026-08-19_12-13-22.log
+	deleted:    logs/lidar_2026-08-19_12-16-59.log
+	deleted:    logs/lidar_2026-08-19_12-20-12.log
+	deleted:    logs/lidar_2026-08-19_12-26-35.log
+	deleted:    logs/lidar_2026-08-19_12-49-16.log
+	deleted:    logs/lidar_2026-08-19_14-51-52.log
+	deleted:    logs/lidar_2026-08-19_15-19-58.log
+	deleted:    logs/lidar_2026-08-19_15-21-29.log
+	deleted:    logs/lidar_2026-08-19_15-51-05.log
+	deleted:    logs/lidar_2026-08-21_11-55-24.log
+	deleted:    logs/lidar_2026-08-21_13-10-49.log
+	deleted:    logs/lidar_2026-08-21_15-10-04.log
+	deleted:    logs/lidar_2026-08-21_15-16-29.log
+	deleted:    logs/lidar_2026-08-21_16-32-19.log
+	deleted:    logs/lidar_2026-08-22_21-37-08.log
+	deleted:    logs/lidar_2026-08-22_21-38-25.log
+	deleted:    logs/lidar_2026-08-22_21-47-12.log
+	deleted:    logs/lidar_2026-08-22_21-55-51.log
+	deleted:    logs/lidar_2026-08-22_21-58-08.log
+	deleted:    logs/lidar_2026-08-23_17-07-15.log
+	deleted:    logs/lidar_2026-08-23_17-26-09.log
+	deleted:    logs/lidar_2026-08-23_20-21-03.log
+	deleted:    logs/lidar_2026-08-23_20-26-00.log
+	deleted:    logs/lidar_2026-08-23_21-54-46.log
+	deleted:    logs/lidar_2026-08-23_21-56-43.log
+	deleted:    logs/lidar_2026-08-23_21-58-34.log
+	deleted:    logs/lidar_2026-08-23_22-09-58.log
+	deleted:    logs/lidar_2026-08-23_22-18-43.log
+	deleted:    logs/lidar_2026-08-23_22-52-02.log
+	deleted:    logs/lidar_2026-08-23_23-12-24.log
+	deleted:    logs/lidar_2026-08-23_23-27-58.log
+	deleted:    logs/lidar_2026-08-23_23-28-31.log
+	deleted:    logs/lidar_2026-08-23_23-35-10.log
+	deleted:    logs/lidar_2026-08-23_23-35-25.log
+	deleted:    logs/lidar_2026-08-24_01-27-25.log
+	deleted:    logs/lidar_2026-08-24_01-43-41.log
+	deleted:    logs/lidar_2026-08-24_01-45-03.log
+	deleted:    logs/lidar_2026-08-24_02-20-28.log
+	deleted:    logs/lidar_2026-08-24_02-45-47.log
+	deleted:    logs/lidar_2026-08-24_14-34-30.log
+	deleted:    logs/lidar_2026-08-24_19-01-26.log
+	deleted:    logs/lidar_2026-08-24_19-02-07.log
+	deleted:    logs/lidar_2026-08-24_19-11-02.log
+	deleted:    logs/lidar_2026-08-24_19-33-31.log
+	deleted:    logs/lidar_2026-08-24_20-06-11.log
+	deleted:    logs/lidar_2026-08-24_20-06-26.log
+	deleted:    logs/lidar_2026-08-24_20-33-38.log
+	modified:   view_v2.py
+
+Untracked files:
+  (use "git add <file>..." to include in what will be committed)
+	train_20260830_1535.log
+	train_20260830_1536.log
+	train_20260830_1539.log
+
+no changes added to commit (use "git add" and/or "git commit -a") 
+
+
+--- git diff ---
+diff --git a/logs/drive_2026-08-08_21-19-43.jsonl b/logs/drive_2026-08-08_21-19-43.jsonl
+deleted file mode 100644
+index 52acb7e..0000000
+--- a/logs/drive_2026-08-08_21-19-43.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:4afcaa20cbe28d9e053d14eee068b82aaf7efe5b614bccd35d0f268db5b599b1
+-size 284
+diff --git a/logs/drive_2026-08-08_21-21-15.jsonl b/logs/drive_2026-08-08_21-21-15.jsonl
+deleted file mode 100644
+index c21c844..0000000
+--- a/logs/drive_2026-08-08_21-21-15.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:47e6b3d6214df46124035313710c8964e17f329a7d8f440bc478db5677282070
+-size 284
+diff --git a/logs/drive_2026-08-08_21-22-03.jsonl b/logs/drive_2026-08-08_21-22-03.jsonl
+deleted file mode 100644
+index e0884ad..0000000
+--- a/logs/drive_2026-08-08_21-22-03.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:a61d81223748b44f6677fc304e3a9de5f1bacacb959dbaadd94b4e93cd8a4563
+-size 522381
+diff --git a/logs/drive_2026-08-08_21-24-38.jsonl b/logs/drive_2026-08-08_21-24-38.jsonl
+deleted file mode 100644
+index 65aacd7..0000000
+--- a/logs/drive_2026-08-08_21-24-38.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:66806d04b79e5571fe88c4bd305eaf749bfc5d624f4b25fd7e5deeb71d8c1f52
+-size 206400
+diff --git a/logs/drive_2026-08-08_21-28-43.jsonl b/logs/drive_2026-08-08_21-28-43.jsonl
+deleted file mode 100644
+index 46f9312..0000000
+--- a/logs/drive_2026-08-08_21-28-43.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:0ff05e445878f262beb06d59e1a7dd9bfaafc7b44edf7777cf2a003cae7150d9
+-size 212213
+diff --git a/logs/drive_2026-08-08_21-34-21.jsonl b/logs/drive_2026-08-08_21-34-21.jsonl
+deleted file mode 100644
+index 35a4dfc..0000000
+--- a/logs/drive_2026-08-08_21-34-21.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:3d96d9a42262e61e2a1a73d427c2d71e8bbe842e0c68484be30ae0d944a8cf7a
+-size 284
+diff --git a/logs/drive_2026-08-08_21-35-02.jsonl b/logs/drive_2026-08-08_21-35-02.jsonl
+deleted file mode 100644
+index 6b2305e..0000000
+--- a/logs/drive_2026-08-08_21-35-02.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:a8d1726615f154b17057c6a03702200694102059ff08c93f7328b1c74c16b1d5
+-size 394701
+diff --git a/logs/drive_2026-08-08_21-43-06.jsonl b/logs/drive_2026-08-08_21-43-06.jsonl
+deleted file mode 100644
+index a3fffd9..0000000
+--- a/logs/drive_2026-08-08_21-43-06.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:a8d7fedc6019589286a102e6658ebacd994ccd3b0229ed83ed8f389a77622c2e
+-size 284
+diff --git a/logs/drive_2026-08-08_21-44-09.jsonl b/logs/drive_2026-08-08_21-44-09.jsonl
+deleted file mode 100644
+index 4ee508e..0000000
+--- a/logs/drive_2026-08-08_21-44-09.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:1f9b25026bd114a8e435c98b2f67a03af9decf9c2022e8c8e8af99f0a908d274
+-size 284
+diff --git a/logs/drive_2026-08-08_21-44-48.jsonl b/logs/drive_2026-08-08_21-44-48.jsonl
+deleted file mode 100644
+index c510eac..0000000
+--- a/logs/drive_2026-08-08_21-44-48.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:3a9e64fac4751fe12f9307818f4d5e0c44c73368ca95da8b113ff5ec34e59ba7
+-size 284
+diff --git a/logs/drive_2026-08-08_21-49-25.jsonl b/logs/drive_2026-08-08_21-49-25.jsonl
+deleted file mode 100644
+index 9cdbbd3..0000000
+--- a/logs/drive_2026-08-08_21-49-25.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:c95f38f9d57cf8d0d58143efc819c90f79b6819a9e84c015fa75cc5a5e5bf6d2
+-size 100838
+diff --git a/logs/drive_2026-08-08_21-53-02.jsonl b/logs/drive_2026-08-08_21-53-02.jsonl
+deleted file mode 100644
+index 297410b..0000000
+--- a/logs/drive_2026-08-08_21-53-02.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:f69295118010911243bd4620f898505cd8bc101ab7fc5a30cd3f9a3f0c1c7519
+-size 33816
+diff --git a/logs/drive_2026-08-08_21-54-46.jsonl b/logs/drive_2026-08-08_21-54-46.jsonl
+deleted file mode 100644
+index 60de82f..0000000
+--- a/logs/drive_2026-08-08_21-54-46.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:bb3376031feb37194132843573bcc2f86091c656ec0bf9cf3aab7412af9d6225
+-size 398
+diff --git a/logs/drive_2026-08-08_21-55-40.jsonl b/logs/drive_2026-08-08_21-55-40.jsonl
+deleted file mode 100644
+index f5e48c4..0000000
+--- a/logs/drive_2026-08-08_21-55-40.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:e47371436f468d654f3689c285597d2ba3a87019ba2c927ff396b9e5bf6721a0
+-size 533727
+diff --git a/logs/drive_2026-08-08_22-01-41.jsonl b/logs/drive_2026-08-08_22-01-41.jsonl
+deleted file mode 100644
+index 78ec228..0000000
+--- a/logs/drive_2026-08-08_22-01-41.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:0c56c0ea9dc0bb2634cfa042e53afee3bb4fd727c2dd00744117283d8a0ceeab
+-size 361361
+diff --git a/logs/drive_2026-08-08_22-02-25.jsonl b/logs/drive_2026-08-08_22-02-25.jsonl
+deleted file mode 100644
+index a293412..0000000
+--- a/logs/drive_2026-08-08_22-02-25.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:bb463a44c99acffa856ed3e3ddd6fd84815d61c204a012e4d38c6e9ccd25cde1
+-size 308696
+diff --git a/logs/drive_2026-08-08_22-04-57.jsonl b/logs/drive_2026-08-08_22-04-57.jsonl
+deleted file mode 100644
+index 6df782b..0000000
+--- a/logs/drive_2026-08-08_22-04-57.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:7003944200097e857f24b87702e4f40d52a1ec6151d6d557a87f7ca2de55d3b6
+-size 284306
+diff --git a/logs/drive_2026-08-12_17-13-26.jsonl b/logs/drive_2026-08-12_17-13-26.jsonl
+deleted file mode 100644
+index 56349a8..0000000
+--- a/logs/drive_2026-08-12_17-13-26.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:d09fa95f8fdb4e3f883b52e0eef67e99fe1b4c418974a780b6a14b54ef0feeec
+-size 99792
+diff --git a/logs/drive_2026-08-12_17-44-59.jsonl b/logs/drive_2026-08-12_17-44-59.jsonl
+deleted file mode 100644
+index 1c97ccc..0000000
+--- a/logs/drive_2026-08-12_17-44-59.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:969fb4591cd84c1d156498523905ff07c823c4a4cb2e932948cf871d432c7169
+-size 96497
+diff --git a/logs/drive_2026-08-12_18-04-40.jsonl b/logs/drive_2026-08-12_18-04-40.jsonl
+deleted file mode 100644
+index 50952e4..0000000
+--- a/logs/drive_2026-08-12_18-04-40.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:0dac9411df1071100bffde774ec3fdfcbbffb2837293fd767fa635f39336cada
+-size 89664
+diff --git a/logs/drive_2026-08-12_18-07-16.jsonl b/logs/drive_2026-08-12_18-07-16.jsonl
+deleted file mode 100644
+index fccbb6f..0000000
+--- a/logs/drive_2026-08-12_18-07-16.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:a6477fa0ae8fbb0bd49d06073687f4657ca292dd57694a93d7d4da05306e7152
+-size 290875
+diff --git a/logs/drive_2026-08-12_18-07-52.jsonl b/logs/drive_2026-08-12_18-07-52.jsonl
+deleted file mode 100644
+index 6d75e83..0000000
+--- a/logs/drive_2026-08-12_18-07-52.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:2384afa70a5182c3d1392b1f462e41251355e504722f2eebd48e4cfbe031017d
+-size 91075
+diff --git a/logs/drive_2026-08-17_17-04-50.jsonl b/logs/drive_2026-08-17_17-04-50.jsonl
+deleted file mode 100644
+index 5f024d5..0000000
+--- a/logs/drive_2026-08-17_17-04-50.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:91183db5809fd287a0bc71bc43bae45586d70aef32030ea544c6f0d69d3da0e2
+-size 236
+diff --git a/logs/drive_v2_2026-08-17_17-22-54.jsonl b/logs/drive_v2_2026-08-17_17-22-54.jsonl
+deleted file mode 100644
+index 4a19ca0..0000000
+--- a/logs/drive_v2_2026-08-17_17-22-54.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:85657c18a1130ae993f98a8fa89efa07fc61c103c94819bbc17d30ea21699f60
+-size 146090
+diff --git a/logs/drive_v2_2026-08-17_17-26-17.jsonl b/logs/drive_v2_2026-08-17_17-26-17.jsonl
+deleted file mode 100644
+index ed18941..0000000
+--- a/logs/drive_v2_2026-08-17_17-26-17.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:f228e7a65f4033200ab00df01c34ac4c10e26b9f5d1cc004d7c12d36189024a7
+-size 2013005
+diff --git a/logs/drive_v2_2026-08-17_17-29-32.jsonl b/logs/drive_v2_2026-08-17_17-29-32.jsonl
+deleted file mode 100644
+index 933d4da..0000000
+--- a/logs/drive_v2_2026-08-17_17-29-32.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:4aa77be45268a977a69d7ec374ccf8178a3958955c215df51c494ae914085605
+-size 66
+diff --git a/logs/drive_v3_2026-08-19_12-20-27.jsonl b/logs/drive_v3_2026-08-19_12-20-27.jsonl
+deleted file mode 100644
+index 8bc1bea..0000000
+--- a/logs/drive_v3_2026-08-19_12-20-27.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:11012b08174ec389993579d583294d484c819224d9b4190c9d3737cf685f1195
+-size 12255967
+diff --git a/logs/drive_v3_2026-08-19_12-26-53.jsonl b/logs/drive_v3_2026-08-19_12-26-53.jsonl
+deleted file mode 100644
+index 2586a71..0000000
+--- a/logs/drive_v3_2026-08-19_12-26-53.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:de6b69e2f51c77ee6314616096feea7a2bab30a4b8d68fe5e693fc18bd68cf70
+-size 44214771
+diff --git a/logs/drive_v3_2026-08-19_12-49-32.jsonl b/logs/drive_v3_2026-08-19_12-49-32.jsonl
+deleted file mode 100644
+index 048a6b9..0000000
+--- a/logs/drive_v3_2026-08-19_12-49-32.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:5a3c9b6a5e4eca5d01294e754f277ebbfbcf22ee2963ebae6a64f35297a38ebf
+-size 156550535
+diff --git a/logs/drive_v3_2026-08-19_14-52-09.jsonl b/logs/drive_v3_2026-08-19_14-52-09.jsonl
+deleted file mode 100644
+index 4cd0703..0000000
+--- a/logs/drive_v3_2026-08-19_14-52-09.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:52397d6741da13150884cb4fd9b9a4d5ce7bed7224e2de22673be0577dc0d699
+-size 52591957
+diff --git a/logs/drive_v3_2026-08-19_15-20-14.jsonl b/logs/drive_v3_2026-08-19_15-20-14.jsonl
+deleted file mode 100644
+index fa6c91f..0000000
+--- a/logs/drive_v3_2026-08-19_15-20-14.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:26cf766362a79a7d632a4ebdd9681e9b98b6610f6ccc3498a40677d8ff5bcc2c
+-size 1987028
+diff --git a/logs/drive_v3_2026-08-19_15-21-43.jsonl b/logs/drive_v3_2026-08-19_15-21-43.jsonl
+deleted file mode 100644
+index b6b2e2a..0000000
+--- a/logs/drive_v3_2026-08-19_15-21-43.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:5dfc85fa93a40c96a41795974cb58f62de44653bcd53551eea85f5c252113af2
+-size 4374468
+diff --git a/logs/drive_v3_2026-08-19_15-51-19.jsonl b/logs/drive_v3_2026-08-19_15-51-19.jsonl
+deleted file mode 100644
+index 5b551e2..0000000
+--- a/logs/drive_v3_2026-08-19_15-51-19.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:e2c2997837b5c6fdc577ca67d4a846f13303d2f07625f245c4eeea1564b1e8ee
+-size 9748480
+diff --git a/logs/drive_v3_2026-08-21_13-11-06.jsonl b/logs/drive_v3_2026-08-21_13-11-06.jsonl
+deleted file mode 100644
+index 15b48c6..0000000
+--- a/logs/drive_v3_2026-08-21_13-11-06.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:a629812ffdcdafaf48b63ecac4f0f187fa50bd5999e6c25888828e64e3cde108
+-size 11713853
+diff --git a/logs/drive_v3_2026-08-21_15-10-21.jsonl b/logs/drive_v3_2026-08-21_15-10-21.jsonl
+deleted file mode 100644
+index efe526a..0000000
+--- a/logs/drive_v3_2026-08-21_15-10-21.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:d1b47c7b416c4882059c62fad2970bc0ee2546ebc7c954a225354f6ee82266c0
+-size 16770775
+diff --git a/logs/drive_v3_2026-08-21_15-16-46.jsonl b/logs/drive_v3_2026-08-21_15-16-46.jsonl
+deleted file mode 100644
+index 061499c..0000000
+--- a/logs/drive_v3_2026-08-21_15-16-46.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:307fa0de65b690cbd339d4e3865d2395cb8cb2acd5e2913fe60f400b2a670423
+-size 7895786
+diff --git a/logs/drive_v3_2026-08-21_16-32-39.jsonl b/logs/drive_v3_2026-08-21_16-32-39.jsonl
+deleted file mode 100644
+index 7e6e29b..0000000
+--- a/logs/drive_v3_2026-08-21_16-32-39.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:9ca89365e0e8dfe6bda114ae7d2e18e921aea3cf7a94c516a0c6874b2b3b6355
+-size 12597115
+diff --git a/logs/drive_v3_2026-08-22_21-37-24.jsonl b/logs/drive_v3_2026-08-22_21-37-24.jsonl
+deleted file mode 100644
+index f5279a7..0000000
+--- a/logs/drive_v3_2026-08-22_21-37-24.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:4fd56c30e7375ba8eea4ef03a58ab9139152b4f05d10fa09d9bf2bbab3edf56d
+-size 2617897
+diff --git a/logs/drive_v3_2026-08-22_21-38-40.jsonl b/logs/drive_v3_2026-08-22_21-38-40.jsonl
+deleted file mode 100644
+index 509c9a8..0000000
+--- a/logs/drive_v3_2026-08-22_21-38-40.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:7da841e11476ca117ec4f17a1975100629cf9e4730ed9b6ca1e5f2003d94a2f3
+-size 25001565
+diff --git a/logs/drive_v3_2026-08-22_21-47-30.jsonl b/logs/drive_v3_2026-08-22_21-47-30.jsonl
+deleted file mode 100644
+index 4914dcc..0000000
+--- a/logs/drive_v3_2026-08-22_21-47-30.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:9c64b3899c1bc87c209ce53c71d791c9c7b2dbf6fe7de29caecd120f94f6caf9
+-size 27598318
+diff --git a/logs/drive_v3_2026-08-22_21-56-07.jsonl b/logs/drive_v3_2026-08-22_21-56-07.jsonl
+deleted file mode 100644
+index f2e5e59..0000000
+--- a/logs/drive_v3_2026-08-22_21-56-07.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:06130f1be28a61fefb514cfcdb5dd916ac10ae83b8068c6e7c8df1b8b74854d4
+-size 6102576
+diff --git a/logs/drive_v3_2026-08-22_21-58-22.jsonl b/logs/drive_v3_2026-08-22_21-58-22.jsonl
+deleted file mode 100644
+index 4e87160..0000000
+--- a/logs/drive_v3_2026-08-22_21-58-22.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:ffe179d1bd9b50f42271ee9a2baac23f6aeeb9f93dcdde05a1b5de87545e9c51
+-size 5288121
+diff --git a/logs/drive_v3_2026-08-23_17-26-26.jsonl b/logs/drive_v3_2026-08-23_17-26-26.jsonl
+deleted file mode 100644
+index 342379d..0000000
+--- a/logs/drive_v3_2026-08-23_17-26-26.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:b0f7d53c87d11fcb55227839b4868344d57f163cc94e058b0c56f436ebcdc261
+-size 57266830
+diff --git a/logs/drive_v3_2026-08-23_20-21-16.jsonl b/logs/drive_v3_2026-08-23_20-21-16.jsonl
+deleted file mode 100644
+index 835b61f..0000000
+--- a/logs/drive_v3_2026-08-23_20-21-16.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:2feae8cac2a482ee7e0642d74e0125e6c1eab197cc59582eb5f3b9407a300d5f
+-size 15579421
+diff --git a/logs/drive_v3_2026-08-23_20-26-18.jsonl b/logs/drive_v3_2026-08-23_20-26-18.jsonl
+deleted file mode 100644
+index 76223d0..0000000
+--- a/logs/drive_v3_2026-08-23_20-26-18.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:36c74980d79753020c1820113ef0f718ab52a3454a1f383b9e937ee2af31a0fd
+-size 15718482
+diff --git a/logs/drive_v3_2026-08-23_21-58-49.jsonl b/logs/drive_v3_2026-08-23_21-58-49.jsonl
+deleted file mode 100644
+index fd8833d..0000000
+--- a/logs/drive_v3_2026-08-23_21-58-49.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:fd0b81708c0fa1758ff1c2d55e71d0183210e51c51a3b2a736d806a2b022ba0e
+-size 33484758
+diff --git a/logs/drive_v3_2026-08-23_22-10-13.jsonl b/logs/drive_v3_2026-08-23_22-10-13.jsonl
+deleted file mode 100644
+index 167d5ac..0000000
+--- a/logs/drive_v3_2026-08-23_22-10-13.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:a265dad1ede8ad8b71b84edee36e83f65233fd0ac3d24b7a4b82af0dcc07e3c9
+-size 11863866
+diff --git a/logs/drive_v3_2026-08-23_22-18-58.jsonl b/logs/drive_v3_2026-08-23_22-18-58.jsonl
+deleted file mode 100644
+index 98cd9d8..0000000
+--- a/logs/drive_v3_2026-08-23_22-18-58.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:63e188182734ca5c266ab798aa74f9e0372bdc958a6ec45782da228ed22f72b7
+-size 117616577
+diff --git a/logs/drive_v3_2026-08-23_23-12-40.jsonl b/logs/drive_v3_2026-08-23_23-12-40.jsonl
+deleted file mode 100644
+index ed847e8..0000000
+--- a/logs/drive_v3_2026-08-23_23-12-40.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:c724e69d15ddf2ae8156acbad3108ada970f0dded83a8460d7dd5353531f5b11
+-size 52894742
+diff --git a/logs/drive_v3_2026-08-23_23-28-13.jsonl b/logs/drive_v3_2026-08-23_23-28-13.jsonl
+deleted file mode 100644
+index ecbbf29..0000000
+--- a/logs/drive_v3_2026-08-23_23-28-13.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:d42a7f1816c17f2170a5841230ff102ddf801df0837e8969aa9caa6c5fa0ce17
+-size 684334
+diff --git a/logs/drive_v3_2026-08-23_23-28-46.jsonl b/logs/drive_v3_2026-08-23_23-28-46.jsonl
+deleted file mode 100644
+index a66b74d..0000000
+--- a/logs/drive_v3_2026-08-23_23-28-46.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:5519970bd970af1be8bb2eecc158c1cda3430a3ac2e7878f4fd0455798a4e403
+-size 20132195
+diff --git a/logs/drive_v3_2026-08-23_23-35-45.jsonl b/logs/drive_v3_2026-08-23_23-35-45.jsonl
+deleted file mode 100644
+index 587c179..0000000
+--- a/logs/drive_v3_2026-08-23_23-35-45.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:0214112fbd027c92e032c3ad04b503641820dcf4ae7c845abffd246e5b03b833
+-size 298414751
+diff --git a/logs/drive_v3_2026-08-24_01-27-44.jsonl b/logs/drive_v3_2026-08-24_01-27-44.jsonl
+deleted file mode 100644
+index 17a359e..0000000
+--- a/logs/drive_v3_2026-08-24_01-27-44.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:728abb8e85719db6246c9970c7f968875d8bd06d2b77d377799de9bcd83ea046
+-size 9313112
+diff --git a/logs/drive_v3_2026-08-24_01-43-57.jsonl b/logs/drive_v3_2026-08-24_01-43-57.jsonl
+deleted file mode 100644
+index 3be0aa1..0000000
+--- a/logs/drive_v3_2026-08-24_01-43-57.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:c172261cac3877da993cceddd9353b2d2a7cba240aa052138e20a2887bb081cd
+-size 3490905
+diff --git a/logs/drive_v3_2026-08-24_01-45-18.jsonl b/logs/drive_v3_2026-08-24_01-45-18.jsonl
+deleted file mode 100644
+index 37ffc11..0000000
+--- a/logs/drive_v3_2026-08-24_01-45-18.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:79d1393d73ac3a0f8f11d1c2db92a936e2e992b784839187139be9ef789045a0
+-size 11840610
+diff --git a/logs/drive_v3_2026-08-24_02-20-43.jsonl b/logs/drive_v3_2026-08-24_02-20-43.jsonl
+deleted file mode 100644
+index 867ec03..0000000
+--- a/logs/drive_v3_2026-08-24_02-20-43.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:a63f6b431f4b0e65b3d68a5f4ed66daa4f4fab5b167d0fc16769c1f7c658375c
+-size 4909332
+diff --git a/logs/drive_v3_2026-08-24_02-46-03.jsonl b/logs/drive_v3_2026-08-24_02-46-03.jsonl
+deleted file mode 100644
+index afcc321..0000000
+--- a/logs/drive_v3_2026-08-24_02-46-03.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:8da62c784c7b0f48ba3aba99bc4a4101e5c72c0346f1c74d509b0a6aea768f26
+-size 196345856
+diff --git a/logs/drive_v3_2026-08-24_14-34-47.jsonl b/logs/drive_v3_2026-08-24_14-34-47.jsonl
+deleted file mode 100644
+index 9f38662..0000000
+--- a/logs/drive_v3_2026-08-24_14-34-47.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:371d4a5bfd884ec9a2773c996d411a73a5276b359f6dfc6e815efe5fa00e5d85
+-size 919654400
+diff --git a/logs/drive_v3_2026-08-24_19-33-51.jsonl b/logs/drive_v3_2026-08-24_19-33-51.jsonl
+deleted file mode 100644
+index 78fbe67..0000000
+--- a/logs/drive_v3_2026-08-24_19-33-51.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:c4f0c84ff1e68394034d6cc89267353418ead2b0c1c7b6ed63c6f6abaeb11051
+-size 29745697
+diff --git a/logs/drive_v3_2026-08-24_20-06-44.jsonl b/logs/drive_v3_2026-08-24_20-06-44.jsonl
+deleted file mode 100644
+index 8cfc55e..0000000
+--- a/logs/drive_v3_2026-08-24_20-06-44.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:d69f77c5e1fd06048097c0b2938694fdbe6b3ba24dfac721326f52f69cd9112c
+-size 4999981
+diff --git a/logs/drive_v3_2026-08-24_20-33-56.jsonl b/logs/drive_v3_2026-08-24_20-33-56.jsonl
+deleted file mode 100644
+index 6c5679f..0000000
+--- a/logs/drive_v3_2026-08-24_20-33-56.jsonl
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:fe2a648b3d27e15002278e1c6469ba2d3d84bf1f6848ad72557e5aea3e9cb518
+-size 24415145
+diff --git a/logs/fastlio_2026-08-19_12-20-12.log b/logs/fastlio_2026-08-19_12-20-12.log
+deleted file mode 100644
+index 800663d..0000000
+--- a/logs/fastlio_2026-08-19_12-20-12.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:a00012b84acbf5353c498c211b44255d781adc8db1a704eeee141808d148f660
+-size 526508
+diff --git a/logs/fastlio_2026-08-19_12-26-35.log b/logs/fastlio_2026-08-19_12-26-35.log
+deleted file mode 100644
+index e023873..0000000
+--- a/logs/fastlio_2026-08-19_12-26-35.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:f191e11d2ede6a8d7f35aa9e60744e80b70279542a1954b52a94fb55ee722071
+-size 1883615
+diff --git a/logs/fastlio_2026-08-19_12-49-16.log b/logs/fastlio_2026-08-19_12-49-16.log
+deleted file mode 100644
+index ea6b3f4..0000000
+--- a/logs/fastlio_2026-08-19_12-49-16.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:8cfd334f5f2cf83bd5affe7d6985092765723e411c315ded51af84325875e24d
+-size 489911
+diff --git a/logs/fastlio_2026-08-19_14-51-52.log b/logs/fastlio_2026-08-19_14-51-52.log
+deleted file mode 100644
+index 5e5b693..0000000
+--- a/logs/fastlio_2026-08-19_14-51-52.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:2c90c6edfed8d041196390a7ba3d2a656a8ba5b239b897612cf534738663a5d8
+-size 2340968
+diff --git a/logs/fastlio_2026-08-19_15-19-58.log b/logs/fastlio_2026-08-19_15-19-58.log
+deleted file mode 100644
+index d693aba..0000000
+--- a/logs/fastlio_2026-08-19_15-19-58.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:8324e87667e67e8cf34ff97fe5366409bf4a0e37b85f814970c94c7fa4f07beb
+-size 100184
+diff --git a/logs/fastlio_2026-08-19_15-21-29.log b/logs/fastlio_2026-08-19_15-21-29.log
+deleted file mode 100644
+index a5e2f29..0000000
+--- a/logs/fastlio_2026-08-19_15-21-29.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:86da5b62565397ee0fdcb5639c8012e9d93aac1c46078150d067bff54118d374
+-size 235904
+diff --git a/logs/fastlio_2026-08-19_15-51-05.log b/logs/fastlio_2026-08-19_15-51-05.log
+deleted file mode 100644
+index e4da8de..0000000
+--- a/logs/fastlio_2026-08-19_15-51-05.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:2a9044d60de2dde518ea6206782940cbf0c8ee1fc99f25dcd6605dd818359ced
+-size 498686
+diff --git a/logs/fastlio_2026-08-21_11-55-24.log b/logs/fastlio_2026-08-21_11-55-24.log
+deleted file mode 100644
+index 85fc41e..0000000
+--- a/logs/fastlio_2026-08-21_11-55-24.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:9f696f9a93aec2c57b01b61b313aa78ce443f8f32d48a50b8acc4fb5dfebcab3
+-size 415846
+diff --git a/logs/fastlio_2026-08-21_13-10-49.log b/logs/fastlio_2026-08-21_13-10-49.log
+deleted file mode 100644
+index edcc24b..0000000
+--- a/logs/fastlio_2026-08-21_13-10-49.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:ceb29e35ae8c840c643e674ebc2582094bbe521e700a1641855b5ee114cdb5ff
+-size 312769
+diff --git a/logs/fastlio_2026-08-21_15-10-04.log b/logs/fastlio_2026-08-21_15-10-04.log
+deleted file mode 100644
+index a1825bc..0000000
+--- a/logs/fastlio_2026-08-21_15-10-04.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:e2f71e8222941f99b360752499e622c39dba0fdbaf3d42eb180e7741823c2d0a
+-size 512722
+diff --git a/logs/fastlio_2026-08-21_15-16-29.log b/logs/fastlio_2026-08-21_15-16-29.log
+deleted file mode 100644
+index e874ecb..0000000
+--- a/logs/fastlio_2026-08-21_15-16-29.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:cfc7b73dd7e487218b1cc13f627846fc55b7cc7bca5618b33360a1f975e4e61c
+-size 235787
+diff --git a/logs/fastlio_2026-08-21_16-32-19.log b/logs/fastlio_2026-08-21_16-32-19.log
+deleted file mode 100644
+index 8a0e551..0000000
+--- a/logs/fastlio_2026-08-21_16-32-19.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:da66c5947dd06b90787c1992dd4c76b8827573d15686eaf54fd03265b0d32a52
+-size 340853
+diff --git a/logs/fastlio_2026-08-22_21-37-08.log b/logs/fastlio_2026-08-22_21-37-08.log
+deleted file mode 100644
+index a827818..0000000
+--- a/logs/fastlio_2026-08-22_21-37-08.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:9c38210e3ffac352e03b8c4d95ed868db52a4b18487a8bd874440c707d26e63e
+-size 84272
+diff --git a/logs/fastlio_2026-08-22_21-38-25.log b/logs/fastlio_2026-08-22_21-38-25.log
+deleted file mode 100644
+index 20568c0..0000000
+--- a/logs/fastlio_2026-08-22_21-38-25.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:4bc22e2d50081f7b40e36c035745fa07a35c806b136e4b7eac215955773dd901
+-size 235378
+diff --git a/logs/fastlio_2026-08-22_21-47-12.log b/logs/fastlio_2026-08-22_21-47-12.log
+deleted file mode 100644
+index 8ef6692..0000000
+--- a/logs/fastlio_2026-08-22_21-47-12.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:9748e9d656685a30fd5305ba2963a4f7930e87dc0623a22a03c40f962e682f9c
+-size 385371
+diff --git a/logs/fastlio_2026-08-22_21-55-51.log b/logs/fastlio_2026-08-22_21-55-51.log
+deleted file mode 100644
+index 0792369..0000000
+--- a/logs/fastlio_2026-08-22_21-55-51.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:75947d9a718c6144b4d2e14c4d6e2239f16d60bc2856f155d6aad7385d8d266b
+-size 170033
+diff --git a/logs/fastlio_2026-08-22_21-58-08.log b/logs/fastlio_2026-08-22_21-58-08.log
+deleted file mode 100644
+index c0e421d..0000000
+--- a/logs/fastlio_2026-08-22_21-58-08.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:8d191da62a36c40eb80c898c835d407bf1d7456c2dd189fe9f033c2e02a3f986
+-size 126743
+diff --git a/logs/fastlio_2026-08-23_17-07-15.log b/logs/fastlio_2026-08-23_17-07-15.log
+deleted file mode 100644
+index 9fa728d..0000000
+--- a/logs/fastlio_2026-08-23_17-07-15.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:3c56eb76770488073b4df49de6ac831754e0007a7dd43902b4ae63634a2d9b87
+-size 487586
+diff --git a/logs/fastlio_2026-08-23_17-26-09.log b/logs/fastlio_2026-08-23_17-26-09.log
+deleted file mode 100644
+index 09536d6..0000000
+--- a/logs/fastlio_2026-08-23_17-26-09.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:e5d57603a0d46ff9ebd90494d3e00e7f2d12ebb071430948375e42626b1661e0
+-size 185711
+diff --git a/logs/fastlio_2026-08-23_20-21-03.log b/logs/fastlio_2026-08-23_20-21-03.log
+deleted file mode 100644
+index 0cfce6d..0000000
+--- a/logs/fastlio_2026-08-23_20-21-03.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:05f275a34d772edc0ab650096102c5fae32083b36056c5994b9aea3b1383a765
+-size 395375
+diff --git a/logs/fastlio_2026-08-23_20-26-00.log b/logs/fastlio_2026-08-23_20-26-00.log
+deleted file mode 100644
+index fc68b71..0000000
+--- a/logs/fastlio_2026-08-23_20-26-00.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:ef5c25f2e6db55899177e33347897f3de3b771fb4b007190a7299a4dcfce5051
+-size 437726
+diff --git a/logs/fastlio_2026-08-23_21-54-46.log b/logs/fastlio_2026-08-23_21-54-46.log
+deleted file mode 100644
+index f831ae0..0000000
+--- a/logs/fastlio_2026-08-23_21-54-46.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:56dcf361072f85bfc9ba44f239a3debc3f30849a208840a2c6e59513000a0dc6
+-size 13604
+diff --git a/logs/fastlio_2026-08-23_21-56-43.log b/logs/fastlio_2026-08-23_21-56-43.log
+deleted file mode 100644
+index f7c6fb6..0000000
+--- a/logs/fastlio_2026-08-23_21-56-43.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:ce1d5bdc9cf712735027eac73ea7d15cb5f6caceff020fca621ede986c32e3d3
+-size 15359
+diff --git a/logs/fastlio_2026-08-23_21-58-34.log b/logs/fastlio_2026-08-23_21-58-34.log
+deleted file mode 100644
+index e168b7b..0000000
+--- a/logs/fastlio_2026-08-23_21-58-34.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:60c5c948fb1948f0fe1bb62f864f0802299320f6e746558985b81bc2932bf386
+-size 417722
+diff --git a/logs/fastlio_2026-08-23_22-09-58.log b/logs/fastlio_2026-08-23_22-09-58.log
+deleted file mode 100644
+index f6674f7..0000000
+--- a/logs/fastlio_2026-08-23_22-09-58.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:ac210df70923b7bfc9550ab2b50730a36aec0939397f1f5fac8e2cbc0ad2d20a
+-size 302009
+diff --git a/logs/fastlio_2026-08-23_22-18-43.log b/logs/fastlio_2026-08-23_22-18-43.log
+deleted file mode 100644
+index d69dcc1..0000000
+--- a/logs/fastlio_2026-08-23_22-18-43.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:e2eaa0b5ce6f79c1eaec0a9592c99698e2d7b82a74a2f13411d7acfeeb86d267
+-size 1677578
+diff --git a/logs/fastlio_2026-08-23_22-52-02.log b/logs/fastlio_2026-08-23_22-52-02.log
+deleted file mode 100644
+index 00bce47..0000000
+--- a/logs/fastlio_2026-08-23_22-52-02.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:df96577f100a78d3f0ab3696eac23485047bb3c38b40753b6f88fcbdcf8d6627
+-size 911345
+diff --git a/logs/fastlio_2026-08-23_23-12-24.log b/logs/fastlio_2026-08-23_23-12-24.log
+deleted file mode 100644
+index 8114d7b..0000000
+--- a/logs/fastlio_2026-08-23_23-12-24.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:12158870f3c68a7a2ae35e7b4b21eda04f2836915b8adc7948453a3137f53307
+-size 652120
+diff --git a/logs/fastlio_2026-08-23_23-27-58.log b/logs/fastlio_2026-08-23_23-27-58.log
+deleted file mode 100644
+index 7d2ac92..0000000
+--- a/logs/fastlio_2026-08-23_23-27-58.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:e3d7679f09d7af015346992eabdadb5756edef84fed29a713208cff247c2936c
+-size 28229
+diff --git a/logs/fastlio_2026-08-23_23-28-31.log b/logs/fastlio_2026-08-23_23-28-31.log
+deleted file mode 100644
+index 6680c50..0000000
+--- a/logs/fastlio_2026-08-23_23-28-31.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:90a2fc651ab17f924b76accfdde4a795071cd3d62536bcc93d9b80956d5669cf
+-size 496463
+diff --git a/logs/fastlio_2026-08-23_23-35-25.log b/logs/fastlio_2026-08-23_23-35-25.log
+deleted file mode 100644
+index fe45239..0000000
+--- a/logs/fastlio_2026-08-23_23-35-25.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:ba3e55c3053c850e155227890134a1cd442cec33faad54a8484d0395143cedbc
+-size 1161839
+diff --git a/logs/fastlio_2026-08-24_01-27-25.log b/logs/fastlio_2026-08-24_01-27-25.log
+deleted file mode 100644
+index 5ef173d..0000000
+--- a/logs/fastlio_2026-08-24_01-27-25.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:a8cfeaac96a6434887bd6710e09bb17dd6c3fcda6aa527c1850c243b9b160c3f
+-size 249359
+diff --git a/logs/fastlio_2026-08-24_01-43-41.log b/logs/fastlio_2026-08-24_01-43-41.log
+deleted file mode 100644
+index b560f85..0000000
+--- a/logs/fastlio_2026-08-24_01-43-41.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:c0b734a82e20d9ad4661471eae3e9973a8d672a940583cb3a4c7afef2d973c80
+-size 98429
+diff --git a/logs/fastlio_2026-08-24_01-45-03.log b/logs/fastlio_2026-08-24_01-45-03.log
+deleted file mode 100644
+index d1e7bdc..0000000
+--- a/logs/fastlio_2026-08-24_01-45-03.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:7265812a180ae06ddc0d67c3346c5e7780ac06bb33b539c0eca8de932bc4b613
+-size 294287
+diff --git a/logs/fastlio_2026-08-24_02-20-28.log b/logs/fastlio_2026-08-24_02-20-28.log
+deleted file mode 100644
+index 0ea6a80..0000000
+--- a/logs/fastlio_2026-08-24_02-20-28.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:1058b7caa9fbb34d8e2e4605ea98dcd4b9e53bc2cdb2808068e2bb91760e544a
+-size 179334
+diff --git a/logs/fastlio_2026-08-24_02-45-47.log b/logs/fastlio_2026-08-24_02-45-47.log
+deleted file mode 100644
+index a3a27c1..0000000
+--- a/logs/fastlio_2026-08-24_02-45-47.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:67287dbf19eb3049acc5f80c6f5695af4a692c4948de51f174ac3c7ae4f17839
+-size 752342
+diff --git a/logs/fastlio_2026-08-24_14-34-30.log b/logs/fastlio_2026-08-24_14-34-30.log
+deleted file mode 100644
+index d9f645b..0000000
+--- a/logs/fastlio_2026-08-24_14-34-30.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:147e85e1527b03c3f8df855074b3c0e451aca2b9fc3603f52401a8a2988281b1
+-size 364604
+diff --git a/logs/fastlio_2026-08-24_19-33-31.log b/logs/fastlio_2026-08-24_19-33-31.log
+deleted file mode 100644
+index 2b79fe3..0000000
+--- a/logs/fastlio_2026-08-24_19-33-31.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:2438493468d318c0dbc81c90721bd172b1d915c333ff054f60df79aedd5c7a1a
+-size 701330
+diff --git a/logs/fastlio_2026-08-24_20-06-11.log b/logs/fastlio_2026-08-24_20-06-11.log
+deleted file mode 100644
+index f3fb77e..0000000
+--- a/logs/fastlio_2026-08-24_20-06-11.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:bcba87c21929394692fcbd6a3d0475d13d77e6e36d6624b0960335008a35da85
+-size 4108
+diff --git a/logs/fastlio_2026-08-24_20-06-26.log b/logs/fastlio_2026-08-24_20-06-26.log
+deleted file mode 100644
+index d563278..0000000
+--- a/logs/fastlio_2026-08-24_20-06-26.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:1d32d56af5766c9d28f013246640dbefa88b97dee1498c020959601cb3874c2c
+-size 140432
+diff --git a/logs/fastlio_2026-08-24_20-33-38.log b/logs/fastlio_2026-08-24_20-33-38.log
+deleted file mode 100644
+index e72a4ca..0000000
+--- a/logs/fastlio_2026-08-24_20-33-38.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:b1b9d7661f626fa04ee2af21bee28b213fb142151ae764523613044538d07cf7
+-size 532499
+diff --git a/logs/lidar_2026-08-19_12-13-22.log b/logs/lidar_2026-08-19_12-13-22.log
+deleted file mode 100644
+index 0955890..0000000
+--- a/logs/lidar_2026-08-19_12-13-22.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:ac59cfa88a62acd9f19e9a779d6cf95805a70e15ddccff53998aff1c7045b666
+-size 1357
+diff --git a/logs/lidar_2026-08-19_12-16-59.log b/logs/lidar_2026-08-19_12-16-59.log
+deleted file mode 100644
+index 0c2ab6f..0000000
+--- a/logs/lidar_2026-08-19_12-16-59.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:851079a5a15ea7db33076901407659c6816f61670e1c6259c2205edc13292ae3
+-size 517
+diff --git a/logs/lidar_2026-08-19_12-20-12.log b/logs/lidar_2026-08-19_12-20-12.log
+deleted file mode 100644
+index 704ff76..0000000
+--- a/logs/lidar_2026-08-19_12-20-12.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:855b6a74837569a770ac64ae6089f14c9c311cf8477abb55dd109a0576889201
+-size 692
+diff --git a/logs/lidar_2026-08-19_12-26-35.log b/logs/lidar_2026-08-19_12-26-35.log
+deleted file mode 100644
+index 36ab76d..0000000
+--- a/logs/lidar_2026-08-19_12-26-35.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:6e80c01166184c46b7c84ede6826117824e41bd5df7df8e7fc0803571b225246
+-size 519
+diff --git a/logs/lidar_2026-08-19_12-49-16.log b/logs/lidar_2026-08-19_12-49-16.log
+deleted file mode 100644
+index 8b597e1..0000000
+--- a/logs/lidar_2026-08-19_12-49-16.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:08fa3773004d5973afb375acb6f6e0bb3316ba8ab7125f9143941949d1d04ab0
+-size 519
+diff --git a/logs/lidar_2026-08-19_14-51-52.log b/logs/lidar_2026-08-19_14-51-52.log
+deleted file mode 100644
+index c9498a2..0000000
+--- a/logs/lidar_2026-08-19_14-51-52.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:c6c17b6e626d5e270d6f33f136141d90783a5ad56956b96f778923825aefad0f
+-size 519
+diff --git a/logs/lidar_2026-08-19_15-19-58.log b/logs/lidar_2026-08-19_15-19-58.log
+deleted file mode 100644
+index 38f5935..0000000
+--- a/logs/lidar_2026-08-19_15-19-58.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:ea81110fb20f35894ec54eee991ef942272f239d75863fc2a7ae3dabd730fac5
+-size 519
+diff --git a/logs/lidar_2026-08-19_15-21-29.log b/logs/lidar_2026-08-19_15-21-29.log
+deleted file mode 100644
+index 7bced4e..0000000
+--- a/logs/lidar_2026-08-19_15-21-29.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:fb3df85f756f92ec5f99be500f2cd8d77e79211eee5cce3c992ec31bcce64a0d
+-size 519
+diff --git a/logs/lidar_2026-08-19_15-51-05.log b/logs/lidar_2026-08-19_15-51-05.log
+deleted file mode 100644
+index 493cab0..0000000
+--- a/logs/lidar_2026-08-19_15-51-05.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:6d5205c182fe3fa9dfdbf0535120e637854608b5f99049d97105a90385acf36e
+-size 519
+diff --git a/logs/lidar_2026-08-21_11-55-24.log b/logs/lidar_2026-08-21_11-55-24.log
+deleted file mode 100644
+index cd83ffc..0000000
+--- a/logs/lidar_2026-08-21_11-55-24.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:b47bee99beed9ed4d5b0643b7f951507b1896b752e0a47ebba929966cd7059d3
+-size 517
+diff --git a/logs/lidar_2026-08-21_13-10-49.log b/logs/lidar_2026-08-21_13-10-49.log
+deleted file mode 100644
+index 4d9ec65..0000000
+--- a/logs/lidar_2026-08-21_13-10-49.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:18c04537eed1d230588462e9c0b70a018c764fe901d84388e942d7a3a22511ea
+-size 517
+diff --git a/logs/lidar_2026-08-21_15-10-04.log b/logs/lidar_2026-08-21_15-10-04.log
+deleted file mode 100644
+index ea6379c..0000000
+--- a/logs/lidar_2026-08-21_15-10-04.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:00401b5b3201096569213accf1e4af346acab37f52ead3b2dea4591e23455e78
+-size 517
+diff --git a/logs/lidar_2026-08-21_15-16-29.log b/logs/lidar_2026-08-21_15-16-29.log
+deleted file mode 100644
+index d70e3b6..0000000
+--- a/logs/lidar_2026-08-21_15-16-29.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:471b72fd7c8c9f5103bafe11a4dabfee311fc70ac08ddcf69adea6da2a9fd2a3
+-size 519
+diff --git a/logs/lidar_2026-08-21_16-32-19.log b/logs/lidar_2026-08-21_16-32-19.log
+deleted file mode 100644
+index fafe692..0000000
+--- a/logs/lidar_2026-08-21_16-32-19.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:f5904de02dc2b15695cda3f11d876b3b6139315208e91b0448753f01513ce747
+-size 517
+diff --git a/logs/lidar_2026-08-22_21-37-08.log b/logs/lidar_2026-08-22_21-37-08.log
+deleted file mode 100644
+index ec197df..0000000
+--- a/logs/lidar_2026-08-22_21-37-08.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:76673543b5986b07cfb7e5b66aab1596ecdcc655001dcdfa06594d2613c0fb57
+-size 519
+diff --git a/logs/lidar_2026-08-22_21-38-25.log b/logs/lidar_2026-08-22_21-38-25.log
+deleted file mode 100644
+index 3dd646d..0000000
+--- a/logs/lidar_2026-08-22_21-38-25.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:389618d6c3427e7c436966f32a154f8619d0e4f3f72b6e035c2ae5710dfce757
+-size 519
+diff --git a/logs/lidar_2026-08-22_21-47-12.log b/logs/lidar_2026-08-22_21-47-12.log
+deleted file mode 100644
+index c68c565..0000000
+--- a/logs/lidar_2026-08-22_21-47-12.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:3d85ee8d14b85d962574db92e902ac676e0a75ac9137b1db78de98555a6ea982
+-size 519
+diff --git a/logs/lidar_2026-08-22_21-55-51.log b/logs/lidar_2026-08-22_21-55-51.log
+deleted file mode 100644
+index 4b0bdb8..0000000
+--- a/logs/lidar_2026-08-22_21-55-51.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:5dfcf76522b9665e8d25b1150f5bfcfb982875af6496708588636c7f7dca1d02
+-size 519
+diff --git a/logs/lidar_2026-08-22_21-58-08.log b/logs/lidar_2026-08-22_21-58-08.log
+deleted file mode 100644
+index 2bd8a0c..0000000
+--- a/logs/lidar_2026-08-22_21-58-08.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:737e30bf7ec5c8fe53879604bc70b16e49bb77442a84e248234354cd08722b27
+-size 519
+diff --git a/logs/lidar_2026-08-23_17-07-15.log b/logs/lidar_2026-08-23_17-07-15.log
+deleted file mode 100644
+index e43bfaa..0000000
+--- a/logs/lidar_2026-08-23_17-07-15.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:72120d903d2f89a98f475fd842dd900cd4deb5be7488a9868bb4d1e0b4d21727
+-size 519
+diff --git a/logs/lidar_2026-08-23_17-26-09.log b/logs/lidar_2026-08-23_17-26-09.log
+deleted file mode 100644
+index 2515427..0000000
+--- a/logs/lidar_2026-08-23_17-26-09.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:345b8a05d2a3458c52c5bfb47a2094e80a02d029155615b1187b825292daa796
+-size 519
+diff --git a/logs/lidar_2026-08-23_20-21-03.log b/logs/lidar_2026-08-23_20-21-03.log
+deleted file mode 100644
+index d2d2efa..0000000
+--- a/logs/lidar_2026-08-23_20-21-03.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:65dd27c9673428546ecfedd19dad8b5cb05ed86283915a7f0fce8e8b7f16c5a8
+-size 519
+diff --git a/logs/lidar_2026-08-23_20-26-00.log b/logs/lidar_2026-08-23_20-26-00.log
+deleted file mode 100644
+index 3966704..0000000
+--- a/logs/lidar_2026-08-23_20-26-00.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:46a2e83bd2dadccd28f736c6052f561530c57a27d074df5bd3f9c4d290d20677
+-size 519
+diff --git a/logs/lidar_2026-08-23_21-54-46.log b/logs/lidar_2026-08-23_21-54-46.log
+deleted file mode 100644
+index 1677a4b..0000000
+--- a/logs/lidar_2026-08-23_21-54-46.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:912398df0c5cabb904a6bbfe2a26bcad71138386db14e31ef9c7de8d02f766c2
+-size 519
+diff --git a/logs/lidar_2026-08-23_21-56-43.log b/logs/lidar_2026-08-23_21-56-43.log
+deleted file mode 100644
+index 126338c..0000000
+--- a/logs/lidar_2026-08-23_21-56-43.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:b7bbb53c5638913e5b960dea7a23b6cafb46a57f1b20420215bd7945b1c183e2
+-size 519
+diff --git a/logs/lidar_2026-08-23_21-58-34.log b/logs/lidar_2026-08-23_21-58-34.log
+deleted file mode 100644
+index 1198329..0000000
+--- a/logs/lidar_2026-08-23_21-58-34.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:0b0db8ade1da124635c0afb9c7e0b0fe8fb960960f7e9731a3a25b1341a80084
+-size 519
+diff --git a/logs/lidar_2026-08-23_22-09-58.log b/logs/lidar_2026-08-23_22-09-58.log
+deleted file mode 100644
+index b95c8e7..0000000
+--- a/logs/lidar_2026-08-23_22-09-58.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:e9fca2640595ab9892a3a699957d2c388fa5e21c0b327644df2be8635ae11f08
+-size 519
+diff --git a/logs/lidar_2026-08-23_22-18-43.log b/logs/lidar_2026-08-23_22-18-43.log
+deleted file mode 100644
+index fec0254..0000000
+--- a/logs/lidar_2026-08-23_22-18-43.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:11d5b381519b701191f10e1523e0f0cadc18cb8933c4075ef9f3f7b6c48047a5
+-size 519
+diff --git a/logs/lidar_2026-08-23_22-52-02.log b/logs/lidar_2026-08-23_22-52-02.log
+deleted file mode 100644
+index bf6927f..0000000
+--- a/logs/lidar_2026-08-23_22-52-02.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:825929c02a7f6d59292fed6d31558b900ce23b21a2e71fddc55123e321494c36
+-size 519
+diff --git a/logs/lidar_2026-08-23_23-12-24.log b/logs/lidar_2026-08-23_23-12-24.log
+deleted file mode 100644
+index 1956e91..0000000
+--- a/logs/lidar_2026-08-23_23-12-24.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:2c3e97d4fda2c9891820293393a84d6d28bb2460006b5cb924c5cd8ae8ee1ddc
+-size 519
+diff --git a/logs/lidar_2026-08-23_23-27-58.log b/logs/lidar_2026-08-23_23-27-58.log
+deleted file mode 100644
+index 48a9cbb..0000000
+--- a/logs/lidar_2026-08-23_23-27-58.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:79bcf4f5e0922adfe62c2251bfd797dfe63bec1db9e9ad871920b7ad114876bf
+-size 519
+diff --git a/logs/lidar_2026-08-23_23-28-31.log b/logs/lidar_2026-08-23_23-28-31.log
+deleted file mode 100644
+index 1837bae..0000000
+--- a/logs/lidar_2026-08-23_23-28-31.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:3b43bbb4e2e47d5544b8234be9b5ff4c9398d9db1eb16fcd94187c39891f6faf
+-size 519
+diff --git a/logs/lidar_2026-08-23_23-35-10.log b/logs/lidar_2026-08-23_23-35-10.log
+deleted file mode 100644
+index 4300aeb..0000000
+--- a/logs/lidar_2026-08-23_23-35-10.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:fef6cc774b15fd263ac0f647f25201dde38e9dddd2d7fa424253f6de9cd7ac35
+-size 298
+diff --git a/logs/lidar_2026-08-23_23-35-25.log b/logs/lidar_2026-08-23_23-35-25.log
+deleted file mode 100644
+index 130972f..0000000
+--- a/logs/lidar_2026-08-23_23-35-25.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:aa773729561f36f829eed3f5d2ac1b8346121662e5e48e226160d0fd26163d19
+-size 519
+diff --git a/logs/lidar_2026-08-24_01-27-25.log b/logs/lidar_2026-08-24_01-27-25.log
+deleted file mode 100644
+index 45debe0..0000000
+--- a/logs/lidar_2026-08-24_01-27-25.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:e736ff09257f54830807351f1a010efbc3e8d8845482e57c408b590e64cdb443
+-size 519
+diff --git a/logs/lidar_2026-08-24_01-43-41.log b/logs/lidar_2026-08-24_01-43-41.log
+deleted file mode 100644
+index ce7ec5f..0000000
+--- a/logs/lidar_2026-08-24_01-43-41.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:fb979faf9bc18228c21a4079891280d003e24f764b19d4fd2007987149573f09
+-size 519
+diff --git a/logs/lidar_2026-08-24_01-45-03.log b/logs/lidar_2026-08-24_01-45-03.log
+deleted file mode 100644
+index 6d54fd7..0000000
+--- a/logs/lidar_2026-08-24_01-45-03.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:67282031d7766817a38f2700806e0b53451513d3560ed2f297d305bdc0b967df
+-size 519
+diff --git a/logs/lidar_2026-08-24_02-20-28.log b/logs/lidar_2026-08-24_02-20-28.log
+deleted file mode 100644
+index 2cbbd6d..0000000
+--- a/logs/lidar_2026-08-24_02-20-28.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:ad1b914ac49e4203bb51666078490fc50589ad7977dc9e0b88864bc12e61f657
+-size 519
+diff --git a/logs/lidar_2026-08-24_02-45-47.log b/logs/lidar_2026-08-24_02-45-47.log
+deleted file mode 100644
+index 7683ba4..0000000
+--- a/logs/lidar_2026-08-24_02-45-47.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:7cf621ccca8a0cc193d29f22d8b3fa6d3176b216fdcff53fa4c3c50f332624a4
+-size 519
+diff --git a/logs/lidar_2026-08-24_14-34-30.log b/logs/lidar_2026-08-24_14-34-30.log
+deleted file mode 100644
+index 23f9ab1..0000000
+--- a/logs/lidar_2026-08-24_14-34-30.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:eed2c61547c453a7b5e802309e225e26ac4bd6dc13507bc94caf0f6f1922381b
+-size 519
+diff --git a/logs/lidar_2026-08-24_19-01-26.log b/logs/lidar_2026-08-24_19-01-26.log
+deleted file mode 100644
+index f4cdb27..0000000
+--- a/logs/lidar_2026-08-24_19-01-26.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:76cac2a4cbc83e4b4764285ad7c008f9f2535ae41d8ae8d6b1e4b77376689467
+-size 517
+diff --git a/logs/lidar_2026-08-24_19-02-07.log b/logs/lidar_2026-08-24_19-02-07.log
+deleted file mode 100644
+index ae277a8..0000000
+--- a/logs/lidar_2026-08-24_19-02-07.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:175d81e8f1fbff9eb7d5521281456cd607b130421a9e10704d01319729c5f7f1
+-size 517
+diff --git a/logs/lidar_2026-08-24_19-11-02.log b/logs/lidar_2026-08-24_19-11-02.log
+deleted file mode 100644
+index 24c0455..0000000
+--- a/logs/lidar_2026-08-24_19-11-02.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:1da8fd50ee8603d7e582e5c91fd3d10b0aebd75461b0a1b29573cfa26537b592
+-size 519
+diff --git a/logs/lidar_2026-08-24_19-33-31.log b/logs/lidar_2026-08-24_19-33-31.log
+deleted file mode 100644
+index a242eb1..0000000
+--- a/logs/lidar_2026-08-24_19-33-31.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:54bca736514ef5ca9f3a1506434ec0373c51943675fb2ebe5d651105ac3e7643
+-size 519
+diff --git a/logs/lidar_2026-08-24_20-06-11.log b/logs/lidar_2026-08-24_20-06-11.log
+deleted file mode 100644
+index fa28556..0000000
+--- a/logs/lidar_2026-08-24_20-06-11.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:b2fd52a385fa7fb88a4298d136c98b55c056677fc8109e9480b58f7813287573
+-size 695
+diff --git a/logs/lidar_2026-08-24_20-06-26.log b/logs/lidar_2026-08-24_20-06-26.log
+deleted file mode 100644
+index 8ffce7e..0000000
+--- a/logs/lidar_2026-08-24_20-06-26.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:a8f49e604dd1f6ca6a7fd8912834bfbc8dbfca1dca30cb80d9dd470995b60ccc
+-size 519
+diff --git a/logs/lidar_2026-08-24_20-33-38.log b/logs/lidar_2026-08-24_20-33-38.log
+deleted file mode 100644
+index f218afb..0000000
+--- a/logs/lidar_2026-08-24_20-33-38.log
++++ /dev/null
+@@ -1,3 +0,0 @@
+-version https://git-lfs.github.com/spec/v1
+-oid sha256:a8a36c652b4bdc3b325b4f82d7d379b910306e0fe255426876f65c00745ab379
+-size 519
+diff --git a/view_v2.py b/view_v2.py
+index 735b44e..a09606d 100644
+--- a/view_v2.py
++++ b/view_v2.py
+@@ -8,15 +8,21 @@ and every frame PUPPETS the tank prim from the analytic sim's pose. No
+ physics runs at all - what moves the tank is exactly the model that
+ training uses, so what you see is what the policy trains against.
+ 
+-Run FROM C:/IsaacLab, WITHOUT --headless, so the window opens:
++Run WITHOUT --headless so the window opens. On this Linux box, from the
++repo (the Isaac Lab launcher does not care what the cwd is):
+ 
+-  .\\isaaclab.bat -p C:/tank_rl/view_v2.py --num_envs 4
++  /home/dgx/IsaacLab/isaaclab.sh -p view_v2.py --num_envs 4 --level 3 \\
++      --checkpoint checkpoints/2026-08-24_10-37-12/model_3000.pt
+ 
+-Loads the NEWEST checkpoint under C:/IsaacLab/logs/tank_v2 automatically,
+-or pass one explicitly:
++Windows, historically:  .\\isaaclab.bat -p C:/tank_rl/view_v2.py --num_envs 4
+ 
+-  .\\isaaclab.bat -p C:/tank_rl/view_v2.py --num_envs 4 ^
+-      --checkpoint checkpoints/2026-08-24_10-37-12/model_3000.pt
++With no --checkpoint it takes the newest model_*.pt under $TANK_LOG_ROOT,
++<repo>/checkpoints or <repo>/logs/tank_v2 - and it PRINTS which one it
++loaded, because a stale checkpoint name is still a valid name (18.1).
++
++The tank USD is a Windows-era asset that is not in this repo. Without it the
++viewer draws a box body from the measured chassis, with an orange nose face
++so heading is readable; set TANK_USD=/path/to.usd to use a real model.
+ 
+ With --random it drives on policy noise alone (useful to compare "before").
+ 
+@@ -83,20 +89,45 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ from sim import tank_spec_sim as S                 # noqa: E402
+ from sim.tank_task import OBS_DIM, TankTask        # noqa: E402
+ from sim.world_gen import MAX_DYNAMIC              # noqa: E402
++from sensor_fan import SENSOR_FORWARD_OFFSET_M as FAN_SENSOR_X  # noqa: E402
++
++_REPO = os.path.dirname(os.path.abspath(__file__))
++
++
++def _find_tank_usd() -> str:
++    """The tank USD is a Windows-era asset (section 2) and is NOT in this
++    repo. Resolve it if it happens to be on this machine; otherwise return ""
++    and the viewer draws a box body from the measured chassis instead. A
++    hard-coded absolute path here is CLAUDE.md 20.26's stale-path failure -
++    it does not error, it just references nothing and the tank is invisible."""
++    for c in (os.environ.get("TANK_USD", ""),
++              os.path.join(_REPO, "Final_Tank_Tuned.usd"),
++              "C:/tank_rl/Final_Tank_Tuned.usd"):
++        if c and os.path.isfile(c):
++            return c
++    return ""
+ 
+-TANK_USD = "C:/tank_rl/Final_Tank_Tuned.usd"
++
++TANK_USD = _find_tank_usd()
+ ENV_SPACING = 10.0
+ WALL_HEIGHT = 0.30
+ DEVICE = "cuda:0" if torch.cuda.is_available() else "cpu"
+ 
+ 
+ def newest_checkpoint() -> str:
++    roots = [os.environ.get("TANK_LOG_ROOT", ""),
++             os.path.join(_REPO, "checkpoints"),
++             os.path.join(_REPO, "logs", "tank_v2"),
++             "C:/IsaacLab/logs/tank_v2"]
+     best, best_key = "", (-1.0, -1)
+-    for p in glob.glob("C:/IsaacLab/logs/tank_v2/*/model_*.pt"):
+-        m = re.search(r"model_(\d+)\.pt$", p)
+-        key = (os.path.getmtime(os.path.dirname(p)), int(m.group(1)))
+-        if key > best_key:
+-            best, best_key = p, key
++    for root in roots:
++        if not root:
++            continue
++        for p in glob.glob(os.path.join(root, "*", "model_*.pt")):
++            m = re.search(r"model_(\d+)\.pt$", p)
++            key = (os.path.getmtime(os.path.dirname(p)), int(m.group(1)))
++            if key > best_key:
++                best, best_key = p, key
+     return best
+ 
+ 
+@@ -220,6 +251,54 @@ def build_room_mesh(e: int, occ: np.ndarray, res: float,
+     dc.SetMetadata("interpolation", "uniform")   # one colour per face
+ 
+ 
++def _box_mesh(path: str, boxes) -> Usd.Prim:
++    """One Mesh prim out of (x0, x1, y0, y1, z0, z1, colour) boxes."""
++    faces = [(0, 1, 2, 3), (4, 7, 6, 5), (0, 4, 5, 1),
++             (1, 5, 6, 2), (2, 6, 7, 3), (3, 7, 4, 0)]
++    pts, counts, idxs, cols = [], [], [], []
++    for x0, x1, y0, y1, z0, z1, col in boxes:
++        base = len(pts)
++        for z in (z0, z1):
++            for cx, cy in ((x0, y0), (x1, y0), (x1, y1), (x0, y1)):
++                pts.append(Gf.Vec3f(float(cx), float(cy), float(z)))
++        for f in faces:
++            counts.append(4)
++            idxs.extend(base + np.array(f))
++            cols.append(col)
++    mesh = UsdGeom.Mesh.Define(stage, path)
++    mesh.CreatePointsAttr(Vt.Vec3fArray(pts))
++    mesh.CreateFaceVertexCountsAttr(Vt.IntArray(counts))
++    mesh.CreateFaceVertexIndicesAttr(Vt.IntArray([int(i) for i in idxs]))
++    dc = mesh.CreateDisplayColorAttr(Vt.Vec3fArray(cols))
++    dc.SetMetadata("interpolation", "uniform")
++    return mesh.GetPrim()
++
++
++def build_tank_body(path: str) -> Usd.Prim:
++    """The tank, drawn from the MEASURED chassis when no USD resolves.
++
++    The prim origin is the ROTATION CENTRE, which is what the sim integrates
++    (14.9), so the box sits S.BODY_OFFSET_X_M behind it and the LiDAR post
++    stands SENSOR_FORWARD_OFFSET_M ahead of it - i.e. 0.09 m ahead of the
++    chassis centre, exactly where the tape says it is. The orange nose face
++    is there so heading is readable at a glance, which is the whole point of
++    watching this rather than reading a log."""
++    cx = S.BODY_OFFSET_X_M
++    hl, hw = 0.5 * S.LENGTH_M, 0.5 * S.WIDTH_M
++    body = Gf.Vec3f(0.20, 0.26, 0.34)
++    nose = Gf.Vec3f(0.95, 0.45, 0.10)
++    post = Gf.Vec3f(0.20, 0.85, 0.90)
++    track = Gf.Vec3f(0.10, 0.10, 0.12)
++    return _box_mesh(path, [
++        (cx - hl, cx + hl - 0.025, -hw + 0.03, hw - 0.03, 0.03, 0.13, body),
++        (cx + hl - 0.025, cx + hl, -hw + 0.03, hw - 0.03, 0.03, 0.13, nose),
++        (cx - hl, cx + hl, -hw, -hw + 0.03, 0.0, 0.075, track),
++        (cx - hl, cx + hl, hw - 0.03, hw, 0.0, 0.075, track),
++        (FAN_SENSOR_X - 0.02, FAN_SENSOR_X + 0.02, -0.02, 0.02,
++         0.13, 0.255, post),
++    ])
++
++
+ def sphere(path: str, radius: float, rgb) -> Usd.Prim:
+     sp = UsdGeom.Sphere.Define(stage, path)
+     sp.CreateRadiusAttr(radius)
+@@ -253,8 +332,11 @@ for e in range(args.num_envs):
+     # XformCommonAPI refuses to drive ("incompatible xformable"). So the
+     # reference goes on a CHILD and we move a clean parent Xform.
+     tp = UsdGeom.Xform.Define(stage, f"/World/env_{e}/tank").GetPrim()
+-    inner = stage.DefinePrim(f"/World/env_{e}/tank/body", "Xform")
+-    inner.GetReferences().AddReference(TANK_USD)
++    if TANK_USD:
++        inner = stage.DefinePrim(f"/World/env_{e}/tank/body", "Xform")
++        inner.GetReferences().AddReference(TANK_USD)
++    else:
++        build_tank_body(f"/World/env_{e}/tank/body")
+     tank_prims.append(tp)
+     goal_prims.append(sphere(f"/World/env_{e}/goal", 0.07, (0.1, 0.9, 0.2)))
+     wp_prims.append((sphere(f"/World/env_{e}/wp1", 0.05, (0.2, 0.8, 0.9)),
+@@ -262,6 +344,8 @@ for e in range(args.num_envs):
+     dyn_prims.append([sphere(f"/World/env_{e}/dyn_{j}", 0.18, (0.9, 0.2, 0.2))
+                       for j in range(MAX_DYNAMIC)])
+ 
++print(f"[view_v2] tank body: "
++      f"{TANK_USD if TANK_USD else 'box (no USD found; set TANK_USD to override)'}")
+ print(f"[view_v2] {args.num_envs} envs at level {args.level} on {DEVICE}; "
+       f"close the window to stop")
+ 

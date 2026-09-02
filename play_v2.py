@@ -33,7 +33,7 @@ USAGE (from C:/IsaacLab, no Isaac Sim app is launched - the body is analytic)
   .\\isaaclab.bat -p C:/tank_rl/play_v2.py --level 3 --num_envs 64 --episodes 200
 
   .\\isaaclab.bat -p C:/tank_rl/play_v2.py --level 4 --episodes 200 ^
-      --checkpoint checkpoints/2026-08-24_10-37-12/model_3000.pt
+      --checkpoint checkpoints/2026-08-30_15-40-11/model_4000.pt
 
 Defaults to the newest checkpoint under whichever log root exists: the
 Windows C:/IsaacLab/logs/tank_v2, the Colab Drive mount, or <repo>/logs/tank_v2

@@ -16,7 +16,7 @@ Loads the NEWEST checkpoint under C:/IsaacLab/logs/tank_v2 automatically,
 or pass one explicitly:
 
   .\\isaaclab.bat -p C:/tank_rl/view_v2.py --num_envs 4 ^
-      --checkpoint checkpoints/2026-08-24_10-37-12/model_3000.pt
+      --checkpoint checkpoints/2026-08-30_15-40-11/model_4000.pt
 
 With --random it drives on policy noise alone (useful to compare "before").
 

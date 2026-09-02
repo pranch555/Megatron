@@ -32,7 +32,7 @@ contention, not the sim:
 
     python3 profile_sim_step.py --num_envs 4096 --device cuda:0
     python3 profile_sim_step.py --num_envs 4096 --device cuda:0 \\
-        --checkpoint checkpoints/2026-08-24_10-37-12/model_3000.pt
+        --checkpoint checkpoints/2026-08-30_15-40-11/model_4000.pt
     python3 profile_sim_step.py --device cuda:0 --scan 1024,2048,4096,8192,16384
 
 `--checkpoint` drives the sim with a trained actor instead of random actions.

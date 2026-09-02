@@ -123,11 +123,15 @@ DEFAULT_CKPT = deployed_ckpt_path()
 #                40 to 400 ms).
 #   POSE_LEAD_S  added here 2026-08-24 01:21.
 #   model_3000   trained 2026-08-24 10:37, WITH the lag.
+#   model_4000   trained 2026-08-30 15:40, WITH the lag. Section 25 changed
+#                the rooms, the safety veto and the map, and left
+#                S.POSE_LAG_STEPS_RANGE alone, so everything below still
+#                holds for it unchanged.
 #
 # So the original justification for this constant - "the sim has no lag, so
 # leading moves the robot toward the training distribution" - was true for
 # model_1999 and EXPIRED the moment model_3000 was trained. DEFAULT_CKPT is
-# model_3000. Measured on drive_v3_2026-08-24_01-45-18 with the lead live,
+# model_4000. Measured on drive_v3_2026-08-24_01-45-18 with the lead live,
 # the pose reaching the policy is 13-15 ms old against a trained band of 40
 # to 400: the robot is now OVER-LED relative to training, not under-led.
 #

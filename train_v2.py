@@ -12,7 +12,7 @@ used purely for its python environment (torch + CUDA + rsl_rl + tensordict).
 
   Resume (--max_iterations then means ADDITIONAL iterations):
     .\\isaaclab.bat -p C:/tank_rl/train_v2.py --num_envs 4096 --max_iterations 800 ^
-        --resume_ckpt checkpoints/2026-08-24_10-37-12/model_3000.pt
+        --resume_ckpt checkpoints/2026-08-30_15-40-11/model_4000.pt
 
 Checkpoints land in <log_root>/<timestamp>/model_*.pt every 100 iterations.
 TensorBoard:

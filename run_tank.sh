@@ -43,35 +43,45 @@ set -uo pipefail
 TANK_HOME=/mnt/ssd/Megatron
 ROS_ENV=/mnt/ssd/tank_ros_ws/tank_env.sh
 VENV_PY=/mnt/ssd/tank_venv/bin/python
-# 258-dim v3 policy. model_3000 is the CLAUDE.md 20.16 phase 1 run
-# (2026-08-24): 4096 envs, --max_level 4, so STATIC ROOMS
-# ONLY - no dynamic obstacles and no map lies. It is trained on the corrected
-# coast (FALL_TAU_S 0.2609, CLAUDE.md 16.1), the L2's 6.5% long range
-# (RAND_RANGE_SCALE), and the four section 17 defects: the pose lag, the
-# proprioception lag, the motor deadband and the yaw-smoothness cost. It
-# parks at mean_level 3.98, i.e. AT the ceiling, which is the ceiling
-# working rather than a plateau. Graded frozen at
-# level 3 over 200 episodes: goals:contacts 17.9:1 against a 3.0 bar, 8.0% of
-# episodes touching anything against a 10% bar. Level 4: 12.3:1 against 2.5,
-# and 13.5% touching - still over the bar, but down from 20.5%, and level 4
-# is where THIN obstacles (chair and table legs) switch on, which is partly
-# a sensor fact: S.THIN_HIT_PROB 0.25 shows a leg on one scan in four.
+# 258-dim v3 policy. model_4000 (2026-08-30) is the FIRST policy trained on
+# the CLAUDE.md section 25 world, which is why it supersedes model_3000.
+# Still phase 1 - 4096 envs, --max_level 4, so STATIC ROOMS ONLY, no dynamic
+# obstacles and no map lies - and still on the corrected coast (FALL_TAU_S
+# 0.2609, 16.1), the L2's 6.5% long range, and the four section 17 defects
+# (pose lag, proprioception lag, motor deadband, yaw-smoothness cost).
 #
-# It is also the SMOOTHEST policy this project has produced: 2.54 yaw sign
-# changes per metre against 4.55 for model_1999 and 3.11 for model_1300,
-# which is the dither meter section 17 was written about.
+# WHAT IS NEW versus model_3000, and every item is something the ROBOT does
+# that the simulator did not:
 #
-# Converged by about iteration 1800. Phase 2 (--resume_ckpt, --max_level 7,
-# movers and map lies) has NOT been trained, so this policy has never seen a
-# moving obstacle.
+#   rooms 1.8 to 7.5 m, short side then long   29.2% of training rooms are
+#       now at or under the real 2.44 m corridor, against 0.0%. model_3000's
+#       narrowest room was 3.0 m - wider than any room this tank has driven.
+#   the SAFETY VETO is modelled                forward stripped inside
+#       STOP_DISTANCE_M with the pivot kept, exactly as safety.py case 5
+#       does to the real tank. model_3000 never met a referee.
+#   the BODY ERASER is modelled                clear_footprint / clear_swept
+#   the LOW CHANNEL is OFF on both sides       section 22
 #
-# Superseded: checkpoints/2026-08-23_04-00-45/model_1999.pt.
+# Measured at iteration 4000 from the run's own event file: mean_level 3.95
+# (AT the cap), success 79-85%, bump 14-20%, goals/episode 3.35. Against
+# model_3000's ~88% and ~17% on the OLD wide rooms - so it holds roughly the
+# same numbers on a task that got harder, which is the result.
+#
+# Flat from about iteration 2000. The run stopped at 4016 of a requested
+# 5000 without a final checkpoint, so this file is 16 iterations shy of the
+# end of a curve that had been flat for 2000.
+#
+# NOT graded frozen and NOT driven. Phase 2 (--resume_ckpt, --max_level 7,
+# movers and map lies) has still never been trained, so this policy has
+# never seen a moving obstacle.
+#
+# Superseded: checkpoints/2026-08-24_10-37-12/model_3000.pt.
 #
 # KEEP THIS IN STEP WITH tank_api.DEPLOYED_CKPT. It is passed explicitly so
 # an operator reading this file can see which policy is about to drive, but
 # that makes it a SECOND copy of the path, which is how CLAUDE.md 18.1
 # happened. verify_fixlists 21.1 fails if the two ever disagree.
-CKPT=checkpoints/2026-08-24_10-37-12/model_3000.pt
+CKPT=checkpoints/2026-08-30_15-40-11/model_4000.pt
 LIDAR_IF=enP8p1s0
 I2C_BUS=7
 FASTLIO_CFG=unilidar_l2.yaml

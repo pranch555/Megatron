@@ -1363,12 +1363,21 @@ check("22.9", "the deployed pose LEAD is inside the band of pose LAG the sim "
 # check, and the check above already covers the numeric half.
 _cn_src = open(os.path.join(HERE, "control_node_v3.py")).read()
 _lead_para = _cn_src[:_cn_src.index("POSE_LEAD_S = ")]
+# The checkpoint name is DERIVED from tank_api, not typed here. The first
+# version of this check hard-coded "model_3000", which meant that bumping
+# DEPLOYED_CKPT left the check passing while it silently stopped testing
+# what its own message claims - the retired name is still in the paragraph
+# as history, so the literal kept matching. That is 18.1 arriving inside the
+# check written to catch 18.1.
+_cur_model = os.path.splitext(os.path.basename(_TA.DEPLOYED_CKPT))[0]
 check("22.9", "and the lead's written rationale names the CURRENT checkpoint's "
       "training distribution, not a retired one",
-      "model_3000" in _lead_para and "EXPIRED" in _lead_para,
-      "the paragraph above POSE_LEAD_S argued from model_1999's simulator, "
-      "which had no pose lag at all; model_3000 trained WITH it. A reason "
-      "that names an artefact goes stale exactly as silently as a path does "
+      _cur_model in _lead_para and "EXPIRED" in _lead_para,
+      f"the paragraph above POSE_LEAD_S must name {_cur_model}, the "
+      f"checkpoint tank_api.DEPLOYED_CKPT actually deploys. It argued from "
+      "model_1999's simulator, which had no pose lag at all, while every "
+      "checkpoint since model_3000 trained WITH it. A reason that names an "
+      "artefact goes stale exactly as silently as a path does "
       "(CLAUDE.md 18.1)")
 
 # ---------------------------------------------------------------------------

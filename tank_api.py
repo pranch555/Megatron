@@ -64,18 +64,50 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 # default loads strict=True, prints the usual banner, and drives a worse
 # policy with no error to notice.
 #
-# checkpoints/2026-08-24_10-37-12/model_3000.pt is the CLAUDE.md 20.16 phase
-# 1 run: 4096 envs, `--max_level 4`, so static rooms only - no dynamic
-# obstacles and no map lies. It parks at mean_level 3.98, i.e. AT the
-# ceiling, which is the ceiling doing its job. Converged by about iteration
-# 1800. The run stopped at iteration 3004 without writing a final
-# checkpoint, so this file is 4 iterations shy of the end of a curve that
-# had been flat for 1200 - see CLAUDE.md 21.
+# checkpoints/2026-08-30_15-40-11/model_4000.pt is the FIRST policy trained
+# on the CLAUDE.md 25 world, and that is the whole reason it supersedes
+# model_3000. Still phase 1 - 4096 envs, `--max_level 4`, static rooms only,
+# no dynamic obstacles and no map lies - but the rooms and the plant are the
+# ones section 25 measured against the robot:
+#
+#   ROOM_MIN_M 1.8, short side drawn then long   29.2% of rooms are at or
+#                                                under the real 2.44 m
+#                                                corridor, against 0.0%
+#   the SAFETY VETO is modelled                  forward stripped inside
+#                                                STOP_DISTANCE_M, pivot kept
+#   the BODY ERASER is modelled                  clear_footprint/clear_swept
+#   the LOW CHANNEL is OFF on both sides         section 22, and the world
+#                                                lifts the 33-250 mm class
+#                                                into the main band
+#
+# model_3000 saw none of that: its narrowest training room, 3.0 m, was wider
+# than any room this tank has ever driven in.
+#
+# Measured from the run's own event file at iteration 4000, against
+# model_3000's run at ITS ceiling (CLAUDE.md 21.1) - and read the two
+# columns knowing the task got harder, not easier:
+#
+#                    model_3000 run    this run      note
+#   mean_level           3.98            3.95        both AT the cap
+#   success_rate        ~88%            79-85%       narrower rooms
+#   bump_rate           ~17%            14-20%       narrower rooms
+#   goals_reached        ~3.3            3.35        unchanged
+#   Reward / progress    0.171           0.134       the corridor tax
+#
+# Flat from about iteration 2000, so 2500 through 4000 are equivalent within
+# iteration noise; 4000 is simply the newest. The run stopped at iteration
+# 4016 of a requested 5000 without writing a final checkpoint, so this file
+# is 16 iterations shy of where it ended - the same shape as 15.1, and it
+# does not matter on a curve that had been flat for 2000.
+#
+# NOT graded frozen yet, and NOT driven. See CLAUDE.md 25.8: grade it with
+# play_v2_deadband.py, not play_v2.py, or the dither number is not
+# comparable to anything (25.6).
 #
 # Relative on purpose: the tree moves between the Jetson, the Mac and Colab,
 # and an absolute path is the 20.26 failure with a different prefix. Callers
 # resolve it against the repo root with deployed_ckpt_path().
-DEPLOYED_CKPT = "checkpoints/2026-08-24_10-37-12/model_3000.pt"
+DEPLOYED_CKPT = "checkpoints/2026-08-30_15-40-11/model_4000.pt"
 
 
 def deployed_ckpt_path(repo_root: str = "") -> str:
