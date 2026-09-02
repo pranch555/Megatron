@@ -60,6 +60,18 @@ budget. So `submit()` copies the array, wakes a daemon thread and returns,
 `add()` does the work over there, and control_node_v3's `tms` table measures
 the `cloudm` stage - which is the copy, and nothing else.
 
+AND THE OPERATOR CAN CUT REGIONS OUT OF IT. An open door lets the LiDAR see
+half the hallway, and that half is noise on a picture of the room. `cut()`
+takes a convex volume as half-space planes - which is what a rectangle dragged
+on the console's 3-D view produces - deletes the voxels inside it and KEEPS
+deleting them, because the door is still open and a one-off deletion would be
+undone by the next scan. See the note beside MAX_CUTS.
+
+Cuts change the PICTURE and nothing else. Nothing steers on this map, so a cut
+cannot make the tank drive into anything; the tool for restricting where it may
+drive is the geofence in tank_api.py, which is a different thing in a different
+file on purpose.
+
 `delta()` is called from the web server's own writer threads. The lock between
 all three is this module's problem.
 """
@@ -108,6 +120,30 @@ MAX_VOXELS = 400_000
 # frame, i.e. nothing.
 MAX_PER_FRAME = 24_000
 
+# -- CUTS ------------------------------------------------------------------
+#
+# The operator can delete a region of the cloud from the console: an open door
+# lets the LiDAR see half the hallway and that half is noise on the picture.
+#
+# A CUT IS A VOLUME, NOT A LIST OF DELETED POINTS, and that distinction is the
+# whole design. Deleting points once would be undone by the very next scan,
+# because the door is still open and the LiDAR still sees through it. So a cut
+# is stored, applied to the voxels already published AND to every scan that
+# arrives afterwards, and it stays in force until the operator lifts it.
+#
+# The shape is a CONVEX VOLUME given as half-space planes: a voxel is inside
+# when `a*x + b*y + c*z + d <= 0` holds for EVERY plane. That is what a
+# rectangle dragged on the console's 3-D view produces (four side planes plus
+# a near plane through the eye), and it is also general enough to express a
+# box, a slab or a wedge without a second code path.
+#
+# THE PLANES ARE EVALUATED AT VOXEL CENTRES, in both places - the rebuild of
+# what is already published and the filter on incoming scans. If those two
+# disagreed by so much as half a voxel, a cut would keep a rim of points alive
+# along its own boundary and look like a cut that "nearly" worked.
+MAX_CUTS = 16
+MAX_PLANES = 12
+
 # Cursor packing. rev = epoch * EPOCH_STRIDE + n_sent, so a stale cursor from
 # before a clear can never be mistaken for a valid one. Both halves stay whole
 # inside a float64, which is what JSON gives us.
@@ -125,6 +161,43 @@ _I16_MIN, _I16_MAX = -32768, 32767
 # constraint and this can never be the thing that overflows first.
 _KEY_OFF = 1 << 20
 _KEY_BITS = 21
+
+
+def parse_planes(raw: Any) -> np.ndarray:
+    """A client's plane list -> (k, 4) float64, or ValueError saying why.
+
+    Refusal is the point. A malformed plane set does not draw wrongly, it
+    DELETES wrongly, and there is no undo that brings a point back - lifting a
+    cut only lets the LiDAR fill the space in again. So every failure mode
+    that can be named here is named here rather than reaching numpy as a NaN.
+    """
+    try:
+        arr = np.asarray(raw, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"planes are not numbers: {exc}") from None
+    if arr.ndim != 2 or arr.shape[1] != 4:
+        raise ValueError("planes must be a list of [a, b, c, d]")
+    if not (1 <= arr.shape[0] <= MAX_PLANES):
+        raise ValueError(f"a cut needs 1 to {MAX_PLANES} planes, got {arr.shape[0]}")
+    if not np.isfinite(arr).all():
+        raise ValueError("a plane has a non-finite coefficient")
+    norms = np.linalg.norm(arr[:, :3], axis=1)
+    if (norms < 1e-9).any():
+        # A zero normal is not a plane. Left alone it is either "everything"
+        # or "nothing" depending on the sign of d, which is the difference
+        # between a no-op and deleting the room.
+        raise ValueError("a plane has a zero normal")
+    # Normalised, so `d` is a distance in metres and two clients that sent the
+    # same plane at different scales store the same numbers.
+    return arr / norms[:, None]
+
+
+def _inside(planes: np.ndarray, xyz: np.ndarray) -> np.ndarray:
+    """(n,) bool: which points satisfy EVERY half-space of one cut."""
+    if xyz.shape[0] == 0:
+        return np.zeros(0, dtype=bool)
+    d = xyz @ planes[:, :3].T + planes[:, 3]
+    return np.all(d <= 0.0, axis=1)
 
 
 
@@ -200,6 +273,11 @@ class CloudMap:
         self._keys = np.zeros(0, dtype=np.int64)
         self._hits = np.zeros(0, dtype=np.uint8)
         self.dropped = 0                # voxels refused because a cap was hit
+        # Operator cuts, oldest first. Each is (k, 4) normalised planes plus
+        # the bookkeeping the console shows: how many voxels it removed when
+        # it landed, and the box that spanned them.
+        self._cuts: list = []
+        self.cut_removed = 0            # voxels deleted by cuts, ever
         self.scans = 0
         self.scans_dropped = 0          # scans the worker was too busy for
         self.points_seen = 0
@@ -343,6 +421,16 @@ class CloudMap:
         with self._lock:
             self.scans += 1
             self.points_seen += n_kept
+            # THE CUTS BITE HERE, before anything is counted as seen. A cut
+            # region must not accumulate hits either, or lifting the cut would
+            # republish a wall of voxels that the operator watched vanish and
+            # never watched come back. Evaluated at voxel CENTRES, which is
+            # the same geometry `_apply_cut` uses on what is already
+            # published - see the note beside MAX_CUTS.
+            if self._cuts:
+                uk = uk[~self._cut_mask(uk)]
+                if uk.size == 0:
+                    return 0
             keys, hits = self._keys, self._hits
             pos = np.searchsorted(keys, uk)
             if keys.size:
@@ -418,6 +506,135 @@ class CloudMap:
             self.scans_dropped = 0
             self.points_seen = 0
 
+    # -- cuts ----------------------------------------------------------------
+    #
+    # `clear()` above deliberately does NOT drop the cuts. An operator who
+    # cropped the open doorway away wants it cropped in the next room build
+    # too; `clear_cuts()` is the separate button for changing their mind.
+
+    def _key_centres(self, keys: np.ndarray) -> np.ndarray:
+        return (_unpack(keys).astype(np.float64) + 0.5) * self.res
+
+    def _vox_centres(self) -> np.ndarray:
+        """Caller holds the lock."""
+        return (self._vox[:self._n].astype(np.float64) + 0.5) * self.res
+
+    def _cut_mask(self, keys: np.ndarray) -> np.ndarray:
+        """(n,) bool: packed keys falling inside ANY active cut."""
+        if not self._cuts or keys.size == 0:
+            return np.zeros(keys.shape, dtype=bool)
+        c = self._key_centres(keys)
+        out = np.zeros(keys.shape, dtype=bool)
+        for cut in self._cuts:
+            out |= _inside(cut["planes"], c)
+        return out
+
+    def _box_of(self, pts: np.ndarray):
+        """The metre box spanning some voxel centres, grown to their corners."""
+        if pts.shape[0] == 0:
+            return None
+        h = 0.5 * self.res
+        lo, hi = pts.min(axis=0) - h, pts.max(axis=0) + h
+        return [float(lo[0]), float(lo[1]), float(lo[2]),
+                float(hi[0]), float(hi[1]), float(hi[2])]
+
+    def _cuts_json_locked(self):
+        return [{"removed": int(c["removed"]), "box": c["box"],
+                 "planes": [[float(v) for v in row] for row in c["planes"]]}
+                for c in self._cuts]
+
+    def cuts(self):
+        with self._lock:
+            return self._cuts_json_locked()
+
+    def cut(self, planes: Any, *, preview: bool = False) -> Dict[str, Any]:
+        """Delete a convex region, and keep deleting it as new scans arrive.
+
+        `planes` is a list of [a, b, c, d]; a voxel is inside when every one
+        of them satisfies `a*x + b*y + c*z + d <= 0`. Raises ValueError on
+        anything malformed - see `parse_planes` for why refusing loudly
+        matters more here than in most places.
+
+        `preview=True` counts and measures without changing anything, which is
+        what the console asks for first: a frustum dragged at the wrong angle
+        can span the whole room, and a number in front of the operator is the
+        only guard against that which does not depend on them being careful.
+
+        THE EPOCH IS BUMPED ON EVERY COMMITTED CHANGE, even one that removed
+        no voxels. It costs a full re-send of the cloud, which is a couple of
+        seconds of refill at MAP_HZ, and it buys the guarantee that every
+        connected console - not just the one that pressed the button - is
+        holding the current cut list. Operator actions are rare and manual;
+        the consistency is worth more than the bandwidth.
+        """
+        pl = parse_planes(planes)
+        with self._lock:
+            if not preview and len(self._cuts) >= MAX_CUTS:
+                raise ValueError(f"already at the {MAX_CUTS}-cut limit; "
+                                 "undo or clear one first")
+            centres = self._vox_centres()
+            kill = _inside(pl, centres)
+            n = int(kill.sum())
+            box = self._box_of(centres[kill])
+            if preview:
+                return {"preview": True, "removed": n, "total": int(self._n),
+                        "box": box, "cuts": self._cuts_json_locked()}
+            self._cuts.append({"planes": pl, "removed": n, "box": box})
+            self._drop_locked(kill, pl)
+            self.cut_removed += n
+            self.epoch += 1
+            return {"preview": False, "removed": n, "total": int(self._n),
+                    "box": box, "cuts": self._cuts_json_locked()}
+
+    def _drop_locked(self, kill: np.ndarray, planes: np.ndarray) -> None:
+        """Remove the published voxels in `kill`, and forget their keys.
+
+        The keys go too, so that lifting the cut later lets the region fill in
+        from scratch rather than being permanently held down by hit counts
+        that are already past the promotion threshold and can therefore never
+        promote again. That failure would present as a cut that cannot be
+        undone, with nothing in the code saying so.
+        """
+        if kill.any():
+            keep = self._vox[:self._n][~kill]
+            cap = max(4096, keep.shape[0])
+            grown = np.zeros((cap, 3), dtype=np.int32)
+            grown[:keep.shape[0]] = keep
+            self._vox = grown
+            self._n = int(keep.shape[0])
+        if self._keys.size:
+            kk = _inside(planes, self._key_centres(self._keys))
+            if kk.any():
+                self._keys = self._keys[~kk]
+                self._hits = self._hits[~kk]
+
+    def undo_cut(self) -> Dict[str, Any]:
+        """Lift the most recent cut.
+
+        IT DOES NOT PUT THE POINTS BACK - nothing here could, they were
+        deleted. What it does is stop the region being filtered, so the LiDAR
+        refills it if and when it looks there again. The console says exactly
+        that, because an "undo" that quietly means something weaker is worse
+        than no undo at all.
+        """
+        with self._lock:
+            if not self._cuts:
+                raise ValueError("there are no cuts to undo")
+            gone = self._cuts.pop()
+            self.epoch += 1
+            return {"lifted": 1, "removed_was": int(gone["removed"]),
+                    "total": int(self._n), "cuts": self._cuts_json_locked()}
+
+    def clear_cuts(self) -> Dict[str, Any]:
+        """Lift every cut. Same caveat as `undo_cut`: nothing comes back."""
+        with self._lock:
+            n = len(self._cuts)
+            if n == 0:
+                raise ValueError("there are no cuts to clear")
+            self._cuts = []
+            self.epoch += 1
+            return {"lifted": n, "total": int(self._n), "cuts": []}
+
     # -- the web server's half ----------------------------------------------
 
     @property
@@ -461,6 +678,11 @@ class CloudMap:
                 "rev": int(epoch * EPOCH_STRIDE + base + n),
                 "dropped": int(self.dropped),
                 "full": bool(total >= self.max_voxels),
+                # The cut list rides every cloud frame, not just the ack of
+                # the console that made the cut. A second console showing an
+                # uncropped room that the robot is actively cropping would be
+                # a view that looks authoritative and is not.
+                "cuts": self._cuts_json_locked(),
             }
             return header["rev"], header, payload
 
@@ -468,6 +690,7 @@ class CloudMap:
         with self._lock:
             return {"voxels": self._n, "tracked": int(self._keys.size),
                     "dropped": self.dropped, "scans": self.scans,
+                    "cuts": len(self._cuts), "cut_removed": self.cut_removed,
                     "scans_dropped": self.scans_dropped,
                     "points": self.points_seen, "res": self.res,
                     "epoch": self.epoch,
@@ -529,6 +752,6 @@ def decode_vox16(header: Dict[str, Any], payload: bytes) -> np.ndarray:
     return (idx.astype(np.float64) + 0.5) * res
 
 
-__all__ = ["CloudMap", "decode_vox16", "VOXEL_M", "Z_MIN_M", "Z_MAX_M",
-           "MIN_HITS", "MAX_VOXELS", "MAX_PER_FRAME", "EPOCH_STRIDE",
-           "MAX_RANGE_M"]
+__all__ = ["CloudMap", "decode_vox16", "parse_planes", "VOXEL_M", "Z_MIN_M",
+           "Z_MAX_M", "MIN_HITS", "MAX_VOXELS", "MAX_PER_FRAME",
+           "EPOCH_STRIDE", "MAX_RANGE_M", "MAX_CUTS", "MAX_PLANES"]

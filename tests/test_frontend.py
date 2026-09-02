@@ -284,6 +284,68 @@ def test_js_decoder():
 
 # ---------------------------------------------------------------------------
 
+def test_js_camera():
+    """The cloud view's camera and crop geometry, run under node.
+
+    Separate from the decoder harness because it is a different kind of claim.
+    The decoder asks whether two implementations of one binary format agree;
+    this asks whether the projection, the tap ray and the CROP PLANES agree
+    with each other - and the crop planes delete points, so a sign error there
+    removes the half of the room the operator meant to keep, with no undo that
+    brings a point back.
+    """
+    print("\n5. the cloud camera and the crop volume")
+    # Same rule as the decoder harness: the Jetson has no node and does not
+    # need one, so this SKIPS there rather than failing. It runs where the
+    # code is written, which is where it can be acted on.
+    node = shutil.which("node")
+    if not node:
+        skip("the cloud camera and crop volume", "node not installed")
+        return
+    r = subprocess.run([node, os.path.join(HERE, "js_camera.mjs")],
+                       capture_output=True, text=True, timeout=120)
+    line = (r.stdout or "").strip().splitlines()[-1] if r.stdout.strip() else ""
+    try:
+        got = json.loads(line)
+    except ValueError:
+        check("the camera harness ran", False,
+              (r.stderr or r.stdout or "no output").strip()[:400])
+        return
+    if got.get("reason"):
+        check("the camera harness set the canvas up", False, got["reason"])
+    for name, passed, detail in got.get("checks", []):
+        check(name, passed, detail)
+
+    # THE CROSS-LANGUAGE HALF, and it is the one that matters most here. The
+    # browser builds the crop planes and the ROBOT deletes by them, so this is
+    # the same shape of hazard as the RLE and vox16 codecs: one piece of
+    # geometry with two implementations. A flipped sign does not draw wrongly
+    # - it deletes the complement, the half of the room the operator meant to
+    # keep, and nothing brings a deleted point back.
+    cross = got.get("cross") or {}
+    if not cross.get("points"):
+        check("the harness produced a cross-language fixture", False, str(cross))
+        return
+    from cloud_map import parse_planes, _inside
+    planes = parse_planes(cross["planes"])
+    pts = np.asarray(cross["points"], dtype=np.float64)
+    got_in = _inside(planes, pts)
+    want_in = np.asarray(cross["inside"], dtype=bool)
+    n_in = int(want_in.sum())
+    check("python's cut agrees with the browser's rectangle, point for point",
+          bool((got_in == want_in).all()),
+          f"{int((got_in != want_in).sum())} of {pts.shape[0]} disagree")
+    check("and the fixture actually straddles the boundary",
+          0 < n_in < pts.shape[0], f"{n_in} inside of {pts.shape[0]}")
+
+    # Normalising must not change WHICH points are inside - only the scale of
+    # the numbers - or the server would be deleting by a different volume than
+    # the one the operator drew.
+    raw = np.asarray(cross["planes"], dtype=np.float64)
+    check("and normalising the planes on arrival does not move the volume",
+          bool((_inside(raw, pts) == got_in).all()))
+
+
 def main() -> int:
     print("=" * 68)
     print("frontend tests")
@@ -292,6 +354,7 @@ def main() -> int:
     test_served()
     test_js_syntax()
     test_js_decoder()
+    test_js_camera()
     print("\n" + "=" * 68)
     if SKIPPED:
         print(f"{len(SKIPPED)} skipped: {', '.join(SKIPPED)}")

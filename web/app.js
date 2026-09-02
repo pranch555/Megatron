@@ -72,9 +72,15 @@ const S = {
   map: null,            // {header, cells, canvas} - the PLANNER's map
   obsMap: null,         // the same, for the fast-decaying OBSERVATION grid
   cloud: null,          // the LiDAR's own 3-D map; see section 3b
+  cloudStat: null,      // the ROBOT's CloudMap counters, off the state channel
+  cloudHist: [],        // {t, vox, scans} ring, for rates. See updateCloudLive
   viewMode: 'map',      // 'map' | 'cloud'
   pending: null,        // a clicked goal, awaiting GO
   fence: null,          // {mode:'circle'|'polygon', ...} while drawing
+  // Cropping the point cloud. `list` is the ROBOT's cut list, echoed in every
+  // cloud frame header, never accumulated here - the robot owns it, and a
+  // second console must not show a room it thinks is uncropped.
+  crop: { on: false, rect: null, pending: null, list: [] },
   cmdId: 1,
   acks: new Map(),
   show: { rays: true, low: true, path: true, fence: true, obs: true },
@@ -208,6 +214,10 @@ function onHello(msg) {
 function onState(msg) {
   S.state = msg;
   S.lastFrame = performance.now();
+  // The cloud's own counters ride the STATE channel, not the map channel,
+  // because a cloud with nothing new sends no map frames at all. See the
+  // note beside snap["cloud"] in control_node_v3._publish.
+  if (msg.cloud !== undefined) noteCloudStat(msg.cloud);
   paintHud(msg);
   syncControls(msg);
   if (view.follow && msg.pose) { view.cx = msg.pose.x; view.cy = msg.pose.y; }
@@ -383,6 +393,9 @@ function onCloudFrame(header, body) {
   }
   c.res = header.res;
   c.total = header.total | 0;
+  // The cut list is the ROBOT's, on every frame, so a console that did not
+  // make the crop still knows the room is cropped.
+  cropSetList(header.cuts);
   c.dropped = header.dropped | 0;
   c.full = !!header.full;
 
@@ -442,18 +455,137 @@ function updateCloudHint() {
   bar.textContent = `${c.n.toLocaleString()} pts`;
 }
 
+/* -- cloud liveness -------------------------------------------------------
+ *
+ * WHY THIS IS NOT JUST "did a map frame arrive". `CloudMap.delta` returns
+ * None once a client has seen every voxel, so a cloud that has stopped
+ * GROWING sends nothing - and on the wire that is byte-identical to a dead
+ * link, a crashed worker, or a LiDAR that stopped publishing. Those need
+ * four different responses from an operator and they looked identical.
+ *
+ * The robot's counters ride the state channel at STATE_HZ regardless, so
+ * `scans` ticking is positive proof it is still folding scans even while the
+ * voxel count stands still. The pair names the fault:
+ *
+ *    scans ticking, vox growing   LIVE
+ *    scans ticking, vox static    live, nothing new in view
+ *    full                         FULL - it will never publish again
+ *    scans static                 STALLED - worker or LiDAR stopped
+ *    no state at all              offline
+ */
+const CLOUD_HIST_MS = 3000;
+
+function noteCloudStat(cs) {
+  S.cloudStat = cs;
+  if (!cs) { S.cloudHist.length = 0; return; }
+  const now = performance.now();
+  S.cloudHist.push({ t: now, vox: cs.vox | 0, scans: cs.scans | 0 });
+  while (S.cloudHist.length > 1 && now - S.cloudHist[0].t > CLOUD_HIST_MS) {
+    S.cloudHist.shift();
+  }
+}
+
+function cloudRates() {
+  const h = S.cloudHist;
+  if (h.length < 2) return null;
+  const a = h[0], b = h[h.length - 1];
+  const dt = (b.t - a.t) / 1000;
+  if (dt <= 0.2) return null;
+  return { pts: (b.vox - a.vox) / dt, scans: (b.scans - a.scans) / dt };
+}
+
+function updateCloudLive() {
+  const el = $('cloud-live'), txt = $('cloud-live-txt');
+  if (!el || !txt) return;
+  const set = (cls, label, title) => {
+    el.className = 'chip flat live ' + cls + (el.classList.contains('beat') ? ' beat' : '');
+    txt.textContent = label;
+    el.title = title || '';
+  };
+  const stale = !S.lastFrame || (performance.now() - S.lastFrame) > 2000;
+  if (!S.connected || stale) {
+    el.classList.remove('beat');
+    set('live-bad', 'offline', 'No state from the robot for over 2 s.');
+    return;
+  }
+  const cs = S.cloudStat;
+  if (!cs) {
+    el.classList.remove('beat');
+    set('live-idle', 'cloud off', 'The robot is building no point cloud (--no-cloud).');
+    return;
+  }
+  const r = cloudRates();
+  // The dot blinks in step with the scan counter, so liveness reads without
+  // reading. A counter that has stopped simply stops blinking.
+  if (r && r.scans > 0.2) {
+    el.classList.toggle('beat');
+  } else {
+    el.classList.remove('beat');
+  }
+  if (cs.full) {
+    set('live-bad', 'FULL - frozen',
+        'The cloud hit its ' + (cs.cap || 0).toLocaleString() + ' voxel cap. It is '
+        + 'append-only and evicts nothing, so NOTHING new will ever be published. '
+        + (cs.drop || 0).toLocaleString() + ' voxels discarded so far.');
+    return;
+  }
+  if (!r) { set('live-idle', 'live', 'Waiting for a second sample.'); return; }
+  if (r.scans < 0.2) {
+    set('live-bad', 'STALLED',
+        'The robot has folded no scan for ' + (CLOUD_HIST_MS / 1000) + ' s. The LiDAR '
+        + 'or the cloud worker has stopped; the map on screen is not current.');
+    return;
+  }
+  if (cs.sdrop) {
+    set('live-warn', Math.round(r.pts) + ' pts/s',
+        cs.sdrop.toLocaleString() + ' scans dropped: the cloud worker is not keeping '
+        + 'up with the LiDAR, so the map is built from only some of the scans.');
+    return;
+  }
+  const pct = cs.cap ? Math.round(100 * cs.vox / cs.cap) : 0;
+  if (pct >= 90) {
+    set('live-warn', '+' + Math.round(r.pts) + ' pts/s',
+        pct + '% of the ' + cs.cap.toLocaleString() + ' voxel cap. At 100% the cloud '
+        + 'stops publishing new geometry permanently.');
+    return;
+  }
+  set(r.pts > 1 ? 'live-ok' : 'live-idle',
+      r.pts > 1 ? '+' + Math.round(r.pts) + ' pts/s' : 'live, nothing new',
+      r.scans.toFixed(1) + ' scans/s folded, ' + cs.vox.toLocaleString() + ' voxels ('
+      + pct + '% of cap).');
+}
+
+// 4 Hz, not per animation frame: this writes text into the DOM and the answer
+// cannot change faster than the state channel delivers it (STATE_HZ 10).
+setInterval(updateCloudLive, 250);
+
 /* -- the camera ---------------------------------------------------------
  *
- * One orbit camera, and `pitch` at its ceiling is looking straight down - so
- * the Top preset gives the same x-right, y-up orientation as the 2-D map and
- * switching views does not rotate the room under the operator. */
+ * One orbit camera, and it is deliberately UNCONSTRAINED: pitch runs all the
+ * way over the top, roll is available, and the target is free in all three
+ * axes. An operator reading a room off a sparse cloud has to be able to put
+ * their eye anywhere, and every limit this camera used to carry was there to
+ * work around one arithmetic weakness rather than to protect anything.
+ *
+ * THE WEAKNESS WAS THE UP VECTOR, and it is now gone. The old camera stopped
+ * at 89 degrees of pitch because it asked m4LookAt to build its basis from
+ * world +Z, which degenerates when the view direction IS world +Z. `camBasis`
+ * builds the basis from the ORBIT ANGLES instead: the horizontal right vector
+ * depends on yaw alone, so it is well defined at every pitch including
+ * straight down and straight up, and the pitch can simply wrap.
+ *
+ * `pitch` at +pi/2 is looking straight down, and the Top preset still gives
+ * the same x-right, y-up orientation as the 2-D map, so switching views does
+ * not rotate the room under the operator. */
 
-const PITCH_MAX = 1.5533;              // 89 deg. At 90 the up vector degenerates.
-const PITCH_MIN = -0.35;
+const PITCH_TOP = Math.PI / 2;         // straight down. No longer a LIMIT.
+const CAM_DIST_MIN = 0.02;             // 2 cm: inside a voxel, which is as
+const CAM_DIST_MAX = 500;              // close as "no limit" can mean here
 
 const cam = {
   tx: 0, ty: 0, tz: 0.45,
   dist: 8, yaw: -Math.PI / 2, pitch: 0.62,
+  roll: 0,              // radians. Ctrl-drag, or a two-finger twist.
   fov: 52 * Math.PI / 180,
   follow: true,
   placed: false,        // has the view been framed on the room yet
@@ -463,12 +595,31 @@ const cam = {
   flat: 0,
 };
 
-function camEye() {
+/* The one place the camera's orientation is defined. Everything that needs a
+ * direction - the matrix, the tap-to-goal ray, the crop planes - reads it
+ * from here, because a second derivation of this basis is how an overlay ends
+ * up drawn somewhere the points are not. */
+function camBasis() {
   const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
-  return [cam.tx + cam.dist * cp * Math.cos(cam.yaw),
-          cam.ty + cam.dist * cp * Math.sin(cam.yaw),
-          cam.tz + cam.dist * sp];
+  const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw);
+  const eye = [cam.tx + cam.dist * cp * cy,
+               cam.ty + cam.dist * cp * sy,
+               cam.tz + cam.dist * sp];
+  const f = [-cp * cy, -cp * sy, -sp];            // eye -> target, unit
+  let r = [-sy, cy, 0];                           // yaw alone: never degenerate
+  let u = [r[1] * f[2] - r[2] * f[1],             // right x forward
+           r[2] * f[0] - r[0] * f[2],
+           r[0] * f[1] - r[1] * f[0]];
+  if (cam.roll) {
+    const cr = Math.cos(cam.roll), sr = Math.sin(cam.roll);
+    const r2 = [r[0] * cr + u[0] * sr, r[1] * cr + u[1] * sr, r[2] * cr + u[2] * sr];
+    const u2 = [u[0] * cr - r[0] * sr, u[1] * cr - r[1] * sr, u[2] * cr - r[2] * sr];
+    r = r2; u = u2;
+  }
+  return { eye, f, r, u };
 }
+
+function camEye() { return camBasis().eye; }
 
 function m4Perspective(fovy, aspect, near, far) {
   const f = 1 / Math.tan(fovy / 2), nf = 1 / (near - far);
@@ -505,11 +656,20 @@ function m4Mul(a, b) {
   return o;
 }
 
+/* NEAR AND FAR SCALE WITH THE ORBIT DISTANCE, and they have to: a fixed
+ * 0.05 m near plane clips the whole room away once the camera is 2 cm from a
+ * voxel, and a fixed 200 m far plane throws the room away when it is 300 m
+ * out. Both are ends of the range this camera now reaches. The ratio stays
+ * around 4000:1 at every distance, which is what the depth buffer wants. */
 function camMVP() {
-  const eye = camEye();
+  const b = camBasis();
+  const near = clamp(cam.dist * 0.01, 0.004, 1.0);
+  const far = cam.dist * 20 + 200;
   const proj = m4Perspective(cam.fov, Math.max(W, 1) / Math.max(H, 1),
-                             0.05, 200);
-  return m4Mul(proj, m4LookAt(eye, [cam.tx, cam.ty, cam.tz], [0, 0, 1]));
+                             near, far);
+  // The basis's own up, not world +Z, so a rolled camera rolls and a camera
+  // looking straight down still has a defined right vector.
+  return m4Mul(proj, m4LookAt(b.eye, [cam.tx, cam.ty, cam.tz], b.u));
 }
 
 /* World point -> screen pixels, or null if it is behind the camera. Every
@@ -523,32 +683,37 @@ function project(mvp, x, y, z) {
   return { x: (cx * 0.5 + 0.5) * W, y: (0.5 - cy * 0.5) * H, w: w };
 }
 
-/* Screen pixel -> the point on the FLOOR under it, or null when the ray never
- * reaches z = 0. Built from the camera basis rather than by inverting the
- * matrix: fewer places for a transpose to hide. */
-function unprojectToFloor(sx, sy) {
-  const eye = camEye();
-  const fx = cam.tx - eye[0], fy = cam.ty - eye[1], fz = cam.tz - eye[2];
-  let l = Math.hypot(fx, fy, fz) || 1;
-  const f = [fx / l, fy / l, fz / l];
-  // right = normalize(forward x world-up), and world-up is +Z, so the cross
-  // collapses to (fy, -fx, 0). The camera's own up is then right x forward,
-  // which is the same basis m4LookAt builds - they have to agree or the
-  // overlays land somewhere the points are not.
-  let rx = f[1], ry = -f[0], rz = 0;
-  l = Math.hypot(rx, ry, rz) || 1; rx /= l; ry /= l; rz /= l;
-  const ux = ry * f[2] - rz * f[1], uy = rz * f[0] - rx * f[2],
-        uz = rx * f[1] - ry * f[0];
+/* Screen pixel -> a ray direction out of the eye, in world metres. NOT
+ * normalised: its component along forward is exactly 1, which is what makes
+ * "how far along the view axis" the same number as "how far from the target
+ * plane" in camZoom below.
+ *
+ * This is the inverse of `project` and the two must stay each other's
+ * inverse. Built from `camBasis` rather than by inverting the matrix - fewer
+ * places for a transpose to hide - and it is the ONE ray function: tap to
+ * goal, cursor-anchored zoom and the crop planes all call it, so none of them
+ * can develop its own idea of which way the camera is looking. */
+function screenRay(b, sx, sy) {
   const ndcx = (2 * sx / Math.max(W, 1)) - 1;
   const ndcy = 1 - (2 * sy / Math.max(H, 1));
   const th = Math.tan(cam.fov / 2), aspect = Math.max(W, 1) / Math.max(H, 1);
-  const dx = f[0] + ndcx * th * aspect * rx + ndcy * th * ux;
-  const dy = f[1] + ndcx * th * aspect * ry + ndcy * th * uy;
-  const dz = f[2] + ndcx * th * aspect * rz + ndcy * th * uz;
-  if (Math.abs(dz) < 1e-6) return null;
-  const t = -eye[2] / dz;
+  const kx = ndcx * th * aspect, ky = ndcy * th;
+  return [b.f[0] + kx * b.r[0] + ky * b.u[0],
+          b.f[1] + kx * b.r[1] + ky * b.u[1],
+          b.f[2] + kx * b.r[2] + ky * b.u[2]];
+}
+
+/* Screen pixel -> the point on the FLOOR under it, or null when the ray never
+ * reaches z = 0. From under the floor, or with the camera rolled, or looking
+ * up at the ceiling, that ray legitimately misses - all three are reachable
+ * now - and a miss is not a goal. */
+function unprojectToFloor(sx, sy) {
+  const b = camBasis();
+  const d = screenRay(b, sx, sy);
+  if (Math.abs(d[2]) < 1e-6) return null;
+  const t = -b.eye[2] / d[2];
   if (t <= 0 || t > 400) return null;
-  return { x: eye[0] + t * dx, y: eye[1] + t * dy };
+  return { x: b.eye[0] + t * d[0], y: b.eye[1] + t * d[1] };
 }
 
 /* -- WebGL --------------------------------------------------------------
@@ -748,6 +913,7 @@ function drawCloudScene() {
     drawTank3(mvp, st);
   }
   drawCloudPending(mvp);
+  drawCrop();
   const cc = S.caps.cloud || {};
   if (cc.enabled === false) {
     cloudMessage('This robot is building no point cloud (--no-cloud).');
@@ -893,6 +1059,192 @@ function drawTank3(mvp, st) {
   ctx.restore();
 }
 
+/* -- cropping the cloud -------------------------------------------------
+ *
+ * The operator drags a rectangle over the part of the cloud they do not want
+ * - the half of the hallway an open door let the LiDAR see - and the robot
+ * deletes it and keeps deleting it. cloud_map.py holds the volume; this end
+ * only has to turn a rectangle on the glass into one.
+ *
+ * WHAT A RECTANGLE IS, GEOMETRICALLY: the four corner rays out of the eye,
+ * bounding an infinite pyramid. Four side planes, each containing the eye and
+ * two adjacent corner rays, plus a fifth NEAR plane through the eye.
+ *
+ * THE NEAR PLANE IS REDUNDANT, AND IT IS KEPT ANYWAY. The obvious worry is
+ * the mirror image behind the camera - crop the doorway in front and silently
+ * delete a wedge of the room behind - and it cannot happen: an intersection
+ * of half-spaces is CONVEX, a convex cone cannot contain both a direction and
+ * its opposite, and `screenRay` gives every ray a forward component of
+ * exactly 1 however far off-screen the drag went. tests/js_camera.mjs pins
+ * that the four side planes alone already exclude the mirror. The fifth plane
+ * stays because "in front of the eye" is then a stated property of the volume
+ * rather than one that has to be re-derived, and it costs one dot product.
+ *
+ * IT IS A CUT THROUGH EVERYTHING AT THAT BEARING, not a cut of what is
+ * visible. A perspective view has no depth in it, so a rectangle drawn from
+ * an angle takes the near wall as well as the far one. That is why the count
+ * is previewed before anything is deleted, and why looking straight down -
+ * where the pyramid is nearly a vertical prism and the footprint is the
+ * rectangle itself - is the easy way to use this. */
+
+const CROP_MIN_PX = 12;   // below this a drag is a slip, not a selection
+
+function cropActive() {
+  return S.viewMode === 'cloud' && !!S.crop.on;
+}
+
+function cropMaxCuts() {
+  const cc = S.caps.cloud || {};
+  return cc.max_cuts || 16;
+}
+
+const _c3 = (a, b) => [a[1] * b[2] - a[2] * b[1],
+                       a[2] * b[0] - a[0] * b[2],
+                       a[0] * b[1] - a[1] * b[0]];
+const _d3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+
+/* Screen rectangle -> the half-space planes cloud_map.cut() takes, or null if
+ * the rectangle is too thin to define a pyramid. A voxel is inside when
+ * `a*x + b*y + c*z + d <= 0` for every plane returned. */
+function cropPlanes(rect) {
+  const x0 = Math.min(rect.x0, rect.x1), x1 = Math.max(rect.x0, rect.x1);
+  const y0 = Math.min(rect.y0, rect.y1), y1 = Math.max(rect.y0, rect.y1);
+  if (x1 - x0 < CROP_MIN_PX || y1 - y0 < CROP_MIN_PX) return null;
+  const b = camBasis();
+  const corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+  const dirs = corners.map((c) => screenRay(b, c[0], c[1]));
+  const mid = screenRay(b, (x0 + x1) / 2, (y0 + y1) / 2);
+  const planes = [];
+  for (let i = 0; i < 4; i++) {
+    const n = _c3(dirs[i], dirs[(i + 1) % 4]);
+    const len = Math.hypot(n[0], n[1], n[2]);
+    if (len < 1e-9) return null;
+    n[0] /= len; n[1] /= len; n[2] /= len;
+    // The winding of the corner list decides which way the cross product
+    // points, and the winding flips with roll, with pitch past the vertical
+    // and with a mirrored aspect. So do not reason about it: the CENTRE ray
+    // is inside the pyramid by construction, and that settles the sign.
+    if (_d3(n, mid) > 0) { n[0] = -n[0]; n[1] = -n[1]; n[2] = -n[2]; }
+    planes.push([n[0], n[1], n[2], -_d3(n, b.eye)]);
+  }
+  // ... and the near plane. Redundant by convexity - see the header - and
+  // kept so that "in front of the eye" is written down rather than implied.
+  planes.push([-b.f[0], -b.f[1], -b.f[2], _d3(b.f, b.eye)]);
+  return planes;
+}
+
+/* The live rectangle, and the boxes of the cuts already in force. The boxes
+ * are drawn ONLY while cropping: a cut is invisible the rest of the time by
+ * design - the points are simply gone - but while editing, "why is that
+ * doorway not filling in" has to have an answer on the screen. */
+function drawCrop() {
+  if (!cropActive()) return;
+  const mvp = camMVP();
+  ctx.save();
+  ctx.setLineDash([5, 4]);
+  ctx.strokeStyle = 'rgba(232,154,107,0.75)';   // --low, the warm warn hue
+  ctx.lineWidth = 1.4;
+  (S.crop.list || []).forEach((c) => {
+    if (c && c.box) box3(mvp, c.box);
+  });
+  ctx.restore();
+
+  const r = S.crop.rect;
+  if (!r) return;
+  const x = Math.min(r.x0, r.x1), y = Math.min(r.y0, r.y1);
+  const w = Math.abs(r.x1 - r.x0), h = Math.abs(r.y1 - r.y0);
+  ctx.save();
+  // --low, not --halt: red on this page means ESTOP and nothing else.
+  ctx.fillStyle = 'rgba(232,154,107,0.14)';
+  ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = 'rgba(232,154,107,0.95)';
+  ctx.lineWidth = 1.5;
+  ctx.setLineDash([6, 4]);
+  ctx.strokeRect(x + 0.5, y + 0.5, w, h);
+  ctx.restore();
+}
+
+/* An axis-aligned box in metres, wireframed through the same matrix the
+ * points go through. */
+function box3(mvp, bx) {
+  const [x0, y0, z0, x1, y1, z1] = bx;
+  const P = [[x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+             [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]];
+  ctx.beginPath();
+  [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4],
+   [0, 4], [1, 5], [2, 6], [3, 7]].forEach(([i, j]) => {
+    seg3(mvp, P[i][0], P[i][1], P[i][2], P[j][0], P[j][1], P[j][2]);
+  });
+  ctx.stroke();
+}
+
+/* A finished drag. NOTHING IS DELETED HERE: the robot is asked how many
+ * points the volume holds, and the operator confirms that number. A pyramid
+ * dragged at the wrong angle can span the room, and a count in front of a
+ * person is the only guard against that which does not rely on them being
+ * careful - undo cannot bring a deleted point back. */
+function cropCommitDrag() {
+  const rect = S.crop.rect;
+  const planes = rect && cropPlanes(rect);
+  if (!planes) { S.crop.rect = null; cropHint(); return; }
+  S.crop.pending = planes;
+  send({ cmd: 'cut_cloud', planes: planes, preview: true }, (ack) => {
+    if (!ack.ok) {
+      S.crop.rect = null; S.crop.pending = null;
+      toast(ack.reason || 'refused', 'bad');
+      cropHint();
+      return;
+    }
+    cropSetList(ack.cuts);
+    const n = ack.removed | 0;
+    const bar = $('cutbar');
+    bar.hidden = false;
+    bar.classList.toggle('bad', n > 0.5 * Math.max(1, ack.total | 0));
+    $('cutbar-title').textContent = n
+      ? `Delete ${n.toLocaleString()} points?`
+      : 'Nothing in there yet';
+    $('cutbar-sub').textContent = n
+      ? `of ${(ack.total | 0).toLocaleString()} - and this area stays cropped `
+        + 'as the LiDAR keeps scanning'
+      : 'The area is empty, but cropping it still keeps it empty from now on.';
+    $('cutbar-go').disabled = false;
+  });
+}
+
+function cropSetList(list) {
+  if (Array.isArray(list)) S.crop.list = list;
+  cropHint();
+}
+
+function cropHint() {
+  const n = (S.crop.list || []).length;
+  const gone = (S.crop.list || []).reduce((a, c) => a + ((c && c.removed) | 0), 0);
+  $('crop-count').textContent = n
+    ? `${n} crop${n === 1 ? '' : 's'}, ${gone.toLocaleString()} points`
+    : 'no crops';
+  $('crop-undo').disabled = !n;
+  $('crop-clear').disabled = !n;
+  const chip = $('cloud-crop');
+  if (chip) {
+    chip.classList.toggle('seg-on', cropActive());
+    chip.setAttribute('aria-pressed', String(cropActive()));
+  }
+  $('crop-hint').textContent = cropActive()
+    ? `Drag a box over what to delete. Right-drag or two fingers to move the `
+      + `view, alt-drag to orbit. ${n} of ${cropMaxCuts()} crops used.`
+    : 'Crop deletes part of the PICTURE only. Nothing steers on the point '
+      + 'cloud - use a geofence to bound where the tank may drive.';
+}
+
+function setCropMode(on) {
+  S.crop.on = !!on;
+  S.crop.rect = null;
+  S.crop.pending = null;
+  $('cutbar').hidden = true;
+  if (S.crop.on) setViewMode('cloud');
+  cropHint();
+}
+
 /* Frame the room. Returns whether it actually had a room to frame, which is
  * what stops the first entry into the view from counting as "placed" when the
  * cloud is still empty - otherwise the one automatic fit is spent on nothing
@@ -926,20 +1278,56 @@ function fitCloud() {
   return true;
 }
 
-/* Slide the orbit target across the FLOOR, so a drag moves the room with the
- * finger. The vertical component is divided by sin(pitch) because at a
- * shallow angle a pixel of screen is many metres of ground, and without that
- * a near-horizon drag throws the camera into the next room. */
+/* Slide the orbit target IN THE SCREEN PLANE, so a drag moves the room with
+ * the finger at every camera angle, and moves it UP AND DOWN as well as
+ * across. One pixel is `mpp` metres at the target's depth, in both axes, so
+ * the point the drag started on stays under the finger.
+ *
+ * IT USED TO SLIDE ALONG THE FLOOR, and that is why the pitch was clamped:
+ * the vertical component was divided by sin(pitch), which runs away to
+ * infinity as the camera approaches the horizon and was floored at 0.25 to
+ * stop a near-horizon drag throwing the view into the next room. The screen
+ * plane has no such singularity, it needs no floor, and it can raise the
+ * target off z = 0 - which is the whole of "move the map however I want". */
 function camPan(g, dx, dy) {
+  const b = camBasis();
   const mpp = 2 * cam.dist * Math.tan(cam.fov / 2) / Math.max(H, 1);
-  const rx = -Math.sin(cam.yaw), ry = Math.cos(cam.yaw);       // screen right
-  const gx = -Math.cos(cam.yaw), gy = -Math.sin(cam.yaw);      // screen up, on the floor
-  const fore = mpp / Math.max(Math.sin(cam.pitch), 0.25);
-  cam.tx = g.tx0 - dx * mpp * rx + dy * fore * gx;
-  cam.ty = g.ty0 - dx * mpp * ry + dy * fore * gy;
+  cam.tx = g.tx0 - dx * mpp * b.r[0] + dy * mpp * b.u[0];
+  cam.ty = g.ty0 - dx * mpp * b.r[1] + dy * mpp * b.u[1];
+  cam.tz = g.tz0 - dx * mpp * b.r[2] + dy * mpp * b.u[2];
+  camUnfollow();
+}
+
+function camUnfollow() {
   cam.follow = false;
   const el = $('cloud-follow');
   if (el) el.checked = false;
+}
+
+/* Dolly, optionally keeping the world point under the cursor pinned - which
+ * is what makes wheel zoom feel like zooming rather than teleporting, and is
+ * exactly what the 2-D map already does.
+ *
+ * THE ANCHOR PLANE IS THE TARGET PLANE, not the floor. A floor anchor is
+ * undefined whenever the cursor ray runs parallel to z = 0 or points at the
+ * ceiling, and both are ordinary camera positions now. The target plane is
+ * perpendicular to the view, so a ray from the eye always meets it.
+ *
+ * While `follow` is on the target IS the tank, so there is nothing to anchor
+ * to: zoom then simply dollies and the tank stays centred, which is what the
+ * checkbox promises. */
+function camZoom(factor, sx, sy) {
+  const d0 = cam.dist;
+  cam.dist = clamp(d0 * factor, CAM_DIST_MIN, CAM_DIST_MAX);
+  if (cam.follow || sx == null || d0 <= 0) return;
+  const b = camBasis();
+  const k = 1 - cam.dist / d0;
+  const th = Math.tan(cam.fov / 2), aspect = Math.max(W, 1) / Math.max(H, 1);
+  const ox = ((2 * sx / Math.max(W, 1)) - 1) * th * aspect * d0;
+  const oy = (1 - (2 * sy / Math.max(H, 1))) * th * d0;
+  cam.tx += k * (ox * b.r[0] + oy * b.u[0]);
+  cam.ty += k * (ox * b.r[1] + oy * b.u[1]);
+  cam.tz += k * (ox * b.r[2] + oy * b.u[2]);
 }
 
 function paintCloudOutputs() {
@@ -975,6 +1363,15 @@ function applyCloudCaps() {
 function setViewMode(mode) {
   S.viewMode = (mode === 'cloud') ? 'cloud' : 'map';
   const on = S.viewMode === 'cloud';
+  if (!on && S.crop.on) {
+    // Cropping is a 3-D gesture: a box on the 2-D map has no pyramid in it.
+    // Leaving the view therefore leaves the mode, rather than arming a drag
+    // that would resolve against the wrong projection.
+    S.crop.on = false;
+    S.crop.rect = null;
+    S.crop.pending = null;
+    $('cutbar').hidden = true;
+  }
   cloudCanvas.hidden = !on;
   $('cloud-bar').hidden = !on;
   $('view-map').classList.toggle('seg-on', !on);
@@ -991,6 +1388,8 @@ function setViewMode(mode) {
   $('map-legend').hidden = on;
   $('cloud-legend').hidden = !on;
   $('scalebar').hidden = on;
+  $('crop-bar').hidden = !on;
+  cropHint();
   if (on) {
     initGL();
     resize();
@@ -1711,6 +2110,24 @@ function refreshSpeedHint() {
 const pointers = new Map();
 let gesture = null;
 
+/* WHICH BUTTON DOES WHAT, in the cloud view. Written down here because the
+ * alternative is discovering it by trial:
+ *
+ *    left            orbit  (or drag the crop box, while cropping)
+ *    right / middle  pan, in the screen plane
+ *    shift + left    pan
+ *    alt + left      orbit, so orbiting is still reachable while cropping
+ *    ctrl + left     roll
+ *    wheel           zoom, toward the cursor
+ *    two fingers     pinch to zoom, slide to pan, TWIST to roll
+ *
+ * The right button needs `contextmenu` suppressed or the menu eats the drag.
+ * It is suppressed on the CANVAS only, so right-click still works everywhere
+ * else on the page. */
+canvas.addEventListener('contextmenu', (e) => {
+  if (S.viewMode === 'cloud') e.preventDefault();
+});
+
 canvas.addEventListener('pointerdown', (e) => {
   canvas.setPointerCapture(e.pointerId);
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -1720,22 +2137,34 @@ canvas.addEventListener('pointerdown', (e) => {
                 // The orbit camera's state at the start of the drag, for the
                 // same reason view.cx/cy are captured: a gesture must be
                 // absolute against where it began, or it accelerates.
-                yaw0: cam.yaw, pitch0: cam.pitch,
-                tx0: cam.tx, ty0: cam.ty,
-                pan: e.shiftKey || e.button === 1 };
+                yaw0: cam.yaw, pitch0: cam.pitch, roll0: cam.roll,
+                tx0: cam.tx, ty0: cam.ty, tz0: cam.tz,
+                pan: e.shiftKey || e.button === 1 || e.button === 2,
+                roll: e.ctrlKey || e.metaKey,
+                orbit: e.altKey };
     if (S.fence && S.fence.mode === 'circle') {
       const r = canvas.getBoundingClientRect();
       S.fence.cx = invX(e.clientX - r.left);
       S.fence.cy = invY(e.clientY - r.top);
       S.fence.r = 0;
       gesture.kind = 'fence-circle';
+    } else if (cropActive() && !gesture.pan && !gesture.roll && !gesture.orbit) {
+      const r = canvas.getBoundingClientRect();
+      gesture.kind = 'crop';
+      S.crop.rect = { x0: e.clientX - r.left, y0: e.clientY - r.top,
+                      x1: e.clientX - r.left, y1: e.clientY - r.top };
     }
   } else if (pointers.size === 2) {
     const [a, b] = [...pointers.values()];
+    // A second finger cancels whatever one finger had started, including a
+    // half-drawn crop box: two fingers means "move the view", and leaving a
+    // rectangle live would commit a cut nobody drew.
+    S.crop.rect = null;
     gesture = { kind: 'pinch', d0: Math.hypot(a.x - b.x, a.y - b.y),
                 ppm0: view.ppm, dist0: cam.dist,
+                a0: Math.atan2(b.y - a.y, b.x - a.x), roll0: cam.roll,
                 mx0: (a.x + b.x) / 2, my0: (a.y + b.y) / 2,
-                tx0: cam.tx, ty0: cam.ty };
+                tx0: cam.tx, ty0: cam.ty, tz0: cam.tz };
   }
 });
 
@@ -1748,12 +2177,21 @@ canvas.addEventListener('pointermove', (e) => {
     const [a, b] = [...pointers.values()];
     const d = Math.hypot(a.x - b.x, a.y - b.y);
     if (S.viewMode === 'cloud') {
-      // Pinch dollies the orbit camera, and the midpoint slides it. Two
-      // fingers is the only pan gesture on a phone here, because one finger
-      // is already orbiting.
+      // Pinch dollies the orbit camera, the midpoint slides it, and a TWIST
+      // rolls it. Two fingers is the only pan gesture on a phone here,
+      // because one finger is already orbiting - and it is the only roll
+      // gesture for the same reason.
       if (gesture.d0 > 10) {
-        cam.dist = clamp(gesture.dist0 * (gesture.d0 / d), 0.4, 80);
+        cam.dist = clamp(gesture.dist0 * (gesture.d0 / d),
+                         CAM_DIST_MIN, CAM_DIST_MAX);
       }
+      const ang = Math.atan2(b.y - a.y, b.x - a.x);
+      // Unwrapped against the start angle, or a twist through the +/-pi seam
+      // snaps the room upside down.
+      let dth = ang - gesture.a0;
+      while (dth > Math.PI) dth -= 2 * Math.PI;
+      while (dth < -Math.PI) dth += 2 * Math.PI;
+      cam.roll = gesture.roll0 - dth;
       camPan(gesture, (a.x + b.x) / 2 - gesture.mx0,
              (a.y + b.y) / 2 - gesture.my0);
       return;
@@ -1767,16 +2205,27 @@ canvas.addEventListener('pointermove', (e) => {
   const dy = e.clientY - gesture.y0;
   gesture.moved = Math.max(gesture.moved, Math.hypot(dx, dy));
 
+  if (gesture.kind === 'crop') {
+    const r = canvas.getBoundingClientRect();
+    S.crop.rect.x1 = e.clientX - r.left;
+    S.crop.rect.y1 = e.clientY - r.top;
+    return;
+  }
+
   if (S.viewMode === 'cloud' && gesture.kind !== 'fence-circle') {
     if (gesture.moved > 8) {
       gesture.kind = 'orbit';
       if (gesture.pan) {
         camPan(gesture, dx, dy);
+      } else if (gesture.roll) {
+        cam.roll = gesture.roll0 - dx * 0.006;
       } else {
+        // NO CLAMP ON THE PITCH. It wraps, so the camera goes over the top
+        // and out the other side, and `camBasis` stays well defined the whole
+        // way round - see its comment for why that used to be impossible.
         cam.yaw = gesture.yaw0 - dx * 0.006;
-        cam.pitch = clamp(gesture.pitch0 + dy * 0.006, PITCH_MIN, PITCH_MAX);
-        cam.follow = false;
-        $('cloud-follow').checked = false;
+        cam.pitch = gesture.pitch0 + dy * 0.006;
+        camUnfollow();
       }
     }
     return;
@@ -1807,8 +2256,13 @@ function endPointer(e) {
     if (S.fence.r > 0.25) commitFence();
     return;
   }
+  if (g.kind === 'crop') { cropCommitDrag(); return; }
   if (g.kind !== 'maybe-tap') return;
   if (g.moved > 8 || performance.now() - g.t0 > 700) return;
+  // A tap while cropping is a slipped drag, not a goal. Sending the tank
+  // somewhere because a crop box came out 3 px wide is the worst reading of
+  // an ambiguous gesture available.
+  if (cropActive()) { S.crop.rect = null; return; }
 
   const r = canvas.getBoundingClientRect();
   let wx, wy;
@@ -1841,7 +2295,9 @@ canvas.addEventListener('pointercancel', endPointer);
 canvas.addEventListener('wheel', (e) => {
   e.preventDefault();
   if (S.viewMode === 'cloud') {
-    cam.dist = clamp(cam.dist * (e.deltaY < 0 ? 1 / 1.15 : 1.15), 0.4, 80);
+    const r = canvas.getBoundingClientRect();
+    camZoom(e.deltaY < 0 ? 1 / 1.15 : 1.15,
+            e.clientX - r.left, e.clientY - r.top);
     return;
   }
   const r = canvas.getBoundingClientRect();
@@ -2066,10 +2522,14 @@ $('cloud-fit').onclick = () => { setViewMode('cloud'); fitCloud(); };
 $('cloud-top').onclick = () => {
   // Straight down, and yaw due north, which is the SAME orientation as the
   // 2-D map: x to the right, y up. Switching views must not rotate the room.
-  cam.pitch = PITCH_MAX;
+  // The presets also LEVEL the camera: with roll available, "Top" that left
+  // the room tilted would be a preset that does not do what it says.
+  cam.pitch = PITCH_TOP;
   cam.yaw = -Math.PI / 2;
+  cam.roll = 0;
 };
-$('cloud-side').onclick = () => { cam.pitch = 0.16; };
+$('cloud-side').onclick = () => { cam.pitch = 0.16; cam.roll = 0; };
+$('cloud-level').onclick = () => { cam.roll = 0; };
 
 $('cloud-ceil').addEventListener('input', (e) => {
   cam.ceilTouched = true;
@@ -2097,6 +2557,58 @@ $('cloud-clear').onclick = () => {
     } else {
       toast(ack.reason || 'refused', 'bad');
     }
+  });
+};
+
+/* cropping the cloud --------------------------------------------------- */
+
+$('cloud-crop').onclick = () => setCropMode(!S.crop.on);
+$('crop-start').onclick = () => setCropMode(!S.crop.on);
+$('crop-done').onclick = () => setCropMode(false);
+
+$('cutbar-cancel').onclick = () => {
+  S.crop.rect = null;
+  S.crop.pending = null;
+  $('cutbar').hidden = true;
+};
+
+$('cutbar-go').onclick = () => {
+  const planes = S.crop.pending;
+  if (!planes) return;
+  $('cutbar-go').disabled = true;
+  send({ cmd: 'cut_cloud', planes: planes }, (ack) => {
+    S.crop.rect = null;
+    S.crop.pending = null;
+    $('cutbar').hidden = true;
+    if (!ack.ok) { toast(ack.reason || 'refused', 'bad'); return; }
+    cropSetList(ack.cuts);
+    // The robot bumped its epoch, so the whole cloud is on its way back
+    // WITHOUT the cropped voxels. Dropping it here as well only makes the
+    // button feel immediate; the frame is what makes it true.
+    S.cloud = null;
+    glResetCloud();
+    updateCloudHint();
+    toast(`${(ack.removed | 0).toLocaleString()} points cropped`, 'good');
+  });
+};
+
+$('crop-undo').onclick = () => {
+  send({ cmd: 'undo_cut' }, (ack) => {
+    if (!ack.ok) { toast(ack.reason || 'refused', 'bad'); return; }
+    cropSetList(ack.cuts);
+    // SAY WHAT IT ACTUALLY DID. Lifting a crop cannot bring a deleted point
+    // back; it stops the region being filtered, so the LiDAR fills it in
+    // again if it looks there. An "undo" that quietly means something weaker
+    // than undo is worse than no undo at all.
+    toast('crop lifted - the area refills as the LiDAR sees it again', 'good');
+  });
+};
+
+$('crop-clear').onclick = () => {
+  send({ cmd: 'clear_cuts' }, (ack) => {
+    if (!ack.ok) { toast(ack.reason || 'refused', 'bad'); return; }
+    cropSetList(ack.cuts);
+    toast('all crops lifted - the room refills as the LiDAR sees it', 'good');
   });
 };
 

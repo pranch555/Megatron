@@ -6140,3 +6140,200 @@ re-measure.
   (20.14). The honest bound for the low channel ever coming back is 0.5 deg
   of residual (22.10 defect 2).
 - The I2C harness still wants reseating.
+
+---
+
+## 26. THE CONSOLE CLOUD FROZE, AND SILENCE LOOKED THE SAME AS WORKING (2026-09-02)
+
+Pranav: *"in the cloud map on the webpage the map does not update in real
+time. it updates after a couple of minites or sometimes doesnt at all."*
+
+The cause is in `cloud_map.py` and it is structural: **`CloudMap` is strictly
+append-only and evicts nothing.** `MAX_VOXELS` 400 000 is a hard ceiling, and
+at that ceiling the map stops publishing new geometry PERMANENTLY. Measured on
+the real class:
+
+```
+   after filling            count 5000   full True   dropped 10000
+   then 30 scans of a BRAND NEW obstacle directly ahead
+                            count 5000   (unchanged)
+   => new geometry published: 0
+```
+
+Not "slower". Zero, forever. The robot keeps seeing and the console is never
+told again.
+
+### 26.1 WHY IT WAS UNREADABLE, which is the actual defect
+
+Three things were true at once, and it took all three:
+
+1. **`CloudMap.delta()` returns None to a caught-up client**, so a cloud that
+   has stopped GROWING sends no map frames at all.
+2. On the wire that silence is **byte-identical** to a dead link, a crashed
+   worker, or a LiDAR that stopped publishing. Those want four different
+   responses from an operator and they looked the same.
+3. `CloudMap.stats()` computes `voxels`, `dropped`, `scans`, `scans_dropped`
+   and `full` every single scan, and **not one of them was ever logged or
+   shipped.**
+
+The `full` flag DID ride the cloud frame header. The cloud frame is exactly
+what stops being sent when it freezes, so the one signal that says "frozen"
+was broadcast only on the channel that goes quiet when it happens.
+
+> **The rule: a health flag that travels on the channel it reports the health
+> OF cannot report that channel stopping. Liveness has to ride something that
+> keeps transmitting when the thing being watched does not.**
+
+That is CLAUDE.md 17.3's `vsrc` and 20.24's `tms` for the third time - a fault
+nothing records survives for months - with a twist worth keeping: here the
+telemetry EXISTED and was thrown away at the last step.
+
+### 26.2 THE FIX: liveness rides the STATE channel
+
+`snap["cloud"]` in `control_node_v3._publish`, from a new `_cloud_health()`.
+The state snapshot ships at `STATE_HZ` unconditionally, so `scans` ticking is
+positive proof the robot is still folding scans while the voxel count stands
+still. The PAIR names the fault, which no single counter does:
+
+```
+   scans ticking, vox growing     LIVE
+   scans ticking, vox static      live, nothing new in view
+   full                           FULL - it will never publish again
+   scans static                   STALLED - worker or LiDAR stopped
+   no state at all                offline
+```
+
+Plus `cloud` events in the drive log at `CLOUD_LOG_HZ` 1.0, as an EVENT and
+not a per-step field: these logs already reach 778 MB for one session, so nine
+more numbers at 50 Hz is not free.
+
+Console side: a `cloud-live` chip in `cloud-bar`, which is the toolbar shown
+while the operator is in the 3-D view - the place the complaint came from.
+The dot blinks in step with the scan counter, so liveness reads without
+reading. Green `+N pts/s`, amber near the cap or when scans are being dropped,
+red `FULL - frozen` or `STALLED`.
+
+`tests/test_cloud_map.py::test_liveness_is_observable`, 8 checks, and it
+asserts BOTH directions per 16.12: a healthy cloud must report healthy, or the
+operator learns to ignore the indicator. It went there rather than into
+`verify_fixlists.py` because that file currently CRASHES in the 26.1 WIP block
+(see 26.4), so anything appended after it would never run.
+
+### 26.3 THE CAP WAS NOT RAISED, AND READING ITS OWN COMMENT IS WHY
+
+Raising `MAX_VOXELS` was the obvious stopgap and it was offered. Then the
+constant's own comment:
+
+> *"A hard ceiling on memory, not a tuning value. 400 000 voxels is about
+> 4.8 MB of index arrays plus the python set, and it is four times what a room
+> this size settles at. Reaching it means something is wrong - a drifting
+> estimator smearing the room, or a floor fit that has come loose - so it is
+> reported rather than silently forgotten."*
+
+**The cap is a tripwire, not a budget.** Raising it deletes the signal. The
+corridor of section 25 should settle near 44 000 voxels at 4 cm - a ninth of
+the ceiling - so if it is reaching 400 000 the fault is upstream and the
+likeliest candidate is drift smear repainting the same walls.
+
+This is 13.6b earning its keep from the other side: the comment carried its
+derivation, so the constant could be CHECKED rather than trusted, and checking
+it reversed the decision.
+
+**So the freeze is now LOUD, and NOT yet fixed.** The eviction policy is
+deliberately deferred until one drive says what actually fills it - 20.11's
+rule, instrument first, then tune, applied before the mistake instead of
+after. Read it straight out of the next log:
+
+```
+grep -o '"kind":"cloud".*' logs/drive_v3_<stamp>.jsonl | tail -5
+
+  vox pinned at cap, drop climbing   the tripwire is right, chase the drift
+  vox low, sdrop climbing            the cloud worker is not keeping up
+  both healthy and the map still lags  it is the 48 000 voxel/s wire
+```
+
+Ruled out on the way, so nobody re-chases them: the worker is fast (7-18 ms
+per scan against a 100 ms scan interval, so scans are not dropped for CPU),
+`MIN_HITS` 2 costs only 0.2 s, the frontend runs a continuous
+`requestAnimationFrame` loop, and the cursor/delta protocol is correct. The
+wire at `MAX_PER_FRAME` 24 000 x `MAP_HZ` 2.0 = 48 000 voxels/s does fall 1 to
+2 s behind while exploring and then catches up. Real, but seconds, not
+minutes.
+
+### 26.4 OPEN, and the first one blocks a tool
+
+1. **`verify_fixlists.py` CRASHES at the cropping block.** Two checks in it
+   contradict each other: one asserts a zero normal must be REFUSED (and
+   `parse_planes` duly refuses it), and the layer-boundary check then passes
+   `[[0.0, 0.0, 0.0, -0.001]]`, which is a zero normal, intending "crop the
+   ENTIRE cloud away". 161 checks pass before it. A plane with a real normal
+   crops everything and keeps both checks honest. **One line, and until it is
+   fixed the repo's cross-reference tool does not run to the end.**
+2. **The `diverged` latch is back.** Sampled over the untracked 2026-08-28
+   drives: `drive_v3_2026-08-28_09-52-20` **82.7%**, `..._10-39-30` **34.8%**.
+   15.8 made the SPEED test require 3 consecutive samples but left the JUMP
+   test latching on one. An 82.7% divergence rate is not a tank teleporting,
+   and every trip latches until a human clears the estop - so `model_4000`
+   would be graded on drives that are mostly estop, and a safety fault would
+   read as a policy fault. Sampled, not diagnosed; 16.7's rule applies.
+3. **1.7 GB of untracked drive logs**, deliberately NOT committed.
+   `logs/*.jsonl` routes through LFS and two of them are 778 MB and 566 MB,
+   3 h 36 m and 3 h 18 m sessions that are **93.9% and 80.7% ESTOP** with 2.9%
+   and 3.5% AUTO. That is 1.3 GB of LFS quota for about six minutes of
+   driving. Decide per file rather than `git add logs/`.
+4. `maps/room.npz` is left untracked: `MAP_DIR` is runtime output from the
+   console's save command and nothing under `maps/` has ever been tracked.
+
+### 26.5 THE BATTERY CHANGED, AND THE GUARDS DID NOT
+
+Pranav moved from a 3S 5200 mAh pack to a **4S 6200 mAh** one. Answered in
+full but NOT acted on, because one item outranks it.
+
+**The motors are labelled 12 V** (`TANK_SPEC.md`: JGB37-3865-520, 45:1, 12 V,
+150 RPM rated). The old pack ran them at 11.28 to 11.58 V in the logs. A 4S
+pack is 14.8 V nominal and **16.8 V fully charged, which is 140% of rated**,
+and free speed scales with voltage. The Hiwonder board's own input rating is
+**not recorded anywhere in this repo** and must be read off the hardware
+before 4S is connected.
+
+**Every voltage guard in the tree is a LOW guard sized for 3S, and there is no
+high guard anywhere:**
+
+```
+   calibrate_2motor.py:228, motor_spin_test.py:65   11.00 V  = 2.75 V/cell on 4S
+   motor_symmetry_test.py:101                       10.00 V  = 2.50 V/cell on 4S
+   measure_coast_3way.py:484                        11.50 V  = 2.88 V/cell on 4S
+```
+
+2.75 V per cell is deep over-discharge that permanently damages LiPo cells,
+and all three would call it fine. A 4S low warning belongs near 14.0 V.
+
+**NO RETRAIN IS NEEDED**, and the reason is the board: it closes its own speed
+loop on encoder feedback and tracks commands to 1% (confirmed four times -
+11.2, 16.7, 16.12b), so more supply voltage means LESS duty for the same
+speed. `max_wheel_radps` 8.18 clamps the ceiling in software, the policy's
+proprioception is `--vel-source encoder` which measures real wheel speed, and
+nothing in the 258 dims is a function of supply voltage. `RAND_BATTERY`
+(0.85, 1.0) scales the ceiling DOWN only, so a 4S pack pins it at 1.0 - the
+safe direction, since the policy never learned to depend on speed it cannot
+get.
+
+What DOES need attention is calibration, not training. `counts_per_radps`
+4.8886 is a *"linear-region fit, commands 5-40"* taken at about 11.7 V; if the
+loop does not fully absorb the change, every commanded speed is scaled by a
+constant and no log would name it. `FALL_TAU_S` 0.2609 is untouched - coasting
+is motors-off and voltage is irrelevant. The deadband (17.1's 84% at one
+count, 16.7's 28% at diff 2) should IMPROVE with more torque at low duty,
+which moves the real tank toward the linearity the sim already assumes. And
+a heavier pack may move the pressure centre, which is `S.BODY_OFFSET_X_M`
+-0.0325 (14.9); the 360 deg pivot-marker test says whether it did.
+
+### 26.6 VERIFIED
+
+`run_all_tests.py` **14 passed, 0 failed**, 3 skipped, including
+`test_cloud_map.py` with the 8 new liveness checks and `test_frontend.py`
+running the real `app.js` under node. All 5 `sim/tests` pass.
+`verify_fixlists.py` reaches **161 checks** and then hits 26.4 item 1.
+
+**NOT verified: nothing has been driven.** The whole finding is from the real
+`CloudMap` class and the real publish path on this Jetson.

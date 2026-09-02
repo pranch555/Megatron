@@ -383,6 +383,20 @@ body {
 .goalbar.bad { box-shadow: var(--lift), inset 0 0 0 1px var(--halt); }
 .goalbar.bad strong { color: var(--halt); }
 
+/* The crop controls, in the opposite corner from .cloudbar so a confirm bar
+ * appearing between them never lands on top of either. Only ever visible in
+ * Cloud view. */
+.cropbar {
+  position: absolute; z-index: 3;
+  right: 16px; bottom: 64px;
+  display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+  justify-content: flex-end;
+  max-width: calc(100% - 32px);
+}
+.cropbar[hidden] { display: none; }
+.cropbar .chip[disabled] { opacity: .45; cursor: default; }
+.cropbar .chip[disabled]:hover { background: var(--pane); color: var(--ink-dim); }
+
 /* ------------------------------------------------------------------ rail */
 
 /* Not a slab with dividers: a column of separate floating cards, with the
@@ -451,6 +465,18 @@ kbd {
   box-shadow: 0 6px 18px rgba(143, 176, 255, .26);
 }
 .btn.go:hover { background: #a3beff; }
+
+/* Delete is not GO. Same shape, a warm colour rather than the accent, because
+ * the two confirm bars are otherwise identical and one of them destroys data.
+ * NOT --halt: that token says "ESTOP. Nothing else." right where it is
+ * defined, and a red that means two things means neither. */
+.btn.danger {
+  background: var(--low); color: #2a1608;
+  border-color: transparent; font-weight: 600;
+  min-width: 82px;
+  box-shadow: 0 6px 18px rgba(232, 154, 107, .24);
+}
+.btn.danger:hover { filter: brightness(1.08); }
 
 .btn.is-on {
   background: var(--accent); color: var(--accent-in); border-color: transparent;
@@ -649,6 +675,10 @@ input[type="range"]::-moz-range-thumb {
   .cloudbar .slider-chip { flex: 1; min-width: 0; }
   .cloudbar .slider-chip input[type="range"] { width: 100%; min-width: 40px; }
   .cloudbar #cloud-count { display: none; }
+  /* Two bars along one phone-width bottom edge would collide, so the crop
+     controls sit above the view controls rather than beside them. */
+  .cropbar { left: 10px; right: 10px; bottom: 58px; gap: 6px; flex-wrap: nowrap;
+             justify-content: flex-start; }
 
   .legend { display: none; }
   .padwrap { justify-content: space-around; }
@@ -662,3 +692,20 @@ input[type="range"]::-moz-range-thumb {
   .rail { max-height: none; width: 300px; }
   .rail[data-show="map"] { max-height: none; }
 }
+
+/* -- cloud liveness -------------------------------------------------------
+   The console could not previously distinguish "the robot has nothing new to
+   show" from "the link is dead" from "the cloud hit its cap and will never
+   publish again", because all three look like silence on the map channel.
+   Three states, three colours, and the dot blinks in step with the scan
+   counter so liveness is visible without reading the text. */
+.live { display: inline-flex; align-items: center; gap: .4em; }
+.livedot { width: .6em; height: .6em; border-radius: 50%;
+           background: currentColor; opacity: .35;
+           transition: opacity .12s linear; }
+.live.beat .livedot { opacity: 1; }
+.live-ok   { color: #34d17a; }
+.live-idle { color: #9aa4b2; }
+.live-warn { color: #e8b339; }
+.live-bad  { color: #ef5f5f; }
+.live-bad .livedot, .live-warn .livedot { opacity: 1; }

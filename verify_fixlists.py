@@ -479,8 +479,6 @@ def _pivot_diff(counts):
     return float(_d.wr - _d.wl)
 
 
-
-
 def _delivered(counts):
     """Achieved / QUANTISED-command, the honest denominator."""
     q = 2 * S.YAW_GAIN * (counts / S.COUNTS_PER_RADPS)
@@ -669,7 +667,6 @@ check("17.6", "and the windowed read is long enough to beat the board's "
       MB.MotorBridge.SPEED_WINDOW_S >= 0.10,
       f"{MB.MotorBridge.SPEED_WINDOW_S*1000:.0f} ms; per tick 17.3% of "
       f"reads showed BOTH tracks stopped during a pivot that delivered 96%")
-
 
 
 class _DriveableBridge:
@@ -1777,6 +1774,129 @@ check("25.3", "and a RESET env does not sweep a line from its previous room",
       "the midpoint between the pre-reset pose and the current one must "
       "survive; without invalidating the stored pose, every reset would "
       "erase a corridor across the new room")
+
+
+# ===========================================================================
+head("26.1  cropping the cloud, and the free camera")
+# ===========================================================================
+
+# THE MUTATION TEST FIRST, because CLAUDE.md 22.10 defect 5 records exactly
+# this check being a grep in python's clothing: a one-sided `>=` on a tuning
+# constant passed while the constant was set to a value that made the feature
+# structurally impossible. So every check below exercises BEHAVIOUR on both
+# sides - a cut that must bite and a cut that must not.
+
+_cm_x = _CM.CloudMap(res=0.10, min_hits=1)
+_room = _np.array([[x, 0.5, 0.30] for x in _np.arange(0.0, 1.0, 0.05)], _np.float32)
+_hall = _np.array([[x, 0.5, 0.30] for x in _np.arange(3.0, 4.0, 0.05)], _np.float32)
+_cm_x.add(_room); _cm_x.add(_hall)
+_n0 = _cm_x.count
+_cm_x.cut([[-1.0, 0.0, 0.0, 2.5]])                  # delete x >= 2.5
+_n1 = _cm_x.count
+for _ in range(6):
+    _cm_x.add(_hall)                                # the door is still open
+_n2 = _cm_x.count
+check("26.1", "a cut deletes its region AND keeps deleting it as new scans "
+      "arrive",
+      _n0 == 20 and _n1 == 10 and _n2 == 10,
+      f"{_n0} mapped, {_n1} after the cut, {_n2} after six more scans of the "
+      f"cut region. Deleting once would be undone by the next scan, because "
+      f"the door that let the LiDAR see the hallway is still open")
+
+_cm_x.add(_room)
+check("26.1", "and it leaves everything outside it alone",
+      _cm_x.count == 10 and float(_cm_x.points()[:, 0].max()) < 2.5,
+      "the half the operator meant to keep is the half a sign error takes")
+
+_before = (_cm_x.count, _cm_x.epoch, len(_cm_x.cuts()))
+_pv = _cm_x.cut([[1.0, 0.0, 0.0, -0.2]], preview=True)
+check("26.1", "preview counts without deleting anything",
+      _pv["removed"] > 0
+      and (_cm_x.count, _cm_x.epoch, len(_cm_x.cuts())) == _before,
+      "a pyramid dragged at the wrong angle can span the room, and the count "
+      "in front of the operator is the only guard that does not depend on "
+      "them being careful - no undo brings a deleted point back")
+
+_e0 = _cm_x.epoch
+_cm_x.undo_cut()
+_cm_x.add(_hall)
+check("26.1", "lifting a cut lets the LiDAR refill the space, and bumps the "
+      "epoch so every console re-sends",
+      _cm_x.count == 20 and _cm_x.epoch == _e0 + 1,
+      f"{_cm_x.count} voxels, epoch {_cm_x.epoch}. The points are not "
+      "restored - nothing could - the region simply stops being filtered")
+
+_bad = 0
+for _p in ([[0.0, 0.0, 0.0, -1.0]],                 # a zero normal
+           [[1.0, 0.0, 0.0, float("nan")]],         # NaN
+           [[1.0, 0.0, 0.0]],                       # not a plane
+           [], "everything",
+           [[1.0, 0.0, 0.0, 0.0]] * (_CM.MAX_PLANES + 1)):
+    try:
+        _cm_x.cut(_p)
+    except ValueError:
+        _bad += 1
+    except Exception:                                           # noqa: BLE001
+        pass
+check("26.1", "and every malformed cut is REFUSED by name rather than reaching "
+      "numpy", _bad == 6 and _cm_x.count == 20,
+      f"{_bad} of 6 refused, map still {_cm_x.count} voxels. A zero normal is "
+      "either 'every point' or 'no point' depending only on the sign of d, "
+      "which is the difference between a no-op and deleting the room")
+
+# THE LAYER BOUNDARY. This is the claim that makes cropping safe at all, and
+# it is checked by running the sensing path rather than by reading it.
+from ray_extractor_v2 import OccupancyGridV2 as _OG2, BAND_Z_MIN as _BZ0, BAND_Z_MAX as _BZ1
+_scan = _np.array([[1.2, y, 0.20] for y in _np.arange(-0.6, 0.62, 0.02)], _np.float32)
+_g_a, _g_b = _OG2(z_min=_BZ0, z_max=_BZ1), _OG2(z_min=_BZ0, z_max=_BZ1)
+_cm_p = _CM.CloudMap(res=0.05, min_hits=1)
+_cm_p.cut([[0.0, 0.0, 0.0, -0.001]])                # crop the ENTIRE cloud away
+for _ in range(6):
+    _cm_p.add(_scan)
+    _g_a.update(_scan, (0.0, 0.0), 0.0)
+    _g_b.update(_scan, (0.0, 0.0), 0.0)
+check("26.1", "a crop cannot reach the driving map: the cloud is empty and the "
+      "occupancy grid is untouched",
+      _cm_p.count == 0 and _np.array_equal(_g_a.codes(), _g_b.codes())
+      and int((_g_a.codes() == 2).sum()) > 0,
+      "cloud_map.py is display only and NOTHING steers on it, so cropping can "
+      "make the console show less and can never make the robot see less. The "
+      "tool for bounding where it may drive is the geofence")
+
+check("26.1", "the console is told the cut budget by the ROBOT rather than "
+      "typing its own",
+      _CN.cloud_caps(_cm_p)["max_cuts"] == _CM.MAX_CUTS
+      and _CN.cloud_caps(_cm_p)["max_cut_planes"] == _CM.MAX_PLANES,
+      "same rule as every other constant on that page")
+
+_hdr_x = _cm_x.delta(0)[1]
+check("26.1", "and every cloud frame carries the cut list, not just the ack of "
+      "the console that made the cut",
+      isinstance(_hdr_x.get("cuts"), list),
+      "a second console showing an uncropped room that the robot is actively "
+      "cropping would be a view that looks authoritative and is not")
+
+# The camera. The whole of it is checked by tests/js_camera.mjs under node,
+# which the Jetson does not have; what CAN be checked anywhere is that the
+# limits which used to constrain it are gone from the source, and that the
+# one basis function every consumer reads exists.
+_app = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "web", "app.js")).read()
+check("26.1", "the cloud camera derives one basis and every consumer reads it",
+      _app.count("function camBasis(") == 1
+      and _app.count("camBasis()") >= 4
+      and "function screenRay(" in _app,
+      "the projection matrix, the tap-to-goal ray and the crop planes all come "
+      "off camBasis; a second derivation is how an overlay ends up drawn "
+      "somewhere the points are not")
+check("26.1", "and the 89-degree pitch clamp that the old up vector needed is "
+      "gone",
+      "PITCH_MAX" not in _app and "PITCH_MIN" not in _app
+      and "cam.pitch = gesture.pitch0 + dy * 0.006;" in _app,
+      "the limit existed because m4LookAt built its basis from world +Z, which "
+      "degenerates when the view direction IS world +Z. camBasis builds it "
+      "from the orbit angles, so the pitch can simply wrap")
+
 
 print("\n" + "=" * 74)
 if FAILED:

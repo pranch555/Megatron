@@ -28,7 +28,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
-from cloud_map import (EPOCH_STRIDE, CloudMap, decode_vox16)   # noqa: E402
+from cloud_map import (EPOCH_STRIDE, MAX_CUTS, MAX_PLANES,      # noqa: E402
+                       CloudMap, decode_vox16)
 
 FAILED = []
 
@@ -404,6 +405,271 @@ def test_server_cursor():
     cloud.close()
 
 
+def test_cuts():
+    print("\n11. cropping: a cut is a VOLUME, and it stays in force")
+    cm = CloudMap(res=0.10, min_hits=1)
+
+    # A wall the operator wants, and a "hallway" through an open door that
+    # they do not: two clumps, 3 m apart, at the same height.
+    room = _grid(*[[x, 0.5, 0.30] for x in np.arange(0.0, 1.0, 0.05)])
+    hall = _grid(*[[x, 0.5, 0.30] for x in np.arange(3.0, 4.0, 0.05)])
+    cm.add(room)
+    cm.add(hall)
+    check("the room and the hallway are both mapped", cm.count == 20,
+          str(cm.count))
+
+    # Everything with x >= 2.5, as one half-space: -x + 2.5 <= 0.
+    HALL = [[-1.0, 0.0, 0.0, 2.5]]
+
+    pre = cm.cut(HALL, preview=True)
+    check("preview counts what would go", pre["removed"] == 10,
+          str(pre["removed"]))
+    check("and changes absolutely nothing",
+          cm.count == 20 and cm.epoch == 0 and not cm.cuts(),
+          f"count {cm.count}, epoch {cm.epoch}, cuts {len(cm.cuts())}")
+    check("and measures the box it would clear",
+          pre["box"] is not None and abs(pre["box"][0] - 3.0) < 1e-6
+          and abs(pre["box"][3] - 4.0) < 1e-6, str(pre["box"]))
+
+    out = cm.cut(HALL)
+    check("the cut removes exactly the hallway", out["removed"] == 10
+          and cm.count == 10, f"{out['removed']} removed, {cm.count} left")
+    xs = cm.points()[:, 0]
+    check("and nothing on the room's side of it", float(xs.max()) < 2.5,
+          f"max x {xs.max():.2f}")
+    check("the epoch bumps, so every console re-sends rather than splicing",
+          cm.epoch == 1, str(cm.epoch))
+
+    # THE HALF THAT MATTERS. The door is still open, so the LiDAR keeps
+    # returning the hallway; a cut that only deleted points once would be
+    # undone by the very next scan.
+    for _ in range(5):
+        cm.add(hall)
+    check("and the LiDAR cannot put it back while the cut stands",
+          cm.count == 10, str(cm.count))
+    check("nor can it accumulate hits towards coming back",
+          cm.stats()["tracked"] == 10, str(cm.stats()["tracked"]))
+
+    # ONE PREDICATE, TWO PLACES. The rebuild of what is already published and
+    # the filter on incoming scans have to agree at the voxel, or a cut keeps
+    # a rim of points alive along its own boundary and looks like a cut that
+    # nearly worked. Re-adding the WHOLE cloud must change nothing at all.
+    n_before = cm.count
+    cm.add(np.concatenate([room, hall]))
+    check("re-scanning the whole room changes nothing either way",
+          cm.count == n_before, f"{cm.count} vs {n_before}")
+
+    # A cut on a boundary is the case that separates the two geometries: this
+    # plane runs through the middle of a voxel column rather than between two.
+    cm2 = CloudMap(res=0.10, min_hits=1)
+    line = _grid(*[[x, 0.0, 0.30] for x in np.arange(0.0, 1.0, 0.02)])
+    cm2.add(line)
+    n_all = cm2.count
+    cm2.cut([[-1.0, 0.0, 0.0, 0.55]])          # keep x < 0.55
+    kept = cm2.count
+    cm2.add(line)
+    check("a plane cutting mid-voxel is stable under a re-scan",
+          cm2.count == kept and 0 < kept < n_all,
+          f"{cm2.count} vs {kept} of {n_all}")
+
+    # Clearing the CLOUD keeps the crops - an operator who cropped the open
+    # doorway wants it cropped in the next room build too.
+    cm.clear()
+    cm.add(np.concatenate([room, hall]))
+    check("Forget the cloud keeps the crops", cm.count == 10, str(cm.count))
+    check("and the crop list survives with it", len(cm.cuts()) == 1)
+
+    # Undo. It does NOT restore points; it stops the filter, and the LiDAR
+    # fills the space in again.
+    e0 = cm.epoch
+    cm.undo_cut()
+    check("undo lifts the cut and bumps the epoch",
+          not cm.cuts() and cm.epoch == e0 + 1, f"epoch {cm.epoch}")
+    check("but does not conjure the points back", cm.count == 10, str(cm.count))
+    cm.add(hall)
+    check("the LiDAR refills the space once the cut is gone",
+          cm.count == 20, str(cm.count))
+
+    # The cut list rides the wire, on every frame, so a console that did not
+    # make the crop still knows the room is cropped.
+    cm.cut(HALL)
+    hdr = cm.delta(0)[1]
+    check("the frame header carries the cut list",
+          len(hdr["cuts"]) == 1 and hdr["cuts"][0]["removed"] == 10,
+          str(hdr["cuts"]))
+    check("with the planes normalised, so d is a distance in metres",
+          abs(np.linalg.norm(hdr["cuts"][0]["planes"][0][:3]) - 1.0) < 1e-9)
+
+    # A cut that removes nothing is still a cut, and still bumps the epoch:
+    # it filters what arrives later, and every console has to be told.
+    e1 = cm.epoch
+    empty = cm.cut([[0.0, 0.0, -1.0, 50.0]])        # only z >= 50 m: nothing
+    check("a cut that removes nothing is still recorded and announced",
+          empty["removed"] == 0 and len(cm.cuts()) == 2 and cm.epoch == e1 + 1,
+          f"{empty['removed']}, {len(cm.cuts())} cuts, epoch {cm.epoch}")
+
+    cm.clear_cuts()
+    check("clear lifts every one of them", not cm.cuts())
+    _raises(cm.clear_cuts, "clearing nothing is refused, not silently fine")
+    _raises(cm.undo_cut, "undoing nothing is refused too")
+
+
+def test_cut_validation():
+    print("\n12. a malformed cut is REFUSED, because a cut deletes")
+    cm = CloudMap(res=0.10, min_hits=1)
+    cm.add(_grid(*[[x, 0.0, 0.3] for x in np.arange(0, 2, 0.05)]))
+
+    # A zero normal is not a plane. Left alone it is either "every point" or
+    # "no point" depending only on the sign of d, which is the difference
+    # between a no-op and deleting the room.
+    _raises(lambda: cm.cut([[0.0, 0.0, 0.0, -1.0]]), "a zero normal is refused")
+    _raises(lambda: cm.cut([[1.0, 0.0, 0.0, float("nan")]]),
+            "a NaN coefficient is refused")
+    _raises(lambda: cm.cut([[1.0, 0.0, 0.0]]), "a 3-vector is refused")
+    _raises(lambda: cm.cut([]), "an empty plane list is refused")
+    _raises(lambda: cm.cut("everything"), "a non-numeric plane list is refused")
+    _raises(lambda: cm.cut([[1.0, 0.0, 0.0, 0.0]] * (MAX_PLANES + 1)),
+            f"more than {MAX_PLANES} planes is refused")
+    check("and none of it touched the map", cm.count == 20 and cm.epoch == 0,
+          f"count {cm.count}, epoch {cm.epoch}")
+
+    # The cut budget is a real limit and it says so rather than silently
+    # dropping the oldest.
+    for i in range(MAX_CUTS):
+        cm.cut([[0.0, 0.0, -1.0, 100.0 + i]])         # z >= 100 m: nothing
+    check(f"{MAX_CUTS} cuts fit", len(cm.cuts()) == MAX_CUTS)
+    _raises(lambda: cm.cut([[0.0, 0.0, -1.0, 900.0]]),
+            "and the next one is refused by name")
+
+    # Through the controller, which is the path the console actually uses.
+    import control_node_v3 as cn
+
+    class _Src:
+        pose = (0.0, 0.0, 0.0)
+        t_odom = t_cloud = 0.0
+        def poll(self): pass
+        def take_cloud(self): return None
+        def shutdown(self): pass
+
+    class _Act:
+        def set_wheel_speeds(self, wl, wr): pass
+        def stop(self): return True
+
+    c2 = CloudMap(res=0.10, min_hits=1)
+    c2.add(_grid(*[[x, 0.0, 0.3] for x in np.arange(0, 2, 0.05)]))
+    ctl = cn.TankController(_Src(), _Act(), None, cloud_map=c2)
+    ack = ctl._handle({"cmd": "cut_cloud", "planes": [[-1, 0, 0, 1.0]],
+                       "preview": True})
+    check("cut_cloud previews through the controller",
+          ack.ok and ack.data["removed"] == 10 and c2.count == 20,
+          f"{ack.ok} {ack.data.get('removed')} count {c2.count}")
+    ack = ctl._handle({"cmd": "cut_cloud", "planes": [[-1, 0, 0, 1.0]]})
+    check("and commits", ack.ok and c2.count == 10, f"{ack.ok} {c2.count}")
+    ack = ctl._handle({"cmd": "cut_cloud", "planes": [[0, 0, 0, 1]]})
+    check("a bad plane comes back as a refusal with a reason, not a crash",
+          ack.ok is False and "normal" in (ack.reason or ""), str(ack.reason))
+    ack = ctl._handle({"cmd": "undo_cut"})
+    check("undo_cut works through the controller",
+          ack.ok and not c2.cuts(), str(ack.reason))
+
+    off = cn.TankController(_Src(), _Act(), None, cloud_map=None)
+    for name in ("cut_cloud", "undo_cut", "clear_cuts"):
+        check(f"{name} is refused when the cloud layer is off",
+              off._handle({"cmd": name, "planes": [[1, 0, 0, 0]]}).ok is False)
+
+    # The cap the console draws its budget from comes from the ROBOT.
+    caps = cn.cloud_caps(c2)
+    check("caps carry the cut limits, so the page types neither",
+          caps["max_cuts"] == MAX_CUTS and caps["max_cut_planes"] == MAX_PLANES,
+          str(caps))
+    c2.close()
+
+
+def _raises(fn, name):
+    try:
+        fn()
+    except ValueError:
+        check(name, True)
+        return
+    except Exception as exc:                                    # noqa: BLE001
+        check(name, False, f"raised {type(exc).__name__}: {exc}")
+        return
+    check(name, False, "no refusal")
+
+
+def test_liveness_is_observable():
+    """The freeze must be visible on a channel that KEEPS TRANSMITTING.
+
+    This is the whole fix for "the console map stops updating and I cannot
+    tell why". Three things had to be true at once for that to be
+    unreadable, and each half is asserted here:
+
+      1. a caught-up client gets None from delta(), so the MAP channel goes
+         silent - which is byte-identical to a dead link
+      2. a FULL cloud publishes nothing new, forever, and evicts nothing
+      3. nothing anywhere reported either fact
+
+    Both directions are tested, per CLAUDE.md 16.12: a healthy cloud must
+    report healthy, or the operator learns to ignore the indicator.
+    """
+    # -- 1. the map channel goes SILENT when there is nothing new -----------
+    cm = CloudMap(res=0.1, min_hits=1)
+    cm.add(_grid((0.0, 0.0, 0.3), (0.2, 0.0, 0.3)))
+    first = cm.delta(0)
+    check("delta ships a first frame", first is not None)
+    rev = first[0]
+    check("and then returns None to a caught-up client",
+          cm.delta(rev) is None,
+          "this is WHY liveness cannot ride the map channel: a cloud with "
+          "nothing new sends nothing, and silence is indistinguishable from "
+          "a dead link, a crashed worker, or a stopped LiDAR")
+
+    # -- 2. a full cloud is frozen, permanently ----------------------------
+    full = CloudMap(res=0.1, min_hits=1, max_voxels=40)
+    rng = np.random.default_rng(7)
+    blob = np.column_stack([rng.uniform(0, 5, 4000), rng.uniform(0, 5, 4000),
+                            rng.uniform(0.1, 1.0, 4000)]).astype(np.float32)
+    full.add(blob)
+    check("a cloud at its cap reports full", full.stats()["full"] is True,
+          f"{full.count} of {full.max_voxels}")
+    before = full.count
+    fresh = np.column_stack([rng.uniform(20, 21, 2000), rng.uniform(20, 21, 2000),
+                             rng.uniform(0.1, 0.5, 2000)]).astype(np.float32)
+    for _ in range(20):
+        full.add(fresh)
+    check("and publishes NOTHING new, however long it looks",
+          full.count == before,
+          f"20 scans of brand new geometry added {full.count - before} voxels. "
+          "CloudMap is append-only and evicts nothing, so this is permanent - "
+          "the robot keeps seeing and the console is never told again")
+    check("while the drop counter names why", full.dropped > 0,
+          "`dropped` climbing with `voxels` pinned at the cap is the "
+          "signature, and it was computed every scan and thrown away")
+
+    # -- 3. the node surfaces both, and says nothing when there is no cloud --
+    import control_node_v3 as CN
+    health = CN.TankController._cloud_health
+
+    class _WithCloud:
+        cloud = full
+
+    class _NoCloud:
+        cloud = None
+
+    h = health(_WithCloud())
+    check("_cloud_health reports the freeze",
+          h is not None and h["full"] is True and h["drop"] > 0
+          and h["cap"] == full.max_voxels, f"{h}")
+    check("and reports a HEALTHY cloud as healthy",
+          health(type("_H", (), {"cloud": cm})())["full"] is False,
+          "an indicator that cries wolf on a working cloud trains the "
+          "operator to ignore it, which is worse than no indicator")
+    check("and is None when the cloud layer is off (--no-cloud)",
+          health(_NoCloud()) is None,
+          "None is a real answer and the console renders it as one; a zero "
+          "would read as a cloud that is running and seeing nothing")
+
+
 def main() -> int:
     print("=" * 68)
     print("cloud map: the LiDAR's own layer")
@@ -418,6 +684,9 @@ def main() -> int:
     test_worker_thread()
     test_policy_is_untouched()
     test_server_cursor()
+    test_cuts()
+    test_cut_validation()
+    test_liveness_is_observable()
     print("\n" + "=" * 68)
     if FAILED:
         print(f"{len(FAILED)} FAILED:")

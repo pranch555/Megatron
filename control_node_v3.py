@@ -47,7 +47,9 @@ import numpy as np
 
 import world_planner as wp
 import sensor_fan as FAN
-from cloud_map import CloudMap, VOXEL_M as CLOUD_VOXEL_M
+from cloud_map import (CloudMap, MAX_CUTS as CLOUD_MAX_CUTS,
+                       MAX_PLANES as CLOUD_MAX_PLANES,
+                       VOXEL_M as CLOUD_VOXEL_M)
 from stall_watch import Escape, StallWatch
 from ray_extractor_v2 import (BAND_Z_MAX, BAND_Z_MIN, N_RAYS, RAY_MAX,
                               OccupancyGridV2, LOW_ENABLED_DEFAULT)
@@ -238,6 +240,17 @@ PUBLISH_HZ = 10.0
 # DECAY are shared with the sim (CLAUDE.md 13.2); a policy trained on instant
 # confirmation never learns the appearance lag every real obstacle has.
 MAP_CACHE_HZ = 5.0
+# CLOUD TELEMETRY RATE. The cloud layer had NO telemetry of any kind:
+# CloudMap.stats() reports voxels, dropped, scans, scans_dropped and full, and
+# none of it was ever logged or shipped. That is why "the console map stops
+# updating" could not be read off any drive log - the one counter that says
+# the cap is full (`dropped` climbing while `voxels` sits at max_voxels) was
+# computed every scan and thrown away. Same lesson as `vsrc` (CLAUDE.md 17.3)
+# and `tms` (20.24): a fault nothing records survives for months.
+#
+# 1 Hz as an EVENT, not a per-step field. These logs already reach 778 MB for
+# a single session, so nine more numbers at 50 Hz is not free.
+CLOUD_LOG_HZ = 1.0
 HERE = os.path.dirname(os.path.abspath(__file__))
 MAP_DIR = os.path.join(HERE, "maps")
 
@@ -437,6 +450,7 @@ class TankController:
         next_t = time.monotonic()
         next_pub = 0.0
         next_map = 0.0
+        next_cloudlog = 0.0
         prev_xy: Optional[Tuple[float, float]] = None
         prev_t: Optional[float] = None
         prev_yaw = 0.0
@@ -692,6 +706,10 @@ class TankController:
                 if now >= next_map:
                     next_map = now + 1.0 / MAP_CACHE_HZ
                     self._refresh_map_cache()
+                if self.cloud is not None and now >= next_cloudlog:
+                    next_cloudlog = now + 1.0 / CLOUD_LOG_HZ
+                    if self.logger:
+                        self.logger.event("cloud", **self._cloud_health())
                 self._stage["log"] = _t2 - _t
                 self._stage["pub"] = _mark() - _t2
                 # the whole iteration, so the stages can be read as shares
@@ -745,6 +763,32 @@ class TankController:
             return None
         return {"retry": br.write_retries, "trunc": br.write_truncated,
                 "fail": br.write_failures, "err": br.write_errors}
+
+    def _cloud_health(self):
+        """CloudMap counters, or None when the cloud layer is off.
+
+        `full` is the one that matters and it is a CLIFF, not a slope: at
+        `voxels == max_voxels` the map stops publishing new geometry
+        permanently - measured, 30 scans of a brand new obstacle directly
+        ahead published zero voxels - because CloudMap is append-only and
+        evicts nothing. Everything the robot sees after that point is
+        invisible to the console with no error anywhere.
+
+        `scans_dropped` separates that from the other way the display can
+        stall: the worker's mailbox holds one scan, so a worker that cannot
+        keep up silently discards. Measured at 7-18 ms per scan against a
+        100 ms scan interval, so it should stay at zero - which is exactly
+        why it is worth logging, since a nonzero value means something
+        changed.
+        """
+        c = getattr(self, "cloud", None)
+        if c is None:
+            return None
+        st = c.stats()
+        return {"vox": st["voxels"], "drop": st["dropped"],
+                "scans": st["scans"], "sdrop": st["scans_dropped"],
+                "cuts": st["cuts"], "full": bool(st["full"]),
+                "cap": c.max_voxels}
 
     # -- velocity -----------------------------------------------------------
 
@@ -1102,6 +1146,22 @@ class TankController:
                          "rotation_deg": round(math.degrees(self._scan.rotation), 1),
                          "coverage": round(self._scan.coverage, 3),
                          "target": self._scan.coverage_target})
+        # CLOUD LIVENESS, on the STATE channel rather than the map channel,
+        # and the distinction is the whole point. `CloudMap.delta` returns
+        # None when a client has seen everything, so a cloud that has stopped
+        # growing sends NO map frames at all - and on the wire that is
+        # byte-identical to a dead link, a crashed worker, or a LiDAR that has
+        # stopped publishing. The console could not tell those apart, which is
+        # why "it stopped updating" was unreadable.
+        #
+        # The state snapshot ships at STATE_HZ unconditionally, so `scans`
+        # ticking here is positive proof the robot is still folding scans even
+        # while `vox` stands still. The two together name the fault:
+        #
+        #   scans ticking, vox growing     healthy
+        #   scans ticking, vox static      nothing NEW in view, or `full`
+        #   scans static                   the worker or the LiDAR stopped
+        snap["cloud"] = self._cloud_health()
         self.snapshots.publish(snap)
 
     def _publish_boot(self, note: str) -> None:
@@ -1238,6 +1298,8 @@ class TankController:
             self.cloud.clear()
             self._note = "point cloud cleared"
             return Ack(True, name)
+        if name in ("cut_cloud", "undo_cut", "clear_cuts"):
+            return self._cmd_cloud_cut(name, cmd)
         if name == "import_cloud":
             return self._cmd_import_cloud(cmd)
 
@@ -1307,6 +1369,42 @@ class TankController:
         return Ack(True, "load_map",
                    data={"name": name, "coverage": round(world.coverage(), 3),
                          "meta": meta, "config": self.cfg.snapshot()})
+
+    def _cmd_cloud_cut(self, name: str, cmd: Dict[str, Any]) -> Ack:
+        """Crop the LOOK-AT map. See cloud_map.py's note beside MAX_CUTS.
+
+        This touches nothing the tank drives on. The cloud layer is display
+        only - `world_map.WorldMap` is what the wavefront routes on and the
+        geofence is what bounds where it may go - so a cut can make the
+        console show less, and can never make the robot see less. Anyone
+        reaching for this to keep the tank out of a doorway wants
+        `set_geofence`.
+        """
+        if self.cloud is None:
+            return Ack(False, name, reason="the cloud layer is off (--no-cloud)")
+        try:
+            if name == "cut_cloud":
+                preview = bool(cmd.get("preview", False))
+                out = self.cloud.cut(cmd.get("planes"), preview=preview)
+            elif name == "undo_cut":
+                out = self.cloud.undo_cut()
+            else:
+                out = self.cloud.clear_cuts()
+        except ValueError as exc:
+            return Ack(False, name, reason=str(exc))
+        # A drive log has to be able to say the picture was cropped. Half the
+        # faults in this project's history were found by reading a log months
+        # later, and "the cloud looks wrong past the doorway" is unreadable
+        # without knowing an operator cut it.
+        if self.logger and not out.get("preview"):
+            self.logger.event("cloud_cut", action=name,
+                              removed=int(out.get("removed", 0)),
+                              lifted=int(out.get("lifted", 0)),
+                              cuts=len(out.get("cuts", [])),
+                              box=out.get("box"))
+        if not out.get("preview"):
+            self._note = f"cloud {name}: {len(out.get('cuts', []))} cut(s) active"
+        return Ack(True, name, data=out)
 
     def _cmd_import_cloud(self, cmd: Dict[str, Any]) -> Ack:
         """Fold a surveyed room in. This is the 'I already have the whole room
@@ -1467,7 +1565,10 @@ def cloud_caps(cloud: Optional[CloudMap]) -> Dict[str, Any]:
     return {"enabled": True, "voxel_m": cloud.res,
             "z_min_m": cloud.z_min, "z_max_m": cloud.z_max,
             "max_range_m": cloud.max_range_m,
-            "min_hits": cloud.min_hits, "max_voxels": cloud.max_voxels}
+            "min_hits": cloud.min_hits, "max_voxels": cloud.max_voxels,
+            # The console draws a cut budget and must not type its own limit:
+            # same rule as every other constant on that page.
+            "max_cuts": CLOUD_MAX_CUTS, "max_cut_planes": CLOUD_MAX_PLANES}
 
 
 # ---------------------------------------------------------------------------

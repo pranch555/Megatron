@@ -151,7 +151,28 @@ understand what the tank is thinking.
 {"cmd": "save_map",     "name": "lab"}
 {"cmd": "load_map",     "name": "lab"}
 {"cmd": "clear_map"}
+{"cmd": "clear_cloud"}
+{"cmd": "cut_cloud",    "planes": [[a, b, c, d], ...], "preview": true}
+{"cmd": "undo_cut"}
+{"cmd": "clear_cuts"}
 ```
+
+`cut_cloud` crops the **display** point cloud and nothing else. A voxel is
+inside the cut when `a*x + b*y + c*z + d <= 0` holds for every plane, which is
+what a rectangle dragged on the console's 3-D view produces (four side planes
+plus a near plane through the eye). The cut is a VOLUME and it stays in force:
+deleting the points once would be undone by the next scan, since the door that
+let the LiDAR see the hallway is still open.
+
+`"preview": true` counts and measures without changing anything, and the
+console asks for that first - a frustum dragged at the wrong angle can span the
+whole room, and the count is the only guard that does not depend on the
+operator being careful. `undo_cut` lifts a cut but **does not put the points
+back**; nothing could, they were deleted. It lets the LiDAR fill the space in
+again if it looks there.
+
+Nothing steers on the cloud layer (`cloud_map.py`), so no cut can make the tank
+drive into anything. The tool for bounding where it may go is `set_geofence`.
 
 `drive` takes `(v, w)` in the same units the policy outputs, so manual and
 autonomous commands go down an **identical path** below the arbiter: the same

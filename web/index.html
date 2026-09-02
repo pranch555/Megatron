@@ -98,12 +98,22 @@
     <div id="cloud-bar" class="cloudbar" hidden>
       <button id="cloud-top" class="chip" type="button">Top</button>
       <button id="cloud-side" class="chip" type="button">Side</button>
+      <!-- Roll is reachable now (ctrl-drag, two-finger twist), so there has
+           to be one button that puts the horizon back. -->
+      <button id="cloud-level" class="chip" type="button">Level</button>
+      <button id="cloud-crop" class="chip" type="button"
+              aria-pressed="false">Crop</button>
       <label class="chip slider-chip">
         <span>Ceiling</span>
         <input id="cloud-ceil" type="range" min="10" max="400" value="400" step="5">
         <output id="cloud-ceil-out">-</output>
       </label>
       <span id="cloud-count" class="chip flat">-</span>
+      <!-- LIVENESS. A cloud that has stopped growing sends no map
+           frames at all, so silence on the wire is indistinguishable
+           from a dead link. This rides the state channel instead and
+           says which of the two it is. -->
+      <span id="cloud-live" class="chip flat live"><i class="livedot"></i><span id="cloud-live-txt">-</span></span>
     </div>
 
     <div id="map-legend" class="overlay-bl legend" aria-hidden="true">
@@ -126,6 +136,25 @@
     </div>
 
     <div id="scalebar" class="scalebar" aria-hidden="true"><span></span><b>1 m</b></div>
+
+    <!-- Cropping deletes points and no undo brings one back, so the count
+         goes in front of the operator before anything happens. Same shape as
+         the goal bar, deliberately: a confirm bar is a confirm bar. -->
+    <div id="cutbar" class="goalbar" hidden>
+      <div class="goalbar-text">
+        <strong id="cutbar-title">Delete these points?</strong>
+        <span id="cutbar-sub"></span>
+      </div>
+      <button id="cutbar-cancel" class="btn ghost" type="button">Cancel</button>
+      <button id="cutbar-go" class="btn danger" type="button">Delete</button>
+    </div>
+
+    <div id="crop-bar" class="cropbar" hidden>
+      <span id="crop-count" class="chip flat">no crops</span>
+      <button id="crop-undo" class="chip" type="button" disabled>Undo crop</button>
+      <button id="crop-clear" class="chip" type="button" disabled>Clear crops</button>
+      <button id="crop-done" class="chip" type="button">Done</button>
+    </div>
 
     <div id="goalbar" class="goalbar" hidden>
       <div class="goalbar-text">
@@ -248,12 +277,27 @@
       <label class="check">
         <input id="cloud-follow" type="checkbox" checked><span>Keep the tank centred</span>
       </label>
+      <button id="crop-start" class="btn ghost wide" type="button">Crop the cloud</button>
+      <p class="hint" id="crop-hint">-</p>
       <button id="cloud-clear" class="btn ghost wide" type="button">Forget the cloud</button>
       <p class="hint">
         Every LiDAR return, at every height, kept forever and voxelised - the
         floor, the ceiling and the tops of the furniture that the driving map
-        throws away. <b>Nothing steers on it.</b> Drag to orbit, pinch or
-        scroll to zoom, two fingers to slide, tap to set a goal.
+        throws away. <b>Nothing steers on it.</b>
+      </p>
+      <p class="hint">
+        <b>Moving the view:</b> drag to orbit, right-drag or shift-drag to
+        slide, ctrl-drag to roll, scroll to zoom at the cursor, tap to set a
+        goal. On a touchscreen: one finger orbits, two fingers pinch, slide
+        and twist. Nothing is limited - the camera goes over the top, under
+        the floor and inside a voxel. <b>Level</b> puts the horizon back.
+      </p>
+      <p class="hint">
+        <b>Cropping</b> deletes a region and keeps it deleted, which is what an
+        open door needs: the LiDAR still sees down the hallway on every scan,
+        so deleting those points once would last until the next one. Lifting a
+        crop does not bring the points back - it lets the LiDAR fill the space
+        in again. Crops survive <em>Forget the cloud</em> on purpose.
       </p>
     </section>
 
