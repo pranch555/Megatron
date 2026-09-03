@@ -20,6 +20,7 @@ import sys
 import time
 
 from motor_bridge import (
+from motor_bridge import battery_state
     DEFAULT_ADDRESS,
     DEFAULT_BUS,
     MOTOR_TYPE_JGB37_520,
@@ -61,10 +62,11 @@ def main():
 
     try:
         mv = board.read_battery_mv()
-        print(f"battery {mv} mV = {mv / 1000.0:.2f} V")
-        if mv < 11000:
-            print("  NOTE: that is the weaker pack. Fine for this test, but the")
-            print("  speed calibration later needs the charged one.")
+        _st, _msg = battery_state(mv / 1000.0)
+        print(f"battery {_msg}")
+        if _st != "ok":
+            print(f"  {_st.upper()}: fine for this test, but the speed")
+            print("  calibration later needs a healthy pack.")
 
         # -- the fix: motor type is volatile, set it every single time -------
         board.set_motor_type(MOTOR_TYPE_JGB37_520)

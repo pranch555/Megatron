@@ -246,7 +246,17 @@ def route_from(rf: RouteField, robot_xy,
         return Plan(reason="no route - it is walled off")
 
     cells = wf.descend(rf.dist, (rix, riy))
-    path = _decimate([spec.cell_to_world(cx, cy) for cx, cy in cells])
+    # THE DRAWN PATH IS STRING PULLED TOO, and it was not until 2026-09-03.
+    # `path` has exactly one consumer, the state snapshot the console draws,
+    # so a raw octile `path` cannot steer anything - but it is what a human
+    # reads to decide whether the planner is sane. Measured in an empty map:
+    # the raw polyline sat up to 0.628 m off the straight line with its first
+    # 0.5 m bearing up to 35.0 deg out, while the waypoints beside it were
+    # within 3.01 deg. Pulled, the deviation is 0.050 m, which is half a plan
+    # cell and irreducible at PLAN_RES_M.
+    pts = wf.string_pull([spec.cell_to_world(cx, cy) for cx, cy in cells],
+                         spec, (rx, ry), rf.field.blocked)
+    path = _decimate(pts)
     # blocked enables the line-of-sight string pull: without it the octile
     # descent hands the follower a 45 deg dog-leg even in open space, up to
     # 35 deg off the true goal bearing (chnages.md section 1).

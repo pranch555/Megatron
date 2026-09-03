@@ -21,6 +21,7 @@ import sys
 import time
 
 from motor_bridge import (
+from motor_bridge import battery_state
     DEFAULT_ADDRESS,
     DEFAULT_BUS,
     MOTOR_TYPE_JGB37_520,
@@ -124,8 +125,9 @@ def step1_board(board):
                     f"{MOTOR_TYPE_JGB37_520}, it reports {got}")
     print(f"  motor type {got} (JGB37-520) set, encoder polarity 0")
 
-    if v < 11.0:
-        print(f"  WARNING: {v:.2f} V is the weaker pack. Steps 1 to 4 are fine")
+    _st, _msg = battery_state(v)
+    if _st != "ok":
+        print(f"  WARNING: {_msg} Steps 1 to 4 are fine")
         print(f"  at this voltage but STEP 5 measures top speed, which scales")
         print(f"  with voltage. Swap to the charged pack before step 5 or the")
         print(f"  speed scale written to the config will be wrong.")
@@ -224,9 +226,10 @@ def step3_counts_per_rev(board, channels, enc_signs, known=None):
 def step4_speed_scale(board, channels, signs, enc_signs, cpr):
     banner(4, "speed scale and top speed")
     mv = board.read_battery_mv()
-    print(f"  battery {mv} mV = {mv / 1000.0:.2f} V")
-    if mv < 11000:
-        print("  WARNING: top speed scales with voltage and this pack is low.")
+    _st, _msg = battery_state(mv / 1000.0)
+    print(f"  battery {_msg}")
+    if _st != "ok":
+        print(f"  WARNING: {_st.upper()} - top speed scales with voltage.")
         if ask("  continue anyway", ["y", "n"]) == "n":
             raise Abort("stopped so you can swap the battery")
 

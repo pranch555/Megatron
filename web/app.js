@@ -71,9 +71,16 @@ const S = {
   state: null,
   map: null,            // {header, cells, canvas} - the PLANNER's map
   obsMap: null,         // the same, for the fast-decaying OBSERVATION grid
-  cloud: null,          // the LiDAR's own 3-D map; see section 3b
+  cloud: null,          // the LIVE cloud, the one the robot is building NOW
+  cloudBuilt: null,     // the BUILT cloud: made offline, imported later
+  cloudSrc: 'live',     // which of the two the 3-D view is showing
   cloudStat: null,      // the ROBOT's CloudMap counters, off the state channel
-  cloudHist: [],        // {t, vox, scans} ring, for rates. See updateCloudLive
+  cloudHist: [],        // {t, vox, scans, adds, dead} ring. See updateCloudLive
+  // Cumulative over the whole session, across epochs, of what the ROBOT has
+  // sent THIS browser. The voxel count on its own stopped being a liveness
+  // measure the moment voxels could be deleted: a carve that removes as fast
+  // as the LiDAR adds leaves it flat while the map changes every frame.
+  cloudFlow: { adds: 0, dead: 0, resent: 0 },
   viewMode: 'map',      // 'map' | 'cloud'
   pending: null,        // a clicked goal, awaiting GO
   fence: null,          // {mode:'circle'|'polygon', ...} while drawing
@@ -242,7 +249,10 @@ function onMapFrame(buf) {
   // grid nor whole - it arrives as a tail. Dispatch on what the header SAYS
   // it is rather than on which layer it claims to be, so a new layer in a
   // known format needs nothing here.
-  if (header.encoding === 'vox16') {
+  // vox16 and vox16c are the SAME layer in two generations of one codec. The
+  // xyz block is byte-identical and sits at offset 0 in both, so an old robot
+  // keeps rendering here rather than falling off the end of the dispatch.
+  if (header.encoding === 'vox16' || header.encoding === 'vox16c') {
     onCloudFrame(header, new Uint8Array(buf, 8 + hlen));
     return;
   }
@@ -330,13 +340,34 @@ function buildMapCanvas(header, cells, layer) {
  * and the console says so, because a view that looks authoritative and is not
  * consulted by the robot is a good way to misread a drive.
  *
- * THE WIRE FORMAT IS APPEND-ONLY. A published voxel is never unpublished, so
- * each frame carries `base` - the ordinal of its first voxel - and the client
- * writes it at that offset in one pre-allocated GPU buffer. Two consequences
- * worth knowing: a repeated frame overwrites its own slots rather than
- * duplicating them, and the browser never needs a CPU copy of a quarter of a
- * million points. `epoch` changes when the robot forgets the cloud, and that
- * is the only thing that ever invalidates what is already drawn.
+ * THE WIRE FORMAT IS A DELTA OVER SLOTS, and it is NO LONGER APPEND-ONLY.
+ * A voxel occupies a SLOT, slots are handed out in order and never reused
+ * within an epoch, and each frame carries `base` - the slot its first voxel
+ * lands in - so the client writes at that offset in one pre-allocated GPU
+ * buffer. A repeated frame overwrites its own slots rather than duplicating
+ * them, and the browser never needs a CPU copy of a quarter of a million
+ * points.
+ *
+ * What is new is that carving DELETES voxels. A retired slot's index arrives
+ * in the header's `dead` list and the client writes a SENTINEL position into
+ * it, which the vertex shader discards. The server keeps the retired list per
+ * epoch, so a client that is behind gets every retirement since its cursor
+ * rather than only this frame's. When dead slots pass a quarter of the array
+ * the robot compacts and BUMPS THE EPOCH, and an epoch bump is a full resend,
+ * which is the path this file already had.
+ *
+ * TWO ENCODINGS ride this layer:
+ *   vox16   xyz int16 only. What an older robot sends. Still decoded here.
+ *   vox16c  the same xyz block, then an rgba uint8 block. `a` is COLOUR
+ *           CONFIDENCE, not opacity: 0 means no camera has ever seen this
+ *           voxel and the renderer falls back to the height ramp. Painting a
+ *           zero-confidence voxel with its zero colour would draw the
+ *           unseen half of a room in black and read as a sensing fault.
+ *
+ * TWO SOURCES ride it as well, distinguished by the header, each with its own
+ * GPU buffer and its own state here:
+ *   live    the map the robot is building right now
+ *   built   a higher-quality map produced offline and imported later
  *
  * cloud_map.decode_vox16 in python is the same decoder; tests/test_frontend.py
  * checks the two against each other, for the reason the RLE pair is checked -
@@ -347,19 +378,54 @@ const cloudCanvas = $('cloud-canvas');
 
 const CLOUD_DEFAULTS = { voxel_m: 0.04, max_voxels: 400000, z_max_m: 4.0 };
 
-function newCloudState() {
+function newCloudState(src) {
   return {
+    src: src || 'live',
     res: CLOUD_DEFAULTS.voxel_m,
-    n: 0,              // voxels drawn, i.e. the high-water ordinal
-    total: 0,          // what the robot says it has
+    encoding: 'vox16',
+    n: 0,              // slots written, i.e. the high-water ordinal
+    total: 0,          // slots the robot says are in use
+    live: 0,           // slots still OCCUPIED. total minus the dead ones
+    deadN: 0,          // slots retired since this epoch began
+    deadMask: null,    // Uint8Array over slots, allocated on the first death
+    coloured: 0,       // voxels that arrived with a nonzero colour confidence
     epoch: -1,
     dropped: 0,
     full: false,
+    resync: false,     // an epoch bump is in flight: the whole map is resending
+    builtAt: null,     // BUILT only, and it comes from the robot or stays null
     over: 0,           // voxels past the GPU buffer, so it can be said out loud
     z0: Infinity, z1: -Infinity,
     x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity,
     last: null,        // most recent decoded batch: tests, and debugging
+    lastCol: null,     // and its rgba block, or null on a vox16 frame
   };
+}
+
+/* Which of the two clouds a frame belongs to. The robot says so; this end
+ * never guesses from anything it typed itself. `source` is the field the
+ * vox16c header carries, and a distinct `layer` is honoured too so a robot
+ * that separates them by layer needs no change here. Anything unrecognised
+ * is LIVE, because that is the stream that has always existed. */
+function cloudSourceOf(header) {
+  const s = String(header.source || '');
+  if (s === 'built' || header.layer === 'cloud_built') return 'built';
+  return 'live';
+}
+
+function cloudStateOf(src) {
+  return src === 'built' ? S.cloudBuilt : S.cloud;
+}
+
+function setCloudStateOf(src, c) {
+  if (src === 'built') S.cloudBuilt = c; else S.cloud = c;
+}
+
+/* The cloud the 3-D view is currently drawing. Everything that reads a cloud
+ * to paint, frame or describe it goes through this, so the two sources cannot
+ * end up with one of them drawn and the other one's numbers on screen. */
+function curCloud() {
+  return cloudStateOf(S.cloudSrc);
 }
 
 /* int16 voxel indices -> world metres, at the CENTRE of each voxel. The +0.5
@@ -380,29 +446,99 @@ function decodeVox16(header, body) {
   return out;
 }
 
+/* The rgba block of a vox16c frame, or null for a vox16 one.
+ *
+ * It starts at count*6, immediately after the xyz block, which is why an
+ * Int16Array view at offset 0 stays valid and the old decoder above did not
+ * have to change. A frame that is short - truncated on the wire - leaves the
+ * tail at zero rather than throwing, and zero is confidence zero, which the
+ * renderer already knows how to draw. */
+function decodeVoxRGBA(header, body) {
+  if (header.encoding !== 'vox16c') return null;
+  const n = header.count | 0;
+  const off = n * 6;
+  const out = new Uint8Array(n * 4);
+  const have = Math.max(0, Math.min(n * 4, body.byteLength - off));
+  if (have > 0) out.set(body.subarray(off, off + have));
+  return out;
+}
+
+/* Contiguous runs of dead slots, as [start, length] pairs, sorted.
+ *
+ * A quarter of a 400 000 slot array is 100 000 deaths, and one bufferSubData
+ * per slot is 100 000 GL calls in one frame. Deletions come from carving a
+ * VOLUME, so they are overwhelmingly contiguous in slot order - the voxels of
+ * one wall were added together - and coalescing turns that back into a
+ * handful of writes. Pure, and separately tested, because the failure it
+ * guards against is silent: a run computed one short leaves a voxel drawn
+ * that the robot has deleted. */
+function deadRuns(list) {
+  if (!list || !list.length) return [];
+  const idx = Array.prototype.slice.call(list).map((v) => v | 0);
+  idx.sort((a, b) => a - b);
+  const runs = [];
+  let start = idx[0], prev = idx[0];
+  for (let i = 1; i < idx.length; i++) {
+    const v = idx[i];
+    if (v === prev) continue;                 // a repeat is not a new slot
+    if (v === prev + 1) { prev = v; continue; }
+    runs.push([start, prev - start + 1]);
+    start = prev = v;
+  }
+  runs.push([start, prev - start + 1]);
+  return runs;
+}
+
 function onCloudFrame(header, body) {
-  let c = S.cloud;
+  const src = cloudSourceOf(header);
+  let c = cloudStateOf(src);
   // Start over, in place. NOT by re-entering this function: `header.reset` is
   // still true on the way back in, so that recurses until the stack goes -
   // and the frame that sets it is the one the robot sends after "Forget the
   // cloud", which is the likeliest button on the panel.
-  if (!c || header.reset || header.epoch !== c.epoch) {
-    c = S.cloud = newCloudState();
+  const restart = !c || header.reset || header.epoch !== c.epoch;
+  if (restart) {
+    const was = c;
+    c = newCloudState(src);
+    setCloudStateOf(src, c);
     c.epoch = header.epoch;
-    glResetCloud();
+    // An epoch bump means the robot compacted or forgot: every slot index it
+    // is about to use means something different from what it meant a frame
+    // ago, so the buffer has to go back to empty rather than be written over.
+    glResetCloud(src);
+    // A resend is not new geometry and must not read as a burst of it on the
+    // liveness chip. It IS worth saying out loud, because a 400k resend takes
+    // seconds and the room fills in visibly while it happens.
+    c.resync = !!was;
   }
   c.res = header.res;
+  c.encoding = String(header.encoding || 'vox16');
   c.total = header.total | 0;
+  if (header.built_at !== undefined) c.builtAt = header.built_at;
   // The cut list is the ROBOT's, on every frame, so a console that did not
-  // make the crop still knows the room is cropped.
-  cropSetList(header.cuts);
+  // make the crop still knows the room is cropped. It belongs to the LIVE
+  // map: crops are applied to the cloud the robot is building, and echoing a
+  // built map's header into it would show a crop that is not in force.
+  if (src === 'live') cropSetList(header.cuts);
   c.dropped = header.dropped | 0;
   c.full = !!header.full;
 
   const pts = decodeVox16(header, body);
+  const cols = decodeVoxRGBA(header, body);
   c.last = pts;
+  c.lastCol = cols;
+  // A slot can die before every client has been sent it, and the client
+  // indexes by SLOT, so the robot cannot skip the row: it sends the row with
+  // the int16 minimum in all three axes instead. Decoded that is a point
+  // 1310 m away at the 4 cm default, which would be uploaded, drawn, and -
+  // worse - fold into the bounds, flattening the whole height ramp and
+  // sending Fit to a room a kilometre wide. So the wire sentinel is turned
+  // into this end's own sentinel BEFORE anything reads these numbers.
+  const base = header.base | 0;
+  const wireDead = sweepWireDead(c, pts, base);
   for (let i = 0; i < pts.length; i += 3) {
     const x = pts[i], y = pts[i + 1], z = pts[i + 2];
+    if (x >= DEAD_Z) continue;
     if (x < c.x0) c.x0 = x;
     if (x > c.x1) c.x1 = x;
     if (y < c.y0) c.y0 = y;
@@ -410,26 +546,160 @@ function onCloudFrame(header, body) {
     if (z < c.z0) c.z0 = z;
     if (z > c.z1) c.z1 = z;
   }
+  if (cols) {
+    for (let i = 3; i < cols.length; i += 4) if (cols[i]) c.coloured++;
+  }
   // `base`, not `+= count`. The robot owns the ordinal; taking its word for
   // it means a resend lands on its own slots instead of being appended twice.
-  const base = header.base | 0;
-  const written = glUploadCloud(base, pts);
+  // The sentinel rows go up with the rest, which is why the sweep above had
+  // to rewrite them in place rather than merely note them.
+  const written = glUploadCloud(src, base, pts, cols);
   c.over += (header.count | 0) - written;
   c.n = Math.max(c.n, base + written);
+
+  // A slot can be retired BEFORE this client's add cursor reaches it, and the
+  // add stream still walks over that slot afterwards. Writing its position
+  // would resurrect a voxel the robot has deleted, so the sentinel goes back
+  // in over any part of this batch that is already known dead.
+  reassertDead(c, base, written);
+  // DEATHS, after the adds, because a frame may legitimately retire a slot it
+  // has just re-sent and the retirement is the later fact. The sweep's finds
+  // are recorded but not re-written: their rows already carry the sentinel.
+  markDead(c, wireDead, false);
+  markDead(c, header.dead, true);
+
+  // `live` is the robot's own count of occupied slots where it sends one, and
+  // this end's arithmetic where it does not. Never a guess: with neither, it
+  // is the high-water mark minus what we have been told died.
+  c.live = (header.live === undefined || header.live === null)
+    ? Math.max(0, c.total - c.deadN)
+    : (header.live | 0);
+  if (c.resync && c.n >= c.total) c.resync = false;
+
+  // Flow counters for the liveness chip. Only the LIVE cloud has liveness;
+  // a built map is a file and does not tick.
+  if (src === 'live') {
+    const added = header.count | 0;
+    if (c.resync || restart) S.cloudFlow.resent += added;
+    else S.cloudFlow.adds += added;
+  }
   updateCloudHint();
 }
 
-function cloudMax() {
-  const cc = S.caps.cloud || {};
-  return cc.max_voxels || CLOUD_DEFAULTS.max_voxels;
+/* THE WIRE'S OWN DEAD ROW.
+ *
+ * cloud_map writes the int16 minimum into all three axes of a slot that has
+ * died but still falls inside the range a client is being sent. Decoded that
+ * is a coordinate far outside any room, and it is the same fact this end
+ * expresses as DEAD_Z - so it is translated here, in place, before the bounds
+ * or the GPU ever see it.
+ *
+ * ALL THREE AXES, not one. A real voxel is allowed to sit at the int16 floor
+ * in a single axis, and treating that as a death would delete a real return
+ * at the far edge of the map. Returns the slot indices it found. */
+const WIRE_DEAD_I16 = -32768;
+
+function sweepWireDead(c, pts, base) {
+  const lim = (WIRE_DEAD_I16 + 0.75) * c.res;    // half a voxel of slack
+  const found = [];
+  for (let i = 0, s = base; i + 2 < pts.length; i += 3, s++) {
+    if (pts[i] <= lim && pts[i + 1] <= lim && pts[i + 2] <= lim) {
+      pts[i] = pts[i + 1] = pts[i + 2] = DEAD_Z;
+      found.push(s);
+    }
+  }
+  return found;
+}
+
+/* Retire slots: mark them here, and write the sentinel into the GPU buffer so
+ * the vertex shader throws them away. Idempotent, which matters because the
+ * server sends every retirement since the client's cursor and a repeated
+ * frame therefore repeats deaths it has already applied.
+ *
+ * `write` is false for slots whose uploaded row already carries the sentinel,
+ * which is every slot the wire itself marked dead. */
+function markDead(c, dead, write) {
+  if (!dead || !dead.length) return;
+  if (!c.deadMask) c.deadMask = new Uint8Array(cloudMax(c.src));
+  const fresh = [];
+  for (let i = 0; i < dead.length; i++) {
+    const s = dead[i] | 0;
+    if (s < 0 || s >= c.deadMask.length) continue;
+    if (c.deadMask[s]) continue;
+    c.deadMask[s] = 1;
+    c.deadN++;
+    fresh.push(s);
+  }
+  if (!fresh.length) return;
+  if (c.src === 'live') S.cloudFlow.dead += fresh.length;
+  if (write !== false) glKillSlots(c.src, fresh);
+}
+
+/* Re-kill the already-dead slots inside a batch that has just been uploaded.
+ * The high-water mark is deliberately NOT extended by a death: a slot this
+ * client has never been sent holds nothing, and drawing it would put a point
+ * at the origin, which is a voxel the LiDAR never measured. */
+function reassertDead(c, base, count) {
+  if (!c.deadMask || count <= 0) return;
+  const end = Math.min(base + count, c.deadMask.length);
+  const again = [];
+  for (let s = base; s < end; s++) if (c.deadMask[s]) again.push(s);
+  if (again.length) glKillSlots(c.src, again);
+}
+
+/* The slot capacity of one source's buffer. It is the ROBOT's cap, never a
+ * number chosen here: a browser buffer smaller than the robot's array would
+ * silently stop drawing the far end of the room. */
+function cloudMax(src) {
+  const cc = (src === 'built' ? S.caps.cloud_built : S.caps.cloud) || {};
+  const fallback = (S.caps.cloud || {}).max_voxels || CLOUD_DEFAULTS.max_voxels;
+  return cc.max_voxels || fallback;
+}
+
+/* Is there a BUILT map on this robot at all? Only the robot can answer, and
+ * until it says yes the answer is no. Nothing here invents one. */
+function builtAvailable() {
+  const cb = S.caps.cloud_built;
+  if (cb && cb.enabled) return true;
+  return !!(S.cloudBuilt && S.cloudBuilt.n);
+}
+
+/* When the BUILT map was made, as the robot reported it, or null. Accepts a
+ * seconds-since-epoch number or an already-formatted string, because which of
+ * those the robot sends is the robot's business. */
+function builtWhen() {
+  const c = S.cloudBuilt;
+  const cb = S.caps.cloud_built || {};
+  const raw = (c && c.builtAt !== null && c.builtAt !== undefined)
+    ? c.builtAt : cb.built_at;
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    // seconds, the unit every timestamp in this project's logs is in
+    const d = new Date(raw * 1000);
+    return Number.isNaN(d.getTime()) ? null : d.toLocaleString();
+  }
+  return String(raw);
 }
 
 function updateCloudHint() {
-  const c = S.cloud;
+  const src = S.cloudSrc;
+  const c = curCloud();
   const cc = S.caps.cloud || {};
   const bar = $('cloud-count');
-  if (cc.enabled === false) {
-    $('cloudmap-hint').textContent =
+  const hint = $('cloudmap-hint');
+  paintCloudSource();
+  if (src === 'built' && !c) {
+    // AN HONEST EMPTY STATE, not a black rectangle. The built map is a real
+    // feature of the console and an absent one is a fact about this robot.
+    hint.textContent = builtAvailable()
+      ? 'The built map has not arrived yet.'
+      : 'No built map on this robot. BUILT is a higher-quality cloud made '
+        + 'offline and imported later; until one exists, LIVE is the only map.';
+    bar.textContent = 'no built map';
+    return;
+  }
+  if (src === 'live' && cc.enabled === false) {
+    hint.textContent =
       'The robot is building no point cloud (--no-cloud). Nothing to show.';
     bar.textContent = 'cloud off';
     return;
@@ -439,7 +709,7 @@ function updateCloudHint() {
     // points yet" reads as a robot that is looking and has not found any,
     // which is a sensing problem; a page served without a backend has no
     // robot to be reporting on.
-    $('cloudmap-hint').textContent = S.connected
+    hint.textContent = S.connected
       ? 'No points yet. The cloud fills in as the LiDAR sweeps the room.'
       : 'Not connected to a robot, so there is nothing to show here.';
     bar.textContent = S.connected ? 'no points' : 'offline';
@@ -447,12 +717,35 @@ function updateCloudHint() {
   }
   $('cloud-z0').textContent = c.z0.toFixed(2) + ' m';
   $('cloud-z1').textContent = c.z1.toFixed(2) + ' m';
-  const bits = [`${c.n.toLocaleString()} points at ${Math.round(c.res * 100)} cm`,
+  const shown = cloudLiveCount(c);
+  const bits = [`${shown.toLocaleString()} points at ${Math.round(c.res * 100)} cm`,
                 `${(c.z1 - c.z0).toFixed(1)} m tall`];
+  if (c.deadN) bits.push(`${c.deadN.toLocaleString()} deleted`);
+  if (c.encoding === 'vox16c') {
+    bits.push(c.coloured
+      ? `${c.coloured.toLocaleString()} with camera colour`
+      : 'no camera colour yet, so every point is on the height ramp');
+  } else {
+    bits.push('this robot sends no colour, so every point is on the height ramp');
+  }
   if (c.dropped) bits.push(`${c.dropped.toLocaleString()} dropped - the robot's cap is full`);
   if (c.over) bits.push(`${c.over.toLocaleString()} past this browser's buffer`);
-  $('cloudmap-hint').textContent = bits.join(', ') + '.';
-  bar.textContent = `${c.n.toLocaleString()} pts`;
+  const when = src === 'built' ? builtWhen() : null;
+  if (when) bits.push(`built ${when}`);
+  hint.textContent = bits.join(', ') + '.';
+  bar.textContent = `${shown.toLocaleString()} pts`;
+}
+
+/* How many points are actually on screen. Not `n`: that is the high-water
+ * SLOT, and slots stopped being the same thing as voxels the day carving
+ * started retiring them. */
+function cloudLiveCount(c) {
+  if (!c) return 0;
+  // The slots THIS BROWSER has been sent, minus the ones it has been told
+  // died. Deliberately not the robot's own `live`, which counts slots this
+  // client may not have received yet and would overstate what is on screen
+  // while a resend is still in flight.
+  return Math.max(0, c.n - c.deadN);
 }
 
 /* -- cloud liveness -------------------------------------------------------
@@ -465,12 +758,25 @@ function updateCloudHint() {
  *
  * The robot's counters ride the state channel at STATE_HZ regardless, so
  * `scans` ticking is positive proof it is still folding scans even while the
- * voxel count stands still. The pair names the fault:
+ * voxel count stands still.
  *
- *    scans ticking, vox growing   LIVE
- *    scans ticking, vox static    live, nothing new in view
- *    full                         FULL - it will never publish again
+ * WHAT DELETION BROKE, and this is the part to keep straight. The old table
+ * read "vox static" as "live, nothing new in view". That was sound while the
+ * map only ever grew. It is FALSE now: carving retires voxels, so a robot
+ * adding a hundred a second and deleting a hundred a second holds `vox`
+ * exactly flat while the room on screen changes every frame - and the chip
+ * would have called that "nothing new".
+ *
+ * So growth is no longer measured from `vox`. It is measured from what the
+ * robot has actually SENT this browser, which is monotone in both directions
+ * separately: voxels added, and slots retired. Either one moving is the map
+ * changing.
+ *
  *    scans static                 STALLED - worker or LiDAR stopped
+ *    full                         FULL - nothing new until something is freed
+ *    resending                    an epoch bump, the whole map is on its way
+ *    adds or deaths flowing       LIVE, with the rate of each
+ *    neither, scans ticking       live, nothing new in view
  *    no state at all              offline
  */
 const CLOUD_HIST_MS = 3000;
@@ -479,7 +785,9 @@ function noteCloudStat(cs) {
   S.cloudStat = cs;
   if (!cs) { S.cloudHist.length = 0; return; }
   const now = performance.now();
-  S.cloudHist.push({ t: now, vox: cs.vox | 0, scans: cs.scans | 0 });
+  S.cloudHist.push({ t: now, vox: cs.vox | 0, scans: cs.scans | 0,
+                     adds: S.cloudFlow.adds, dead: S.cloudFlow.dead,
+                     resent: S.cloudFlow.resent });
   while (S.cloudHist.length > 1 && now - S.cloudHist[0].t > CLOUD_HIST_MS) {
     S.cloudHist.shift();
   }
@@ -491,16 +799,25 @@ function cloudRates() {
   const a = h[0], b = h[h.length - 1];
   const dt = (b.t - a.t) / 1000;
   if (dt <= 0.2) return null;
-  return { pts: (b.vox - a.vox) / dt, scans: (b.scans - a.scans) / dt };
+  return { pts: (b.adds - a.adds) / dt,
+           del: (b.dead - a.dead) / dt,
+           resent: (b.resent - a.resent) / dt,
+           scans: (b.scans - a.scans) / dt };
 }
 
 function updateCloudLive() {
   const el = $('cloud-live'), txt = $('cloud-live-txt');
   if (!el || !txt) return;
+  // This chip is about the LIVE cloud, always: liveness is a property of the
+  // map being built, and a built map is a file that does not tick. Say so
+  // rather than letting "+300 pts/s" sit beside a static built map and read
+  // as its own rate.
+  const pre = S.cloudSrc === 'built' ? 'live: ' : '';
   const set = (cls, label, title) => {
     el.className = 'chip flat live ' + cls + (el.classList.contains('beat') ? ' beat' : '');
-    txt.textContent = label;
-    el.title = title || '';
+    txt.textContent = pre + label;
+    el.title = (pre ? 'The 3-D view is showing the BUILT map. This chip '
+                      + 'reports the LIVE one. ' : '') + (title || '');
   };
   const stale = !S.lastFrame || (performance.now() - S.lastFrame) > 2000;
   if (!S.connected || stale) {
@@ -524,35 +841,80 @@ function updateCloudLive() {
   }
   if (cs.full) {
     set('live-bad', 'FULL - frozen',
-        'The cloud hit its ' + (cs.cap || 0).toLocaleString() + ' voxel cap. It is '
-        + 'append-only and evicts nothing, so NOTHING new will ever be published. '
-        + (cs.drop || 0).toLocaleString() + ' voxels discarded so far.');
+        'The cloud hit its ' + (cs.cap || 0).toLocaleString() + ' voxel cap. Nothing '
+        + 'new is published until slots are freed - by cropping, by the robot '
+        + 'compacting away deleted voxels, or by Forget the cloud. '
+        + (cs.drop || 0).toLocaleString() + ' voxels discarded so far. Reaching the '
+        + 'cap at all means something upstream is wrong, usually a drifting '
+        + 'estimator smearing the same wall across dozens of positions.');
     return;
   }
   if (!r) { set('live-idle', 'live', 'Waiting for a second sample.'); return; }
+  // LOCKED BEFORE STALLED, and this is the ordering that matters. A locked
+  // map folds no scans BY DESIGN - it is a saved artifact, not a map being
+  // built - so its scan counter is frozen and the stall test below would
+  // call it a dead LiDAR. A frozen map that reads as stalled and a stalled
+  // map that reads as frozen are the same picture, which is the whole reason
+  // the robot reports its state at all.
+  if (cs.state === 'locked') {
+    set('live-idle', 'locked',
+        'This cloud is LOCKED: a saved map, not one being built. It folds no '
+        + 'scans and it will not change, so a frozen counter here is correct '
+        + 'rather than a fault. ' + (cs.vox || 0).toLocaleString() + ' voxels.');
+    return;
+  }
+  // SCANS NEXT, and before any of the flow tests. A stalled worker sends no
+  // frames, so every flow rate is zero, and zero flow with a stopped LiDAR
+  // must not be reported as "nothing new in view".
   if (r.scans < 0.2) {
     set('live-bad', 'STALLED',
         'The robot has folded no scan for ' + (CLOUD_HIST_MS / 1000) + ' s. The LiDAR '
         + 'or the cloud worker has stopped; the map on screen is not current.');
     return;
   }
+  const c = S.cloud;
+  if (r.resent > 1 || (c && c.resync)) {
+    const done = (c && c.total) ? Math.round(100 * Math.min(c.n, c.total) / c.total) : 0;
+    set('live-warn', 'resending ' + done + '%',
+        'The robot bumped the cloud epoch - it compacted away deleted voxels, or '
+        + 'the map was forgotten - so every voxel is being sent again. Slot indices '
+        + 'mean something different after a bump, which is why nothing can be kept.');
+    return;
+  }
   if (cs.sdrop) {
-    set('live-warn', Math.round(r.pts) + ' pts/s',
+    set('live-warn', flowLabel(r),
         cs.sdrop.toLocaleString() + ' scans dropped: the cloud worker is not keeping '
         + 'up with the LiDAR, so the map is built from only some of the scans.');
     return;
   }
   const pct = cs.cap ? Math.round(100 * cs.vox / cs.cap) : 0;
   if (pct >= 90) {
-    set('live-warn', '+' + Math.round(r.pts) + ' pts/s',
+    set('live-warn', flowLabel(r),
         pct + '% of the ' + cs.cap.toLocaleString() + ' voxel cap. At 100% the cloud '
-        + 'stops publishing new geometry permanently.');
+        + 'stops publishing new geometry until slots are freed.');
     return;
   }
-  set(r.pts > 1 ? 'live-ok' : 'live-idle',
-      r.pts > 1 ? '+' + Math.round(r.pts) + ' pts/s' : 'live, nothing new',
+  const moving = r.pts > 1 || r.del > 1;
+  set(moving ? 'live-ok' : 'live-idle', flowLabel(r),
       r.scans.toFixed(1) + ' scans/s folded, ' + cs.vox.toLocaleString() + ' voxels ('
-      + pct + '% of cap).');
+      + pct + '% of cap), ' + Math.round(r.del) + '/s deleted here'
+      + (cs.carved ? ', ' + cs.carved.toLocaleString() + ' carved by the robot '
+                     + 'in total' : '')
+      + (cs.dead ? ' and ' + cs.dead.toLocaleString() + ' dead slots awaiting '
+                   + 'compaction' : '')
+      + '. The voxel count on its own is not a liveness measure any more: '
+      + 'carving can remove as fast as the LiDAR adds and hold it flat.');
+}
+
+/* The chip's text. Adds and deletions are reported SEPARATELY rather than
+ * netted: a net of zero is what a carve running at the fold rate looks like,
+ * and it is the exact case the old chip called "nothing new". */
+function flowLabel(r) {
+  const add = Math.round(r.pts), del = Math.round(r.del);
+  if (add > 1 && del > 1) return '+' + add + ' / -' + del + ' pts/s';
+  if (add > 1) return '+' + add + ' pts/s';
+  if (del > 1) return '-' + del + ' pts/s';
+  return 'live, nothing new';
 }
 
 // 4 Hz, not per animation frame: this writes text into the DOM and the answer
@@ -592,7 +954,12 @@ const cam = {
   ceil: CLOUD_DEFAULTS.z_max_m,
   ceilTouched: false,   // has the operator moved the ceiling slider
   size: 4,
+  // 'height' the ramp, 'camera' true colour where the camera has seen a
+  // voxel, 'flat' one grey. `flat` and `trueCol` are the two uniforms those
+  // three modes reduce to; paintCloudColour is the one place that maps them.
+  colour: 'height',
   flat: 0,
+  trueCol: 0,
 };
 
 /* The one place the camera's orientation is defined. Everything that needs a
@@ -725,35 +1092,72 @@ function unprojectToFloor(sx, sy) {
  * 30 fps. If the context cannot be created the view says so in words rather
  * than showing an empty black rectangle. */
 
+/* THE DEAD SLOT SENTINEL.
+ *
+ * A retired slot has to stop being drawn without the client keeping a CPU
+ * copy of the cloud and without renumbering anything - slots are the wire
+ * format's addresses and they must stay put. So the position itself carries
+ * the fact: the client writes this z into the slot and the vertex shader
+ * throws it away before it can reach the rasteriser.
+ *
+ * It is safely out of reach of any real coordinate. The wire is int16 voxel
+ * indices, so the largest magnitude a decode can ever produce is
+ * 32767 * res, which is 1310 m at the 4 cm default and 21 km at a metre. A
+ * thousand million metres is not a room. */
+const DEAD_Z = 1e9;
+
 const CLOUD_VS = `
 attribute vec3 aPos;
+attribute vec4 aCol;
 uniform mat4 uMVP;
 uniform float uSize;
 uniform float uZLo;
 uniform float uZSpan;
 uniform float uCeil;
+uniform float uDead;
 varying float vT;
+varying vec3 vCol;
+varying float vConf;
 void main() {
-  if (aPos.z > uCeil) {                 // clipped away, cheaply
+  // A retired slot, or above the ceiling: thrown away, cheaply. The dead test
+  // comes FIRST and is its own test rather than leaning on the ceiling clip,
+  // because the ceiling is an operator control and a slider that is dragged
+  // to the top must never bring deleted voxels back.
+  if (aPos.z >= uDead || aPos.z > uCeil) {
     gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
     gl_PointSize = 0.0;
     vT = 0.0;
+    vCol = vec3(0.0);
+    vConf = 0.0;
     return;
   }
   vec4 p = uMVP * vec4(aPos, 1.0);
   gl_Position = p;
   gl_PointSize = clamp(uSize / max(p.w, 0.08), 1.0, 18.0);
   vT = clamp((aPos.z - uZLo) / max(uZSpan, 0.001), 0.0, 1.0);
+  vCol = aCol.rgb;                      // uint8, normalised to 0..1
+  vConf = aCol.a;                       // COLOUR CONFIDENCE, not opacity
 }`;
 
 /* Height ramp: deep blue at the floor through cyan and green to a warm top.
  * It is the same idea as rviz's axis colouring and it is what makes a flat
  * grey wall of points read as a room. `uFlat` blends it out for anyone who
- * would rather see one colour. */
+ * would rather see one colour.
+ *
+ * TRUE COLOUR IS BLENDED IN BY CONFIDENCE, and that is the whole safety of
+ * it. `uTrue` is 1 in camera mode and 0 otherwise, and the mix factor is
+ * uTrue * vConf, so a voxel the camera has never seen - confidence 0, and its
+ * rgb is therefore 0, 0, 0 - falls all the way back to the height ramp. Take
+ * the confidence out of that product and the unseen half of a room renders
+ * BLACK, which looks like a hole in the map rather than like a voxel with no
+ * colour yet. */
 const CLOUD_FS = `
 precision mediump float;
 varying float vT;
+varying vec3 vCol;
+varying float vConf;
 uniform float uFlat;
+uniform float uTrue;
 vec3 ramp(float t) {
   vec3 a = vec3(0.18, 0.33, 0.62);
   vec3 b = vec3(0.24, 0.72, 0.85);
@@ -768,12 +1172,19 @@ vec3 ramp(float t) {
 void main() {
   vec2 q = gl_PointCoord - vec2(0.5);
   if (dot(q, q) > 0.25) discard;        // round points, not squares
-  vec3 col = mix(ramp(vT), vec3(0.66, 0.74, 0.88), uFlat);
+  vec3 base = mix(ramp(vT), vec3(0.66, 0.74, 0.88), uFlat);
+  vec3 col = mix(base, vCol, uTrue * vConf);
   gl_FragColor = vec4(col, 1.0);
 }`;
 
-let gl = null, glProg = null, glBuf = null, glCap = 0, glFailed = '';
+let gl = null, glProg = null, glFailed = '';
 const glLoc = {};
+
+/* One pair of buffers PER SOURCE. The live cloud and a built one are
+ * different maps with different slot numbering, so they cannot share an
+ * array; the built pair is allocated lazily, because most robots will never
+ * have one and 4.8 MB of empty GPU buffer is not free on a phone. */
+const glBufs = { live: null, built: null };
 
 function initGL() {
   if (gl || glFailed) return !!gl;
@@ -790,24 +1201,41 @@ function initGL() {
   gl.attachShader(glProg, vs);
   gl.attachShader(glProg, fs);
   gl.bindAttribLocation(glProg, 0, 'aPos');
+  gl.bindAttribLocation(glProg, 1, 'aCol');
   gl.linkProgram(glProg);
   if (!gl.getProgramParameter(glProg, gl.LINK_STATUS)) {
     glFailed = 'the point shader would not link';
     gl = null;
     return false;
   }
-  ['uMVP', 'uSize', 'uZLo', 'uZSpan', 'uCeil', 'uFlat'].forEach((k) => {
-    glLoc[k] = gl.getUniformLocation(glProg, k);
-  });
-  // ONE buffer, allocated for the robot's whole cap, because the wire format
-  // addresses voxels by ordinal. Growing it later would mean either keeping a
+  ['uMVP', 'uSize', 'uZLo', 'uZSpan', 'uCeil', 'uFlat', 'uTrue', 'uDead']
+    .forEach((k) => { glLoc[k] = gl.getUniformLocation(glProg, k); });
+  // Buffers allocated for the robot's whole cap, because the wire format
+  // addresses voxels by SLOT. Growing one later would mean either keeping a
   // CPU copy of every point or losing the ones already uploaded.
-  glCap = cloudMax();
-  glBuf = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, glBuf);
-  gl.bufferData(gl.ARRAY_BUFFER, glCap * 12, gl.DYNAMIC_DRAW);
+  glMakeBufs('live');
   gl.enable(gl.DEPTH_TEST);
   return true;
+}
+
+/* The (position, colour) pair for one source, created on first use.
+ *
+ * The colour buffer is zero-filled by allocation, and zero alpha is
+ * confidence zero, so a slot that never receives a colour - every slot on a
+ * vox16 robot - is already on the height ramp with nothing written. That is
+ * why the vox16 path needs no colour upload at all. */
+function glMakeBufs(src) {
+  if (!gl) return null;
+  if (glBufs[src]) return glBufs[src];
+  const cap = cloudMax(src);
+  const pos = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, pos);
+  gl.bufferData(gl.ARRAY_BUFFER, cap * 12, gl.DYNAMIC_DRAW);
+  const col = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, col);
+  gl.bufferData(gl.ARRAY_BUFFER, cap * 4, gl.DYNAMIC_DRAW);
+  glBufs[src] = { pos, col, cap };
+  return glBufs[src];
 }
 
 function glShader(kind, src) {
@@ -824,23 +1252,64 @@ function glShader(kind, src) {
 /* Returns how many points actually landed, which is not always what was
  * offered: a browser buffer smaller than the robot's cap has to say so rather
  * than silently drawing three quarters of a room. */
-function glUploadCloud(base, pts) {
+function glUploadCloud(src, base, pts, cols) {
   const count = pts.length / 3;
   if (!gl && !initGL()) return count;      // no GL: nothing to upload, and the
                                            // decode still ran, so the counters
                                            // and the tests stay honest
-  if (base >= glCap) return 0;
-  const n = Math.min(count, glCap - base);
+  const b = glMakeBufs(src);
+  if (!b || base >= b.cap) return 0;
+  const n = Math.min(count, b.cap - base);
   const view = n === count ? pts : pts.subarray(0, n * 3);
-  gl.bindBuffer(gl.ARRAY_BUFFER, glBuf);
+  gl.bindBuffer(gl.ARRAY_BUFFER, b.pos);
   gl.bufferSubData(gl.ARRAY_BUFFER, base * 12, view);
+  if (cols) {
+    const cview = n === count ? cols : cols.subarray(0, n * 4);
+    gl.bindBuffer(gl.ARRAY_BUFFER, b.col);
+    gl.bufferSubData(gl.ARRAY_BUFFER, base * 4, cview);
+  }
   return n;
 }
 
-function glResetCloud() {
-  if (gl && glBuf) {
-    gl.bindBuffer(gl.ARRAY_BUFFER, glBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, glCap * 12, gl.DYNAMIC_DRAW);
+/* Retire slots on the GPU: the sentinel position, written in COALESCED RUNS.
+ *
+ * Compaction fires at a quarter of the array, so one carve can retire tens of
+ * thousands of slots in a single frame, and one bufferSubData per slot would
+ * be tens of thousands of GL calls in one frame on a phone. Voxels are
+ * allotted slots in the order they were first seen and a carve deletes a
+ * VOLUME, so the deaths arrive overwhelmingly contiguous and a handful of
+ * writes covers them. Returns the runs, which is what makes the coalescing
+ * checkable rather than merely believed. */
+let glDeadScratch = null;
+
+function glKillSlots(src, dead) {
+  const runs = deadRuns(dead);
+  if (!gl && !initGL()) return runs;
+  const b = glMakeBufs(src);
+  if (!b) return runs;
+  gl.bindBuffer(gl.ARRAY_BUFFER, b.pos);
+  for (let i = 0; i < runs.length; i++) {
+    const start = runs[i][0];
+    if (start >= b.cap) continue;
+    const len = Math.min(runs[i][1], b.cap - start);
+    if (!glDeadScratch || glDeadScratch.length < len * 3) {
+      glDeadScratch = new Float32Array(Math.max(len * 3, 3072));
+      glDeadScratch.fill(DEAD_Z);
+    }
+    const view = glDeadScratch.length === len * 3
+      ? glDeadScratch : glDeadScratch.subarray(0, len * 3);
+    gl.bufferSubData(gl.ARRAY_BUFFER, start * 12, view);
+  }
+  return runs;
+}
+
+function glResetCloud(src) {
+  const b = glBufs[src];
+  if (gl && b) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, b.pos);
+    gl.bufferData(gl.ARRAY_BUFFER, b.cap * 12, gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, b.col);
+    gl.bufferData(gl.ARRAY_BUFFER, b.cap * 4, gl.DYNAMIC_DRAW);
   }
 }
 
@@ -872,8 +1341,9 @@ function drawCloudGL(mvp) {
   gl.viewport(0, 0, cloudCanvas.width, cloudCanvas.height);
   gl.clearColor(...glClear());
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-  const c = S.cloud;
-  if (!c || !c.n) return;
+  const c = curCloud();
+  const b = c ? glBufs[c.src] : null;
+  if (!c || !c.n || !b) return;
   const lo = Number.isFinite(c.z0) ? c.z0 : 0;
   const hi = Number.isFinite(c.z1) ? c.z1 : 2.5;
   gl.useProgram(glProg);
@@ -883,10 +1353,20 @@ function drawCloudGL(mvp) {
   gl.uniform1f(glLoc.uZSpan, Math.max(0.2, hi - lo));
   gl.uniform1f(glLoc.uCeil, cam.ceil);
   gl.uniform1f(glLoc.uFlat, cam.flat);
-  gl.bindBuffer(gl.ARRAY_BUFFER, glBuf);
+  gl.uniform1f(glLoc.uTrue, cam.trueCol);
+  gl.uniform1f(glLoc.uDead, DEAD_Z);
+  gl.bindBuffer(gl.ARRAY_BUFFER, b.pos);
   gl.enableVertexAttribArray(0);
   gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
-  gl.drawArrays(gl.POINTS, 0, Math.min(c.n, glCap));
+  gl.bindBuffer(gl.ARRAY_BUFFER, b.col);
+  gl.enableVertexAttribArray(1);
+  // NORMALISED uint8: 255 becomes 1.0, so the shader reads a colour and a
+  // confidence in 0..1 without the frontend scaling anything itself.
+  gl.vertexAttribPointer(1, 4, gl.UNSIGNED_BYTE, true, 0, 0);
+  // Dead slots are still in the draw range and are discarded by the vertex
+  // shader. Shortening the range instead would only work while the deaths
+  // were at the end, and a carve deletes from the middle.
+  gl.drawArrays(gl.POINTS, 0, Math.min(c.n, b.cap));
 }
 
 /* -- the cloud view -----------------------------------------------------
@@ -915,9 +1395,17 @@ function drawCloudScene() {
   drawCloudPending(mvp);
   drawCrop();
   const cc = S.caps.cloud || {};
-  if (cc.enabled === false) {
+  const shown = curCloud();
+  if (S.cloudSrc === 'built' && (!shown || !shown.n)) {
+    // The built map is a real thing the console can show and this robot does
+    // not have one. Say which, rather than leaving an empty view that reads
+    // identically to a LiDAR that has stopped publishing.
+    cloudMessage(builtAvailable()
+      ? 'The built map has not arrived yet.'
+      : 'No built map on this robot yet.');
+  } else if (S.cloudSrc === 'live' && cc.enabled === false) {
     cloudMessage('This robot is building no point cloud (--no-cloud).');
-  } else if (!S.cloud || !S.cloud.n) {
+  } else if (!shown || !shown.n) {
     cloudMessage('No LiDAR points yet.');
   }
   // The radar is its own canvas in the drive panel and shows what the tank
@@ -1237,6 +1725,14 @@ function cropHint() {
 }
 
 function setCropMode(on) {
+  // A crop is applied by the robot to the LIVE cloud it is building. Arming
+  // it while a BUILT map is on screen would let the operator draw a box round
+  // points that are not the ones about to be deleted, so the view goes back
+  // to LIVE first rather than the gesture resolving against the wrong map.
+  if (on && S.cloudSrc !== 'live') {
+    setCloudSource('live');
+    toast('cropping applies to the live cloud, so the view switched to it');
+  }
   S.crop.on = !!on;
   S.crop.rect = null;
   S.crop.pending = null;
@@ -1250,7 +1746,7 @@ function setCropMode(on) {
  * cloud is still empty - otherwise the one automatic fit is spent on nothing
  * and the operator arrives at an empty screen once the points turn up. */
 function fitCloud() {
-  const c = S.cloud;
+  const c = curCloud();
   if (!c || !c.n || !Number.isFinite(c.x0)) {
     // Nothing to frame yet. Sit on the tank and KEEP following it, so the
     // first points to arrive appear in view rather than somewhere off screen.
@@ -1336,7 +1832,114 @@ function paintCloudOutputs() {
   $('cloud-size-out').textContent = String(cam.size);
   $('cloud-ceil-out').textContent = cam.ceil.toFixed(2) + ' m';
   cam.follow = $('cloud-follow').checked;
+  paintCloudColour($('cloud-colour').value);
   updateCloudHint();
+}
+
+/* -- colour mode ---------------------------------------------------------
+ *
+ * Three modes, one place that turns them into the two shader uniforms. The
+ * height ramp stays the default because it is genuinely the better instrument
+ * for reading SHAPE off a room - a wall and the floor it meets are the same
+ * colour in a photograph and different colours on the ramp - and true colour
+ * is what makes an object identifiable. The operator wants both, so both are
+ * one click apart in the view rather than buried in a panel. */
+const CLOUD_COLOUR_MODES = ['height', 'camera', 'flat'];
+const CLOUD_COLOUR_LABEL = { height: 'Height', camera: 'Camera', flat: 'Flat' };
+
+function paintCloudColour(mode) {
+  cam.colour = CLOUD_COLOUR_MODES.indexOf(mode) >= 0 ? mode : 'height';
+  cam.flat = cam.colour === 'flat' ? 1 : 0;
+  cam.trueCol = cam.colour === 'camera' ? 1 : 0;
+  const sel = $('cloud-colour');
+  if (sel && sel.value !== cam.colour) sel.value = cam.colour;
+  const chip = $('cloud-colour-chip');
+  if (chip) {
+    chip.textContent = CLOUD_COLOUR_LABEL[cam.colour];
+    // Say when camera colour has nothing behind it yet. An operator who
+    // switches to true colour and sees the ramp is entitled to know whether
+    // that is the mode failing or the robot simply not having sent a colour.
+    const c = curCloud();
+    chip.title = cam.colour === 'camera'
+      ? ((c && c.coloured)
+          ? c.coloured.toLocaleString() + ' voxels carry a camera colour; the '
+            + 'rest have a confidence of zero and stay on the height ramp.'
+          : 'No voxel has a camera colour yet, so every point is still on the '
+            + 'height ramp. Confidence zero means no camera has seen it.')
+      : 'Point colour: height ramp, camera colour, or one flat grey.';
+  }
+  // The height key names what the colour means, and in camera mode it does
+  // not mean that for the voxels a camera has seen. A key that keeps claiming
+  // "height above the floor" over a photograph is the 13.7 item 4 failure in
+  // miniature: a view that looks entirely normal while labelling itself wrong.
+  const note = $('cloud-legend-note');
+  if (note) {
+    note.textContent = cam.colour === 'camera'
+      ? 'height, where no camera has seen it'
+      : cam.colour === 'flat' ? 'one colour, height key off'
+                              : 'height above the floor';
+  }
+}
+
+/* -- LIVE or BUILT -------------------------------------------------------
+ *
+ * LIVE is the map the robot is building right now. BUILT is a higher-quality
+ * cloud produced offline and imported later. Same renderer, same wire format,
+ * separate buffer and separate slot numbering, because they are two maps and
+ * nothing about one is evidence about the other.
+ *
+ * Which one is on screen is stated, always, and the built one carries WHEN it
+ * was made. A map with no date on it is the same hazard as a stale checkpoint
+ * default (CLAUDE.md 18.1): it is still a valid map, it just is not this
+ * room any more. */
+function setCloudSource(src) {
+  const want = src === 'built' ? 'built' : 'live';
+  if (S.cloudSrc === want) { paintCloudSource(); return; }
+  S.cloudSrc = want;
+  // The two clouds are different rooms as far as the camera is concerned, so
+  // the automatic fit is re-armed. Nothing is refitted here: an operator who
+  // has framed something deliberately keeps it until they ask for Fit.
+  updateCloudHint();
+  paintCloudSource();
+}
+
+function paintCloudSource() {
+  const built = S.cloudSrc === 'built';
+  const chip = $('cloud-src');
+  const when = builtWhen();
+  if (chip) {
+    chip.textContent = built ? 'Built' : 'Live';
+    chip.setAttribute('aria-pressed', String(built));
+    chip.classList.toggle('seg-on', built);
+    chip.title = built
+      ? 'Showing the BUILT map, made offline and imported'
+        + (when ? ' on ' + when + '.' : ' (this robot did not say when).')
+        + ' Click for the live map the robot is building now.'
+      : 'Showing the LIVE map the robot is building now. Click for the BUILT '
+        + 'map' + (builtAvailable() ? '.' : ', which this robot does not have yet.');
+  }
+  const stamp = $('cloud-built-when');
+  if (stamp) {
+    // NEVER a made-up date. If the robot did not say, the console does not
+    // know, and it says that instead.
+    stamp.textContent = built
+      ? (when ? 'built ' + when : (builtAvailable() ? 'built, date not reported'
+                                                    : 'no built map'))
+      : 'live';
+    stamp.title = built && !when && builtAvailable()
+      ? 'The robot sent no build time with this map.' : '';
+  }
+  const line = $('cloud-src-hint');
+  if (line) {
+    line.textContent = built
+      ? (builtAvailable()
+          ? 'Built map' + (when ? ', made ' + when : ', build time not reported')
+            + '. It is a file: it does not update as the robot drives.'
+          : 'This robot has no built map. BUILT is a higher-quality cloud made '
+            + 'offline and imported later; nothing has been imported.')
+      : 'Live map: every LiDAR return the robot has folded so far, updating as '
+        + 'it drives.';
+  }
 }
 
 /* The ceiling slider's TOP has to be the robot's own z clamp, not a number
@@ -1356,7 +1959,14 @@ function applyCloudCaps() {
     cam.ceil = zmax;
     $('cloud-ceil-out').textContent = cam.ceil.toFixed(2) + ' m';
   }
-  if (cc.enabled === false && S.viewMode === 'cloud') setViewMode('map');
+  // A robot with --no-cloud has no LIVE map to show. It may still have a
+  // BUILT one, so leave the view alone when that is what is on screen: the
+  // two sources are separate maps and one being off is not a fact about the
+  // other.
+  if (cc.enabled === false && S.viewMode === 'cloud'
+      && S.cloudSrc === 'live' && !builtAvailable()) {
+    setViewMode('map');
+  }
   updateCloudHint();
 }
 
@@ -2541,8 +3151,17 @@ $('cloud-size').addEventListener('input', (e) => {
   $('cloud-size-out').textContent = String(cam.size);
 });
 $('cloud-colour').addEventListener('change', (e) => {
-  cam.flat = e.target.value === 'flat' ? 1 : 0;
+  paintCloudColour(e.target.value);
 });
+// The same control, one click away in the 3-D view, because that is where an
+// operator is standing when they want to compare a photograph with a shape.
+$('cloud-colour-chip').onclick = () => {
+  const i = CLOUD_COLOUR_MODES.indexOf(cam.colour);
+  paintCloudColour(CLOUD_COLOUR_MODES[(i + 1) % CLOUD_COLOUR_MODES.length]);
+};
+$('cloud-src').onclick = () => {
+  setCloudSource(S.cloudSrc === 'live' ? 'built' : 'live');
+};
 $('cloud-follow').addEventListener('change', (e) => { cam.follow = e.target.checked; });
 $('cloud-clear').onclick = () => {
   send({ cmd: 'clear_cloud' }, (ack) => {
@@ -2551,9 +3170,14 @@ $('cloud-clear').onclick = () => {
       // and rebuilds this from nothing. Clearing here as well only makes the
       // button feel immediate.
       S.cloud = null;
-      glResetCloud();
+      glResetCloud('live');
       updateCloudHint();
-      toast('point cloud cleared');
+      // Name WHICH map went. Forgetting the live cloud while the built one is
+      // on screen changes nothing visible, and a bare "cleared" beside an
+      // unchanged picture reads as a button that did not work.
+      toast(S.cloudSrc === 'built'
+        ? 'the LIVE point cloud was cleared - the built map on screen is untouched'
+        : 'point cloud cleared');
     } else {
       toast(ack.reason || 'refused', 'bad');
     }
@@ -2586,7 +3210,7 @@ $('cutbar-go').onclick = () => {
     // WITHOUT the cropped voxels. Dropping it here as well only makes the
     // button feel immediate; the frame is what makes it true.
     S.cloud = null;
-    glResetCloud();
+    glResetCloud('live');
     updateCloudHint();
     toast(`${(ack.removed | 0).toLocaleString()} points cropped`, 'good');
   });

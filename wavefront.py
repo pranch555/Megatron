@@ -262,6 +262,41 @@ def line_clear(blocked: np.ndarray,
     return not bool(np.asarray(blocked, dtype=bool)[iy, ix].any())
 
 
+def string_pull(pts: List[Tuple[float, float]],
+                spec: GridSpec,
+                robot_xy: Tuple[float, float],
+                blocked: Optional[np.ndarray]
+                ) -> List[Tuple[float, float]]:
+    """Re-anchor a raw octile route at the furthest point the robot can SEE.
+
+    The octile field makes "all diagonal, then all straight" cost exactly the
+    same as the straight line, so steepest descent emits a dog-leg even in a
+    completely empty room - measured up to 35 deg off the true goal bearing
+    (chnages.md section 1, CLAUDE.md 13.1). Re-anchoring collapses it to the
+    exact goal bearing in free space and cuts corners exactly as close as the
+    inflation allows.
+
+    The route's END is tested first, so an empty room costs exactly one
+    line_clear call. The result is robot -> that point -> the rest of the
+    route, which keeps the second waypoint announcing the NEXT bend when the
+    shortcut point is nearer than its lookahead.
+
+    THIS IS A HELPER RATHER THAN INLINE BECAUSE IT HAD TWO CALLERS AND ONLY
+    ONE OF THEM APPLIED IT. 13.1's fix went into both WAYPOINT generators and
+    was never applied to `world_planner.Plan.path`, the polyline the console
+    draws - so for months the console drew a dog-leg (measured 0.628 m off
+    the straight line, first-0.5 m bearing up to 35.0 deg) beside waypoints
+    that were straight to within 3.01 deg. The picture and the behaviour
+    disagreed, and the picture is what a human reasons from.
+    """
+    if blocked is None or len(pts) <= 1:
+        return pts
+    for k in range(len(pts) - 1, 0, -1):
+        if line_clear(blocked, spec, robot_xy, pts[k]):
+            return [robot_xy, pts[k]] + pts[k + 1:]
+    return pts
+
+
 def waypoints(dist: np.ndarray,
               spec: GridSpec,
               robot_xy: Tuple[float, float],
@@ -300,16 +335,7 @@ def waypoints(dist: np.ndarray,
 
     pts = [spec.cell_to_world(ix, iy) for ix, iy in path]
 
-    if blocked is not None and len(pts) > 1:
-        # Furthest route point directly visible from the robot; the route's
-        # end (the goal) is tested first, so an empty room needs exactly one
-        # test. The composite polyline is then robot -> that point -> the
-        # rest of the route, which keeps waypoint 2 announcing the NEXT bend
-        # when the shortcut point is nearer than its lookahead.
-        for k in range(len(pts) - 1, 0, -1):
-            if line_clear(blocked, spec, robot_xy, pts[k]):
-                pts = [robot_xy, pts[k]] + pts[k + 1:]
-                break
+    pts = string_pull(pts, spec, robot_xy, blocked)
 
     # Cumulative arc length along the route, in metres.
     cum = [0.0]
@@ -416,5 +442,5 @@ __all__ = [
     "GridSpec", "INF", "NEIGHBOURS",
     "inflate", "disc_offsets",
     "wavefront", "distance_field_m", "wavefront_torch",
-    "descend", "waypoints", "frontiers", "line_clear",
+    "descend", "waypoints", "frontiers", "line_clear", "string_pull",
 ]

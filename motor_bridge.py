@@ -44,6 +44,78 @@ from typing import Sequence
 # Register-level board access
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# THE PACK, AND WHY EVERY THRESHOLD HERE IS DERIVED
+# ---------------------------------------------------------------------------
+# 2026-09-03: the tank runs a 4S LiPo, 6200 mAh, 14.8 V nominal. It replaced a
+# 3S pack, and every voltage guard in this repo was a 3S LOW guard sized for
+# that pack and left behind. On 4S the worst of them, 10.00 V in
+# motor_symmetry_test.py, is 2.50 V PER CELL - deep over-discharge that
+# permanently damages the pack - and the code called it fine.
+#
+# So the thresholds are DERIVED from BATTERY_CELLS and standard per-cell LiPo
+# figures. Changing the pack is one edit, here, and every caller follows. That
+# is CLAUDE.md 12.2's rule: a constant a human types in four places will be
+# wrong in at least one of them.
+BATTERY_CELLS = 4
+
+CELL_FULL_V = 4.20          # fully charged, resting
+CELL_NOMINAL_V = 3.70
+CELL_LOW_V = 3.50           # land the drive
+CELL_CRITICAL_V = 3.30      # refuse to start; under 3.0 is permanent damage
+
+BATTERY_FULL_V = BATTERY_CELLS * CELL_FULL_V           # 16.80 on 4S
+BATTERY_NOMINAL_V = BATTERY_CELLS * CELL_NOMINAL_V     # 14.80
+BATTERY_LOW_V = BATTERY_CELLS * CELL_LOW_V             # 14.00
+BATTERY_CRITICAL_V = BATTERY_CELLS * CELL_CRITICAL_V   # 13.20
+
+# THE HIGH GUARD, WHICH DID NOT EXIST AT ALL BEFORE 2026-09-03.
+# A full 4S pack rests at 16.8 V and TANK_SPEC.md rates these motors
+# (JGB37-3865-520) at 12 V, so a full pack is 140% of rated. The Hiwonder
+# board's own input rating is NOT recorded anywhere in this repo and has to be
+# read off the hardware.
+#
+# Until it is, this WARNS and does not refuse. A correctly charged pack must
+# not trip it, because CLAUDE.md 16.12 measured the cost of the other choice:
+# "a safety check that false-alarms is worse than no check, because people
+# learn to ignore it". 17.00 V sits above any healthy 4S resting voltage and
+# below anything a 5S pack would ever read, so what it actually catches is the
+# wrong pack being fitted.
+BATTERY_HIGH_V = 17.00
+
+
+def battery_state(volts):
+    """(state, message) for a pack voltage. state is one of
+    "ok" / "low" / "critical" / "high". Never raises, and returns
+    ("unknown", ...) for a missing reading rather than guessing, because a
+    confident zero here reads as a flat battery."""
+    try:
+        v = float(volts)
+    except (TypeError, ValueError):
+        return "unknown", "battery voltage unavailable"
+    if v <= 0.0:
+        return "unknown", "battery voltage unavailable"
+    per_cell = v / BATTERY_CELLS
+    if v >= BATTERY_HIGH_V:
+        return "high", (f"{v:.2f} V is above a full {BATTERY_CELLS}S pack "
+                        f"({BATTERY_FULL_V:.2f} V). Wrong pack fitted?")
+    # NOTE THE ASYMMETRY, and it is deliberate. The LOW boundary is exclusive
+    # (14.00 V reads ok) while the CRITICAL boundary is INCLUSIVE (13.20 V
+    # reads critical). Sitting exactly on the low threshold costs nothing;
+    # sitting exactly on the critical one is 3.30 V per cell, and the cost of
+    # rounding that the wrong way is a destroyed pack. So it rounds toward
+    # safety on the side where being wrong is expensive.
+    if v <= BATTERY_CRITICAL_V:
+        return "critical", (f"{v:.2f} V is {per_cell:.2f} V per cell. "
+                            f"CHARGE IT NOW - under {CELL_CRITICAL_V:.2f} V "
+                            f"per cell damages the pack.")
+    if v < BATTERY_LOW_V:
+        return "low", (f"{v:.2f} V is {per_cell:.2f} V per cell, low. Top "
+                       f"speed scales with voltage, so measurements taken "
+                       f"here will not match a charged pack.")
+    return "ok", f"{v:.2f} V ({per_cell:.2f} V per cell)"
+
+
 REG_BATTERY = 0x00
 REG_MOTOR_TYPE = 0x14
 REG_ENCODER_POLARITY = 0x15

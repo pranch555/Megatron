@@ -58,6 +58,8 @@ TESTS = [
     ("test_box_inspect.py",
      "box faces, the reachability predicate and the inspection tour - every "
      "REJECTION REASON pinned by name", []),
+    ("test_box_dataset_merge.py",
+     "Colab box-dataset merge: class filter, polygons, dedup, splits", []),
 ]
 
 

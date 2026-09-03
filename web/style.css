@@ -669,15 +669,30 @@ input[type="range"]::-moz-range-thumb {
   }
 
   /* No scale bar or legend to clear on a phone, so it sits at the bottom.
-   * The point count goes: it is one line of a panel away and it is the only
-   * thing here that would push the bar onto a second row over the map. */
-  .cloudbar { left: 10px; right: 10px; bottom: 10px; gap: 6px; flex-wrap: nowrap; }
-  .cloudbar .slider-chip { flex: 1; min-width: 0; }
+   *
+   * IT WRAPS HERE, and it has to. The bar was nowrap so that it stayed one
+   * row, with the point count dropped to keep it that way - and measured
+   * against a 390 px screen it did not fit even then: Top, Side, Level, Crop,
+   * the ceiling slider and the liveness chip come to well over the width, so
+   * the row was being clipped by the page's own `overflow: hidden` and the
+   * chip on the RIGHT END is the liveness one, which exists precisely so that
+   * a frozen cloud is visible without being looked for (CLAUDE.md 26.2).
+   * Wrapping to a second row shows every control; clipping hides whichever
+   * one happens to be last. The colour cycle and the build stamp still go,
+   * because both have a full copy one thumb reach away on the Map tab, and
+   * the LIVE / BUILT chip stays because it does not. */
+  .cloudbar { left: 10px; right: 10px; bottom: 10px; gap: 6px;
+              flex-wrap: wrap; justify-content: flex-start; }
+  .cloudbar .slider-chip { flex: 1; min-width: 0; padding: 0 10px; gap: 6px; }
   .cloudbar .slider-chip input[type="range"] { width: 100%; min-width: 40px; }
+  .cloudbar .chip { padding: 0 10px; }
   .cloudbar #cloud-count { display: none; }
+  .cloudbar #cloud-colour-chip, .cloudbar #cloud-built-when { display: none; }
   /* Two bars along one phone-width bottom edge would collide, so the crop
-     controls sit above the view controls rather than beside them. */
-  .cropbar { left: 10px; right: 10px; bottom: 58px; gap: 6px; flex-wrap: nowrap;
+     controls sit above the view controls rather than beside them - and above
+     TWO rows of them now, or the confirm bar lands on top of the ceiling
+     slider the moment the cloud bar wraps. */
+  .cropbar { left: 10px; right: 10px; bottom: 100px; gap: 6px; flex-wrap: nowrap;
              justify-content: flex-start; }
 
   .legend { display: none; }

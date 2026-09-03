@@ -1850,7 +1850,11 @@ from ray_extractor_v2 import OccupancyGridV2 as _OG2, BAND_Z_MIN as _BZ0, BAND_Z
 _scan = _np.array([[1.2, y, 0.20] for y in _np.arange(-0.6, 0.62, 0.02)], _np.float32)
 _g_a, _g_b = _OG2(z_min=_BZ0, z_max=_BZ1), _OG2(z_min=_BZ0, z_max=_BZ1)
 _cm_p = _CM.CloudMap(res=0.05, min_hits=1)
-_cm_p.cut([[0.0, 0.0, 0.0, -0.001]])                # crop the ENTIRE cloud away
+# A REAL normal, not [0, 0, 0, d]. The check directly above asserts that a
+# zero normal is REFUSED by name, so passing one here raised out of this
+# file and every check after it never ran. "-x <= 100" is the whole room
+# and a hundred metres past it, which is the "everything" this wants.
+_cm_p.cut([[-1.0, 0.0, 0.0, -100.0]])               # crop the ENTIRE cloud away
 for _ in range(6):
     _cm_p.add(_scan)
     _g_a.update(_scan, (0.0, 0.0), 0.0)
@@ -1968,6 +1972,53 @@ check("27", "the standoff clears stop_distance and is inside the decode "
 
 
 print("\n" + "=" * 74)
+# ==========================================================================
+head("28  BATTERY, 4S")
+# ==========================================================================
+# The pack went 3S -> 4S on 2026-09-03 and every guard in the tree was a 3S
+# LOW guard left behind: 10.00 V in motor_symmetry_test.py is 2.50 V per cell
+# on 4S, which permanently damages the pack, and the code called it healthy.
+# There was no HIGH guard anywhere at all.
+import motor_bridge as _MB
+
+check("28", "the pack is described once and every threshold is DERIVED",
+      _MB.BATTERY_CELLS == 4
+      and abs(_MB.BATTERY_LOW_V - 4 * _MB.CELL_LOW_V) < 1e-9
+      and abs(_MB.BATTERY_CRITICAL_V - 4 * _MB.CELL_CRITICAL_V) < 1e-9
+      and abs(_MB.BATTERY_FULL_V - 4 * _MB.CELL_FULL_V) < 1e-9,
+      f"{_MB.BATTERY_CELLS}S, low {_MB.BATTERY_LOW_V:.2f} critical "
+      f"{_MB.BATTERY_CRITICAL_V:.2f} full {_MB.BATTERY_FULL_V:.2f} V. Four "
+      "scripts typed their own 3S threshold and all four were wrong the day "
+      "the pack changed")
+
+# BOTH SIDES. CLAUDE.md 22.10 defect 5: a one-sided >= assertion on a tuning
+# constant only catches it moving one way, and mutating that constant to an
+# absurd value still passed. So exercise the CLASSIFIER, not the number.
+_bcases = [(16.80, "ok"), (14.80, "ok"), (14.00, "ok"),
+           (13.90, "low"), (13.20, "critical"), (12.00, "critical"),
+           (17.00, "high"), (18.50, "high"),
+           (0.0, "unknown"), (None, "unknown")]
+_bbad = [(v, want, _MB.battery_state(v)[0]) for v, want in _bcases
+         if _MB.battery_state(v)[0] != want]
+check("28", "and battery_state classifies a 4S pack correctly on BOTH sides",
+      not _bbad,
+      f"{len(_bbad)} of {len(_bcases)} misclassified: {_bbad}. A full 4S pack "
+      "rests at 16.8 V and must read ok, or the check false-alarms on every "
+      "drive and the operator learns to ignore it (CLAUDE.md 16.12)")
+
+_b3s = {"motor_symmetry_test.py": "mv < 10000",
+        "motor_spin_test.py": "mv < 11000",
+        "calibrate_2motor.py": "v < 11.0",
+        "measure_coast_3way.py": "mv < 11500"}
+_bstale = [f for f, tok in _b3s.items()
+           if tok in open(os.path.join(os.path.dirname(
+               os.path.abspath(__file__)), f)).read()]
+check("28", "and no bench script still carries its own 3S floor",
+      not _bstale,
+      f"still 3S: {_bstale}. A 3S floor on a 4S pack is 2.5 V per cell and "
+      "reads as healthy right up to the point the pack is destroyed")
+
+
 if FAILED:
     print(f"FAILED: {len(FAILED)} of {N} checks")
     for f in FAILED:

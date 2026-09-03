@@ -35,6 +35,7 @@ import sys
 import time
 
 from motor_bridge import (DEFAULT_ADDRESS, DEFAULT_BUS, HiwonderEMM,
+from motor_bridge import battery_state
                           MotorBridge, load_config, open_smbus)
 
 SETTLE_S = 0.6          # let the board's speed loop reach the setpoint
@@ -97,8 +98,9 @@ def main() -> int:
     except Exception:                                          # noqa: BLE001
         pass
     if mv:
-        print(f"  battery {mv / 1000:.2f} V"
-              + ("   <-- LOW, this test needs headroom" if mv < 10000 else ""))
+        _st, _msg = battery_state(mv / 1000.0)
+        print(f"  battery {_msg}"
+              + ("" if _st == "ok" else f"   <-- {_st.upper()}"))
 
     speeds = [s for s in (2.0, 4.0, 6.0, 8.0) if s <= a.max + 1e-9]
     rows = []

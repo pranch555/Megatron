@@ -29,6 +29,65 @@ function makeCtx2d() {
   };
 }
 
+/* -- a recording, byte-accurate stand-in for WebGL ------------------------
+ *
+ * Off by default, because `getContext('webgl')` returning null is what a
+ * browser without WebGL actually does and app.js has to survive that path.
+ * Turned on, it is the only way to check the claims that live in GPU memory
+ * rather than in a variable: that an uploaded colour really carries a zero
+ * confidence, and that a retired slot really has the sentinel written over
+ * its position. Both of those are invisible to every other kind of test, and
+ * a dead voxel that is still drawn looks exactly like a live one.
+ *
+ * It stores buffers as real byte arrays and copies sub-data at the offsets it
+ * is given, so an off-by-one in a slot offset fails here rather than showing
+ * up as one stray point in a room.
+ */
+export function makeFakeGL() {
+  const K = {
+    ARRAY_BUFFER: 0x8892, DYNAMIC_DRAW: 0x88E8, STATIC_DRAW: 0x88E4,
+    FLOAT: 0x1406, UNSIGNED_BYTE: 0x1401, POINTS: 0x0000,
+    COLOR_BUFFER_BIT: 0x4000, DEPTH_BUFFER_BIT: 0x0100, DEPTH_TEST: 0x0B71,
+    VERTEX_SHADER: 0x8B31, FRAGMENT_SHADER: 0x8B30,
+    COMPILE_STATUS: 0x8B81, LINK_STATUS: 0x8B82,
+  };
+  const buffers = [];
+  let bound = null;
+  const gl = Object.assign({}, K, {
+    shaders: [], uniforms: {}, draws: [], attribs: {}, buffers,
+    createShader(kind) { const s = { kind, src: '' }; gl.shaders.push(s); return s; },
+    shaderSource(s, src) { s.src = src; },
+    compileShader() {},
+    getShaderParameter() { return true; },
+    getShaderInfoLog() { return ''; },
+    createProgram() { return { attribs: {} }; },
+    attachShader() {},
+    bindAttribLocation(p, i, name) { gl.attribs[name] = i; },
+    linkProgram() {},
+    getProgramParameter() { return true; },
+    getUniformLocation(p, name) { return name; },
+    createBuffer() { const b = { bytes: null }; buffers.push(b); return b; },
+    bindBuffer(target, b) { bound = b; },
+    bufferData(target, arg) {
+      if (typeof arg === 'number') bound.bytes = new Uint8Array(arg);
+      else bound.bytes = new Uint8Array(arg.buffer.slice(0));
+    },
+    bufferSubData(target, offset, data) {
+      const src = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      bound.bytes.set(src, offset);
+    },
+    enable() {}, viewport() {}, clearColor() {}, clear() {}, useProgram() {},
+    uniformMatrix4fv(loc, t, v) { gl.uniforms[loc] = v; },
+    uniform1f(loc, v) { gl.uniforms[loc] = v; },
+    enableVertexAttribArray(i) {},
+    vertexAttribPointer(i, size, type, norm) {
+      gl.attribs['ptr' + i] = { size, type, norm, buf: bound };
+    },
+    drawArrays(mode, first, count) { gl.draws.push({ mode, first, count }); },
+  });
+  return gl;
+}
+
 function el(tag = 'div') {
   const node = {
     tagName: tag, textContent: '', innerHTML: '', value: '', hidden: false,
@@ -50,12 +109,15 @@ function el(tag = 'div') {
     removeChild() {}, remove() {},
     querySelector: () => el(), querySelectorAll: () => [],
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 300, height: 300 }),
-    // 2d ONLY. Returning the 2-D stub for a 'webgl' request would hand
-    // app.js an object that answers truthily and then explodes on the first
-    // gl call; null is what a browser without WebGL actually does, and it is
-    // the path the cloud decoder has to survive anyway.
+    // 2d by default, and null for 'webgl'. Returning the 2-D stub for a
+    // 'webgl' request would hand app.js an object that answers truthily and
+    // then explodes on the first gl call; null is what a browser without
+    // WebGL actually does, and it is the path the cloud decoder has to
+    // survive anyway. A harness that asks for the fake GL gets one, and only
+    // then, so the no-WebGL path stays the default everywhere else.
+    _gl: null,
     getContext(kind) {
-      if (kind && kind !== '2d') return null;
+      if (kind && kind !== '2d') return this._gl || null;
       return (this._ctx ||= makeCtx2d());
     },
     hasPointerCapture: () => true, setPointerCapture() {},
@@ -78,12 +140,22 @@ const document = {
 };
 
 function makeSandbox() {
+ // A CLOCK THE HARNESS CAN MOVE. Rates in app.js - the cloud liveness chip
+ // above all - are differences over performance.now(), and a clock frozen at
+ // zero makes every rate unmeasurable rather than wrong, which reads as a
+ // pass. `__setNow` lets a test advance it and watch the answer change.
+ let nowMs = 0;
  const sandbox = {
   document,
   window: { addEventListener() {}, devicePixelRatio: 1 },
   navigator: { serviceWorker: undefined },
   location: { protocol: 'http:', host: '127.0.0.1:8080', search: '' },
-  performance: { now: () => 0 },
+  performance: { now: () => nowMs },
+  // app.js reads its GL clear colour and its canvas font out of the
+  // stylesheet rather than restating them, so the stub has to answer.
+  getComputedStyle: () => ({ getPropertyValue: () => '',
+                             fontFamily: 'sans-serif' }),
+  Date,
   requestAnimationFrame() {},      // never actually paint
   setTimeout() {}, clearTimeout() {}, setInterval() {}, clearInterval() {},
   TextDecoder, URLSearchParams, Math, JSON, console,
@@ -95,6 +167,7 @@ function makeSandbox() {
   },
 };
  sandbox.__nodes = nodes;
+ sandbox.__setNow = (v) => { nowMs = v; };
  sandbox.window.window = sandbox.window;
  sandbox.globalThis = sandbox;
  return sandbox;
@@ -104,12 +177,19 @@ function makeSandbox() {
  * would be reachable from the context anyway, but `const` ones (S, COLOR, the
  * camera) are not, so every export is handed out through one explicit line
  * rather than half of them working by accident. */
-export function loadApp(names) {
+export function loadApp(names, opts) {
   const appSrc = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
   const sandbox = makeSandbox();
+  // The GL stand-in has to be attached BEFORE app.js runs: it looks the
+  // canvas up at load time and initGL is called from the first paint.
+  let fakeGL = null;
+  if (opts && opts.gl) {
+    fakeGL = makeFakeGL();
+    nodes.set('cloud-canvas', Object.assign(el('canvas'), { _gl: fakeGL }));
+  }
   const ctx = createContext(sandbox);
   runInContext(appSrc + `\n;globalThis.__t = { ${names.join(', ')} };`, ctx,
                { filename: 'app.js' });
-  return { t: sandbox.__t, sandbox, nodes: sandbox.__nodes };
+  return { t: sandbox.__t, sandbox, nodes: sandbox.__nodes, gl: fakeGL };
 }
 

@@ -284,6 +284,193 @@ def test_js_decoder():
 
 # ---------------------------------------------------------------------------
 
+
+def _vox16c_fixtures(d):
+    """Hand-build the vox16c wire format, by the contract, with no numpy.
+
+    HAND-BUILT ON PURPOSE. The cloud encoder in cloud_map.py and the decoder
+    in web/app.js are two implementations of one written contract, and a test
+    that generates its fixture from one of them can only ever prove that
+    implementation agrees with itself. These bytes are laid out here from the
+    contract text - xyz int16 block, then rgba uint8 block, rgba starting at
+    count*6 - so a frontend that agrees with them agrees with the SPEC.
+
+    Returns a dict of path -> what it is, and writes:
+
+      cloudc        a vox16c frame, colours on some voxels and confidence 0
+                    on others, so both sides of the fallback are exercised
+      cloudc_xyz    the metres those int16 indices mean, float64
+      cloudc_rgba   the rgba block, raw
+      cloud_dead    a later frame in the SAME epoch that appends voxels and
+                    retires slots - one contiguous run, one singleton, one
+                    pair - which is the case coalescing exists for
+      cloud_resend  a legitimate re-send of the early slots AFTER those
+                    deaths. The add stream walks over dead slots, so this is
+                    the frame that would resurrect one.
+      cloud_wire    a frame whose ADD block carries cloud_map's own dead row,
+                    the int16 minimum in all three axes, with `dead` empty
+      cloud_old     a plain vox16 frame from an older robot, in a new epoch
+      cloud_built   a vox16c frame tagged as the BUILT map, which must land in
+                    its own buffer and leave the live one alone
+    """
+    import struct
+
+    from webserver import _pack_map
+
+    res = 0.04
+    epoch = 5
+    stride = 1_000_000_000          # only has to be larger than any count here
+
+    def xyz_block(idx):
+        return b"".join(struct.pack("<3h", *v) for v in idx)
+
+    def rgba_block(cols):
+        return b"".join(struct.pack("<4B", *c) for c in cols)
+
+    def head(**kw):
+        h = {"layer": "cloud", "encoding": "vox16c", "res": res,
+             "epoch": epoch, "reset": False, "dropped": 0, "full": False,
+             "cuts": [], "dead": []}
+        h.update(kw)
+        h["rev"] = h["epoch"] * stride + h["base"] + h["count"]
+        return h
+
+    # Off-origin and partly NEGATIVE in every axis, so a sign error in the
+    # int16 round trip cannot hide in the first quadrant.
+    idx_a = [(-40 + i * 7, 12 - i * 3, i * 2 - 9) for i in range(24)]
+    # Every third voxel has confidence 0: no camera has seen it, and it must
+    # come out on the height ramp rather than as its own black rgb.
+    cols_a = [(0, 0, 0, 0) if i % 3 == 0 else (30 + i * 9, 200 - i * 5,
+                                               60 + i * 3, 180 + i)
+              for i in range(24)]
+    ha = head(base=0, count=len(idx_a), total=len(idx_a), live=len(idx_a))
+    body_a = xyz_block(idx_a) + rgba_block(cols_a)
+
+    idx_b = [(200 + i, -30 - i, 5 + i) for i in range(10)]
+    cols_b = [(10, 20, 30, 255) for _ in idx_b]
+    dead = [2, 3, 4, 9, 17, 18]
+    hb = head(base=len(idx_a), count=len(idx_b), total=len(idx_a) + len(idx_b),
+              live=len(idx_a) + len(idx_b) - len(dead), dead=dead)
+    body_b = xyz_block(idx_b) + rgba_block(cols_b)
+
+    # The same early slots again, after the deaths. Legitimate: a client that
+    # reconnected mid-epoch is sent the tail from wherever its cursor was.
+    hr = head(base=0, count=len(idx_a), total=len(idx_a) + len(idx_b),
+              live=len(idx_a) + len(idx_b) - len(dead))
+    body_r = body_a
+
+    # THE WIRE'S OWN DEAD ROW. A slot can die before every client has been
+    # sent it, and the client indexes by slot, so cloud_map cannot skip the
+    # row: it writes the int16 MINIMUM into all three axes. Decoded that is a
+    # point 1310 m away, and a frontend that takes it at face value uploads
+    # it, draws it, and folds it into the height range - which flattens the
+    # ramp over the whole room and sends Fit to a box a kilometre wide.
+    # `dead` is empty here on purpose: the retirement list is capped per
+    # frame, so a sentinel row legitimately arrives before its slot is named.
+    idx_w = [(300 + i, 40 + i, 9 + i) for i in range(6)]
+    idx_w[2] = idx_w[3] = (-32768, -32768, -32768)
+    # ...and one REAL voxel sitting at the int16 floor in a single axis. The
+    # encoder accepts an index of exactly -32768, so this is a return at the
+    # far edge of the map, not a marker, and a frontend that tests any axis
+    # rather than all three deletes it.
+    idx_w[4] = (-32768, 500, 10)
+    cols_w = [(0, 0, 0, 0) for _ in idx_w]
+    hw = head(base=len(idx_a) + len(idx_b), count=len(idx_w),
+              total=len(idx_a) + len(idx_b) + len(idx_w),
+              live=len(idx_a) + len(idx_b) + len(idx_w) - len(dead) - 2)
+    body_w = xyz_block(idx_w) + rgba_block(cols_w)
+
+    idx_o = [(i - 4, i * 2, i) for i in range(8)]
+    ho = head(encoding="vox16", epoch=epoch + 1, reset=True, base=0,
+              count=len(idx_o), total=len(idx_o), live=len(idx_o))
+    ho.pop("dead")                       # an older robot sends no such field
+    body_o = xyz_block(idx_o)
+
+    idx_t = [(i * 3, i * 5, i) for i in range(12)]
+    cols_t = [(200, 100, 50, 255) for _ in idx_t]
+    ht = head(base=0, count=len(idx_t), total=len(idx_t), live=len(idx_t),
+              epoch=1)
+    ht["source"] = "built"
+    ht["built_at"] = 1756000000        # seconds, the unit this project logs in
+    body_t = xyz_block(idx_t) + rgba_block(cols_t)
+
+    paths = {}
+    for name, (h, b) in {"cloudc": (ha, body_a),
+                         "cloud_dead": (hb, body_b),
+                         "cloud_resend": (hr, body_r),
+                         "cloud_wire": (hw, body_w),
+                         "cloud_old": (ho, body_o),
+                         "cloud_built": (ht, body_t)}.items():
+        p = os.path.join(d, name + ".bin")
+        open(p, "wb").write(_pack_map(h, b))
+        paths[name] = p
+
+    # The metres those indices mean. The half voxel is the whole of the
+    # contract with the decoder: an index is a CORNER and a point is a CENTRE.
+    p = os.path.join(d, "cloudc_xyz.bin")
+    open(p, "wb").write(b"".join(
+        struct.pack("<3d", *[(v + 0.5) * res for v in vox]) for vox in idx_a))
+    paths["cloudc_xyz"] = p
+    p = os.path.join(d, "cloudc_rgba.bin")
+    open(p, "wb").write(rgba_block(cols_a))
+    paths["cloudc_rgba"] = p
+    paths["_header"] = ha
+    paths["_body"] = body_a
+    paths["_xyz"] = [[(v + 0.5) * res for v in vox] for vox in idx_a]
+    return paths
+
+
+def test_js_cloud():
+    """vox16c, the colour fallback, and DELETIONS, in the real app.js.
+
+    Three claims, and the middle one is the new hazard. The cloud protocol
+    stopped being append-only, and a voxel the robot has deleted that is still
+    on screen looks exactly like one it still holds: there is nothing else in
+    this stack that would notice.
+    """
+    print("\n5. the point cloud: colour, and deletions")
+    node = shutil.which("node")
+    if not node:
+        skip("the vox16c cloud decoder and deletions", "node not installed")
+        return
+    with tempfile.TemporaryDirectory() as d:
+        f = _vox16c_fixtures(d)
+        r = subprocess.run(
+            [node, os.path.join(HERE, "js_cloud.mjs"),
+             f["cloudc"], f["cloudc_xyz"], f["cloudc_rgba"],
+             f["cloud_dead"], f["cloud_old"], f["cloud_built"],
+             f["cloud_resend"], f["cloud_wire"]],
+            capture_output=True, text=True, timeout=120)
+        line = (r.stdout or "").strip().splitlines()[-1] if r.stdout.strip() else ""
+        try:
+            got = json.loads(line)
+        except ValueError:
+            check("the cloud harness ran", False,
+                  (r.stderr or r.stdout or "no output").strip()[:400])
+            return
+        for name, passed, detail in got.get("checks", []):
+            check(name, passed, detail)
+
+        # THE OTHER HALF OF THE CROSS-LANGUAGE PAIR, once python can decode
+        # its own new encoding. Skipped rather than faked while it cannot:
+        # a check that quietly does nothing is worse than one that says so.
+        import cloud_map
+        src = open(cloud_map.__file__, encoding="utf-8").read()
+        if "vox16c" not in src:
+            skip("python decodes vox16c too",
+                 "cloud_map.py has no vox16c support yet")
+            return
+        xyz = cloud_map.decode_vox16(f["_header"], f["_body"])
+        want = f["_xyz"]
+        ok = len(xyz) == len(want) and all(
+            abs(float(xyz[i][j]) - want[i][j]) < 1e-6
+            for i in range(len(want)) for j in range(3))
+        check("python decodes the same vox16c bytes to the same metres", ok,
+              f"{len(xyz)} vs {len(want)} points")
+
+
+# ---------------------------------------------------------------------------
+
 def test_js_camera():
     """The cloud view's camera and crop geometry, run under node.
 
@@ -294,7 +481,7 @@ def test_js_camera():
     removes the half of the room the operator meant to keep, with no undo that
     brings a point back.
     """
-    print("\n5. the cloud camera and the crop volume")
+    print("\n6. the cloud camera and the crop volume")
     # Same rule as the decoder harness: the Jetson has no node and does not
     # need one, so this SKIPS there rather than failing. It runs where the
     # code is written, which is where it can be acted on.
@@ -354,6 +541,7 @@ def main() -> int:
     test_served()
     test_js_syntax()
     test_js_decoder()
+    test_js_cloud()
     test_js_camera()
     print("\n" + "=" * 68)
     if SKIPPED:
