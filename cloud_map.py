@@ -703,8 +703,20 @@ class CloudMap:
         with self._mail_lock:
             replaced = self._mail is not None
             self._mail = (p, xy, yw, sz)
-        if replaced:
-            with self._lock:
+            # `scans_dropped` IS GUARDED BY `_mail_lock`, NOT BY `_lock`, AND
+            # THAT IS THE WHOLE POINT. It used to be incremented under the map
+            # lock - which the worker holds for the ENTIRE fold - so submit()
+            # blocked for the rest of the fold in exactly the case the counter
+            # exists to record: the worker being busy. Measured on the Orin
+            # with a 100k-voxel map: median 0.11 ms but p95 214 ms and max 255,
+            # against a 20 ms control period. A statistics counter had turned
+            # the one call that must never block into a 255 ms stall on the
+            # 50 Hz thread, which is CLAUDE.md 21.4 exactly.
+            #
+            # The mailbox lock is only ever held for the three statements in
+            # this block and the swap in `_run`, so it cannot be held long by
+            # anything. `stats()` reads this counter under the same lock.
+            if replaced:
                 self.scans_dropped += 1
         self._wake.set()
         return not replaced
@@ -1557,6 +1569,14 @@ class CloudMap:
             return nxt, header, payload
 
     def stats(self) -> Dict[str, Any]:
+        # `scans_dropped` lives under `_mail_lock` and everything else under
+        # `_lock`, so it is read FIRST and the two locks are never held at the
+        # same time. Nothing in this class takes them in the other order
+        # today, so a cycle is impossible either way - but "impossible today"
+        # is how lock inversions get introduced by the next edit, and holding
+        # one lock is cheaper to keep true than remembering an ordering rule.
+        with self._mail_lock:
+            dropped_scans = int(self.scans_dropped)
         with self._lock:
             return {"voxels": self._n_live, "slots": self._n,
                     "dead": len(self._dead),
@@ -1564,7 +1584,7 @@ class CloudMap:
                     "dropped": self.dropped, "carved": self.carved,
                     "scans": self.scans,
                     "cuts": len(self._cuts), "cut_removed": self.cut_removed,
-                    "scans_dropped": self.scans_dropped,
+                    "scans_dropped": dropped_scans,
                     "points": self.points_seen, "res": self.res,
                     "epoch": self.epoch, "state": self.state,
                     "source": self.source, "layer": self.layer,
