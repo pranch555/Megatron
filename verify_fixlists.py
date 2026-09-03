@@ -1896,6 +1896,75 @@ check("26.1", "and the 89-degree pitch clamp that the old up vector needed is "
       "the limit existed because m4LookAt built its basis from world +Z, which "
       "degenerates when the view direction IS world +Z. camBasis builds it "
       "from the orbit angles, so the pitch can simply wrap")
+# --------------------------------------------------------------------------
+# 27  BOX INSPECTION - the mirrored constants, and the five faces
+#
+# box_inspect.py mirrors four constants rather than importing them, for the
+# reason world_planner.py:43 already mirrors FOOTPRINT_RADIUS_M: the mission
+# side has to load on the robot without the sim package. Mirroring is only
+# safe if the pairs are pinned, which is what 21.9 does for
+# LOW_CHANNEL_ENABLED and 25.2 for STOP_DISTANCE_M.
+#
+# These are deliberately PLAIN EQUALITIES. CLAUDE.md 25.7 records a check
+# written in this file style and never executed that asserted an equality
+# where the system only promises PRESERVATION, and it failed the first time
+# a real machine ran it. An equality between two constants cannot fail that
+# way. The behavioural half lives in tests/test_box_inspect.py, which HAS
+# run - 62 checks, all passing.
+# --------------------------------------------------------------------------
+head("27  BOX INSPECTION")
+
+import box_inspect as BI                          # noqa: E402
+import cloud_map as _CM                           # noqa: E402
+
+check("27", "box_inspect STOP_DISTANCE_M is RuntimeConfig stop_distance",
+      abs(BI.STOP_DISTANCE_M - _rc.stop_distance) < 1e-9,
+      f"box_inspect {BI.STOP_DISTANCE_M} against RuntimeConfig "
+      f"{_rc.stop_distance}. A standoff computed off a stale stop distance "
+      f"parks the tank inside the safety veto, and a pivot cannot change "
+      f"the distance to the thing in front of it (CLAUDE.md 22.12)")
+
+check("27", "and its ARRIVAL_RADIUS_M matches too",
+      abs(BI.ARRIVAL_RADIUS_M - _rc.arrival_radius) < 1e-9,
+      f"{BI.ARRIVAL_RADIUS_M} against {_rc.arrival_radius}")
+
+check("27", "the sensor offset matches sensor_fan",
+      abs(BI.SENSOR_FORWARD_OFFSET_M - FAN.SENSOR_FORWARD_OFFSET_M) < 1e-9,
+      f"{BI.SENSOR_FORWARD_OFFSET_M} against "
+      f"{FAN.SENSOR_FORWARD_OFFSET_M}. This is the 0.0575 measured from the "
+      f"ROTATION CENTRE, not the 0.09 tape figure from the geometric "
+      f"centre (CLAUDE.md 14.9). Both are true at once and substituting "
+      f"one for the other over-corrects")
+
+check("27", "the swept radius matches tank_spec_sim",
+      abs(BI.SWEPT_RADIUS_M - S.SWEPT_RADIUS_M) < 1e-4,
+      f"{BI.SWEPT_RADIUS_M} against {S.SWEPT_RADIUS_M:.4f}")
+
+check("27", "the occlusion march quantises at cloud_map voxel size",
+      abs(BI.CLOUD_VOXEL_M - _CM.VOXEL_M) < 1e-9,
+      f"{BI.CLOUD_VOXEL_M} against {_CM.VOXEL_M}")
+
+# The BOTTOM face is not rejected, it is never built. A face that exists
+# only to be refused invites somebody to remove the refusal.
+_bx = BI.OrientedBox(0.0, 0.0, 0.5, 0.4, 0.3, 0.2, 0.0)
+_fs = BI.faces_of(_bx)
+check("27", "a box has five faces and no bottom is ever constructed",
+      len(_fs) == 5 and all(f.normal[2] >= 0.0 for f in _fs)
+      and {f.name for f in _fs} == {"+x", "-x", "+y", "-y", "top"},
+      f"{sorted(f.name for f in _fs)}")
+
+# The standoff has to clear the veto AND sit inside the decode range, or
+# the mission either deadlocks on arrival or cannot read anything there.
+_sp = BI.InspectSpec()
+check("27", "the standoff clears stop_distance and is inside the decode "
+      "range",
+      _sp.standoff_m > BI.STOP_DISTANCE_M
+      and _sp.standoff_m < _sp.code.decode_max_m,
+      f"standoff {_sp.standoff_m:.3f} m, stop {BI.STOP_DISTANCE_M}, decode "
+      f"limit {_sp.code.decode_max_m:.3f} m for a "
+      f"{_sp.code.size_m * 100:.0f} cm code. REALSENSE_PLAN.md 10.3: a 5 cm "
+      f"code decodes to only 0.76 m, which would leave 6 to 16 cm of "
+      f"margin over this standoff")
 
 
 print("\n" + "=" * 74)
