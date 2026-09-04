@@ -345,10 +345,50 @@ MAX_PER_FRAME = 24_000
 # late cannot apply a retirement to the wrong voxel.
 MAX_DEAD_PER_FRAME = 8192
 
+# A resend of this many voxels takes MAX_PER_FRAME / MAP_HZ = under half a
+# second, which nobody notices. Below it, compaction stays prompt and tidy;
+# above it, DEAD_COMPACT_MIN applies and interruptions become rare.
+CHEAP_RESEND_VOXELS = 24_000
+
 # Rebuild the slot array when this much of it is dead. Straight out of the
 # contract: a full 400k resend at MAX_PER_FRAME and MAP_HZ 2.0 is about 8.5 s,
 # so compaction is rare on purpose.
 DEAD_COMPACT_FRAC = 0.25
+
+# ...BUT A BIG MAP WAITS FOR THIS MANY DEAD SLOTS FIRST, and the reason is
+# that CARVE CHURN IS INHERENT rather than a fault.
+#
+# Measured against the real class, a parked tank in a room that never changes:
+#
+#    identical rays every scan, no noise       0 voxels/s carved
+#    identical rays, 1.45 cm range noise      63
+#    RESAMPLED rays every scan, no noise     706
+#    resampled rays + 1.45 cm noise         1277      <- a real LiDAR
+#
+# A spinning sensor does not put its beams in the same places twice, so the
+# nearest return in an angular bin moves between scans and voxels are carved
+# and re-observed continuously. The robot measured 1592/s, which is that
+# number and not a symptom of anything.
+#
+# Every carve retires a slot and every re-observation appends a new one, so
+# `_dead` grows at that rate forever. At DEAD_COMPACT_FRAC alone a 123k-voxel
+# room compacted every EIGHT SECONDS, and each compaction bumps the epoch and
+# makes every browser redownload the whole room - which is what an operator
+# sees as the cloud dropping everything and rescanning. Reported 2026-09-04
+# and measured at 159 resets in a 21-minute drive.
+#
+# The resend costs `live / (MAX_PER_FRAME * MAP_HZ)` seconds, so it scales
+# with the map while the memory saved by compacting does not. This is
+# therefore an ABSOLUTE floor: a small map still tidies promptly, because its
+# resend is a fraction of a second and nobody sees it, while a room-sized map
+# waits until the waste is worth the interruption. 250 000 slots is about
+# 6.5 MB of index arrays, and at the measured churn it is minutes between
+# resets instead of seconds.
+#
+# IT IS NOT HIDING A FAULT. The signal that detects a drifting estimator is
+# the VOXEL COUNT against the size of the room (see MAX_VOXELS), which this
+# does not touch. The carve rate was never that signal.
+DEAD_COMPACT_MIN = 250_000
 
 # Published voxels re-issued per scan to carry a colour change. The wire has
 # an ADD stream and a DEAD list and no MODIFY, so a colour arriving after a
@@ -1222,6 +1262,10 @@ class CloudMap:
         """
         n_dead = len(self._dead)
         if self._n == 0 or n_dead < DEAD_COMPACT_FRAC * self._n:
+            return False
+        # The absolute floor, and it only binds on a map big enough for the
+        # resend to be visible. See DEAD_COMPACT_MIN.
+        if n_dead < DEAD_COMPACT_MIN and self._n_live > CHEAP_RESEND_VOXELS:
             return False
         n_old = self._n
         live = np.flatnonzero(self._slive[:self._n])

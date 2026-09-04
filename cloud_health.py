@@ -18,17 +18,25 @@ whole room is resent. That resend is what an operator watches refill.
 So a reset is never the display's fault. It means something retired a large
 number of voxels, and this prints what.
 
-THE SIGNATURE TO LOOK FOR, measured against the real class:
+CARVE RATE IS NOT A FAULT SIGNAL, and an earlier version of this file said it
+was. That claim - "a room that is not changing cannot carve" - is FALSE, and
+it sent one session looking at a LiDAR mount that was fine. Measured against
+the real class, a parked tank in a room that never changes:
 
-    stable room, healthy pose     carved ~0/s, dead 0, epoch never moves
-    pose drifting 5 cm/s          the same wall repainted at slightly wrong
-                                  positions: a 34k-voxel room smears to 268k,
-                                  carves 386k, and the epoch bumps every 15 s
+    identical rays every scan, no noise         0 voxels/s carved
+    identical rays, 1.45 cm range noise        63
+    RESAMPLED rays every scan, no noise       706
+    resampled rays + 1.45 cm noise           1277      <- a real LiDAR
 
-A high CARVE RATE with the tank barely moving is the tell. The carve only
-retires a voxel when a ray demonstrably passes through it, so a room that is
-not changing cannot carve - unless the pose it is being measured from is
-wrong.
+A spinning sensor does not put its beams in the same places twice, so the
+nearest return in an angular bin moves between scans and voxels are carved and
+re-observed continuously. **Four figures a second is normal.**
+
+WHAT IS ACTUALLY A DRIFT SIGNAL is the VOXEL COUNT against the size of the
+room. A 6 x 5 m room is about 34 000 voxels at 4 cm. Several times that means
+the same wall is being painted at several positions, which is the estimator
+moving; `cloud_map.MAX_VOXELS` makes the same argument for its own cap.
+`diverged` trips are the other half of it.
 
 IT HAS NO VERDICT ABOUT THE CAUSE, on purpose. CLAUDE.md 19.3: three
 instrumented tests in a row disagreed with the operator about the near field,
@@ -111,30 +119,41 @@ def main() -> int:
 
     print()
     rate = carved / dur
-    if bumps == 0 and rate < 50:
-        print("  Healthy. Nothing is being retired in quantity and the "
-              "console is never told to start over.")
+    vox = b.get("vox", 0)
+    print(f"  carve rate {rate:.0f}/s is "
+          + ("NORMAL - a spinning sensor resamples, so hundreds to a couple "
+             "of thousand"
+             if rate < 4000 else
+             "HIGH even for a resampling sensor (normal is under ~2000)"))
+    print("  a second is what a static room does. It is not a fault signal.")
+    print()
+    if vox > 120000:
+        print(f"  VOXELS {vox} against about 34 000 for a 6 x 5 m room. "
+              "Several times the")
+        print("  room means the same wall painted at several positions, "
+              "which IS a drifting")
+        print("  estimator. Check `diverged` above, then the LiDAR mount "
+              "(CLAUDE.md 19.5b,")
+        print("  20.14), then dump_near_field.py - residual floor tilt reads "
+              "0.03-0.19 deg")
+        print("  firm and 1.16-3.78 deg loose.")
     else:
-        print("  Something is retiring voxels in quantity. The carve only "
-              "fires when a ray")
-        print("  demonstrably passes THROUGH a voxel, so a room that is not "
-              "changing cannot")
-        print("  carve - unless the pose it is measured from is moving when "
-              "the tank is not.")
-        print()
-        print("  Read it against the room: a 6 x 5 m room is about 34 000 "
-              "voxels at 4 cm.")
-        print(f"  This one reached {b.get('vox', 0)}. Several times the room "
-              "means the same wall")
-        print("  is being painted at several positions, which is a drifting "
-              "estimator.")
-        print()
-        print("  Next: check the LiDAR mount (CLAUDE.md 19.5b and 20.14 - it "
-              "has come loose")
-        print("  twice and threadlock was never applied), then "
-              "dump_near_field.py, whose")
-        print("  residual floor tilt is the direct read: 0.03-0.19 deg firm, "
-              "1.16-3.78 deg loose.")
+        print(f"  VOXELS {vox} is in range for a room this size, so the "
+              "estimator is placing")
+        print("  the walls consistently. No drift indicated.")
+    print()
+    if bumps:
+        print(f"  The {bumps} RESETS are compaction: carve churn retires "
+              "slots, and at")
+        print("  DEAD_COMPACT_MIN the map compacts, renumbers and bumps the "
+              "epoch, which")
+        print("  makes every browser redownload the room. Churn is inherent, "
+              "so this is")
+        print("  bounded rather than eliminated - if it is frequent on a "
+              "large map, that")
+        print("  is the constant to look at, not the sensor.")
+    else:
+        print("  No resets: no client was ever told to start over.")
     if config:
         print(f"\n  this drive: checkpoint "
               f"{os.path.basename(str(config.get('checkpoint', '?')))}, "
