@@ -888,6 +888,15 @@ class TankController:
                 "cuts": st["cuts"], "full": bool(st["full"]),
                 "carved": st["carved"], "slots": st["slots"],
                 "dead": st["dead"], "state": st["state"],
+                # THE RESET COUNTER. A compaction renumbers slots and bumps
+                # the epoch, which invalidates every browser's cursor and
+                # resends the whole room - seconds of visible refilling. It
+                # used to be inferable only from a `dead` sawtooth, so "the
+                # console keeps rescanning the room" had no number anywhere
+                # in the log. This is that number, and it is the first thing
+                # to read when a drift is suspected: a healthy room carves
+                # nothing, retires nothing, and never bumps.
+                "epoch": st["epoch"],
                 "fold": st["fold_ms"], "col": st["coloured"],
                 "cap": c.max_voxels,
                 "built": (None if getattr(self, "cloud_built", None) is None
