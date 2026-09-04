@@ -66,7 +66,7 @@ from stall_watch import Escape, StallWatch
 from camera_client import (CameraColourWorker, PoseBuffer,
                            DEFAULT_FUSE_HZ as CAMERA_FUSE_HZ,
                            LOCAL as CAMERA_LOCAL)
-from colour_fusion import CameraMount
+from colour_fusion import load_mount
 from ray_extractor_v2 import (BAND_Z_MAX, BAND_Z_MIN, N_RAYS, RAY_MAX,
                               OccupancyGridV2, LOW_ENABLED_DEFAULT)
 from safety import STATE_OK, SafetyConfig, SafetyLayer
@@ -1760,6 +1760,11 @@ def build_camera_worker(a, cloud_map, log):
                 f"received and never decoded. Camera OFF.")
             log(f"            {why}")
             return None
+    # ONE load, used by BOTH the worker and the recorder meta. Loading it
+    # twice would let a session record one set of extrinsics while the live
+    # fusion used another if the file changed between the two calls, and the
+    # recording exists so the DGX can redo the fusion offline.
+    mount = load_mount()
     rec = None
     if a.camera_record:
         from camera_session import SessionRecorder
@@ -1771,7 +1776,7 @@ def build_camera_worker(a, cloud_map, log):
                                     "cloud_voxel_m": a.cloud_voxel,
                                     "endpoint": a.camera,
                                     "clock_offset_ms": a.clock_offset_ms,
-                                    "mount": CameraMount().as_dict()})
+                                    "mount": mount.as_dict()})
         try:
             rec.open()
         except OSError as e:
@@ -1786,7 +1791,7 @@ def build_camera_worker(a, cloud_map, log):
     # 15.4 is what happens when those two drift apart.
     w = CameraColourWorker(cloud_map, PoseBuffer(),
                            endpoint=a.camera,
-                           mount=CameraMount(),
+                           mount=mount,
                            clock_offset_ns=int(a.clock_offset_ms * 1e6),
                            fuse_hz=a.camera_fuse_hz,
                            recorder=rec, log=log)

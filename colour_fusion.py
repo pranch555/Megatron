@@ -121,6 +121,8 @@ object and buys the whole class of fringe artifact.
 
 from __future__ import annotations
 
+import json
+import os
 import math
 from dataclasses import dataclass
 from typing import Dict, Tuple
@@ -311,6 +313,58 @@ class CameraMount:
 
     def as_dict(self) -> Dict:
         return {k: getattr(self, k) for k in self.__dataclass_fields__}
+
+
+MOUNT_PATH = "tank_camera_mount.json"
+
+
+def load_mount(path: str = MOUNT_PATH) -> CameraMount:
+    """The camera extrinsics, from the calibration file if there is one.
+
+    Same shape as `sensor_geom.load_level_rotation` and its two neighbours,
+    and for the same reason CLAUDE.md 11.6 gives: every calibration on this
+    robot writes a JSON that the control node loads automatically, so there
+    is nothing to copy by hand and nothing to forget to copy. Returns the
+    TAPE defaults, and says so, when the file is absent - which is the state
+    the whole colour pipeline is in until a calibration is actually solved
+    (REALSENSE_PLAN 2.1).
+
+    `calibrated` is read from the FILE rather than being set true by the act
+    of loading one, because a hand-written file of tape numbers is still tape
+    numbers and the launch banner keys its warning off this flag.
+
+    UNKNOWN KEYS ARE REFUSED. A misspelled `base_z` silently ignored leaves
+    the room colouring at the wrong height with a calibration file sitting
+    there saying it was fixed, which is CLAUDE.md 18.1 exactly: a stale name
+    is still a valid name.
+
+    NOT MODELLED: ROLL. `CameraMount` carries a pan (yaw) and a tilt (pitch)
+    zero and no third angle, so a camera bolted a couple of degrees off level
+    about its own optical axis has nowhere to record it and the fit will push
+    that error into the two angles it does have. At 3 m, 2 degrees of roll is
+    3.5 cm at the frame edges, which is about one voxel. Add the term when a
+    calibration residual shows it, not before.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            cal = json.load(f)
+    except FileNotFoundError:
+        print(f"[camera] no {path}, using TAPE extrinsics. The room will "
+              f"colour slightly wrong - REALSENSE_PLAN 2.1.")
+        return CameraMount()
+    known = set(CameraMount.__dataclass_fields__)
+    unknown = sorted(set(cal) - known - {"method", "measured", "notes",
+                                         "residual_m", "frames"})
+    if unknown:
+        raise ValueError(f"{path}: unknown key(s) {unknown}. Known keys are "
+                         f"{sorted(known)}")
+    m = CameraMount.from_dict(cal)
+    print(f"[camera] extrinsics from {path}: "
+          f"base ({m.base_x_m:+.4f}, {m.base_y_m:+.4f}, {m.base_z_m:.4f}) m, "
+          f"pan zero {m.pan_zero_deg:+.2f} deg, tilt zero "
+          f"{m.tilt_zero_deg:+.2f} deg, "
+          f"{'CALIBRATED' if m.calibrated else 'NOT calibrated'}")
+    return m
 
 
 def _rot_z(a: float) -> np.ndarray:

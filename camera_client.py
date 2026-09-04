@@ -82,7 +82,7 @@ import numpy as np
 import camera_link as CL
 from camera_session import SessionRecorder
 from colour_fusion import (CameraMount, Intrinsics, MAX_RANGE_M, MIN_RANGE_M,
-                           camera_to_odom, fuse_frame)
+                           camera_to_odom, fuse_frame, load_mount)
 
 # The age of the POSE either side of a frame's capture time. 60 ms is a little
 # over two poses at the measured 39-41 Hz odom rate (CLAUDE.md 23.4), so an
@@ -117,6 +117,22 @@ MAX_VOXELS_PER_FUSE = 400_000
 
 
 LOCAL = "local"
+
+
+def open_source(endpoint: str, keep_raw: bool = False):
+    """The frame source named by `endpoint`: a D455 on this machine, or a
+    ZeroMQ subscriber to one on another.
+
+    ONE branch, in one place. `CameraColourWorker.start` and the `--probe`
+    bench mode both go through here, because the probe used to hardcode
+    `CL.Subscriber` and so could not be pointed at a local camera at all -
+    which meant the only way to find out whether `--camera local` streams was
+    to arm the tank. That is CLAUDE.md 17.10c exactly: a check that cannot be
+    run in the mode you told someone to run it in is not a check.
+    """
+    if endpoint == LOCAL:
+        return LocalCamera(keep_raw=keep_raw)
+    return CL.Subscriber(endpoint, keep_raw=keep_raw)
 
 
 class LocalCamera:
@@ -360,10 +376,7 @@ class CameraColourWorker:
         # the LOCAL source has none to hold - it never encoded anything. See
         # `_record`, which encodes on demand at the record cadence instead.
         keep = self.recorder is not None
-        if self.endpoint == LOCAL:
-            self._sub = LocalCamera(keep_raw=keep)
-        else:
-            self._sub = CL.Subscriber(self.endpoint, keep_raw=keep)
+        self._sub = open_source(self.endpoint, keep_raw=keep)
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name="camera-colour")
         self._thread.start()
@@ -579,7 +592,18 @@ class CameraColourWorker:
                 if self.last_frame_at else None,
                 "offset_ms": round(self.clock_offset_ns / 1e6, 3),
             }
-            out.update(self.last_stats)
+            # `last_stats` is the LAST FRAME and these counters are the
+            # RUN, and they share one key. Merging blind overwrote the
+            # cumulative `coloured` with whatever the most recent frame
+            # managed - which is legitimately 0 on a wall that is already
+            # coloured, because `CloudMap.colour()` only counts voxels whose
+            # bytes actually changed (CLAUDE.md 27.6h). So a camera that had
+            # coloured the whole room reported `coloured 0` in the drive log
+            # and in the console snapshot, which reads as "the camera is
+            # doing nothing" and is the exact opposite of the truth.
+            last = dict(self.last_stats)
+            out["last_coloured"] = last.pop("coloured", 0)
+            out.update(last)
             if self.recorder is not None:
                 out["rec"] = self.recorder.stats()
             return out
@@ -593,17 +617,25 @@ def _probe(args) -> int:
     """Subscribe and print what arrives, fusing against a SAVED cloud.
 
     This is the gate for phases 1 to 4 of pi5-jetson-link-plan section 8 and
-    it needs no robot: point it at the Pi, give it a `.cloud.npz` saved from
-    an earlier drive, and it says whether frames arrive, whether they decode,
-    and how the fusion falls out - all with a pose the operator types rather
-    than one the tank measures, so a bad extrinsic shows up as a table rather
-    than as a slightly wrong room nobody notices.
+    it needs no robot: point it at the Pi - or say `local` for a D455 on this
+    machine - give it a `.cloud.npz` saved from an earlier drive, and it says
+    whether frames arrive, whether they decode, and how the fusion falls out.
+    The pose is one the operator types rather than one the tank measures, so a
+    bad extrinsic shows up as a table rather than as a slightly wrong room
+    nobody notices.
+
+    NO ROS, NO FAST-LIO, NO MOTORS. That is the point of it.
     """
     from cloud_map import CloudMap
-    sub = CL.Subscriber(args.endpoint)
+    sub = open_source(args.endpoint)
     cm = CloudMap.from_file(args.cloud) if args.cloud else None
     pts = cm.points() if cm is not None else np.zeros((0, 3))
-    mount = CameraMount()
+    # The extrinsics that are ACTUALLY in force, not the tape defaults. A
+    # bench readout that silently used different numbers from the node would
+    # be measuring a robot that does not exist, and this table is the one
+    # place a bad extrinsic is meant to show up as a column rather than as a
+    # slightly wrong room nobody notices.
+    mount = load_mount()
     pose = (args.x, args.y, math.radians(args.yaw_deg))
     print(f"subscribed to {args.endpoint}; "
           f"{pts.shape[0]} voxels from {args.cloud or 'no cloud'}")
@@ -616,10 +648,18 @@ def _probe(args) -> int:
             print("  ... no frame in 2 s")
             continue
         n += 1
-        lat = f.link_latency_s()
+        # SHUTTER AGE, not link latency, and the difference matters. `age` is
+        # `t_rx - t_capture`, which is exactly what `_pose_for` subtracts to
+        # reach the shutter's node-clock time, so it is the number that
+        # decides whether a pose can bracket the frame at all. On the local
+        # camera it is the librealsense pipeline latency and nothing else; on
+        # the network path it is that plus the wire plus any clock offset,
+        # and a NEGATIVE value there is a clock offset rather than a fast
+        # network (CLAUDE.md 27.6d).
+        age = (f.t_rx_ns - f.t_capture_ns) * 1e-9 if f.t_rx_ns is not None else None
         line = (f"#{f.seq:<6d} {f.shape[1]}x{f.shape[0]} "
                 f"depth {float(np.count_nonzero(f.depth_z16)) / f.depth_z16.size * 100:5.1f}% valid  "
-                f"link {('%.1f ms' % (lat * 1e3)) if lat is not None else '?':>9}")
+                f"age {('%.1f ms' % (age * 1e3)) if age is not None else '?':>9}")
         if pts.shape[0]:
             intr = Intrinsics.from_dict(f.intrinsics)
             pan = f.pan_left_deg or 0.0
@@ -638,7 +678,9 @@ def _probe(args) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="Jetson end of the camera link. --probe needs no tank.")
-    ap.add_argument("--endpoint", default="tcp://10.10.10.1:5556")
+    ap.add_argument("--endpoint", default="tcp://10.10.10.1:5556",
+                    help="'local' for a D455 on this machine, or the "
+                         "pi_camera_node endpoint such as tcp://10.10.10.1:5556")
     ap.add_argument("--probe", action="store_true",
                     help="print arriving frames instead of running a worker")
     ap.add_argument("--cloud", default="",

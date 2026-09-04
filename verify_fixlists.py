@@ -2034,6 +2034,7 @@ import camera_link as _CL                        # noqa: E402
 import cloud_map as _CMM                         # noqa: E402
 import box_inspect as _BI29                      # noqa: E402
 from camera_client import PoseBuffer as _PB      # noqa: E402
+import camera_client as _CC                      # noqa: E402
 
 
 def _refused(fn) -> bool:
@@ -2144,6 +2145,60 @@ check("29", "the pose buffer interpolates inside its evidence and refuses to "
       "extrapolate past it",
       abs(_pb29.at(0.01)[0] - 0.5) < 1e-9 and _pb29.at(1.0) is None
       and _pb29.at(-1.0) is None)
+
+# THE BENCH GATE HAS TO WORK IN THE TOPOLOGY THAT IS ACTUALLY DEPLOYED.
+# `--probe` hardcoded `CL.Subscriber`, so with the camera plugged straight
+# into the Jetson (CLAUDE.md 27.6f) the only way to find out whether frames
+# stream was to arm the tank - ROS, FAST-LIO, motors and all - to answer a
+# question about a USB cable. CLAUDE.md 17.10c is the same fault in
+# `--dry-run`: a check that cannot be run in the mode you told someone to
+# run it in is not a check. Behavioural, not a grep: the stub stands in for
+# a camera this machine does not have, and the assertion is that the LOCAL
+# branch reached it.
+_seen29 = []
+
+
+class _FakeLocal29:
+    def __init__(self, keep_raw=False):
+        _seen29.append(keep_raw)
+
+
+_real_local29 = _CC.LocalCamera
+_CC.LocalCamera = _FakeLocal29
+try:
+    _src29 = _CC.open_source(_CC.LOCAL)
+finally:
+    _CC.LocalCamera = _real_local29
+check("29", "the bench probe can be pointed at a DIRECTLY ATTACHED camera, not only at the Pi",
+      isinstance(_src29, _FakeLocal29) and _seen29 == [False]
+      and "open_source(" in open(_CC.__file__, encoding="utf-8").read()
+      .split("def _probe")[1],
+      "both the worker and --probe go through open_source(), so bringing the "
+      "camera up needs no ROS, no FAST-LIO and no motors")
+
+# The run total and the last frame share the name `coloured`, and a blind
+# merge let the frame win. A wall that is ALREADY coloured legitimately
+# colours 0 new voxels (the dirty gate, CLAUDE.md 27.6h), so the drive log
+# and the console snapshot both reported `coloured 0` for a camera that had
+# coloured the entire room. Behavioural: build the collision and check which
+# number survives.
+_w29 = _CC.CameraColourWorker.__new__(_CC.CameraColourWorker)
+_w29._lock = __import__("threading").Lock()
+_w29.frames, _w29.fused, _w29.coloured, _w29.no_pose = 300, 60, 41234, 0
+_w29.malformed = _w29.clock_skew = _w29.skipped_rate = 0
+_w29.last_age_s, _w29.fuse_ms, _w29.last_frame_at = 0.03, 12.0, 0.0
+_w29.clock_offset_ns, _w29.recorder = 0, None
+_w29.last_stats = _CF.FuseStats(considered=50000, coloured=0,
+                                occluded=120).as_dict()
+_s29 = _w29.stats()
+check("29", "a frame that colours nothing does not erase the run's colour "
+      "total",
+      _s29.get("coloured") == 41234 and _s29.get("last_coloured") == 0
+      and _s29.get("occluded") == 120,
+      f"run {_s29.get('coloured')}, last frame {_s29.get('last_coloured')}. "
+      "The two "
+      "shared one key, so 'the camera has coloured 41234 voxels' read as "
+      "'coloured 0' the moment it finished a wall")
 
 # PINNED PAIRS. These cannot be shared imports - colour_fusion has to load on
 # the Jetson without box_inspect, and measure_near_field imports pyrealsense2 -
