@@ -1,6 +1,7 @@
 # CLOUD_REFRESH.md - how the point cloud forgets a person and keeps the room
 
-Written 2026-09-04, after the change landed and was driven. Everything here
+Written 2026-09-04, after the change landed and was driven, and corrected the
+same day when the colour pipeline landed underneath it (sections 4 and 8). Everything here
 is either a line of code you can go and read or a number measured on the
 robot, and the two are labelled differently.
 
@@ -217,9 +218,15 @@ map that never unpublishes, and useless for one that does.
 
 ```
   10 bytes per voxel      6 for int16 xyz, 4 for rgba
-  `a` is COLOUR CONFIDENCE, not opacity. 0 means the camera has never seen
-  this voxel and the renderer falls back to the height ramp, so an
-  uncoloured room does not render black.
+  `a` is a BLEND FACTOR, not opacity and not a sample count. The shader draws
+  `mix(height_ramp, camera_colour, a/255)`, so 0 means the camera has never
+  seen this voxel and it falls back to the height ramp, and an uncoloured
+  room does not render black. `_conf_byte()` scales the sample count by
+  255/COLOUR_FULL_N (8), in ONE place - it shipped as a raw sample count
+  first, which meant a voxel seen twice drew at a/255 = 0.008 of its own
+  colour, and three call sites computed the conversion independently while a
+  fourth compared against them, so the reissue gate fired forever on a byte
+  that never changed.
   slots                   a voxel occupies a slot; slots are never reused
                           within an epoch, so a client's cursor still works
   `dead`                  a paged list of retired slot indices, capped at
@@ -346,9 +353,13 @@ expressed by listing points. The tests that carry the argument:
 
 **NOT verified:**
 
-- **the colour half has never run.** `colour()` exists, is tested against
-  synthetic input, and has no camera wired to it. Nothing in section 4's rgba
-  block has carried a real pixel.
+- **the colour half is built but not confirmed against a real camera here.**
+  Since this document was first written, `colour_fusion.py`, `camera_link.py`
+  and `pi_camera_node.py` landed with `tests/test_colour_fusion.py`, and the
+  `a` byte was corrected as described in section 4. What is written above is
+  the geometry half. Whether a real pixel has reached a real voxel on the
+  robot is not something this document can claim, and section 4's blend factor
+  is the first thing to check if the colour looks washed out.
 - **the fold cost at office scale.** 170k voxels already drops 28% of scans on
   the Orin, and `OFFICE_PLAN.md` estimates an office floor at 0.8M to 5.4M
   voxels at 4 cm.
