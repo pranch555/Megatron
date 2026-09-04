@@ -839,6 +839,98 @@ def test_local_camera_path():
         shutil.rmtree(root, ignore_errors=True)
 
 
+# -- 15 ------------------------------------------------------------------
+
+def test_no_reset_churn():
+    """Colouring a SETTLED region must not force the console to redownload.
+
+    Reported 2026-09-04: "the point cloud is going back and forth by filling
+    the room and then resetting it". Reproduced and measured on a 114k-voxel
+    room coloured at 5 Hz: an epoch bump every 3.8 s, each costing 2.4 s of
+    full resend, so the console spent 63% of its life visibly rescanning a
+    room that had not changed.
+
+    THE CHAIN, because no single step of it looks wrong on its own:
+
+        the wire has an ADD stream and a DEAD list and NO MODIFY, so a new
+        colour on a published voxel travels as retire-then-append
+          -> every re-colour adds a dead slot
+        `a` was `min(sample_count, 255)`, and the renderer blends by a/255,
+        so a voxel needed 255 looks before it showed its true colour
+          -> 255 retire-and-appends PER VOXEL
+        dead slots reach DEAD_COMPACT_FRAC of the array
+          -> compaction, which renumbers slots and BUMPS THE EPOCH
+        an epoch bump invalidates every client's cursor
+          -> the whole room is resent, and the operator watches it refill
+
+    Two things fixed it and both are needed: `_conf_byte` saturates at
+    COLOUR_FULL_N looks so the byte stops changing, and `colour()` only marks
+    a slot dirty when the bytes it would send actually differ from the bytes
+    already sent.
+    """
+    print("\n15. a settled room must stop churning the wire")
+    from cloud_map import COLOUR_FULL_N, DEAD_COMPACT_FRAC
+
+    rng = np.random.default_rng(0)
+    cm = CloudMap(res=0.04, carve=False)
+    pts = (rng.random((30000, 3)).astype(np.float32)
+           * np.array([4.0, 3.0, 2.0], np.float32))
+    for _ in range(6):
+        cm.add(pts)
+    live = cm.points()
+    check("a room to colour", cm.count > 8000, f"{cm.count} voxels")
+
+    # A real frame puts MANY pixels in one 4 cm voxel, which is what lets the
+    # confidence byte saturate in a frame or two rather than in 255 of them.
+    sel = np.repeat(live[:4000], 12, axis=0)
+    col = np.tile(np.array([120, 130, 140], np.uint8), (len(sel), 1))
+
+    epoch0, appended = cm.epoch, []
+    for _ in range(60):                       # 12 s at 5 Hz on one view
+        before = cm.slots
+        cm.colour(sel, col)
+        appended.append(cm.slots - before)
+    check("colouring the SAME region for 12 s never bumps the epoch, so no "
+          "client is ever told to start over",
+          cm.epoch == epoch0,
+          f"{cm.epoch - epoch0} bumps; each would resend all {cm.count} voxels")
+
+    settled = next((i for i, v in enumerate(appended) if v == 0), None)
+    check("and the churn STOPS rather than merely slowing",
+          settled is not None and all(v == 0 for v in appended[settled:]),
+          f"quiet from frame {settled} onward"
+          if settled is not None else "never went quiet")
+    check("the region really is fully coloured, so this is not quiet because "
+          "nothing was applied",
+          int(cm.colours()[1].max()) == 255)
+
+    # BOTH SIDES. A gate that never fires would pass everything above and
+    # would also mean a colour CHANGE never reaches the browser - which is
+    # the failure this whole path exists to avoid.
+    n_before = cm.slots
+    cm.colour(sel, np.tile(np.array([250, 10, 10], np.uint8), (len(sel), 1)))
+    check("but a voxel that genuinely CHANGES colour is still reissued",
+          cm.slots > n_before, f"{cm.slots - n_before} slots appended")
+    # It MOVES toward the new colour, it does not jump to it, and that is the
+    # running mean behaving exactly as REALSENSE_PLAN 3.2 asks: "one bad
+    # glance cannot overwrite a well-seen voxel". This voxel already carries
+    # 720 samples, so 12 more of a different colour are weighted 12/732 and
+    # shift the published byte by about two. Asserting `> 200` here would have
+    # been asserting that the mean does NOT work.
+    rgb_now, _ = cm.colours()
+    reddest = int(rgb_now[:, 0].max())
+    check("and the changed colour reaches the wire - moved toward the new "
+          "one, not jumped to it, because the mean protects a well-seen voxel",
+          120 < reddest < 200,
+          f"reddest published channel {reddest}, from 120 toward 250")
+
+    check(f"COLOUR_FULL_N is a handful of looks, not hundreds "
+          f"({COLOUR_FULL_N})", 1 < COLOUR_FULL_N <= 32,
+          "255 was the bug; 1 would trust a single glance completely")
+    check("and DEAD_COMPACT_FRAC still leaves compaction rare rather than "
+          "tidy", DEAD_COMPACT_FRAC >= 0.25)
+
+
 def main():
     print("=" * 74)
     print("COLOUR POINT CLOUD - frames, occlusion, the wire, the recording")
@@ -857,6 +949,7 @@ def main():
     test_zmq_loopback()
     test_clock_skew()
     test_local_camera_path()
+    test_no_reset_churn()
     print("\n" + "=" * 74)
     bad = results.count(False)
     print(f"{len(results)} checks, {bad} failed"

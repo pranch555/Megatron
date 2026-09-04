@@ -6812,15 +6812,90 @@ easy to get one octet wrong.
 > nothing in the stack could have noticed a banner naming a working address
 > while a better one went unmentioned.**
 
+### 27.6h THE CONSOLE KEPT RESETTING, AND IT WAS THE CONFIDENCE BYTE
+
+Pranav, 2026-09-04, with the camera on: *"its dropping everything and
+scanning it again ... the point cloud is going back and forth by filling the
+room and then resetting it."*
+
+**Reproduced and measured before anything was changed**, which matters
+because the first plausible suspect was the carving that landed the night
+before, and it was not that. A 114k-voxel room coloured at 5 Hz:
+
+```
+   epoch bumps (every client redownloads the room)   one every 3.8 s
+   cost of each                                      2.4 s of resend
+   -> the console spent 63% of its life refilling a room that had not changed
+```
+
+**The chain, and no single step of it looks wrong on its own:**
+
+```
+   the wire has an ADD stream and a DEAD list and NO MODIFY, so a new colour
+   on a published voxel travels as retire-then-append
+     -> every re-colour adds a dead slot
+   `a` was min(sample_count, 255), and the renderer blends by a/255, so a
+   voxel needed 255 looks before it showed the colour the camera saw
+     -> 255 retire-and-appends PER VOXEL
+   dead slots reach DEAD_COMPACT_FRAC of the array
+     -> compaction renumbers slots and BUMPS THE EPOCH
+   an epoch bump invalidates every client cursor
+     -> the whole room is resent, and the operator watches it refill
+```
+
+**The root cause is that the `a` byte was DOCUMENTED as a sample count and
+CONSUMED as a blend factor.** Both halves were reasonable in isolation. Put
+together they meant a voxel had to be seen 255 separate times to look right,
+and each of those 254 increments cost a slot.
+
+Two changes, and both are needed:
+
+- **`_conf_byte()` saturates at `COLOUR_FULL_N` = 8 looks**, and it is now one
+  function rather than the same expression written at three call sites with a
+  fourth comparing against it. 8 is set against `PROMOTE_HITS` = 5: a
+  comparable handful of camera looks to the LiDAR evidence that publishes a
+  voxel at all. A real frame puts many pixels in one 4 cm voxel, so it is one
+  or two frames in practice.
+- **`colour()` only marks a slot dirty when the bytes it would send actually
+  differ from the bytes already sent.** Exact, not a tolerance: if the byte is
+  identical, sending it again is provably pointless.
+
+Measured after, on a faithful camera - a cone of the room, many samples per
+voxel, panning and revisiting - over two minutes of driving:
+
+```
+   epoch bumps    2, at 3.8 s and 8.6 s, then NONE for the remaining 111 s
+   voxels fully coloured   113 967 of 113 967
+```
+
+Two resets while the room is first coloured, which is a genuine large change,
+and then silence. The running mean is untouched: `k / new_n` still uses the
+full unsaturated count, so REALSENSE_PLAN 3.2's "one bad glance cannot
+overwrite a well-seen voxel" holds - a well-seen voxel shown a new colour
+moves about two bytes toward it per frame, and `test_colour_fusion` group 15
+asserts that rather than asserting it jumps.
+
+**Two existing assertions had to change, and they were asserting the bug.**
+`test_cloud_map` said "the confidence byte counts SAMPLES" and pinned `a == 1`
+after one glance. The PROPERTY it was defending - one glance is not trusted
+like a hundred - is unchanged and is what it asserts now: one look is
+partial, `COLOUR_FULL_N` looks is full. Only the scale moved.
+
+> **The rule: when one field is described one way by its producer and used
+> another way by its consumer, both can be individually defensible and the
+> system still cannot work. The renderer was the authority here - it decides
+> what the byte MEANS - and nothing in the stack compared the two.**
+
 ### 27.7 VERIFIED, AND WHAT IS NOT
 
 **Verified on this machine** (Windows, python 3.12, numpy 2.4.6, cv2 4.13,
 zstandard):
 
-- `tests/test_colour_fusion.py` **88 checks**, and it runs clean under
+- `tests/test_colour_fusion.py` **96 checks**, and it runs clean under
   `-W error::RuntimeWarning`. Group 12 is a REAL ZeroMQ round trip (27.6c)
   and group 13 pins the clock-skew warning (27.6d), group 14 the
-  direct-attach recording path (27.6f)
+  direct-attach recording path (27.6f), group 15 that a settled room stops
+  churning the wire (27.6h)
 - `verify_fixlists.py` **188/188**, 14 of them new in section 29, and the
   argparse-percent check is MUTATION TESTED: put the bare `%` back and it
   fails

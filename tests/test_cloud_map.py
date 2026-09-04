@@ -28,6 +28,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
+import cloud_map as CM
 from cloud_map import (CARVE_FLOOR, EPOCH_STRIDE, MAX_CUTS,     # noqa: E402
                        MAX_PLANES, PERSON_BODY_M, PERSON_SPEED_MS,
                        PERSON_SCANS, PROMOTE_HITS, PROMOTE_RATIO,
@@ -1048,10 +1049,31 @@ def test_colour():
     check("as a retirement of the old slot and a fresh one carrying the "
           "colour",
           len(hdr2["dead"]) == 1 and hdr2["count"] == 1
-          and tuple(rgba2[0][:3]) == (10, 200, 30) and rgba2[0][3] == 1,
+          and tuple(rgba2[0][:3]) == (10, 200, 30) and rgba2[0][3] > 0,
           f"dead {hdr2['dead']}, rgba {rgba2}")
-    check("and the confidence byte counts SAMPLES, so one glance is not "
-          "trusted like a hundred", int(rgba2[0][3]) == 1, str(rgba2))
+    # THE `a` BYTE IS A BLEND FACTOR, NOT A SAMPLE COUNT, and this assertion
+    # used to say the opposite. The renderer draws
+    # `mix(height_ramp, camera_colour, a/255)`, so under `a = min(count, 255)`
+    # a voxel needed 255 separate looks before it showed the colour the camera
+    # saw - and every one of those 254 increments retired a slot and appended
+    # a new one. Measured: a 114k room coloured at 5 Hz bumped the epoch every
+    # 3.8 s, each bump a 2.4 s full redownload, so the console spent 63% of
+    # its life visibly rescanning the room.
+    #
+    # `_conf_byte` now saturates at COLOUR_FULL_N looks. The PROPERTY the old
+    # assertion was defending is unchanged and is what is asserted here: one
+    # glance is partial, a well-seen voxel is full. Only the scale moved.
+    one = int(rgba2[0][3])
+    check("one glance is PARTIAL confidence, so it cannot be trusted like a "
+          "well-seen voxel", 0 < one < 255, f"a = {one} after one sample")
+    for _ in range(CM.COLOUR_FULL_N):
+        cm.colour(np.array([[2.05, 1.05, 0.55]]), np.array([[10, 200, 30]]))
+    st_full = cm.voxel_state([2.05, 1.05, 0.55])
+    _, conf_all = cm.colours()
+    check(f"and {CM.COLOUR_FULL_N} of them is FULL confidence, so a settled "
+          "voxel stops changing and stops churning the wire",
+          int(conf_all.max()) == 255,
+          f"count {st_full['colour_n']}, a = {int(conf_all.max())}")
 
     _raises(lambda: cm.colour(np.zeros((2, 3)), np.zeros((3, 3))),
             "rgb of the wrong shape is refused rather than broadcast")

@@ -358,6 +358,31 @@ DEAD_COMPACT_FRAC = 0.25
 # control thread is not involved in any of it.
 REISSUE_PER_SCAN = 2000
 
+# How many colour samples make a voxel FULLY coloured on the wire. The `a`
+# byte of vox16c is a blend factor, not a sample count: the shader draws
+# `mix(height_ramp, camera_colour, a/255)`, so a voxel needs `a` near 255 to
+# show the colour the camera actually saw.
+#
+# IT USED TO BE `min(count, 255)`, WHICH IS 255 REISSUES PER VOXEL. Every
+# added sample changed the byte, every change retired a slot and appended a
+# new one, and a room being coloured therefore churned until every voxel had
+# been seen 255 times. Measured: a 114k-voxel room coloured at 5 Hz bumped the
+# epoch every 3.8 s, and each bump costs a 2.4 s full redownload - so the
+# console spent 63% of its life refilling and looked like it was rescanning
+# the room over and over, which is exactly what it was doing.
+#
+# 8 is chosen against the OTHER count that matters: `PROMOTE_HITS` is 5 scans
+# of LiDAR evidence before a voxel is published at all, so asking for a
+# comparable handful of camera looks before it is fully coloured is the same
+# order of confidence. A real camera puts several pixels in one 4 cm voxel per
+# frame, so this is one or two frames in practice, and the byte then STOPS
+# CHANGING - which is what lets the reissue gate in `colour()` go quiet.
+#
+# It does not weaken REALSENSE_PLAN 3.2's "one bad glance cannot overwrite a
+# well-seen voxel": that is the running MEAN's `k / new_n` weight, which uses
+# the full unsaturated count and is untouched.
+COLOUR_FULL_N = 8
+
 # -- CUTS ------------------------------------------------------------------
 #
 # The operator can delete a region of the cloud from the console: an open door
@@ -521,6 +546,18 @@ _MAILBOX = 1
 _N_AZ = int(round(360.0 / CARVE_BIN_DEG))
 _N_EL = int(round(180.0 / CARVE_BIN_DEG))
 _FILL_R = max(1, int(round(0.5 * CARVE_FILL_DEG / CARVE_BIN_DEG)))
+
+
+def _conf_byte(cn: np.ndarray) -> np.ndarray:
+    """Sample count -> the vox16c `a` byte, in ONE place.
+
+    Three call sites computed `min(cn, 255)` independently, and a fourth
+    comparing against them had to reproduce it exactly or the reissue gate
+    would fire forever on a byte that never changed. That is the shape of
+    defect this project has recorded ten times, so it is a function.
+    """
+    scale = 255.0 / float(COLOUR_FULL_N)
+    return np.minimum(cn.astype(np.float32) * scale, 255.0).astype(np.uint8)
 
 
 def _min_filter(a: np.ndarray, r: int) -> np.ndarray:
@@ -1102,7 +1139,7 @@ class CloudMap:
         self._svox[base:base + n] = _unpack(self._keys[idx])
         self._srgb[base:base + n] = np.clip(self._rgb[idx] + 0.5,
                                             0, 255).astype(np.uint8)
-        self._sconf[base:base + n] = np.minimum(self._cn[idx], 255).astype(np.uint8)
+        self._sconf[base:base + n] = _conf_byte(self._cn[idx])
         self._slive[base:base + n] = True
         self._skey[base:base + n] = self._keys[idx]
         self._dirty[base:base + n] = False
@@ -1166,7 +1203,7 @@ class CloudMap:
         self._grow_slots_locked(base + n)
         self._svox[base:base + n] = _unpack(self._keys[idx])
         self._srgb[base:base + n] = np.clip(self._rgb[idx] + 0.5, 0, 255).astype(np.uint8)
-        self._sconf[base:base + n] = np.minimum(self._cn[idx], 255).astype(np.uint8)
+        self._sconf[base:base + n] = _conf_byte(self._cn[idx])
         self._slive[base:base + n] = True
         self._skey[base:base + n] = self._keys[idx]
         self._dirty[base:base + n] = False
@@ -1289,8 +1326,42 @@ class CloudMap:
             self.coloured += int(k.sum())
             # A voxel already on the wire has to be RE-ISSUED to carry its new
             # colour; one still in probation will simply be published with it.
+            #
+            # BUT ONLY IF THE BYTES WOULD ACTUALLY CHANGE, and that condition
+            # is the whole difference between a console that fills in and one
+            # that resets. A reissue RETIRES a slot and appends a new one, so
+            # every re-coloured voxel adds to `_dead`; at DEAD_COMPACT_FRAC
+            # the map compacts and BUMPS THE EPOCH, and every browser
+            # redownloads the room from scratch.
+            #
+            # Marking every touched voxel dirty every frame means a wall that
+            # has been the same colour for a minute churns forever. Measured
+            # on a 114k-voxel room coloured at 5 Hz: an epoch bump every 3.8 s,
+            # each costing 2.4 s of resend at MAX_PER_FRAME and MAP_HZ - so the
+            # console spent 63% of its life refilling and looked, correctly,
+            # like it was scanning the room over and over.
+            #
+            # The test is EXACT rather than a tolerance: compute the bytes
+            # `_reissue_locked` would write and compare them with the bytes
+            # already sent. If they are identical, sending them again is
+            # provably pointless. It also self-limits, which is what makes it
+            # safe: a region being learned churns while its running mean and
+            # its sample count are still moving, and goes quiet the moment
+            # both have settled - `_sconf` saturates at 255, so it stops
+            # changing rather than creeping forever.
             slots = self._slot[tp]
-            live = slots[slots >= 0]
+            held = slots >= 0
+            live = np.zeros(0, dtype=np.int32)
+            if held.any():
+                sl, tpl = slots[held], tp[held]
+                # The SAME expressions _reissue_locked uses, or the comparison
+                # would be against a value that is never actually sent.
+                want_rgb = np.clip(self._rgb[tpl] + 0.5, 0,
+                                   255).astype(np.uint8)
+                want_conf = _conf_byte(self._cn[tpl])
+                moved = (np.any(self._srgb[sl] != want_rgb, axis=1)
+                         | (self._sconf[sl] != want_conf))
+                live = sl[moved]
             if live.size:
                 self._dirty[live] = True
                 # Straight away, bounded, on the CAMERA's thread. Waiting for
