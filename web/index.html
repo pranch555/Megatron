@@ -22,6 +22,16 @@
     <span class="mark" aria-hidden="true">Tank<i>&nbsp;/&nbsp;</i>Console</span>
     <span id="link-dot" class="dot" aria-hidden="true"></span>
     <span id="link-text" class="link-text" role="status" aria-live="polite">connecting</span>
+
+    <!-- Hidden until the script confirms the browser can do it, and stays
+         hidden when the console was launched standalone. See app.js. -->
+    <button id="btn-fs" class="fsbtn" type="button" hidden
+            aria-label="Full screen" aria-pressed="false" title="Full screen">
+      <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+        <path class="fs-in"  d="M3 7.5V3h4.5M12.5 3H17v4.5M17 12.5V17h-4.5M7.5 17H3v-4.5"/>
+        <path class="fs-out" d="M7.5 3v4.5H3M17 7.5h-4.5V3M12.5 17v-4.5H17M3 12.5h4.5V17"/>
+      </svg>
+    </button>
   </div>
 
   <nav class="modes" aria-label="Drive mode">

@@ -133,6 +133,27 @@ body {
 }
 .mark i { color: var(--ink-faint); font-style: normal; font-weight: 400; }
 
+/* Full screen. Sits in the bar because on a phone .mark and .link-text are
+ * both hidden there, so the left end is otherwise empty. */
+.fsbtn {
+  flex: none; display: grid; place-items: center;
+  width: 34px; height: 34px;
+  background: none; border: 1px solid var(--stroke); border-radius: 10px;
+  color: var(--ink-dim); cursor: pointer;
+  transition: background .16s, color .16s;
+}
+.fsbtn:hover { color: var(--ink); background: var(--pane-hi); }
+.fsbtn:active { transform: translateY(1px); }
+.fsbtn svg {
+  fill: none; stroke: currentColor; stroke-width: 1.7;
+  stroke-linecap: round; stroke-linejoin: round;
+}
+/* One button, two glyphs: arrows out to enter, arrows in to leave. */
+.fsbtn .fs-out { display: none; }
+.fsbtn.is-on .fs-in { display: none; }
+.fsbtn.is-on .fs-out { display: inline; }
+.fsbtn.is-on { color: var(--ink); background: var(--pane-hi); }
+
 .dot {
   width: 8px; height: 8px; border-radius: 50%;
   background: var(--ink-faint); flex: none;
@@ -638,6 +659,7 @@ input[type="range"]::-moz-range-thumb {
 
   .bar { height: 56px; gap: 10px; padding: 0 12px; }
   .mark, .link-text { display: none; }
+  .fsbtn { width: 36px; height: 36px; }
   .modes { padding: 2px; }
   .mode { padding: 0 11px; font-size: 13px; min-height: 34px; }
   .estop { min-width: 74px; min-height: 36px; padding: 0 12px; font-size: 13px; }
