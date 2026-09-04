@@ -6886,6 +6886,68 @@ partial, `COLOUR_FULL_N` looks is full. Only the scale moved.
 > system still cannot work. The renderer was the authority here - it decides
 > what the byte MEANS - and nothing in the stack compared the two.**
 
+### 27.6i I BLAMED THE MOUNT AND THE MOUNT WAS FINE
+
+Pranav, 2026-09-04: *"its dropping everything and scanning it again ... the
+point cloud is going back and forth by filling the room and then resetting
+it"*, and separately *"the mount is secured and did not move for sure."*
+
+He was right, and I had told him to go and check it. The reasoning behind
+that was a claim I made up and then measured only afterwards:
+
+> "The carve only fires when a ray demonstrably passes THROUGH a voxel, so a
+> room that is not changing cannot carve."
+
+**That is false.** Measured against the real class, parked tank, room that
+never changes:
+
+```
+   identical rays every scan, no noise         0 voxels/s carved
+   identical rays, 1.45 cm range noise        63
+   RESAMPLED rays every scan, no noise       706
+   resampled rays + 1.45 cm noise           1277      <- a real LiDAR
+```
+
+A spinning sensor does not put its beams in the same places twice. The
+nearest return in an angular bin moves between scans, so voxels are carved
+and re-observed continuously. **Four figures a second is what healthy looks
+like**, and the robot's 1592/s is that number. The control that separates it
+is the first row: freeze the ray directions and the churn goes to exactly
+zero, which says the churn is SAMPLING, not geometry and not pose.
+
+> **The rule, and it is 16.7's for the ninth time: I had a measurement
+> (1592/s), invented a mechanism that explained it (drift), and sent the
+> operator to inspect hardware - without ever measuring what the healthy
+> value was. A rate is not evidence of anything until you know what the same
+> rate looks like when nothing is wrong.**
+
+**THE ACTUAL CAUSE OF THE RESET.** Every carve retires a slot and every
+re-observation appends a new one, so `_dead` grows at the churn rate forever.
+`DEAD_COMPACT_FRAC` alone compacted a 123k-voxel room every EIGHT SECONDS,
+and a compaction renumbers slots and bumps the epoch, which invalidates every
+browser's cursor and resends the whole room. 159 resets in a 21-minute drive.
+
+`DEAD_COMPACT_MIN` (250 000) is an absolute floor that only binds above
+`CHEAP_RESEND_VOXELS`, because **the resend cost scales with the map and the
+memory saved by compacting does not**. Projected on the robot's own numbers:
+one reset every 159 s instead of every 8, for 6.5 MB of held slots.
+
+**AND THE DRIFT SIGNAL IS THE VOXEL COUNT, NOT THE CARVE RATE.** A 6 x 5 m
+room is about 34 000 voxels at 4 cm; several times that means the same wall
+painted at several positions. `cloud_map.MAX_VOXELS` already makes exactly
+this argument for its own cap. `cloud_health.py` now says so and its old
+verdict is deleted.
+
+**LEFT ON THE TABLE, DELIBERATELY.** The carve margin is
+`half-diagonal + 2 sigma of range noise` and has **no term for the angular
+width of a bin**, which is what the 706/s row is. Widening it cuts churn 2.6x
+(1539 -> 583/s) and measured ZERO cost to removal latency - a person's voxels
+cleared in 26 scans at every setting, because the beams that pass where they
+stood reach a wall metres further and a 12 cm margin cannot matter to them.
+It is not applied because a more conservative carve risks the lingering
+ghosts that are the whole reason the carve exists, and that trade is
+Pranav's to make rather than mine.
+
 ### 27.7 VERIFIED, AND WHAT IS NOT
 
 **Verified on this machine** (Windows, python 3.12, numpy 2.4.6, cv2 4.13,
