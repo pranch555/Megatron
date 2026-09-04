@@ -699,6 +699,78 @@ def test_zmq_loopback():
 
 
 
+# -- 13 ------------------------------------------------------------------
+
+def test_clock_skew():
+    """A negative frame age is a CLOCK OFFSET and it must say so.
+
+    Measured on the first real bring-up, 2026-09-04: the probe reported link
+    latencies of -1.2 to -6.6 ms over Wi-Fi. A frame cannot arrive before it
+    was taken, so that is the two machines' realtime clocks disagreeing, and
+    REALSENSE_PLAN 16.2 puts the budget at about 4 ms.
+
+    Uncorrected it is not a small error, it is TOTAL and SILENT: `t_node`
+    lands in the future, no pose can bracket a future time, `at()` returns
+    None, and every frame is dropped as `no_pose` while both machines work
+    perfectly. This group pins that the worker NAMES it instead.
+    """
+    print("\n13. a frame that arrives before it was taken names the clock")
+    from cloud_map import CloudMap
+    from camera_client import CameraColourWorker
+
+    lines = []
+    w = CameraColourWorker(CloudMap(res=0.04), PoseBuffer(),
+                           clock=lambda: 100.0, log=lines.append)
+    # Poses covering "now" on the node clock, so the ONLY thing that can make
+    # the lookup fail is the skew. Without that the test would pass for the
+    # wrong reason.
+    # Poses spanning 99.5 up to EXACTLY the clock reading, which is what the
+    # control thread really produces: a pose is never in the future. Both
+    # halves of this group depend on that. Too short and the honest frame is
+    # refused for want of fixture; too long and the skewed frame is ACCEPTED,
+    # because a future pose would bracket a future shutter time. The first two
+    # attempts at this fixture made one of those mistakes each.
+    for i in range(21):
+        w.poses.push(99.5 + i * 0.025, 0.0, 0.0, 0.0)      # 99.5 .. 100.0
+
+    good = CL.Frame(seq=0, t_capture_ns=1_000_000_000, t_pi_ns=1_000_000_000,
+                    intrinsics={}, depth_scale=0.001,
+                    colour_bgr=np.zeros((2, 2, 3), np.uint8),
+                    depth_z16=np.zeros((2, 2), np.uint16),
+                    t_rx_ns=1_000_000_000 + 4_000_000)      # +4 ms, honest
+    pose, age, t_node = w._pose_for(good)
+    check("a frame that took 4 ms to arrive is placed normally",
+          pose is not None and abs(age - 0.004) < 1e-9 and w.clock_skew == 0,
+          f"age {age * 1e3:+.1f} ms, pose {pose}")
+
+    bad = CL.Frame(seq=1, t_capture_ns=1_000_000_000, t_pi_ns=1_000_000_000,
+                   intrinsics={}, depth_scale=0.001,
+                   colour_bgr=np.zeros((2, 2, 3), np.uint8),
+                   depth_z16=np.zeros((2, 2), np.uint16),
+                   t_rx_ns=1_000_000_000 - 3_500_000)       # -3.5 ms, measured
+    pose, age, t_node = w._pose_for(bad)
+    check("a frame that arrives BEFORE it was taken is counted as clock skew",
+          w.clock_skew == 1 and age < 0)
+    check("and the lookup fails, which is why it has to be named: the shutter "
+          "time lands in the future",
+          pose is None and t_node > 100.0,
+          f"t_node {t_node:.4f} against a clock reading 100.0")
+    joined = " ".join(lines)
+    check("the warning names the CAUSE, not the symptom",
+          "CLOCK OFFSET" in joined and "chrony" in joined,
+          lines[0].strip() if lines else "nothing logged")
+    check("and it suggests the flag with a number in it",
+          "--clock-offset-ms" in joined and "-3.5" in joined)
+
+    n_lines = len(lines)
+    for _ in range(5):
+        w._pose_for(bad)
+    check("it warns ONCE, not per frame - a warning at 30 Hz is a log nobody "
+          "reads", len(lines) == n_lines and w.clock_skew == 6)
+    check("but the COUNTER keeps climbing, so the console can still show it",
+          w.stats()["clock_skew"] == 6)
+
+
 def main():
     print("=" * 74)
     print("COLOUR POINT CLOUD - frames, occlusion, the wire, the recording")
@@ -715,6 +787,7 @@ def main():
     test_recorder()
     test_boundary()
     test_zmq_loopback()
+    test_clock_skew()
     print("\n" + "=" * 74)
     bad = results.count(False)
     print(f"{len(results)} checks, {bad} failed"

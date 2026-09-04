@@ -767,9 +767,15 @@ function cameraWhy() {
   if (cs.quiet_s != null && cs.quiet_s > 3)
     return `the camera stopped sending ${Math.round(cs.quiet_s)} s ago`;
   if (!cs.fused) {
+    // The clock case FIRST, because it is the one that is fixable in one
+    // flag and it produces the same `no_pose` symptom as a dead estimator.
+    // A frame cannot arrive before it was taken, so a nonzero count here is
+    // never a fast network.
+    if (cs.clock_skew) return `${cs.clock_skew} frames arrived BEFORE they `
+      + 'were taken, so the Pi and the Jetson disagree about the time - run '
+      + 'chrony over the link, or pass --clock-offset-ms';
     if (cs.no_pose) return `${cs.frames} frames arrived and none could be `
-      + 'placed - no pose at the shutter time, so the estimator is down or '
-      + 'the two machines disagree about the clock';
+      + 'placed - no pose at the shutter time, so the estimator is down';
     if (cs.malformed) return `${cs.malformed} frames arrived and would not `
       + 'decode';
     return `${cs.frames} frames arrived and none has been fused yet`;

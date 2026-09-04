@@ -240,6 +240,10 @@ class CameraColourWorker:
         self.no_pose = 0
         self.malformed = 0
         self.coloured = 0
+        # Frames that arrived "before" they were taken. Nonzero means the two
+        # machines disagree about the time, never that the network is fast.
+        self.clock_skew = 0
+        self._warned_skew = False
         self.last_stats: Dict[str, int] = {}
         self.last_frame_at = 0.0
         self.last_age_s = 0.0
@@ -338,6 +342,38 @@ class CameraColourWorker:
         t_rx = frame.t_rx_ns if frame.t_rx_ns is not None else time.time_ns()
         age_s = (t_rx - (frame.t_capture_ns + self.clock_offset_ns)) * 1e-9
         t_node = self.clock() - age_s
+
+        # A NEGATIVE AGE IS A CLOCK OFFSET, NOT A FAST NETWORK, and left
+        # uncorrected it drops every single frame in a way that looks like a
+        # dead estimator. `t_node` lands in the FUTURE, no pose can bracket
+        # it, `at()` returns None, and the console reports "no pose" forever
+        # while both machines are working perfectly.
+        #
+        # Measured on the first real bring-up, 2026-09-04: the probe reported
+        # link latencies of -1.2 to -6.6 ms over Wi-Fi, so the Jetson's
+        # realtime clock was that far behind the Pi's PLUS the true transit.
+        # REALSENSE_PLAN 16.2 derives the budget at about 4 ms.
+        #
+        # So it is named the first time it happens rather than being left as
+        # a silence. Once only: this runs per frame and a warning per frame at
+        # 30 Hz is a log nobody reads.
+        if age_s < 0.0:
+            self.clock_skew += 1
+            if not self._warned_skew:
+                self._warned_skew = True
+                self.log(
+                    f"CAMERA    : frames are arriving {-age_s * 1e3:.1f} ms "
+                    "BEFORE they were taken, which is a CLOCK OFFSET between "
+                    "the Pi and the Jetson.")
+                self.log(
+                    "            Every frame will be dropped as `no_pose` "
+                    "until it is corrected: the shutter time lands in the "
+                    "future and no pose can bracket it.")
+                self.log(
+                    f"            Run chrony over the link, or pass "
+                    f"--clock-offset-ms {self.clock_offset_ns / 1e6 + age_s * 1e3:.1f} "
+                    "as a stopgap. Budget is about 4 ms "
+                    "(REALSENSE_PLAN 16.2).")
         return self.poses.at(t_node), age_s, t_node
 
     def _fuse(self, frame: CL.Frame, pose: Tuple[float, float, float]) -> None:
@@ -405,6 +441,7 @@ class CameraColourWorker:
                 "frames": self.frames, "fused": self.fused,
                 "coloured": self.coloured, "no_pose": self.no_pose,
                 "malformed": self.malformed,
+                "clock_skew": self.clock_skew,
                 "skipped_rate": self.skipped_rate,
                 "age_ms": round(self.last_age_s * 1e3, 1),
                 "fuse_ms": round(self.fuse_ms, 2),

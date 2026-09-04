@@ -6638,13 +6638,61 @@ skip prints that the sockets are untested rather than passing quietly, because
 Mutation tested: put `TCP_NODELAY` back and the suite dies the same way the
 Jetson did.
 
+### 27.6d THE LINK WORKS, AND IT MEASURED THE CLOCK OFFSET BY ITSELF
+
+First real bring-up, 2026-09-04, Pi and Jetson over Wi-Fi with the `--fake`
+producer. 20 frames, **0 malformed**, 99.2% valid depth - which is exactly the
+0.78% of pixels `FakeSource` punches out, so the depth arrived intact to the
+pixel. The transport, the codec and the whole Jetson receive path are proven.
+
+**And the link latency came back NEGATIVE**, -1.2 to -6.6 ms on 18 of 20
+frames. A frame cannot arrive before it was sent. That number is `t_rx`
+(Jetson realtime) minus `t_pi` (Pi realtime), so it is carrying the two
+machines' CLOCK OFFSET as a bias - the Jetson is behind the Pi by that much
+plus the true transit, so roughly 5 to 10 ms. REALSENSE_PLAN 16.2 derives the
+budget at about 4 ms.
+
+**Uncorrected this is not a small error, it is total and silent:**
+
+```
+   age_s  = t_rx - t_capture        NEGATIVE, about -3.5 ms
+   t_node = clock() - age_s         a time in the FUTURE
+   PoseBuffer.at(future)            None. Every frame. Forever.
+```
+
+Every frame would be dropped as `no_pose` while both machines worked
+perfectly, and the console would report a symptom that also means "the
+estimator is down". Two entirely different faults, one message.
+
+So the worker now NAMES it: a negative age increments `clock_skew`, and the
+first one logs what it is, what it will do, and the `--clock-offset-ms` value
+to use as a stopgap - once, not per frame. The console puts the clock case
+ahead of the estimator case for the same reason. `tests/test_colour_fusion`
+group 13 pins both directions and that the warning fires exactly once.
+
+> **A quantity that can only be produced by a fault should be tested for its
+> IMPOSSIBLE values, not just its plausible ones. "Frames arrive slightly
+> early" is not a fast network and there is no benign reading of it - so the
+> code should say the one thing it can mean rather than letting it flow into
+> an arithmetic that quietly produces nothing.**
+
+Two things that gate did NOT prove, and they are worth being explicit about:
+
+- **bandwidth.** The synthetic room JPEGs to 18 kB a frame at 2.4 Mbps; a real
+  848x480 D455 frame is about 302 kB and 74 Mbps (pi5-jetson-link-plan section
+  3). That is 17x, and it is phase 2's gate, not this one.
+- **frame rate.** 16.6 fps, not 30, because `FakeSource` sleeps a full frame
+  period and then renders. It is a stand-in artifact and says nothing about
+  the camera.
+
 ### 27.7 VERIFIED, AND WHAT IS NOT
 
 **Verified on this machine** (Windows, python 3.12, numpy 2.4.6, cv2 4.13,
 zstandard):
 
-- `tests/test_colour_fusion.py` **76 checks**, and it runs clean under
+- `tests/test_colour_fusion.py` **83 checks**, and it runs clean under
   `-W error::RuntimeWarning`. Group 12 is a REAL ZeroMQ round trip (27.6c)
+  and group 13 pins the clock-skew warning (27.6d)
 - `verify_fixlists.py` **188/188**, 14 of them new in section 29, and the
   argparse-percent check is MUTATION TESTED: put the bare `%` back and it
   fails
@@ -6721,6 +6769,9 @@ colouring. Measured, and it looks like a stall if you do not know it.
 1. **Calibrate the extrinsics** (27.7). Everything else here is correct and
    this is the thing that decides whether the room looks right.
 2. **Measure the clock offset** and pass `--clock-offset-ms`.
+   **MEASURED 2026-09-04 AT ROUGHLY 5 TO 10 ms AND IT IS OVER BUDGET** (27.6d).
+   Run chrony over the link; the gate is that the probe's link latency turns
+   POSITIVE, because that leaves only real transit in it.
 3. **`measure_near_field.py` has still not been run**, and its answer replaces
    `colour_fusion.MIN_RANGE_M` - currently the 0.52 m SPEC figure, which
    `verify_fixlists` 29 pins against `box_inspect.CodeSpec`. When the measured
