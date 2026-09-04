@@ -66,11 +66,12 @@ import mimetypes
 import os
 import socket
 import struct
+import subprocess
 import threading
 import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -307,26 +308,117 @@ class TankServer:
                                         kwargs={"poll_interval": 0.2},
                                         name="tank-web", daemon=True)
         self._thread.start()
-        self.log(f"web console on http://{self._display_host()}:{self.port}/")
+        for u, label in self.urls():
+            self.log(f"web console on {u:<34} ({label})")
         return self
 
-    def _display_host(self) -> str:
-        if self.host not in ("0.0.0.0", "", "::"):
-            return self.host
-        # Best effort at the address a phone should be pointed at. No packet is
-        # actually sent to 8.8.8.8; connect() on UDP just picks the route.
+    # Tailscale hands out addresses from the CGNAT block 100.64.0.0/10
+    # (RFC 6598). That is how `_addr_label` can name one without asking
+    # Tailscale anything, which matters because the console has to be able to
+    # describe a machine whose tailscaled is not running.
+    _CGNAT = (100, 64, 127)                     # first octet 100, second 64-127
+
+    @staticmethod
+    def _addr_label(ip: str) -> str:
+        try:
+            a, b = (int(x) for x in ip.split(".")[:2])
+        except ValueError:
+            return "other"
+        if a == 100 and TankServer._CGNAT[1] <= b <= TankServer._CGNAT[2]:
+            return "Tailscale"
+        if a == 10 or (a == 192 and b == 168) or (a == 172 and 16 <= b <= 31):
+            return "LAN"
+        if a == 169 and b == 254:
+            return "link-local"
+        return "other"
+
+    def _route_addr(self) -> Optional[str]:
+        """The address the kernel would SOURCE internet traffic from.
+
+        No packet is sent: connect() on a UDP socket only picks the route.
+
+        THIS IS WHERE THE CONSOLE USED TO STOP, and on a machine running
+        Tailscale it is the wrong answer. Tailscale can own the route to the
+        wider internet, so this returns the 100.x address and the banner
+        advertised the tunnel while saying nothing about the LAN the laptop
+        was sitting on. The server was listening on both the whole time - it
+        binds 0.0.0.0 - so this was never a reachability bug, only a bug in
+        what it TOLD you. It is still useful as one entry among several.
+        """
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             s.connect(("8.8.8.8", 80))
             return s.getsockname()[0]
         except OSError:
-            return socket.gethostname()
+            return None
         finally:
             s.close()
 
+    def addresses(self) -> List[Tuple[str, str]]:
+        """[(ip, label)] every address this console can be reached on.
+
+        LAN first, Tailscale last, because the LAN path is direct and the
+        tunnel is the fallback - and because an operator reading a banner
+        takes the first line.
+
+        A bound host that is not a wildcard is returned alone: the server
+        really is listening on that one address and offering others would be
+        a lie.
+        """
+        if self.host not in ("0.0.0.0", "", "::"):
+            return [(self.host, self._addr_label(self.host))]
+
+        found: List[str] = []
+        # `ip -4 -o addr` is the only reliable enumeration on Linux without a
+        # third-party package, and this robot is Linux. Everything after it is
+        # a fallback for the dev box and the sim, where one address is enough.
+        try:
+            out = subprocess.run(["ip", "-4", "-o", "addr", "show"],
+                                 capture_output=True, text=True, timeout=2.0)
+            for line in out.stdout.splitlines():
+                parts = line.split()
+                if len(parts) > 3 and parts[2] == "inet":
+                    found.append(parts[3].split("/")[0])
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if not found:
+            try:
+                for info in socket.getaddrinfo(socket.gethostname(), None,
+                                               socket.AF_INET):
+                    found.append(info[4][0])
+            except OSError:
+                pass
+        r = self._route_addr()
+        if r:
+            found.append(r)
+
+        seen, out2 = set(), []
+        for ip in found:
+            if ip.startswith("127.") or ip in seen:
+                continue
+            seen.add(ip)
+            out2.append((ip, self._addr_label(ip)))
+        if not out2:
+            return [(socket.gethostname(), "hostname")]
+        order = {"LAN": 0, "other": 1, "link-local": 2, "Tailscale": 3}
+        out2.sort(key=lambda t: (order.get(t[1], 1), t[0]))
+        return out2
+
+    def urls(self) -> List[Tuple[str, str]]:
+        """[(url, label)] for every address, in the same order."""
+        return [(f"http://{ip}:{self.port}/", label)
+                for ip, label in self.addresses()]
+
+
     @property
     def url(self) -> str:
-        return f"http://{self._display_host()}:{self.port}/"
+        """The single best URL, for a caller that wants one string.
+
+        The FIRST of , which is LAN before Tailscale. Prefer 
+        anywhere an operator will read it: one address is what sent someone
+        looking for a firewall that was never there.
+        """
+        return self.urls()[0][0]
 
     def stop(self) -> None:
         with self._clients_lock:
