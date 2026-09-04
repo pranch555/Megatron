@@ -533,6 +533,89 @@ def test_js_camera():
           bool((_inside(raw, pts) == got_in).all()))
 
 
+# ---------------------------------------------------------------------------
+
+def test_js_immersive():
+    """The "fill the screen" button, run under node against the real app.js.
+
+    It has to take BOTH chromes - the browser's tabs and URL bar through the
+    Fullscreen API, and the console's own rail and bar through a class - and
+    half of it working looks exactly like all of it working from anywhere else:
+    a rail still eating a third of a tablet, or a URL bar still sitting over a
+    map that fills the screen.
+
+    The case worth the harness is the RELOAD. The layout is stored and comes
+    back; the full screen cannot, because no page may enter one without a user
+    gesture. So the next tap has to mean "take the browser chrome too" rather
+    than "undo the layout", and asking for a full screen at load time - which
+    the first version of this did - leaves the console believing it is in one
+    when the browser has refused.
+    """
+    print("\n7. fill the screen")
+    node = shutil.which("node")
+    if not node:
+        skip("the immersive toggle", "node not installed")
+        return
+    r = subprocess.run([node, os.path.join(HERE, "js_immersive.mjs")],
+                       capture_output=True, text=True, timeout=120)
+    line = (r.stdout or "").strip().splitlines()[-1] if r.stdout.strip() else ""
+    try:
+        got = json.loads(line)
+    except ValueError:
+        check("the immersive harness ran", False,
+              (r.stderr or r.stdout or "no output").strip()[:400])
+        return
+    if got.get("reason"):
+        check("the immersive harness ran to the end", False, got["reason"][:400])
+    for name, passed, detail in got.get("checks", []):
+        check(name, passed, detail)
+
+
+def test_immersive_css():
+    """Nothing that stops the tank may be hidden by an immersive rule.
+
+    This reads the RULE SET, not a comment, which is as close to behavioural as
+    a stylesheet gets here: nothing in this harness applies CSS, so the only
+    alternative is trusting the class list. Two things are worth pinning. The
+    mode strip and the STOP button must survive the mode, because this is the
+    view an operator would leave up while driving and hiding either puts the
+    tank one tap further from stopping. And the mode has to DO something: a set
+    of rules that matches nothing looks identical to a working one from here.
+    """
+    print("\n8. the immersive rules")
+    css = open(os.path.join(WEB, "style.css"), encoding="utf-8").read()
+    rules = re.findall(r"([^{}]+)\{([^{}]*)\}", css)
+    imm = [(sel.strip(), body) for sel, body in rules if "immersive" in sel]
+    check("the immersive rules exist at all", len(imm) >= 5, f"{len(imm)} rules")
+
+    # .fsbtn is guarded too: hiding the way OUT strands the operator in a
+    # layout that has no joystick in it.
+    guarded = (".estop", ".modes", ".mode", ".fsbtn", "#btn-fs", "#estop")
+    gone = [sel for sel, body in imm
+            if re.search(r"display\s*:\s*none", body)
+            and any(g in sel for g in guarded)]
+    check("no immersive rule hides the STOP, the mode strip or the way out",
+          not gone, "; ".join(gone))
+
+    for want in (".rail", ".tabs"):
+        check(f"and it does collapse {want}",
+              any(want in sel and re.search(r"display\s*:\s*none", body)
+                  for sel, body in imm),
+              " ".join(sel for sel, _ in imm)[:200])
+
+    # Both bar buttons must ship HIDDEN. Each is unhidden by app.js only once
+    # the thing behind it exists - the handler for one, the browser's own
+    # install offer for the other - and a button that is present before that
+    # is a control that does nothing when pressed. The node harness cannot see
+    # this: it stubs the DOM rather than parsing the markup.
+    html = open(os.path.join(WEB, "index.html"), encoding="utf-8").read()
+    for bid in ("btn-fs", "btn-install"):
+        tag = re.search(r"<button[^>]*id=\"%s\"[^>]*>" % bid, html, re.S)
+        check(f"{bid} ships hidden in the markup",
+              bool(tag) and "hidden" in tag.group(0),
+              (tag.group(0)[:120] if tag else "no such button"))
+
+
 def main() -> int:
     print("=" * 68)
     print("frontend tests")
@@ -543,6 +626,8 @@ def main() -> int:
     test_js_decoder()
     test_js_cloud()
     test_js_camera()
+    test_js_immersive()
+    test_immersive_css()
     print("\n" + "=" * 68)
     if SKIPPED:
         print(f"{len(SKIPPED)} skipped: {', '.join(SKIPPED)}")

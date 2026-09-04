@@ -55,6 +55,9 @@ TESTS = [
     ("test_cloud_map.py",
      "the LiDAR cloud layer: voxels, the append-only wire, and that none of "
      "it can reach the policy", []),
+    ("test_colour_fusion.py",
+     "the colour point cloud: the frame chain, the OCCLUSION test, the "
+     "Pi-to-Jetson wire and the DGX recording", []),
     ("test_box_inspect.py",
      "box faces, the reachability predicate and the inspection tour - every "
      "REJECTION REASON pinned by name", []),

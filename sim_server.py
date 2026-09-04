@@ -575,7 +575,10 @@ def main() -> int:
     os.makedirs(MAP_DIR, exist_ok=True)
     print("\n  SIMULATED TANK - nothing here touches hardware")
     print(f"  room      : 6.0 x 5.0 m, partition with a 0.9 m doorway")
-    print(f"\n  OPEN THIS:  {server.url}\n")
+    print("\n  OPEN THIS:")
+    for _u, _label in server.urls():
+        print(f"      {_u:<34}  ({_label})")
+    print()
 
     try:
         reason = ctl.run(max_seconds=a.max_seconds)

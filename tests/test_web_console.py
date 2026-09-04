@@ -889,6 +889,71 @@ def test_controller_arbitration():
 
 # ---------------------------------------------------------------------------
 
+
+def test_addresses():
+    """The console must advertise EVERY address it listens on.
+
+    It binds 0.0.0.0, so it has always been reachable on all of them. It used
+    to print one: the address the kernel would source internet traffic from,
+    picked with a UDP connect to 8.8.8.8. On a machine running Tailscale that
+    is the TUNNEL address, so the banner advertised the slow path and said
+    nothing about the LAN - and the LAN address looked broken when nothing was
+    wrong with it. Reported 2026-09-04: "the url with the ip of the jetson
+    never opens. i always have to use tailscale IP".
+
+    The ordering is the fix as much as the enumeration. An operator reads the
+    first line, so the direct path has to be on it.
+    """
+    print("\n. every address the console listens on is advertised")
+    from webserver import TankServer
+    lab = TankServer._addr_label
+
+    # Tailscale hands out RFC 6598 CGNAT space, 100.64.0.0/10. Both ENDS of
+    # the range, because a check that only knows 100.91 would pass while
+    # mislabelling most of the block.
+    for ip in ("100.64.0.1", "100.91.139.105", "100.127.194.60",
+               "100.127.255.254"):
+        check(f"{ip} is labelled Tailscale", lab(ip) == "Tailscale")
+    # 100.x OUTSIDE the CGNAT block is public space and must NOT be claimed.
+    for ip in ("100.63.0.1", "100.128.0.1"):
+        check(f"{ip} is NOT claimed as Tailscale", lab(ip) != "Tailscale")
+    for ip in ("192.168.94.77", "10.10.10.2", "172.16.0.1", "172.31.255.1"):
+        check(f"{ip} is labelled LAN", lab(ip) == "LAN")
+    # 172.32 is public: the private block stops at 172.31.
+    check("172.32.0.1 is not mistaken for a LAN", lab("172.32.0.1") == "other")
+    check("a link-local address is named as one",
+          lab("169.254.3.4") == "link-local")
+
+    s = TankServer.__new__(TankServer)
+    s.host, s.port = "0.0.0.0", 8080
+    got = s.addresses()
+    check("a wildcard bind reports at least one address", len(got) >= 1,
+          ", ".join(f"{i} ({l})" for i, l in got))
+    check("and never loopback, which no other machine can reach",
+          not any(i.startswith("127.") for i, _ in got))
+    check("and never the same address twice",
+          len({i for i, _ in got}) == len(got))
+
+    # THE ORDERING, on a synthetic list so it is pinned regardless of what
+    # this particular machine happens to have.
+    order = {"LAN": 0, "other": 1, "link-local": 2, "Tailscale": 3}
+    ranks = [order.get(l, 1) for _, l in got]
+    check("addresses come out LAN first and Tailscale last",
+          ranks == sorted(ranks), f"{ranks}")
+
+    s2 = TankServer.__new__(TankServer)
+    s2.host, s2.port = "192.168.94.77", 8080
+    check("an EXPLICIT --host reports only that address, because offering "
+          "others would be a lie about what is bound",
+          s2.addresses() == [("192.168.94.77", "LAN")])
+    check("url is the first of urls(), so the direct path is what a caller "
+          "with one string gets",
+          s.url == s.urls()[0][0])
+    check("every url is a complete http address on the bound port",
+          all(u.startswith("http://") and u.endswith(f":{s.port}/")
+              for u, _ in s.urls()))
+
+
 def main() -> int:
     print("=" * 68)
     print("web console tests - no robot, no ROS, no hardware")
@@ -904,6 +969,7 @@ def main() -> int:
     test_server()
     test_server_token()
     test_controller_arbitration()
+    test_addresses()
     print("\n" + "=" * 68)
     if FAILED:
         print(f"{len(FAILED)} FAILED:")

@@ -56,6 +56,17 @@ from cloud_map import (CloudMap, MAX_CUTS as CLOUD_MAX_CUTS,
                        PROMOTE_RATIO as CLOUD_PROMOTE_RATIO,
                        PROMOTE_LATENCY_S as CLOUD_PROMOTE_LATENCY_S)
 from stall_watch import Escape, StallWatch
+# `camera_client` and everything under it import cleanly with NO camera, no
+# ZeroMQ and no OpenCV present - both are imported lazily at the point of use -
+# so this costs nothing on a machine with none of them. The two real
+# dependencies are checked in `build_camera_worker` AT STARTUP rather than
+# being discovered per frame: a missing cv2 would otherwise surface as
+# `malformed` climbing at 30 Hz with nothing anywhere saying why, which is
+# exactly the shape of failure CLAUDE.md 26 spent months not noticing.
+from camera_client import (CameraColourWorker, PoseBuffer,
+                           DEFAULT_FUSE_HZ as CAMERA_FUSE_HZ,
+                           LOCAL as CAMERA_LOCAL)
+from colour_fusion import CameraMount
 from ray_extractor_v2 import (BAND_Z_MAX, BAND_Z_MIN, N_RAYS, RAY_MAX,
                               OccupancyGridV2, LOW_ENABLED_DEFAULT)
 from safety import STATE_OK, SafetyConfig, SafetyLayer
@@ -287,6 +298,7 @@ class TankController:
                  clock: Callable[[], float] = time.monotonic,
                  low_channel: bool = LOW_ENABLED_DEFAULT,
                  cloud_map: Optional[CloudMap] = None,
+                 camera: Optional[Any] = None,
                  log: Optional[Callable[[str], None]] = None):
         self.src = source
         self.act = actuator
@@ -335,6 +347,11 @@ class TankController:
         # outright (--no-cloud), which is the switch to reach for if the
         # `cloudm` stage in the `tms` table ever costs more than it is worth.
         self.cloud = cloud_map
+        # The camera colour worker, or None. It runs on ITS OWN THREAD and
+        # this loop's whole involvement is pushing a pose into a ring below -
+        # about a microsecond. Everything else about the camera happens on the
+        # other side of a socket, on another machine (REALSENSE_PLAN 16.1).
+        self.camera = camera
         c = self.cfg.snapshot()
         # THE SAFETY LAYER MUST AGE TIMESTAMPS ON THE SAME CLOCK THAT MADE
         # THEM. On the robot both are wall time and the default is right. In
@@ -533,6 +550,17 @@ class TankController:
                     self.log(self._note)
                     if self.logger:
                         self.logger.event("diverged", x=x, y=y)
+
+                if self.camera is not None and new_odom:
+                    # THE RAW POSE, NOT THE LED ONE, and for exactly the
+                    # reason `self.cloud.submit` gets the raw pose below: the
+                    # camera colours GEOMETRY THAT WAS REGISTERED AT THIS
+                    # POSE. The lead is a prediction for steering (20.4), and
+                    # colouring against a predicted pose would smear every
+                    # surface by the lead distance in the direction of travel.
+                    # Stamped with `t_odom`, which is on self._clock - the
+                    # same clock camera_client converts the shutter time onto.
+                    self.camera.poses.push(self.src.t_odom, x, y, yaw)
 
                 cloud = self.src.take_cloud()
                 self._stage["grid"] = self._stage["rays"] = 0.0
@@ -741,6 +769,12 @@ class TankController:
                     next_cloudlog = now + 1.0 / CLOUD_LOG_HZ
                     if self.logger:
                         self.logger.event("cloud", **self._cloud_health())
+                        # An EVENT at 1 Hz, not a per-step field. These logs
+                        # already reach 778 MB for one session (CLAUDE.md
+                        # 26.4) and a dozen more numbers at 50 Hz is not free.
+                        if self.camera is not None:
+                            self.logger.event("camera",
+                                              **self._camera_health())
                 self._stage["log"] = _t2 - _t
                 self._stage["pub"] = _mark() - _t2
                 # the whole iteration, so the stages can be read as shares
@@ -794,6 +828,27 @@ class TankController:
             return None
         return {"retry": br.write_retries, "trunc": br.write_truncated,
                 "fail": br.write_failures, "err": br.write_errors}
+
+    def _camera_health(self):
+        """Camera worker counters, or None when there is no camera.
+
+        Every field names a DIFFERENT reason the room is not colouring, which
+        is the whole point of them being separate. CLAUDE.md 26 is the record
+        of a cloud that froze for months while every counter that could have
+        said so was computed and thrown away:
+
+            frames 0                 nothing arriving. Pi, link or endpoint.
+            frames rising, fused 0   arriving and not being used: look at
+                                     no_pose (the estimator, or the clock
+                                     offset) or malformed (the wire).
+            fused rising, coloured 0 the fusion is refusing everything, and
+                                     `occluded` / `no_depth` / `off_image` /
+                                     `depth_edge` say which refusal it is.
+                                     All of them at once is an extrinsic.
+            quiet_s climbing         the stream stopped and nothing said so.
+        """
+        c = getattr(self, "camera", None)
+        return None if c is None else c.stats()
 
     def _cloud_health(self):
         """CloudMap counters, or None when the cloud layer is off.
@@ -1210,6 +1265,7 @@ class TankController:
         #   scans ticking, vox static      nothing NEW in view, or `full`
         #   scans static                   the worker or the LiDAR stopped
         snap["cloud"] = self._cloud_health()
+        snap["camera"] = self._camera_health()
         self.snapshots.publish(snap)
 
     def _publish_boot(self, note: str) -> None:
@@ -1658,6 +1714,82 @@ def robot_caps() -> Dict[str, Any]:
     }
 
 
+# -- the camera, which is optional and lives on another machine -------------
+
+def build_camera_worker(a, cloud_map, log):
+    """The colour worker, or None with a reason printed. Never raises.
+
+    THE NODE MUST STILL DRIVE WITH NO CAMERA. Every failure here - no
+    endpoint, no pyzmq, no OpenCV, no cloud layer to colour - returns None
+    after saying so, because a tank that refuses to move because a camera on
+    another machine is unreachable has the dependency exactly backwards
+    (REALSENSE_PLAN section 0).
+    """
+    if not a.camera:
+        return None
+    if cloud_map is None:
+        log("CAMERA    : --camera given with --no-cloud. There would be no "
+            "voxels to colour, so the camera is OFF.")
+        return None
+    # WHICH dependencies depends on the topology, and naming the wrong one
+    # sends someone to install a package they do not need while the real gap
+    # stays open. A local camera needs librealsense and never opens a socket;
+    # a networked one needs ZeroMQ and never touches a camera. Both need cv2,
+    # the local one only when recording for the DGX - but a recorder can be
+    # switched on mid-drive from the console, so it is checked up front either
+    # way rather than failing at the first frame someone wanted kept.
+    need = ([("pyrealsense2", "see pi5-jetson-link-plan section 2 - it is "
+              "built from source, not pip-installable on the Jetson")]
+            if a.camera == CAMERA_LOCAL
+            else [("zmq", "pip install pyzmq")])
+    need.append(("cv2", "pip install opencv-python-headless"))
+    for mod, why in need:
+        try:
+            __import__(mod)
+        except ImportError:
+            log(f"CAMERA    : {mod} is not installed, so frames could be "
+                f"received and never decoded. Camera OFF.")
+            log(f"            {why}")
+            return None
+    rec = None
+    if a.camera_record:
+        from camera_session import SessionRecorder
+        root = os.path.join(a.camera_record,
+                            time.strftime("cam_%Y-%m-%d_%H-%M-%S"))
+        rec = SessionRecorder(root, record_hz=a.camera_record_hz,
+                              meta={"node": "control_node_v3",
+                                    "checkpoint": a.checkpoint,
+                                    "cloud_voxel_m": a.cloud_voxel,
+                                    "endpoint": a.camera,
+                                    "clock_offset_ms": a.clock_offset_ms,
+                                    "mount": CameraMount().as_dict()})
+        try:
+            rec.open()
+        except OSError as e:
+            log(f"CAMERA    : cannot record to {root}: {e}. Colour is still "
+                "on; the DGX recording is not.")
+            rec = None
+    # The worker's clock is left at its default `time.monotonic`, which is
+    # DELIBERATE and not an omission: it has to be the clock the poses are
+    # stamped with, `TankController` in this function is built with its own
+    # default, and that default is monotonic too. A sim_server run passes a
+    # different clock to the controller and does not run a camera. CLAUDE.md
+    # 15.4 is what happens when those two drift apart.
+    w = CameraColourWorker(cloud_map, PoseBuffer(),
+                           endpoint=a.camera,
+                           mount=CameraMount(),
+                           clock_offset_ns=int(a.clock_offset_ms * 1e6),
+                           fuse_hz=a.camera_fuse_hz,
+                           recorder=rec, log=log)
+    try:
+        w.start()
+    except Exception as e:
+        log(f"CAMERA    : could not subscribe to {a.camera}: "
+            f"{type(e).__name__}: {e}. Camera OFF.")
+        return None
+    return w
+
+
 def cloud_caps(cloud: Optional[CloudMap]) -> Dict[str, Any]:
     """What the console needs to know about the point-cloud layer.
 
@@ -1989,21 +2121,29 @@ def main() -> int:
                          "at W_MAX is 30 deg of rotation the policy cannot "
                          "see, against a measured clean-map overshoot past "
                          "the waypoint bearing of 17 deg median.")
+    # EVERY LITERAL PERCENT IN AN argparse HELP STRING MUST BE DOUBLED.
+    # argparse runs `help % params` in `_expand_help`, so a bare "96% of"
+    # reads as the format spec %o and `--help` dies with
+    # "TypeError: %o format: an integer is required, not dict". It did,
+    # from 2026-08-24 until 2026-09-04, and it took the WHOLE help output
+    # with it - so every flag in this file was undiscoverable, not just this
+    # one. Nothing catches it: the node runs perfectly, and only --help
+    # crashes, which is the one path no test and no drive ever takes.
     ap.add_argument("--low-channel", action="store_true",
                     help="re-enable the LOW-obstacle channel (obs indices "
                          "O_LOW..O_REAR, 50 of the 258 dims). OFF by default "
                          "since 2026-08-24: it was reading the FLOOR. The "
                          "band's floor was 0.0 against a measured 0.023 m "
-                         "floor RMS, so it fired on 80-96% of fan readings "
-                         "and on 98-100% of the dead-ahead rays, and it kept "
+                         "floor RMS, so it fired on 80-96%% of fan readings "
+                         "and on 98-100%% of the dead-ahead rays, and it kept "
                          "firing with the tank PARKED, while the simulator "
-                         "shows the policy an empty channel on 97.3% of rays. "
-                         "It is now gated at LOW_Z_MIN_M with a per-cell "
-                         "point count, which is clean on a LEVEL floor and "
-                         "still 94% false at the 1.8 deg of residual mount "
-                         "tilt measured on 2026-08-24. FIX THE MOUNT FIRST, "
-                         "confirm the residual with dump_near_field.py, and "
-                         "only then turn this on.")
+                         "shows the policy an empty channel on 97.3%% of "
+                         "rays. It is now gated at LOW_Z_MIN_M with a "
+                         "per-cell point count, which is clean on a LEVEL "
+                         "floor and still 94%% false at the 1.8 deg of "
+                         "residual mount tilt measured on 2026-08-24. FIX "
+                         "THE MOUNT FIRST, confirm the residual with "
+                         "dump_near_field.py, and only then turn this on.")
     ap.add_argument("--no-cloud", action="store_true",
                     help="do not build the 3-D LiDAR point cloud the console "
                          "can switch to. It is DISPLAY ONLY - nothing steers "
@@ -2016,6 +2156,37 @@ def main() -> int:
                          f"{CLOUD_VOXEL_M}). Halving it QUADRUPLES the voxel "
                          "count for the same room, so it costs memory and "
                          "wire, not just detail.")
+    ap.add_argument("--camera", default="",
+                    help="'local' for a D455 plugged into this machine, or a "
+                         "ZeroMQ endpoint of pi_camera_node.py such as "
+                         "tcp://10.10.10.1:5556. Off by default. LOCAL is the "
+                         "simpler of the two: one machine means one clock, so "
+                         "--clock-offset-ms stops mattering, and there is no "
+                         "JPEG so the colour is pristine. The camera COLOURS "
+                         "the LiDAR cloud and can never create, move or "
+                         "delete a voxel; nothing steers on any of it.")
+    ap.add_argument("--camera-record", default="",
+                    help="directory to record the RAW camera frames into, for "
+                         "the offline DGX reconstruction. Records the INPUTS "
+                         "(REALSENSE_PLAN 18.2), so it needs real disk: about "
+                         "0.29 MB a frame at 848x480, 87 MB a minute at 5 Hz.")
+    ap.add_argument("--camera-record-hz", type=float, default=2.0,
+                    help="how often to keep a frame for the DGX (default 2). "
+                         "Separate from --camera-fuse-hz on purpose: colour "
+                         "wants every frame, reconstruction wants coverage "
+                         "and gains little from near-duplicates.")
+    ap.add_argument("--camera-fuse-hz", type=float, default=CAMERA_FUSE_HZ,
+                    help=f"how often a frame may colour (default "
+                         f"{CAMERA_FUSE_HZ}). The wire cost is per COLOURED "
+                         "VOXEL, not per frame, and a room does not change 30 "
+                         "times a second.")
+    ap.add_argument("--clock-offset-ms", type=float, default=0.0,
+                    help="Jetson realtime minus Pi realtime, MEASURED. The "
+                         "budget is about 4 ms (rotation at 5 m at W_MAX, "
+                         "REALSENSE_PLAN 16.2) and chrony over the link "
+                         "reaches ~1 ms. A zero that was never checked and a "
+                         "zero that was measured colour identically, which is "
+                         "why this value is printed and logged.")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--log-dir", default="logs")
     a = ap.parse_args()
@@ -2142,8 +2313,10 @@ def main() -> int:
     logger = StepLogger(a.log_dir,
                         name=time.strftime("drive_v3_%Y-%m-%d_%H-%M-%S.jsonl"))
     cloud_map = None if a.no_cloud else CloudMap(res=a.cloud_voxel)
+    camera = build_camera_worker(a, cloud_map, log)
     ctl = TankController(src, actuator, policy, config=cfg, world=world,
                          low_channel=a.low_channel, cloud_map=cloud_map,
+                         camera=camera,
                          logger=logger, vel_from_wheels=not a.pose_velocity,
                          pose_lead_s=a.pose_lead,
                          scan_on_start=a.scan, log=log)
@@ -2171,6 +2344,29 @@ def main() -> int:
     else:
         log("CLOUD MAP : OFF (--no-cloud). The console's Cloud view will be "
             "empty and will say so.")
+    if ctl.camera is not None:
+        log(f"CAMERA    : {a.camera} - the cloud's COLOUR. Geometry stays the "
+            "LiDAR's; a colour landing where there is")
+        log("            no voxel is discarded, so a bad extrinsic gives a "
+            "wrongly coloured room and never an invented one.")
+        log(f"            clock offset {a.clock_offset_ms:+.3f} ms "
+            f"{'(MEASURED?)' if a.clock_offset_ms == 0.0 else ''} "
+            f"against a ~4 ms budget; fuse {a.camera_fuse_hz:.1f} Hz")
+        if not ctl.camera.mount.calibrated:
+            log("            EXTRINSICS ARE TAPE MEASUREMENTS, NOT A "
+                "CALIBRATION. The room will colour slightly wrong until a")
+            log("            board is solved for at five or six pan/tilt "
+                "pairs (REALSENSE_PLAN 2.1).")
+        if ctl.camera.recorder is not None:
+            log(f"            recording raw frames to "
+                f"{ctl.camera.recorder.root} at {a.camera_record_hz:.1f} Hz "
+                "for the DGX")
+    elif a.camera:
+        log("CAMERA    : REQUESTED AND NOT RUNNING - see the error above. "
+            "The cloud will stay on the height ramp.")
+    else:
+        log("CAMERA    : OFF. The console's Cloud view stays on the height "
+            "ramp; --camera tcp://<pi>:5556 turns colour on.")
     logger.event("config", node="v3", checkpoint=a.checkpoint,
                  cloud_voxel_m=(ctl.cloud.res if ctl.cloud else None),
                  dry_run=bool(a.dry_run), floor_z=("tracked" if a.floor_z is None
@@ -2183,6 +2379,18 @@ def main() -> int:
                  # lesson `vsrc` records in CLAUDE.md 17.3, and the reason
                  # the floor-in-the-low-channel fault survived unnoticed.
                  low_channel=ctl.low_channel,
+                 # Which CAMERA contract this drive ran under, for the same
+                 # reason: a coloured room and an uncoloured one are the same
+                 # log otherwise, and the extrinsic that produced the colour
+                 # is not recoverable from the cloud afterwards.
+                 camera=(a.camera or None),
+                 camera_live=bool(ctl.camera is not None),
+                 camera_mount=(ctl.camera.mount.as_dict()
+                               if ctl.camera is not None else None),
+                 clock_offset_ms=a.clock_offset_ms,
+                 camera_record=(ctl.camera.recorder.root
+                                if ctl.camera is not None
+                                and ctl.camera.recorder is not None else None),
                  scan_on_start=a.scan, **cfg.snapshot())
 
     server = TankServer(ctl.snapshots, ctl.commands, map_source=ctl.map_source,
@@ -2190,7 +2398,21 @@ def main() -> int:
                         caps=dict(robot_caps(), policy=policy_kind,
                                   cloud=cloud_caps(ctl.cloud)), log=log)
     server.start()
-    print(f"\n  OPEN THIS ON YOUR LAPTOP OR PHONE:  {server.url}\n")
+    # EVERY address, not one. The console binds 0.0.0.0 and has always been
+    # reachable on all of them; it used to advertise only the address the
+    # kernel would SOURCE internet traffic from, which on a machine running
+    # Tailscale is the TUNNEL. So the banner named the slow path and said
+    # nothing about the LAN the laptop was sitting on, and the LAN address
+    # looked broken when there was never anything wrong with it.
+    _urls = server.urls()
+    print("\n  OPEN THIS ON YOUR LAPTOP OR PHONE:")
+    for _u, _label in _urls:
+        print(f"      {_u:<34}  ({_label})")
+    if len(_urls) > 1:
+        print("  All of them work. The LAN one is direct; Tailscale goes "
+              "through the tunnel,\n  so it is slower and it needs tailscaled "
+              "up on both ends.")
+    print()
     # NOT A STATUS. This is a one-shot banner printed before the loop even
     # starts, so it used to announce "waiting for odometry" over the top of a
     # run whose odometry was already live and whose launcher had just said so
@@ -2204,6 +2426,8 @@ def main() -> int:
     finally:
         server.stop()
         logger.close()
+        if ctl.camera is not None:
+            ctl.camera.close()
         if ctl.cloud is not None:
             ctl.cloud.close()
         src.shutdown()

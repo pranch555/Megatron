@@ -342,6 +342,15 @@ renderer, and it is worth doing BEFORE colour is added rather than after.
 
 ### 3.2 Colouring the LiDAR cloud - the 80% version, and the one to build first
 
+> **BUILT 2026-09-04, in `colour_fusion.py`. See CLAUDE.md section 27.** The
+> four steps below are implemented in that order, step 3 included, and the
+> occlusion test is measured on a synthetic wall-behind-box scene at 441
+> shadowed voxels refused out of 441. One change from the text below: the
+> fusion runs on the JETSON, not the Pi, because 16.1's bandwidth premise was
+> superseded - so the "per voxel, per camera frame" loop is where this section
+> put it after all.
+
+
 Keep the **LiDAR as the geometry** and use the camera only for **colour**. The
 L2 is metrically better than D455 stereo depth past about 2 m, and this
 preserves the accurate-measurements half of the requirement while delivering
@@ -1164,6 +1173,24 @@ it is now free.
 
 ### 16.1 THE HARD CONSTRAINT: raw RGB-D DOES NOT FIT ON GIGABIT ETHERNET
 
+> **SUPERSEDED 2026-09-04 BY A MEASUREMENT, and the conclusion is reversed.**
+> Everything below is about RAW frames and it is arithmetically correct. It is
+> not the operating point. `pi5-jetson-link-plan` section 3 measured the real
+> D455 through zstd and JPEG the next day: **188 Mbps at 720p30 and 74 at
+> 848x480**, a fifth of the link and a tenth of it. So the frames DO cross,
+> and `camera_link.py` ships them.
+>
+> Two things decide it even where the bandwidth is marginal. **The DGX needs
+> the frames** - 18.2 below says a pipeline that keeps only the fused result
+> throws away exactly the inputs an offline pass wants, and a Pi that fuses
+> locally records nothing anywhere. And **the pose lives on the Jetson**, so
+> fusing there keeps the tightest clock budget in this document (16.2, about
+> 4 ms) on the near side of the link instead of the far one.
+>
+> What survives unchanged: the Pi does the DETECTION and ships boxes, not
+> pixels, and the Pi still cannot move the tank. See CLAUDE.md 27.2.
+
+
 Do this arithmetic before designing anything that streams frames:
 
 ```
@@ -1585,10 +1612,14 @@ that both sides import.
 ### 18.5 THE ORDER OF WORK, set by Pranav
 
 ```
-   1  THE COLOUR POINT CLOUD          <- current, this is the whole focus
+   1  THE COLOUR POINT CLOUD          <- BUILT 2026-09-04, not yet connected
    2  box detection                      Pranav trains the model
    3  the gimbal for DRIVING             rung 0, then 1, and see 18.4
 ```
+
+Step 1's software is written and tested (CLAUDE.md 27). What stands between it
+and a coloured room on the page is not code: it is the EXTRINSIC CALIBRATION
+of 2.1, the clock offset of 16.2, and running `measure_near_field.py`.
 
 `box_inspect.py` (section 17) is already built and waiting for step 2. It needs
 a detection handed to it and nothing else.

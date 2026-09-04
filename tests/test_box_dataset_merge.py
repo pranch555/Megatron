@@ -4,8 +4,8 @@ synthetic Roboflow-shaped tree.
     cd /Users/pranav/Downloads/Megatron
     python3 tests/test_box_dataset_merge.py
 
-WHY THIS EXISTS. `Box_Detector_Train.ipynb` merges eleven Roboflow Universe
-datasets into one single-class set, and every one of its interesting steps is a
+WHY THIS EXISTS. `Box_Detector_Train.ipynb` merges the Roboflow Universe
+datasets listed in its config cell into one single-class set, and every one of its interesting steps is a
 silent-failure shape this project has been bitten by before: a class filter that
 keeps the wrong class, a polygon that becomes the wrong box, a duplicate image
 that leaks an evaluation frame into train, a split carve that fires on datasets
@@ -96,6 +96,19 @@ def build_tree(raw):
                   ("d3", ["0 0.95 0.5 0.2 0.4"], "D3")],
         "valid": [("d2", [], "D2")],
     })
+    # E: a Roboflow SEO-length filename. The merged name is "slug__split__" plus
+    # this, and ext4 caps a FILENAME at 255 bytes, so an untruncated merge dies
+    # with OSError 36 partway through - after the download, which is the
+    # expensive part. Measured on the real data: fedyworkspace__boxes-ygzmh has
+    # a 262-byte name.
+    LONG = ("realistic-cardboard-box-icon-symbols-blank-white-cube-product-"
+            "packaging-paper-cardboard-box-carton-packaging-box-mockup-3d-"
+            "isolated-illustration-design-cartoon-pastel-minimal-style-vector"
+            "_jpg.rf.70562c8fed728d0a0f0647359d6023c7")
+    mk("wsE__longnames", ["box"], {
+        "train": [(LONG, ["0 0.5 0.5 0.2 0.2"], "E1")],
+        "valid": [(LONG + "-two", ["0 0.5 0.5 0.2 0.2"], "E2")],
+    })
 
 
 def main() -> int:
@@ -116,6 +129,17 @@ def main() -> int:
     try:
         raw = os.path.join(tmp, "raw")
         merged = os.path.join(tmp, "merged")
+        if os.name == "nt":
+            # Dataset E's filename is deliberately near the 255-byte FILENAME
+            # limit, which is the thing under test. Windows has a SEPARATE
+            # 260-char PATH limit, so writing the FIXTURE fails before the merge
+            # is ever reached, and the test would fail on its own scaffolding.
+            # The extended-length prefix opts the source tree out of MAX_PATH.
+            # Only `raw` gets it: the merge cell builds its own paths with
+            # forward slashes, which an extended-length path does not accept,
+            # and the merged names are short precisely because of the fix under
+            # test. Linux, where this runs in Colab, has neither limit.
+            raw = chr(92) * 2 + "?" + chr(92) + os.path.abspath(raw)
         os.makedirs(raw)
         build_tree(raw)
 
@@ -194,6 +218,32 @@ def main() -> int:
 
         import yaml as _y
         dy = _y.safe_load(open(os.path.join(merged, "data.yaml")))
+        merged_names = []
+        for sp in ("train", "valid", "test"):
+            d = os.path.join(merged, sp, "images")
+            if os.path.isdir(d):
+                merged_names += os.listdir(d)
+        longest = max((len(n.encode("utf-8")) for n in merged_names), default=0)
+        check("no merged filename exceeds the 255-byte filesystem limit",
+              longest <= 255, f"longest {longest} bytes")
+
+        e_imgs, e_lbls = [], []
+        for sp in ("train", "valid"):
+            e_imgs += [n for n in os.listdir(os.path.join(merged, sp, "images"))
+                       if n.startswith("wsE__longnames__")]
+            e_lbls += [n for n in os.listdir(os.path.join(merged, sp, "labels"))
+                       if n.startswith("wsE__longnames__")]
+        check("both long-named images survived the merge",
+              len(e_imgs) == 2, str(sorted(e_imgs)))
+        check("a truncated image still has its matching label file",
+              sorted(os.path.splitext(n)[0] for n in e_imgs)
+              == sorted(os.path.splitext(n)[0] for n in e_lbls),
+              f"{len(e_imgs)} images / {len(e_lbls)} labels")
+        check("truncation keeps the two long names distinct",
+              len(set(e_imgs)) == 2, str(sorted(e_imgs)))
+        check("the slug prefix survives truncation, so the carve can read it",
+              all(n.startswith("wsE__longnames__") for n in e_imgs))
+
         check("data.yaml declares exactly one class named box",
               dy["names"] == {0: "box"}, str(dy["names"]))
     finally:

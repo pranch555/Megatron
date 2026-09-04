@@ -3,10 +3,26 @@
 Autonomous tracked tank: LiDAR navigation via hierarchical RL trained in Isaac Lab,
 deploying to a Jetson Orin Nano.
 
-> **START A NEW SESSION BY READING SECTION 25 OF THIS FILE**, then 23, then
-> 22. Section 25 (2026-08-27) is the newest state; section 23 (2026-08-24
-> night) is the last state that was actually DRIVEN, and it is still the one
-> the hardware is in.
+> **START A NEW SESSION BY READING SECTION 27 OF THIS FILE**, then 26, then
+> 25, then 23. Section 27 (2026-09-04) is the newest state; section 23
+> (2026-08-24 night) is the last state that was actually DRIVEN, and it is
+> still the one the hardware is in. Sections 25 to 27 have all been written
+> since, and none of them has been driven.
+>
+> **SECTION 27 IS THE COLOUR POINT CLOUD, AND IT IS TESTED BUT NOT
+> CONNECTED.** `pi_camera_node.py` -> `camera_link.py` -> `camera_client.py`
+> -> `colour_fusion.py` -> the `CloudMap.colour()` that had been waiting for
+> a camera since the carving rewrite. 70 checks in
+> `tests/test_colour_fusion.py`, `verify_fixlists` **187/187**, and the
+> occlusion test measured on a synthetic wall-behind-box scene: **441 wall
+> voxels in the box's shadow, 0 of them coloured.** But there is no camera,
+> no Pi, no Jetson and no `pyzmq` on the machine it was written on, so the
+> CODEC is tested and the TRANSPORT is not, and **the extrinsics are tape
+> measurements rather than a calibration** - the room will colour slightly
+> wrong until a board is solved for (REALSENSE_PLAN 2.1). Bring it up with
+> `--fake` first; 27.8 is the order. It also reverses REALSENSE_PLAN 16.1
+> (fuse on the Pi) on a measurement, and fixes a 25% error in
+> `measure_near_field.py`'s range column before anyone ran it.
 >
 > **SECTION 25 IS UNVERIFIED CODE. NO SUITE HAS BEEN RUN AGAINST IT** - there
 > is no torch on the Mac it was written on - and twelve of its
@@ -6337,3 +6353,642 @@ running the real `app.js` under node. All 5 `sim/tests` pass.
 
 **NOT verified: nothing has been driven.** The whole finding is from the real
 `CloudMap` class and the real publish path on this Jetson.
+
+---
+
+## 27. THE COLOUR POINT CLOUD (2026-09-04)
+
+Pranav, after the carving cloud map landed: *"i now want to add the color
+point cloud. it should look like the actual room has been reconstructed in
+the webpage. i will then pass along the raw data to dgx so that can make an
+even better color point cloud with all the trimmings and final touch and
+polishing."*
+
+Built, and every part of it is tested against synthetic scenes on the dev
+box. **NOTHING HAS BEEN RUN ON HARDWARE. There is no camera, no Pi, no
+ZeroMQ and no Jetson on the machine this was written on.**
+
+### 27.0 THE SHORT VERSION
+
+**Most of this was already here.** `cloud_map.colour()` has existed since the
+carving rewrite, `vox16c` already carries RGBA on the wire, and `web/app.js`
+already has a `camera` colour mode whose shader blends true colour in BY
+CONFIDENCE so an uncoloured voxel falls back to the height ramp rather than
+rendering black. What was missing was the one thing in the middle: something
+that turns a camera frame into `(points, rgb)`.
+
+```
+   pi_camera_node.py      D455 -> aligned depth + colour -> four-part frame
+        |                 ON THE PI. It never builds a cloud.
+   camera_link.py         JPEG + zstd over ZeroMQ. Depth stays LOSSLESS.
+        |
+   camera_client.py       ON THE JETSON. Pose at the shutter, then fuse.
+        |
+   colour_fusion.py       project, OCCLUSION TEST, sample, return (pts, rgb)
+        |
+   CloudMap.colour()      running mean per voxel, already built
+        |
+   the browser            already built
+        +
+   camera_session.py      the RAW frames, for the DGX
+```
+
+`--camera tcp://<pi>:5556` turns it on. Off by default, and off is
+bit-identical to before.
+
+### 27.1 THE ONE THING THAT MATTERS MOST: the occlusion test
+
+REALSENSE_PLAN 3.2 calls it "not optional" and "the single biggest source of
+ugly artifacts in every system of this shape". The LiDAR sits at 0.255 m and
+the camera at 0.4064 m, so the two viewpoints genuinely differ: **a wall
+behind a box projects into the same pixels as the box**, and without the test
+the wall wears the box's colour. The room comes out striped, and striped in a
+way that reads as a calibration fault rather than as a missing test.
+
+The test compares the voxel's range in the camera frame against the DEPTH the
+camera measured at that pixel. Four outcomes, one of them colours:
+
+```
+   depth AGREES with the voxel      colour it
+   depth NEARER                     occluded, something is in the way
+   depth FURTHER                    the camera sees THROUGH where the LiDAR
+                                    says there is surface. Refuse: colouring
+                                    paints the far wall onto a near voxel.
+   depth INVALID                    the test cannot be run, so it is not
+                                    passed. Refuse.
+```
+
+**Measured on a synthetic wall-behind-box scene** (`tests/test_colour_fusion`
+group 3): 1681 wall voxels, 441 of them geometrically in the box's shadow,
+and **0 of the 441 are coloured**. All 1240 outside the shadow are. No wall
+voxel wears green and no box voxel wears red.
+
+Two refinements that are not decoration:
+
+- **the depth is MIN-FILTERED over 3x3 first.** A single pixel is a hole or a
+  spike often enough to matter, and at a silhouette the pixel a voxel projects
+  into can belong to the foreground while the voxel belongs to the background.
+  The minimum makes the test conservative in the same direction as everything
+  else: if anything nearby is nearer, treat the voxel as hidden.
+- **voxels at a depth EDGE are refused outright.** Where the patch's max and
+  min disagree by more than the tolerance it straddles a silhouette, the
+  colour pixel belongs to neither side, and one pixel of misalignment paints a
+  box's colour onto the floor beside it. It costs a one-voxel rim around every
+  object and buys the whole class of fringe artifact.
+
+An invalid pixel arrives as `+inf`, so it never wins the minimum and always
+wins the maximum. That asymmetry is deliberate: **a hole must not make a
+neighbour look occluded, and it MUST make the patch read as an edge.**
+
+### 27.2 I REVERSED A DECISION, AND THE MEASUREMENT IS WHY
+
+Two documents disagreed about where the colour fusion runs, and both were
+written by me a day apart.
+
+```
+   REALSENSE_PLAN 16.1      fuse ON THE PI. Ship voxel centres out, colours
+                            back. Because raw RGB-D is 933 Mbit/s and gigabit
+                            is 880, so frames CANNOT cross the link.
+   pi5-jetson-link-plan 3   ship COMPRESSED depth + colour, rebuild on the
+                            Jetson. Measured on the real D455: 188 Mbps at
+                            720p30, 74 at 848x480.
+```
+
+16.1's arithmetic is right and its premise was superseded by a measurement
+taken the next day. Compressed, the frames fit in a fifth of the link.
+
+**Two further reasons decide it even if the bandwidth were marginal**, and the
+first is Pranav's own requirement:
+
+- **THE DGX NEEDS THE FRAMES.** REALSENSE_PLAN 18.2: *"A colour pipeline that
+  only keeps the fused result throws away exactly the inputs the DGX pass
+  would want. Record the inputs, not just the output."* A Pi that fuses
+  locally and sends only colours produces no such recording anywhere.
+- **THE POSE LIVES ON THE JETSON.** Fusing on the Pi means shipping the pose
+  stream across and interpolating it there, which puts the tightest clock
+  budget in the design - about 4 ms - on the far side of the link. Fusing on
+  the Jetson leaves pose and voxels in one process and only the frame's
+  capture timestamp has to cross.
+
+> **The rule: a design decision derived from an ESTIMATE is provisional until
+> the measurement lands, even when the arithmetic is faultless. 16.1 was not
+> wrong about 933 Mbit/s; it was wrong that 933 Mbit/s was the number.**
+
+### 27.3 THE CLOCK CHAIN, WRITTEN AS LIKE-FOR-LIKE SUBTRACTIONS
+
+CLAUDE.md 15.4 and 20.23 are the same bug twice, both with the two clocks in
+ONE process. There are now three and they are on two machines. So the
+conversion from "when the photons landed" to "when that was, on the clock the
+poses carry" is one named cross-machine subtraction and two same-clock ones:
+
+```
+   age_s  = (t_rx_ns        - (t_capture_ns + clock_offset_ns)) * 1e-9
+             Jetson realtime    Pi realtime    THE ONE CROSSING
+
+   t_node = clock()         - age_s
+             the node's own clock, the same one the poses are stamped with
+```
+
+`--clock-offset-ms` is Jetson-realtime minus Pi-realtime and it **defaults to
+zero and has never been measured.** It is printed in the banner and written to
+the drive log's `config` event for exactly that reason: a zero that was
+checked and a zero that was assumed colour identically. REALSENSE_PLAN 16.2
+derives the budget at about 4 ms (rotation at 5 m at W_MAX) and chrony over
+the link reaches about 1 ms, so it is comfortable AND ONLY IF IT IS MEASURED.
+
+Three more things that follow the same discipline:
+
+- **the pose pushed to the camera is the RAW pose, not the LED one.** The
+  camera colours geometry that was registered at the raw pose; the lead is a
+  prediction for steering (20.4). Colouring against a predicted pose would
+  smear every surface by the lead distance in the direction of travel. This is
+  the identical reasoning that gives `cloud.submit` the raw pose.
+- **a frame that cannot be BRACKETED by two poses is dropped, never
+  extrapolated.** 20.4 again: a fit past the end of its own evidence is the
+  window, not a measurement. A wrongly placed colour is permanent because it
+  enters a running mean; a dropped frame costs 200 ms of one wall.
+- **yaw is interpolated as sin/cos**, so a frame taken while the tank crosses
+  pi cannot be smeared across the room by a wrap bug.
+
+### 27.4 WHAT THE FUSION IS NOT ALLOWED TO DO
+
+`CloudMap.colour()` already discards any sample landing where it has no voxel,
+and nothing here weakens that. The boundary in one line:
+
+> **the LiDAR owns the geometry, the camera owns the colour, and a camera that
+> is wrong about where it is pointing must produce a WRONGLY COLOURED room and
+> never an INVENTED one.**
+
+`verify_fixlists` section 29 pins it behaviourally, along with the frame
+directions on BOTH signs, the occlusion test on BOTH sides, and the BGR to RGB
+swap - which survives every geometric check ever written and turns a red box
+blue.
+
+### 27.5 THE RECORDING FOR THE DGX
+
+`camera_session.py` writes the four wire parts VERBATIM, beside the pose the
+Jetson resolved for each frame:
+
+```
+   meta.json      intrinsics, mount, depth scale, clock offsets, and WHICH
+                  CLOCK each timestamp is on
+   frames.jsonl   per frame: all four clocks, the pose USED, gimbal angles
+   frames/*.jpg   colour, byte for byte as it crossed the wire
+   frames/*.zst   depth, byte for byte, lossless uint16
+```
+
+Nothing is re-encoded. An offline pass can then make different and better
+choices than the live one did - a different occlusion tolerance, a bundle
+adjustment over the whole session, a TSDF, a mesh, splats - and none of those
+is reachable from a coloured voxel array.
+
+**The size is named rather than discovered.** 26.4 item 3 records 1.7 GB of
+drive logs for six minutes of driving, and frames are far larger than JSONL:
+0.29 MB each at 848x480, so 5 Hz for ten minutes is 870 MB. `--camera-record-hz`
+defaults to **2**, below the fuse rate on purpose (colour wants every frame,
+reconstruction gains little from near-duplicates), and the recorder STOPS at
+`max_bytes` and says so rather than filling the SSD. A recorder that dies at
+100% full takes the drive log and the cloud save with it, and those are the
+things that explain the drive.
+
+### 27.6 A DEFECT FOUND IN `measure_near_field.py` BEFORE IT WAS RUN
+
+That script is the one that answers Pranav's third question - how close can
+the D455 see, backing the tank into a wall - and its `beam m` column was
+wrong whenever the gimbal was tilted.
+
+```
+   it computed        hypot(D, h sin t)
+   the wall is at     D / cos(t)
+   the FLOOR is at    h / sin(t)         and the ray reaches whichever is first
+
+   at t = 30 deg, h = 0.4064, D = 1.0 m
+     printed   1.020 m
+     wall      1.155 m   the ray never gets there
+     FLOOR     0.813 m   this is what it actually hit
+```
+
+25% long, in a table whose entire purpose is a near-field threshold. Fixed,
+with the derivation written beside it, and the table now prints a `hits`
+column saying **wall** or **FLOOR** per row - because with the gimbal tilted
+down the image centre often lands on the floor, and a table that does not say
+which surface it measured is two different experiments in one grid.
+
+### 27.6b `control_node_v3.py --help` HAS BEEN DEAD SINCE 2026-08-24
+
+Found by running it, once, to check the flags this section adds were listed.
+
+```
+TypeError: %o format: an integer is required, not dict
+```
+
+`--low-channel`'s help text contains "it fired on 80-96% of fan readings".
+argparse runs `help % params` in `_expand_help`, so a bare `% o` is read as
+the format spec `%o`. **And it takes the WHOLE help output with it**, not just
+that one line, so every flag in the node has been undiscoverable since the low
+channel was turned off. Fixed by doubling the four percent signs in that
+string.
+
+Nothing could have caught it. The node runs perfectly; only `--help` crashes,
+and that is the one path no test and no drive ever takes. It is invisible to
+reading, too, because a percent sign in prose looks like prose.
+
+`verify_fixlists` 29 now parses every `add_argument` help string and fails on
+any percent that is neither doubled nor part of a `%(name)s` key, naming the
+offending flag rather than reporting one TypeError. **Mutation tested**: put
+the bare `%` back and the check fails; that is CLAUDE.md 22.10 defect 5's rule
+applied on the way in rather than after a reviewer finds it.
+
+> **The rule: a `--help` that has never been run is not documentation. And a
+> string that is displayed through a format function is CODE, however much of
+> it is prose.**
+
+### 27.6c THE FIRST BRING-UP DIED ON A SOCKET OPTION THAT DOES NOT EXIST
+
+`Publisher` and `Subscriber` both set `zmq.TCP_NODELAY`, taken from
+`pi5-jetson-link-plan` section 5's tuning list. On the Jetson, the moment a
+socket was opened:
+
+```
+AttributeError: module 'zmq' has no attribute 'TCP_NODELAY'
+```
+
+**There is no such ZeroMQ socket option.** libzmq sets `TCP_NODELAY` itself on
+every TCP connection it opens (`tcp.cpp: tune_tcp_socket`), so the plan is
+right about the GOAL and wrong about the MECHANISM, and deleting the line
+loses nothing. Both call sites are gone and the plan is struck through.
+
+**Every one of the 70 checks passed with this bug in.** None of them opened a
+socket, because `pyzmq` was not installed on the machine the code was written
+on, and the module is careful to import zmq lazily so that everything else
+still runs. That carefulness is what let it through: the codec was tested
+exhaustively and the SOCKET was not tested at all.
+
+Fixed by installing pyzmq on the dev box and adding group 12, a real
+loopback - publish a frame on a real socket, receive it on another, and assert
+the depth is still bit-exact. It is SKIPPED where pyzmq is absent, and the
+skip prints that the sockets are untested rather than passing quietly, because
+"passed quietly" is precisely what happened here.
+
+> **The rule: a lazy import keeps a module loadable on a machine that cannot
+> exercise it, and then the tests report green about a path they never
+> entered. If a dependency is optional for IMPORT, the test that needs it must
+> say out loud that it was skipped.**
+
+Mutation tested: put `TCP_NODELAY` back and the suite dies the same way the
+Jetson did.
+
+### 27.6d THE LINK WORKS, AND IT MEASURED THE CLOCK OFFSET BY ITSELF
+
+First real bring-up, 2026-09-04, Pi and Jetson over Wi-Fi with the `--fake`
+producer. 20 frames, **0 malformed**, 99.2% valid depth - which is exactly the
+0.78% of pixels `FakeSource` punches out, so the depth arrived intact to the
+pixel. The transport, the codec and the whole Jetson receive path are proven.
+
+**And the link latency came back NEGATIVE**, -1.2 to -6.6 ms on 18 of 20
+frames. A frame cannot arrive before it was sent. That number is `t_rx`
+(Jetson realtime) minus `t_pi` (Pi realtime), so it is carrying the two
+machines' CLOCK OFFSET as a bias - the Jetson is behind the Pi by that much
+plus the true transit, so roughly 5 to 10 ms. REALSENSE_PLAN 16.2 derives the
+budget at about 4 ms.
+
+**Uncorrected this is not a small error, it is total and silent:**
+
+```
+   age_s  = t_rx - t_capture        NEGATIVE, about -3.5 ms
+   t_node = clock() - age_s         a time in the FUTURE
+   PoseBuffer.at(future)            None. Every frame. Forever.
+```
+
+Every frame would be dropped as `no_pose` while both machines worked
+perfectly, and the console would report a symptom that also means "the
+estimator is down". Two entirely different faults, one message.
+
+So the worker now NAMES it: a negative age increments `clock_skew`, and the
+first one logs what it is, what it will do, and the `--clock-offset-ms` value
+to use as a stopgap - once, not per frame. The console puts the clock case
+ahead of the estimator case for the same reason. `tests/test_colour_fusion`
+group 13 pins both directions and that the warning fires exactly once.
+
+> **A quantity that can only be produced by a fault should be tested for its
+> IMPOSSIBLE values, not just its plausible ones. "Frames arrive slightly
+> early" is not a fast network and there is no benign reading of it - so the
+> code should say the one thing it can mean rather than letting it flow into
+> an arithmetic that quietly produces nothing.**
+
+Two things that gate did NOT prove, and they are worth being explicit about:
+
+- **bandwidth.** The synthetic room JPEGs to 18 kB a frame at 2.4 Mbps; a real
+  848x480 D455 frame is about 302 kB and 74 Mbps (pi5-jetson-link-plan section
+  3). That is 17x, and it is phase 2's gate, not this one.
+- **frame rate.** 16.6 fps, not 30, because `FakeSource` sleeps a full frame
+  period and then renders. It is a stand-in artifact and says nothing about
+  the camera.
+
+### 27.6e THE SKEW WAS 15 ms, AND THE LINK MEASURED IT BY SUBTRACTION
+
+chrony over Wi-Fi, then the same `--fake` probe again. 20 frames, 0
+malformed, and the link latency came back POSITIVE and tight:
+
+```
+   before chrony   link = transit + (jetson - pi)   median  -3.5 ms
+   after  chrony   link = transit                   median +11.3 ms
+                                                    (a few Wi-Fi outliers
+                                                     to 24 ms)
+   => the Jetson's clock was about 15 ms BEHIND the Pi's
+```
+
+**Roughly 4x REALSENSE_PLAN 16.2's ~4 ms budget**, and it confirms 27.6d's
+prediction exactly: nothing would have coloured, ever, with both machines
+working.
+
+The subtraction is the nice part. Neither number is directly observable on
+its own - a one-way latency between two machines is not measurable without a
+synchronised clock, and a clock offset is not measurable without knowing the
+latency - but running the SAME measurement either side of chrony separates
+them, because chrony drives one term to zero and leaves the other alone.
+
+**AND 11 ms OF TRANSIT COSTS NOTHING, which is the point of measuring it
+rather than minimising it.** The fusion looks up the pose at the SHUTTER
+time, so latency is compensated and what survives is only chrony's residual,
+about 1 ms. At 3 m turning at W_MAX that is 6 mm, comfortably inside a 4 cm
+voxel. An uncompensated 11 ms would have been 6.7 cm at the same range, which
+is nearly two voxels - so this is entirely a story about the CLOCK and not
+about the network.
+
+A practical note for the direct Cat6 link when it is run: the Pi ended up
+following a public pool server rather than the Jetson, because a freshly
+started chrony on the Jetson advertises a huge root dispersion and will not
+be selected. That is fine while both machines have internet - they converge
+on the same true time and agree with each other, which is all this needs. It
+stops being fine on an isolated link, and the fix there is `local stratum 8`
+on the Jetson so it serves confidently with no upstream.
+
+### 27.6f THE CAMERA MOVED ONTO THE JETSON, AND THE CLOCK PROBLEM WENT WITH IT
+
+Pranav, 2026-09-04: *"i connected the intel cam directly to the jetson so it
+does not have to transfer that data to pi and then to jetson. it removes a
+middle man."*
+
+`--camera local` reads a D455 on this machine; `--camera tcp://<pi>:5556`
+still reads one on the Pi. `LocalCamera` wears `camera_link.Subscriber`'s
+shape - same `recv`, `close`, `received`, `malformed` - so the worker and
+everything downstream is identical either way.
+
+**For the colour cloud it is the better topology, and the reason is the
+clock.** 27.6d and 27.6e are a 15 ms skew that would have dropped every frame
+forever, found and fixed over two rounds of bring-up. With one machine there
+is one realtime clock: `clock_offset_ns` is **0 by construction rather than by
+measurement**, and there is nothing left to drift. The whole cross-machine
+chain simply does not apply.
+
+Two more things it buys:
+
+```
+   no JPEG      the network path pays q85 to fit 74 Mbps down the wire.
+                Locally the frames never leave the process, so the colour
+                is pristine.
+   no ceiling   848x480 was chosen to fit Wi-Fi. 1280x720 is affordable
+                here and is not affordable there.
+```
+
+**WHAT IT GIVES UP, and a document says otherwise so it is worth naming.**
+REALSENSE_PLAN section 0 and 16.1 argued the Pi made the isolation a property
+of the WIRING: *"a crash, a hung USB device, a librealsense wedge: none of it
+can stop the tank."* That is discipline in code again. `CameraColourWorker`
+runs on its own daemon thread and `_run` catches everything, so a wedge blocks
+the camera thread alone - but it is now a promise this repo makes rather than
+one the topology makes, and those fail differently.
+
+**THE PI IS NOT RETIRED.** Its Hailo-8 is 26 TOPS of detector on a machine
+with a camera port free, which is step 2 of REALSENSE_PLAN 18.5. The wire
+format's part 3 is still a detection list, and a Pi publishing BOXES needs
+neither depth nor colour to cross the link - which is the shape 16.1 was
+right about all along.
+
+**One thing the local path had to be taught.** It never encodes anything, so
+`raw_parts` is None and the DGX recorder had nothing to write. It now encodes
+ON DEMAND at the RECORD cadence - two frames a second, not thirty, and only
+when someone is recording. Group 14 pins that the resulting session is
+byte-identical to a networked one, depth included, with no schema drift, so an
+offline pass never has to know which topology took it.
+
+### 27.6g THE CONSOLE WAS ALWAYS ON EVERY IP - IT ONLY EVER NAMED ONE
+
+Pranav, 2026-09-04: *"the url with the ip of the jetson never opens. i always
+have to use tailscale IP for it to open the webpage. why is that."*
+
+**The server was never the problem.** `TankServer` binds `0.0.0.0` and has
+always listened on every interface. What was wrong is what it PRINTED:
+
+```python
+   s.connect(("8.8.8.8", 80))       # no packet is sent; this picks a route
+   return s.getsockname()[0]        # the source address for INTERNET traffic
+```
+
+On a machine running Tailscale, that is the **tunnel**. So the banner
+advertised 100.91.139.105, the operator used it because it was the address on
+offer, and the LAN address looked broken - while the LAN address was working
+the whole time and is the faster of the two.
+
+`urls()` now enumerates every address (`ip -4 -o addr` on Linux, falling back
+to `getaddrinfo` and then the route pick), labels each one, drops loopback and
+duplicates, and sorts **LAN first and Tailscale last**, because an operator
+reads the first line and the direct path belongs on it. Both banners print all
+of them. An explicit `--host` still reports that address alone - offering
+others would be a lie about what is bound.
+
+The label needs no help from Tailscale itself: it hands out RFC 6598 CGNAT
+space, `100.64.0.0/10`, so the range identifies it even when tailscaled is
+down. `tests/test_web_console.test_addresses` pins both ENDS of that block and
+both sides of it - `100.63` and `100.128` are public space and must not be
+claimed - plus the 172.16-172.31 boundary, which is the other range that is
+easy to get one octet wrong.
+
+> **The rule: a service that binds a wildcard knows what it is LISTENING on
+> and does not know what an operator can REACH. The honest thing is to print
+> every candidate and let them pick, not to guess one and present the guess
+> as the answer. This one cost nothing to find only because it was reported;
+> nothing in the stack could have noticed a banner naming a working address
+> while a better one went unmentioned.**
+
+### 27.6h THE CONSOLE KEPT RESETTING, AND IT WAS THE CONFIDENCE BYTE
+
+Pranav, 2026-09-04, with the camera on: *"its dropping everything and
+scanning it again ... the point cloud is going back and forth by filling the
+room and then resetting it."*
+
+**Reproduced and measured before anything was changed**, which matters
+because the first plausible suspect was the carving that landed the night
+before, and it was not that. A 114k-voxel room coloured at 5 Hz:
+
+```
+   epoch bumps (every client redownloads the room)   one every 3.8 s
+   cost of each                                      2.4 s of resend
+   -> the console spent 63% of its life refilling a room that had not changed
+```
+
+**The chain, and no single step of it looks wrong on its own:**
+
+```
+   the wire has an ADD stream and a DEAD list and NO MODIFY, so a new colour
+   on a published voxel travels as retire-then-append
+     -> every re-colour adds a dead slot
+   `a` was min(sample_count, 255), and the renderer blends by a/255, so a
+   voxel needed 255 looks before it showed the colour the camera saw
+     -> 255 retire-and-appends PER VOXEL
+   dead slots reach DEAD_COMPACT_FRAC of the array
+     -> compaction renumbers slots and BUMPS THE EPOCH
+   an epoch bump invalidates every client cursor
+     -> the whole room is resent, and the operator watches it refill
+```
+
+**The root cause is that the `a` byte was DOCUMENTED as a sample count and
+CONSUMED as a blend factor.** Both halves were reasonable in isolation. Put
+together they meant a voxel had to be seen 255 separate times to look right,
+and each of those 254 increments cost a slot.
+
+Two changes, and both are needed:
+
+- **`_conf_byte()` saturates at `COLOUR_FULL_N` = 8 looks**, and it is now one
+  function rather than the same expression written at three call sites with a
+  fourth comparing against it. 8 is set against `PROMOTE_HITS` = 5: a
+  comparable handful of camera looks to the LiDAR evidence that publishes a
+  voxel at all. A real frame puts many pixels in one 4 cm voxel, so it is one
+  or two frames in practice.
+- **`colour()` only marks a slot dirty when the bytes it would send actually
+  differ from the bytes already sent.** Exact, not a tolerance: if the byte is
+  identical, sending it again is provably pointless.
+
+Measured after, on a faithful camera - a cone of the room, many samples per
+voxel, panning and revisiting - over two minutes of driving:
+
+```
+   epoch bumps    2, at 3.8 s and 8.6 s, then NONE for the remaining 111 s
+   voxels fully coloured   113 967 of 113 967
+```
+
+Two resets while the room is first coloured, which is a genuine large change,
+and then silence. The running mean is untouched: `k / new_n` still uses the
+full unsaturated count, so REALSENSE_PLAN 3.2's "one bad glance cannot
+overwrite a well-seen voxel" holds - a well-seen voxel shown a new colour
+moves about two bytes toward it per frame, and `test_colour_fusion` group 15
+asserts that rather than asserting it jumps.
+
+**Two existing assertions had to change, and they were asserting the bug.**
+`test_cloud_map` said "the confidence byte counts SAMPLES" and pinned `a == 1`
+after one glance. The PROPERTY it was defending - one glance is not trusted
+like a hundred - is unchanged and is what it asserts now: one look is
+partial, `COLOUR_FULL_N` looks is full. Only the scale moved.
+
+> **The rule: when one field is described one way by its producer and used
+> another way by its consumer, both can be individually defensible and the
+> system still cannot work. The renderer was the authority here - it decides
+> what the byte MEANS - and nothing in the stack compared the two.**
+
+### 27.7 VERIFIED, AND WHAT IS NOT
+
+**Verified on this machine** (Windows, python 3.12, numpy 2.4.6, cv2 4.13,
+zstandard):
+
+- `tests/test_colour_fusion.py` **96 checks**, and it runs clean under
+  `-W error::RuntimeWarning`. Group 12 is a REAL ZeroMQ round trip (27.6c)
+  and group 13 pins the clock-skew warning (27.6d), group 14 the
+  direct-attach recording path (27.6f), group 15 that a settled room stops
+  churning the wire (27.6h)
+- `verify_fixlists.py` **188/188**, 14 of them new in section 29, and the
+  argparse-percent check is MUTATION TESTED: put the bare `%` back and it
+  fails
+- `run_all_tests.py` green with the new suite registered
+- the occlusion result in 27.1, measured rather than argued
+- end to end, synthetic room through the real codec into the real `CloudMap`:
+  15 763 fused samples, **every one landed on a voxel the map already had**,
+  the box's colour confined to 1.78-1.82 m against a box at 1.80, and every
+  coloured voxel within 15.8 of 255 of one of the room's three true colours
+  (which is JPEG q85 and nothing else)
+- depth survives the wire **bit for bit**; colour is lossy by design
+- `control_node_v3.py` imports and parses with the camera wired in, and
+  `--help` renders all 26 flags again (27.6b)
+
+**NOT verified, and it is the whole hardware half:**
+
+- **no camera, no Pi, no Jetson, no ZeroMQ.** `pyzmq` is not installed on this
+  machine, so `Publisher` and `Subscriber` have never opened a socket. The
+  CODEC underneath them is tested; the transport is not.
+- `pi_camera_node.RealSenseSource` has never run. `--fake` exists precisely so
+  the whole link can be proved before a camera is involved.
+- **THE EXTRINSICS ARE TAPE MEASUREMENTS, NOT A CALIBRATION.** REALSENSE_PLAN
+  2.1: *"one pose gives a transform that is right at that pose and wrong
+  everywhere else, and it will look correct in the one photo you check."*
+  Until a board is solved for at five or six pan/tilt pairs the room will
+  colour slightly wrong - hard to see in a screenshot, obvious as a smear
+  where two walls meet. The banner says so on every launch.
+- the clock offset has never been measured (27.3).
+
+### 27.8 HOW TO BRING IT UP, in order
+
+1. **Prove the transport with no camera.** On the Pi:
+
+   ```
+   python3 pi_camera_node.py --bind tcp://*:5556 --fake
+   ```
+
+   and on the Jetson:
+
+   ```
+   /mnt/ssd/tank_venv/bin/python camera_client.py --probe \
+       --endpoint tcp://192.168.94.68:5556
+   ```
+
+   That is pi5-jetson-link-plan phase 1's gate and it needs neither a D455 nor
+   a tank. Expect frames, a link latency, and no malformed count.
+
+2. **Swap in the real camera**: drop `--fake`. `pyzmq` and
+   `opencv-python-headless` have to be in the Jetson's `tank_venv`, and the
+   node refuses to start the camera and says which one is missing rather than
+   discovering it per frame.
+
+3. **Fuse against a saved cloud**, still with no tank driving: `--probe
+   --cloud maps/room.cloud.npz --x --y --yaw-deg`. The refusal columns are the
+   diagnosis. All of them at once is an extrinsic error; `no_depth` in
+   quantity is a glossy floor or a dark surface.
+
+4. **Then arm it.** `./run_tank.sh` with `--camera tcp://<pi>:5556`, open the
+   console's Cloud view, and switch the point colour to **Camera**. The hint
+   line under it says how many voxels carry colour and, when none do, WHY -
+   no frames, no pose, malformed, or every voxel refused.
+
+5. **Record for the DGX** with `--camera-record sessions`. Read the size back
+   off the `camera` event in the drive log before leaving it running.
+
+**Note the wire is bounded and the room fills in progressively.**
+`REISSUE_PER_SCAN` is 2000, so one colour call re-publishes at most 2000
+voxels and the rest carry their colour on later calls. At 5 Hz that is 10 000
+voxels a second, so a 100 000-voxel room takes about 10 seconds to finish
+colouring. Measured, and it looks like a stall if you do not know it.
+
+### 27.9 WHAT IS STILL OPEN
+
+1. **Calibrate the extrinsics** (27.7). Everything else here is correct and
+   this is the thing that decides whether the room looks right.
+2. ~~**Measure the clock offset** and pass `--clock-offset-ms`.~~ **CLOSED
+   2026-09-04.** Measured at about 15 ms, fixed with chrony rather than with
+   the flag, and re-measured through the probe at +11.3 ms of honest transit
+   (27.6e). `--clock-offset-ms` stays at 0 and should stay there: it is a
+   stopgap for a link with no time sync, not a substitute for one.
+3. **`measure_near_field.py` has still not been run**, and its answer replaces
+   `colour_fusion.MIN_RANGE_M` - currently the 0.52 m SPEC figure, which
+   `verify_fixlists` 29 pins against `box_inspect.CodeSpec`. When the measured
+   table exists, BOTH move.
+4. **The camera height is 0.4064 m and REALSENSE_PLAN 18.3 wants 0.50 to
+   0.52.** Two independent physics arrive at the same threshold: the rear
+   view, and having no floor blind disc at all. Raising it moves
+   `CameraMount.base_z_m` and `measure_near_field.CAMERA_HEIGHT_M` together,
+   and `verify_fixlists` 29 fails if only one moves.
+5. **No gimbal is connected**, so `pan_left_deg` and `tilt_down_deg` ride the
+   header as null and the fusion reads them as zero. That is correct for a
+   bolted camera and it is recorded as null rather than as zero so a session
+   can say which it was.
+6. The Hailo detector (`pi5-jetson-link-plan` phase 3, proven at 87.5 fps) is
+   not wired in. Part 3 of the wire format is reserved for it and carries an
+   empty list today.

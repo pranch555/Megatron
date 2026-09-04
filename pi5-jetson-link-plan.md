@@ -19,6 +19,27 @@ off the actual hardware.
 **Recommended next step:** build the whole stack at 848x480 over Wi-Fi now, since it
 fits and needs no cabling. Add the cable later purely to unlock 720p.
 
+### Status 2026-09-04: the software for phases 1 to 4 is written
+
+`camera_link.py` (the wire), `pi_camera_node.py` (the Pi end), `camera_client.py`
+(the Jetson end) and `colour_fusion.py` (the cloud colouring) exist and are
+tested against synthetic frames. CLAUDE.md section 27 is the record. **Nothing
+has been run on either machine**, so every phase gate below still has to be
+walked - the CODEC is tested and the TRANSPORT is not.
+
+Two things this build settled, both of them already implied by section 3 and
+worth stating as decisions:
+
+- **The fusion runs on the JETSON.** REALSENSE_PLAN 16.1 had concluded the
+  opposite from a raw-bandwidth estimate; section 3's measurement here
+  overturns it, and the offline DGX reconstruction needs the raw frames to
+  exist somewhere regardless.
+- **`pi_camera_node.py --fake` proves phases 1 and 2 with no camera plugged
+  in**, which is what phase 1's gate actually asks for: prove the transport
+  before the camera complicates the picture. It renders a geometrically
+  consistent room, so a fusion run against it has a checkable answer rather
+  than a noise field.
+
 ## 1. Goal
 
 Stream RealSense D455 data from the Raspberry Pi 5 to the Jetson Orin Nano over a
@@ -193,8 +214,15 @@ crossover cable is needed.
    sudo sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216
    ```
    Persist in `/etc/sysctl.d/99-jetson-link.conf` once you are happy.
-2. **`TCP_NODELAY`** on the ZeroMQ sockets, or small frames get held by Nagle and
-   latency becomes erratic.
+2. ~~**`TCP_NODELAY`** on the ZeroMQ sockets~~ **NOTHING TO DO - and this line
+   cost a bring-up attempt on 2026-09-04.** The goal is right and the mechanism
+   does not exist: **there is no `ZMQ_TCP_NODELAY` socket option**, because
+   libzmq sets `TCP_NODELAY` itself on every TCP connection it opens
+   (`tcp.cpp: tune_tcp_socket`). Asking for it raises `AttributeError: module
+   'zmq' has no attribute 'TCP_NODELAY'` the first time a socket is opened, so
+   the link fails closed rather than slowly. Nagle is already off. pyzmq 27.2.0
+   / libzmq 4.3.5 offers only `TCP_KEEPALIVE*`, `TCP_MAXRT` and
+   `TCP_ACCEPT_FILTER`.
 3. **Jumbo frames.** Verified 2026-09-02: the Pi `eth0` (`macb`) reports
    **`maxmtu 10222`** and the Jetson `enP8p1s0` (`r8168`) reports **`maxmtu 9194`**,
    so MTU 9000 is safe on both ends. Set it on both, then prove it with

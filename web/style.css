@@ -154,6 +154,15 @@ body {
 .fsbtn.is-on .fs-out { display: inline; }
 .fsbtn.is-on { color: var(--ink); background: var(--pane-hi); }
 
+/* Same recipe as .fsbtn, but it carries a word rather than a glyph: "install"
+ * has no icon anyone reads reliably, and this appears rarely enough that it
+ * has to explain itself the once. */
+.installbtn {
+  width: auto; padding: 0 12px;
+  font: inherit; font-size: 13px; font-weight: 500;
+  color: var(--ink); background: var(--pane-hi);
+}
+
 .dot {
   width: 8px; height: 8px; border-radius: 50%;
   background: var(--ink-faint); flex: none;
@@ -616,6 +625,66 @@ input[type="range"]::-moz-range-thumb {
 }
 
 .tabs { display: none; }
+
+/* ------------------------------------------------------------- immersive */
+
+/* "Just the app." The rail, the phone tabs and this bar's own surface go, and
+ * the map runs edge to edge BEHIND what is left of the bar.
+ *
+ * This is the CONSOLE's half. app.js takes the browser's half at the same
+ * moment - tabs and URL bar, through the Fullscreen API - because either one
+ * on its own leaves the thing that was in the way: a rail eating a third of a
+ * tablet, or a URL bar over a map that fills the screen.
+ *
+ * NOTHING THAT STOPS THE TANK IS HIDDEN. The mode switcher and the STOP button
+ * both carry their own glass already, so they read as floating chips over the
+ * map with no extra work. What goes is the mark, the link text, the bar's pane
+ * and the panels - none of which can stop anything.
+ *
+ * The joystick DOES go, since it lives in the rail. Manual driving means
+ * leaving, which is one tap on the same button or Escape. */
+
+body.immersive { position: relative; }        /* the containing block below */
+
+body.immersive .rail,
+body.immersive .tabs { display: none; }
+
+/* The map fills the window and the bar floats over it. The stage is what
+ * moves, not the bar: leaving the bar in flow is what keeps it and the banner
+ * from ever landing on top of each other, whatever the banner's height. */
+body.immersive .stage { position: absolute; inset: 0; z-index: 0; }
+
+/* .banner is z-index 4 and STATIC, which does nothing. It needs a position for
+ * that z-index to mean anything, or the stage above paints straight over it. */
+body.immersive .banner { position: relative; }
+
+body.immersive .bar {
+  background: none;
+  border-bottom: none;
+  backdrop-filter: none; -webkit-backdrop-filter: none;
+  /* The bar spans the full width and most of it is now empty air over the
+   * map, which must stay clickable - a goal tap along the top edge is an
+   * ordinary thing to want. The controls take their own events back. */
+  pointer-events: none;
+}
+body.immersive .bar > *,
+body.immersive .bar-left > * { pointer-events: auto; }
+
+body.immersive .mark,
+body.immersive .link-text { display: none; }
+
+/* Both of these sat on the bar's pane and now sit on the map. */
+body.immersive .fsbtn {
+  background: var(--pane-hi); border-color: var(--stroke-hi);
+  box-shadow: var(--lift-sm);
+}
+body.immersive .modes { box-shadow: var(--lift-sm); }
+
+/* The two top clusters have to clear whatever the bar and the banner add up
+ * to, which is not a constant: the banner is absent on the robot, one line on
+ * a laptop and two on a phone. app.js measures it and writes --imm-top. */
+body.immersive .overlay-tl,
+body.immersive .overlay-tr { top: var(--imm-top, 68px); }
 
 @media (prefers-reduced-motion: reduce) {
   * { animation: none !important; transition: none !important; }

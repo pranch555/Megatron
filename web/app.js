@@ -75,6 +75,11 @@ const S = {
   cloudBuilt: null,     // the BUILT cloud: made offline, imported later
   cloudSrc: 'live',     // which of the two the 3-D view is showing
   cloudStat: null,      // the ROBOT's CloudMap counters, off the state channel
+  // The camera colour worker's counters, off the same channel and for the
+  // same reason: a camera that has stopped sending frames sends nothing, and
+  // on the wire that is byte-identical to a camera that is off. null means no
+  // camera is configured at all, which is a third thing again.
+  cameraStat: null,
   cloudHist: [],        // {t, vox, scans, adds, dead} ring. See updateCloudLive
   // Cumulative over the whole session, across epochs, of what the ROBOT has
   // sent THIS browser. The voxel count on its own stopped being a liveness
@@ -114,9 +119,11 @@ function toast(text, kind = '') {
 
 function banner(text) {
   const el = $('banner');
-  if (!text) { el.hidden = true; return; }
-  el.textContent = text;
-  el.hidden = false;
+  el.hidden = !text;
+  if (text) el.textContent = text;
+  // In immersive the top overlays are placed under the bar AND the banner, so
+  // the total has to be re-measured whenever the banner appears or goes.
+  placeOverlays();
 }
 
 /* ------------------------------------------------------------------ 2 */
@@ -225,6 +232,7 @@ function onState(msg) {
   // because a cloud with nothing new sends no map frames at all. See the
   // note beside snap["cloud"] in control_node_v3._publish.
   if (msg.cloud !== undefined) noteCloudStat(msg.cloud);
+  if (msg.camera !== undefined) S.cameraStat = msg.camera;
   paintHud(msg);
   syncControls(msg);
   if (view.follow && msg.pose) { view.cx = msg.pose.x; view.cy = msg.pose.y; }
@@ -725,6 +733,13 @@ function updateCloudHint() {
     bits.push(c.coloured
       ? `${c.coloured.toLocaleString()} with camera colour`
       : 'no camera colour yet, so every point is on the height ramp');
+    // WHY there is no colour, when there is none. "No camera colour yet" is
+    // true of a camera that is off, one that is unreachable, one whose frames
+    // cannot be placed because the estimator is down, and one that is looking
+    // at a wall it has already coloured. Those want four different responses
+    // and they read identically without this line. Same reasoning as the
+    // cloud-live chip: liveness has to ride a channel that keeps ticking.
+    if (!c.coloured) bits.push(cameraWhy());
   } else {
     bits.push('this robot sends no colour, so every point is on the height ramp');
   }
@@ -734,6 +749,49 @@ function updateCloudHint() {
   if (when) bits.push(`built ${when}`);
   hint.textContent = bits.join(', ') + '.';
   bar.textContent = `${shown.toLocaleString()} pts`;
+}
+
+/* One clause saying what the camera is doing, for when nothing is coloured.
+ *
+ * The counters come from camera_client.CameraColourWorker.stats() and each
+ * names a DIFFERENT failure, which is the whole point of them being separate
+ * (CLAUDE.md 26: the cloud froze for months while every counter that could
+ * have said so was computed and thrown away). Ordered so the FIRST thing that
+ * is wrong is the thing reported, because a camera with no frames also has no
+ * fuses and would otherwise get two complaints about one fault. */
+function cameraWhy() {
+  const cs = S.cameraStat;
+  if (!cs) return 'no camera is attached (--camera turns one on)';
+  if (!cs.frames) return 'the camera is attached and NO FRAMES have arrived - '
+    + 'check pi_camera_node.py and the endpoint';
+  if (cs.quiet_s != null && cs.quiet_s > 3)
+    return `the camera stopped sending ${Math.round(cs.quiet_s)} s ago`;
+  if (!cs.fused) {
+    // The clock case FIRST, because it is the one that is fixable in one
+    // flag and it produces the same `no_pose` symptom as a dead estimator.
+    // A frame cannot arrive before it was taken, so a nonzero count here is
+    // never a fast network.
+    if (cs.clock_skew) return `${cs.clock_skew} frames arrived BEFORE they `
+      + 'were taken, so the Pi and the Jetson disagree about the time - run '
+      + 'chrony over the link, or pass --clock-offset-ms';
+    if (cs.no_pose) return `${cs.frames} frames arrived and none could be `
+      + 'placed - no pose at the shutter time, so the estimator is down';
+    if (cs.malformed) return `${cs.malformed} frames arrived and would not `
+      + 'decode';
+    return `${cs.frames} frames arrived and none has been fused yet`;
+  }
+  // Fusing and still colouring nothing: the refusal counters say which of the
+  // four reasons it is, and all of them at once is an extrinsic error rather
+  // than a scene.
+  const why = [];
+  if (cs.off_image) why.push('outside the frame');
+  if (cs.occluded) why.push('hidden behind something the camera can see');
+  if (cs.no_depth) why.push('no depth at that pixel');
+  if (cs.depth_edge) why.push('on a depth edge');
+  if (cs.see_through) why.push('the camera sees through them');
+  return why.length
+    ? `the camera is fusing but every voxel is being refused: ${why.join(', ')}`
+    : 'the camera is fusing and the voxels in view are already coloured';
 }
 
 /* How many points are actually on screen. Not `n`: that is the high-water
@@ -2018,6 +2076,7 @@ function setViewMode(mode) {
 let W = 0, H = 0;
 
 function resize() {
+  placeOverlays();          // the banner rewraps with the width
   const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
   const r = canvas.getBoundingClientRect();
   W = Math.max(1, Math.round(r.width));
@@ -3042,6 +3101,9 @@ const KEYMAP = { KeyW: 'f', ArrowUp: 'f', KeyS: 'b', ArrowDown: 'b',
 window.addEventListener('keydown', (e) => {
   if (e.target.matches('input, select, textarea')) return;
   if (e.code === 'Space') { e.preventDefault(); send({ cmd: 'estop', on: true }); return; }
+  // Escape is the one key every browser has trained people to expect here,
+  // and it is otherwise unused on this page.
+  if (e.code === 'Escape' && immersive()) { setImmersive(false); return; }
   if (!KEYMAP[e.code]) return;
   e.preventDefault();
   keys.add(KEYMAP[e.code]);
@@ -3351,11 +3413,190 @@ document.querySelectorAll('.tab').forEach((t) => {
   };
 });
 
+/* immersive ------------------------------------------------------------ */
+
+/* "Just the app", and it means BOTH halves of that:
+ *
+ *   1  the BROWSER's chrome - tabs, URL bar - goes, via the Fullscreen API
+ *   2  the CONSOLE's own chrome - the rail, the phone tabs, the bar's pane -
+ *      goes with it, so the map fills what is left
+ *
+ * One button, because on their own neither is what was asked for: full screen
+ * over the three-panel layout is still a rail eating a third of a tablet, and
+ * the collapsed layout inside a browser tab still has a URL bar over it.
+ *
+ * WHY THIS IS A BUTTON AND NOT SOMETHING THAT HAPPENS ON LOAD. Every browser
+ * requires a USER GESTURE before it will go full screen - a page that could do
+ * it by itself could imitate the whole operating system - so no amount of code
+ * here makes a freshly loaded tab open full screen. The launch-time version of
+ * this is an INSTALLED app, which is the manifest's job and needs the console
+ * served over HTTPS or from localhost; on iOS "Add to Home Screen" already
+ * does it. See WEB_CONSOLE.md section 1.
+ *
+ * So when the page is ALREADY chrome-less - an installed window, or an iOS
+ * home-screen launch - the fullscreen half is skipped and only the layout
+ * changes, because there is nothing left to take away.
+ *
+ * Nothing that stops the tank is hidden: STOP and the mode switcher stay on
+ * screen as floating chips. The joystick is in the rail and does not, so
+ * manual driving means leaving - the same button, or Escape.
+ *
+ * The LAYOUT half sticks across reloads, the fullscreen half cannot: a reload
+ * drops out of full screen and the gesture rule forbids re-entering without a
+ * tap. So a reload comes back to the collapsed layout in a normal tab, and the
+ * next tap on the button takes the browser chrome again rather than undoing
+ * the layout - which is what `full` below is deciding. */
+
+const IMMERSIVE_KEY = 'tank.immersive';
+
+const immersive = () => document.body.classList.contains('immersive');
+
+// Already chrome-less: an installed window, or iOS's home-screen launch, which
+// predates display-mode and answers on navigator instead.
+function standalone() {
+  const mm = window.matchMedia;
+  if (mm && (mm('(display-mode: standalone)').matches
+             || mm('(display-mode: fullscreen)').matches
+             || mm('(display-mode: minimal-ui)').matches)) return true;
+  return navigator.standalone === true;
+}
+
+const isFullscreen = () =>
+  !!(document.fullscreenElement || document.webkitFullscreenElement);
+
+/* Every one of these is optional somewhere. Safari on the iPhone has no
+ * element fullscreen at all, which is exactly the device that does not need it
+ * - it has the home-screen launch instead - so a missing API here is a no-op
+ * and the layout still collapses, rather than an exception that stops the
+ * click half way through. */
+function askFullscreen(on) {
+  const el = document.documentElement;
+  try {
+    if (on) {
+      const f = el.requestFullscreen || el.webkitRequestFullscreen;
+      if (f) Promise.resolve(f.call(el)).catch(() => {});
+    } else if (isFullscreen()) {
+      const f = document.exitFullscreen || document.webkitExitFullscreen;
+      if (f) Promise.resolve(f.call(document)).catch(() => {});
+    }
+  } catch (e) { /* refused or unsupported: the layout is still worth having */ }
+}
+
+/* The top overlays have to clear the bar plus the banner, and that total is
+ * not a constant: the banner is absent on the robot, one line on a laptop and
+ * two on a phone. Measured rather than typed, and re-measured whenever either
+ * can have changed. */
+function placeOverlays() {
+  const bar = document.querySelector('.bar');
+  const bn = $('banner');
+  if (!bar || !bn) return;
+  const h = bar.offsetHeight + (bn.hidden ? 0 : bn.offsetHeight) + 10;
+  document.body.style.setProperty('--imm-top', h + 'px');
+}
+
+/* `browser` is false only when the browser told US it left full screen, where
+ * asking it to leave again is at best redundant. */
+function setImmersive(on, browser = true) {
+  document.body.classList.toggle('immersive', on);
+
+  const b = $('btn-fs');
+  b.classList.toggle('is-on', on);
+  b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  b.setAttribute('aria-label', on ? 'Show the panels' : 'Fill the screen');
+  b.title = b.getAttribute('aria-label');
+
+  if (browser && !standalone()) askFullscreen(on);
+
+  try { localStorage.setItem(IMMERSIVE_KEY, on ? '1' : '0'); } catch (e) { /* private mode */ }
+
+  // The canvases just changed box, and resize() reads getBoundingClientRect,
+  // so it has to run AFTER the browser has laid the new class out.
+  requestAnimationFrame(() => { placeOverlays(); resize(); });
+}
+
+// F11 and Escape are the browser's own, and they leave full screen without
+// telling the page anything except this. Without it the button would go on
+// claiming the console is filling a screen it no longer fills.
+function syncFullscreen() {
+  if (!isFullscreen() && immersive() && !standalone()) setImmersive(false, false);
+  requestAnimationFrame(() => { placeOverlays(); resize(); });
+}
+document.addEventListener('fullscreenchange', syncFullscreen);
+document.addEventListener('webkitfullscreenchange', syncFullscreen);
+
+// It ships hidden so it can never appear without this handler behind it.
+$('btn-fs').hidden = false;
+$('btn-fs').onclick = () => {
+  // Only when it is ALL the way there does the button mean "come back" - so a
+  // reload, which keeps the layout but loses the full screen, leaves the next
+  // tap meaning "take the browser chrome too" rather than "undo the layout".
+  const full = immersive() && (standalone() || isFullscreen());
+  setImmersive(!full);
+};
+
+/* installing ------------------------------------------------------------ */
+
+/* THE ONLY WAY TO GET A CHROME-LESS LAUNCH. The button above needs a tap
+ * every time, because no page may enter full screen without a user gesture.
+ * An INSTALLED console has no browser chrome to begin with, which is why the
+ * iPhone already behaves the way it was asked to: "Add to Home Screen" is an
+ * install, and iOS needs no secure context for it.
+ *
+ * Everywhere else the browser decides, and it only offers an install over a
+ * SECURE ORIGIN - HTTPS or localhost - which the robot's plain-HTTP LAN
+ * address is not. So this button is hidden until the browser fires
+ * `beforeinstallprompt`, and its appearance is therefore also the answer to
+ * "is this origin trusted yet", which is otherwise invisible. See
+ * WEB_CONSOLE.md section 1b for how to make it one on a tablet.
+ *
+ * Chrome puts the offer in a menu nobody opens. This puts it in the bar, and
+ * only when it will actually work. */
+
+let deferredInstall = null;
+
+window.addEventListener('beforeinstallprompt', (e) => {
+  // Chrome shows its own mini-infobar over the map otherwise, and it cannot be
+  // placed. Taking the event moves the offer into the bar instead.
+  if (e.preventDefault) e.preventDefault();
+  deferredInstall = e;
+  $('btn-install').hidden = standalone();     // already installed: nothing to offer
+  placeOverlays();
+});
+
+$('btn-install').onclick = async () => {
+  if (!deferredInstall) return;
+  const e = deferredInstall;
+  // One shot: the event cannot be prompted twice, so it goes whether the
+  // operator accepts or dismisses. Chrome fires a fresh one later if not.
+  deferredInstall = null;
+  $('btn-install').hidden = true;
+  try {
+    e.prompt();
+    const choice = await e.userChoice;
+    if (choice && choice.outcome === 'accepted') {
+      toast('installed - launch it from the home screen', 'good');
+    }
+  } catch (err) { /* dismissed, or prompted twice: nothing to say */ }
+};
+
+window.addEventListener('appinstalled', () => {
+  deferredInstall = null;
+  $('btn-install').hidden = true;
+  toast('installed - launch it from the home screen', 'good');
+});
+
 /* ------------------------------------------------------------------ go */
 
 window.addEventListener('resize', resize);
 window.addEventListener('orientationchange', () => setTimeout(resize, 200));
 document.querySelector('.rail').dataset.show = 'map';
+
+// LAYOUT ONLY - the second argument. A page cannot enter full screen without
+// a user gesture, so asking here is refused, and the console would then be
+// left believing it is full screen when it is not.
+try {
+  if (localStorage.getItem(IMMERSIVE_KEY) === '1') setImmersive(true, false);
+} catch (e) { /* private mode: start in the full layout */ }
 
 resize();
 paintSliderOutputs();
