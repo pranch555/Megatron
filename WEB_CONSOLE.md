@@ -39,6 +39,88 @@ a secure context. The page still works perfectly as a normal tab, and an
 Android home-screen shortcut still opens it in one. This is a browser rule,
 not something to fix in the code.
 
+### 1b. No tabs, no URL bar: what works where
+
+Wanted: launch the console and get the page and nothing else. **No page can do
+that to itself.** Every browser requires a USER GESTURE before it will go full
+screen, because a page that could do it unprompted could imitate the whole
+operating system. So there are exactly two ways to get there, and which one is
+available depends on how the console is being served.
+
+**One tap, works everywhere: `Fill the screen`** (section 4). The button takes
+the browser's chrome through the Fullscreen API and the console's own chrome at
+the same moment. `F11` and `Escape` still work and the button follows them.
+This needs no install, no HTTPS and no manifest, so it is the answer on the
+robot's plain-HTTP LAN address, which is where the console actually lives.
+
+**On launch, with nothing to tap**, you need a real INSTALL, and installability
+is the constraint - not the manifest, which is already asking for the right
+thing (`display_override: ["fullscreen"]` over a `standalone` fallback):
+
+| | can it be installed | what a launch gives |
+|---|---|---|
+| iOS, Add to Home Screen | yes, no HTTPS needed | standalone: no address bar, ever. **This is why it already works on the iPhone** |
+| desktop Chrome / Edge, over HTTPS or `localhost` | yes | its own window, no tabs, no URL bar |
+| desktop Chrome / Edge, over the robot's plain HTTP | **no** | - |
+| Android Chrome, over HTTPS | yes | standalone |
+| Android Chrome, over the robot's plain HTTP | **no** | "Add to Home screen" makes a shortcut that opens a normal tab |
+
+Chrome and Edge will not offer "Install" over plain HTTP on a LAN address,
+because that is not a secure context - the same rule that stops the service
+worker registering there. It is a browser rule and there is nothing to fix in
+the code.
+
+**The desktop way round it, and it needs no install and no HTTPS.** Chrome and
+Edge will open any URL in an app window from the command line:
+
+```
+"C:\Program Files\Google\Chrome\Application\chrome.exe" --app=http://192.168.1.151:8080/
+```
+
+No tabs, no URL bar, straight into the console. Add `--start-fullscreen` to
+lose the window frame as well. Make a desktop shortcut with that as its target
+and the console launches the way an app does. Edge takes the identical flag at
+`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`.
+
+**And the way to get a real install**: serve the console over HTTPS, or open it
+at `http://localhost:8080` on the machine running it - localhost counts as a
+secure context, so an install offer appears there even though the same page on
+the same machine's LAN address gets none.
+
+**The `Install` button in the bar is hidden until the browser says it would
+accept one.** That is deliberate and it doubles as the diagnostic: Chrome only
+fires `beforeinstallprompt` once the origin is secure, the manifest parses and
+the service worker has registered with a fetch handler, so if the button is
+there, everything below has already worked, and if it is not, the origin is
+still the problem. Chrome's own offer lives in the browser menu, where it is
+routinely missed, and its mini-infobar lands on top of the map.
+
+### 1c. An Android tablet, on the robot's plain HTTP
+
+Chrome will treat a named origin as secure if you tell it to, per device, and
+that is enough to unlock the whole install chain. On the tablet:
+
+1. Open `chrome://flags/#unsafely-treat-insecure-origin-as-secure`
+2. Type the console's origin into the box, **exactly**, with the port and no
+   trailing slash: `http://192.168.1.151:8080`
+3. Set the dropdown to **Enabled**, then **Relaunch**
+4. Open the console. **`Install` now appears in the bar** - that is the service
+   worker having registered and the manifest having been accepted. Tap it.
+5. It lands on the home screen and launches with no tabs and no URL bar, the
+   way the iPhone already does.
+
+**Give the Jetson a fixed address before doing this.** The flag pins one exact
+origin, so a DHCP lease change silently un-secures it, the `Install` button
+stops appearing, and the installed app is left pointing at an address that
+belongs to something else. A router reservation is enough.
+
+Samsung Internet, which is the Samsung default, has no equivalent flag. Use
+Chrome for the install, or use `Fill the screen`, which needs none of this.
+
+**If you would rather not touch a browser flag**, `Fill the screen` is one tap
+and gives the identical result on screen. The only thing installing buys is not
+having to tap it after each launch.
+
 ---
 
 ## 2. Try it right now, with no robot
@@ -166,6 +248,34 @@ route ever leaves it, and `goto` refuses goals outside it. It is saved inside
 the map file. This is the main containment for testing.
 
 **Show.** Turn off the ray fan, the low-hazard ticks, the route or the fence.
+
+**Fill the screen.** The arrows at the left end of the bar. It takes **both**
+chromes at once: the browser's tabs and URL bar through the Fullscreen API, and
+the console's own bar surface, rail and phone tabs through a class, so the map
+fills the whole screen. `Escape` or the same button comes back out, and `F11`
+still does what it always did - the button follows it either way.
+
+Both halves together, because either alone is a control that looks like it
+worked and did not: full screen over the three-panel layout is still a rail
+eating a third of a tablet, and the collapsed layout inside a tab still has a
+URL bar over it.
+
+Nothing that stops the tank is hidden. STOP and the mode strip stay on screen
+as floating chips over the map. The joystick does not, because it lives in the
+rail - so manual driving means leaving, which is the same button again.
+
+**Install.** Appears in the bar only when the browser will actually accept an
+install, which over plain HTTP on a LAN address it will not - see section 1c
+for how to change that on an Android tablet. Installing is the only way to get
+a console that LAUNCHES with no browser chrome, since no page may enter full
+screen without a tap. On iOS the equivalent is Share, then Add to Home Screen,
+which needs no secure context and is why the iPhone already behaves that way.
+
+**The layout half sticks across reloads and the full screen cannot**, because
+no page may enter one without a user gesture. So a reload comes back to the
+collapsed layout in an ordinary tab, and the next tap means "take the browser
+chrome too" rather than "undo the layout". In an installed window there is no
+browser chrome to take, so the button only moves the layout and never asks.
 
 ### Reading the map
 

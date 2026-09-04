@@ -116,6 +116,14 @@ while [ $# -gt 0 ]; do
             echo
             echo "Anything not listed above is forwarded to control_node_v3.py,"
             echo "for example --speed 0.5, --token secret, --map lab, --scan,\n--vel-source model."
+            echo
+            echo "COLOUR POINT CLOUD (CLAUDE.md 27):  --camera tcp://<pi>:5556"
+            echo "  subscribes to pi_camera_node.py and colours the LiDAR cloud."
+            echo "  Add --camera-record sessions to keep the RAW frames for the DGX,"
+            echo "  and --clock-offset-ms once the two clocks have been compared."
+            echo "  Prove the link with 'pi_camera_node.py --fake' on the Pi first."
+            echo "  The extrinsics are TAPE MEASUREMENTS until a board is solved"
+            echo "  for, so the room will colour slightly wrong until then."
             exit 0 ;;
         *)             PASSTHRU+=("$1"); shift ;;
     esac

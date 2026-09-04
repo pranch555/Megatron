@@ -23,15 +23,31 @@
     <span id="link-dot" class="dot" aria-hidden="true"></span>
     <span id="link-text" class="link-text" role="status" aria-live="polite">connecting</span>
 
-    <!-- Hidden until the script confirms the browser can do it, and stays
-         hidden when the console was launched standalone. See app.js. -->
+    <!-- Takes BOTH chromes: the browser's tabs and URL bar through the
+         Fullscreen API, and the console's own bar surface, rail and phone tabs
+         through a class. Either alone leaves the thing that was in the way.
+         It cannot happen on load - every browser demands a user gesture before
+         it will go full screen - so the launch-time version is an INSTALLED
+         app, which is the manifest's job. See WEB_CONSOLE.md section 1.
+         Hidden here so it can never show without the script that runs it;
+         app.js unhides it. See app.js, "immersive". -->
     <button id="btn-fs" class="fsbtn" type="button" hidden
-            aria-label="Full screen" aria-pressed="false" title="Full screen">
+            aria-label="Fill the screen" aria-pressed="false"
+            title="Fill the screen">
       <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
         <path class="fs-in"  d="M3 7.5V3h4.5M12.5 3H17v4.5M17 12.5V17h-4.5M7.5 17H3v-4.5"/>
         <path class="fs-out" d="M7.5 3v4.5H3M17 7.5h-4.5V3M12.5 17v-4.5H17M3 12.5h4.5V17"/>
       </svg>
     </button>
+
+    <!-- INSTALLING is the only way to get a chrome-less LAUNCH, since no page
+         may enter full screen without a tap. Android buries the offer in the
+         browser menu and it is missed. This is hidden until the browser itself
+         says it will accept an install, so its appearance is also the answer
+         to "is this origin secure enough yet" - see WEB_CONSOLE.md 1b. -->
+    <button id="btn-install" class="fsbtn installbtn" type="button" hidden
+            aria-label="Install this console as an app"
+            title="Install this console as an app">Install</button>
   </div>
 
   <nav class="modes" aria-label="Drive mode">

@@ -2019,6 +2019,214 @@ check("28", "and no bench script still carries its own 3S floor",
       "reads as healthy right up to the point the pack is destroyed")
 
 
+
+# ===========================================================================
+head("29  THE COLOUR POINT CLOUD - the camera may tint a voxel, never make one")
+# ===========================================================================
+#
+# Behavioural, never a grep. CLAUDE.md 14.10: two of the first checks written
+# for this file were text greps and both were wrong, because "a grep tests the
+# prose; only running the code tests the code". Every check below runs the
+# real projection, the real occlusion test or the real codec.
+
+import colour_fusion as _CF                      # noqa: E402
+import camera_link as _CL                        # noqa: E402
+import cloud_map as _CMM                         # noqa: E402
+import box_inspect as _BI29                      # noqa: E402
+from camera_client import PoseBuffer as _PB      # noqa: E402
+
+
+def _refused(fn) -> bool:
+    """True if `fn` raised. A refusal is the assertion here, not an outcome."""
+    try:
+        fn()
+    except Exception:
+        return True
+    return False
+
+
+_mount29 = _CF.CameraMount(base_x_m=0.0, base_y_m=0.0, base_z_m=0.0)
+_intr29 = _CF.Intrinsics(width=64, height=48, fx=32.0, fy=32.0,
+                         ppx=31.5, ppy=23.5)
+
+
+def _look29(pan=0.0, tilt=0.0, yaw=0.0):
+    R, _ = _CF.camera_to_odom((0.0, 0.0, yaw), _mount29, pan, tilt)
+    return R @ _np.array([0.0, 0.0, 1.0])
+
+
+# THE FRAME, ASSERTED AS A DIRECTION. CLAUDE.md 14.1: a unit-circle assertion
+# does not test a frame, and obs 6/7 shipped a world-frame angle for weeks
+# behind a test that asserted sin^2 + cos^2 = 1. Both signs, so a flipped
+# convention cannot pass by symmetry.
+check("29", "pan_left_deg turns the camera LEFT and a negative pan right",
+      _look29(pan=90.0)[1] > 0.99 and _look29(pan=-90.0)[1] < -0.99,
+      f"+90 -> y {_look29(pan=90.0)[1]:+.3f}, "
+      f"-90 -> y {_look29(pan=-90.0)[1]:+.3f}")
+check("29", "tilt_down_deg LOWERS the view and a negative tilt raises it",
+      _look29(tilt=30.0)[2] < -0.49 and _look29(tilt=-30.0)[2] > 0.49,
+      f"+30 -> z {_look29(tilt=30.0)[2]:+.3f}, "
+      f"-30 -> z {_look29(tilt=-30.0)[2]:+.3f}. box_inspect.GimbalSpec writes "
+      "tilt DOWN as negative and measure_near_field.py writes it as positive, "
+      "so the sign lives in the parameter NAME here rather than in whichever "
+      "file was read last")
+check("29", "the tank's own yaw carries the camera",
+      _look29(yaw=math.pi / 2)[1] > 0.99)
+
+# THE OCCLUSION TEST, BOTH SIDES. CLAUDE.md 22.10 defect 5: a one-sided
+# assertion can only catch a constant moving one way. So this asserts that a
+# hidden voxel is refused AND that the identical voxel with nothing in the way
+# is coloured - a fusion that refused everything would pass the first alone.
+_R29, _T29 = _CF.camera_to_odom((0.0, 0.0, 0.0), _mount29)
+_col29 = _np.zeros((48, 64, 3), _np.uint8)
+_col29[:] = (7, 9, 11)
+_vox29 = _np.array([[3.0, 0.0, 0.0]])
+_clear29 = _np.full((48, 64), 3.0, _np.float32)        # the camera sees it
+_hid29 = _np.full((48, 64), 1.5, _np.float32)          # something in front
+_, _, _stc29 = _CF.fuse_frame(_vox29, _clear29, _col29, _intr29, _R29, _T29)
+_, _, _sth29 = _CF.fuse_frame(_vox29, _hid29, _col29, _intr29, _R29, _T29)
+check("29", "a voxel the camera can see IS coloured, and the same voxel with "
+      "something in front of it is NOT",
+      _stc29.coloured == 1 and _sth29.coloured == 0 and _sth29.occluded == 1,
+      "REALSENSE_PLAN 3.2 calls this test not optional: without it the wall "
+      "behind a box wears the box's colour and the room renders striped")
+
+# The other two refusals are the conservative direction, and they are why a
+# thin object the stereo missed stays on the height ramp instead of wearing
+# the colour of whatever is behind it.
+_, _, _stt29 = _CF.fuse_frame(_vox29, _np.full((48, 64), 5.0, _np.float32),
+                              _col29, _intr29, _R29, _T29)
+_, _, _stn29 = _CF.fuse_frame(_vox29, _np.zeros((48, 64), _np.float32),
+                              _col29, _intr29, _R29, _T29)
+check("29", "depth FURTHER than the voxel, and depth INVALID, are both "
+      "refused rather than coloured",
+      _stt29.see_through == 1 and _stt29.coloured == 0
+      and _stn29.no_depth == 1 and _stn29.coloured == 0)
+
+# BGR IN, RGB OUT. A channel swap survives every geometric check in this file
+# and turns a red box blue, which reads as a white-balance problem.
+_col29[:] = (10, 20, 200)                               # BGR red
+_, _rgb29, _ = _CF.fuse_frame(_vox29, _clear29, _col29, _intr29, _R29, _T29)
+check("29", "the fusion hands CloudMap RGB, not the BGR cv2 decoded",
+      tuple(int(q) for q in _rgb29[0]) == (200, 20, 10),
+      f"got {tuple(int(q) for q in _rgb29[0])}, want (200, 20, 10)")
+
+# THE BOUNDARY. Colour may never create geometry, and the whole camera design
+# rests on it: a wrong extrinsic must give a wrongly coloured room and never
+# an invented one.
+_cm29 = _CMM.CloudMap(res=0.04, carve=False)
+for _ in range(6):
+    _cm29.add(_np.array([[1.0, 0.0, 0.5]] * 4, _np.float32))
+_nb29 = _cm29.count
+check("29", "a colour landing where there is no voxel creates nothing",
+      _cm29.colour(_np.array([[9.0, 9.0, 9.0]]),
+                   _np.array([[255, 0, 0]])) == 0 and _cm29.count == _nb29)
+
+# THE WIRE. Depth must be bit-exact: a lossy depth artifact does not blur the
+# picture, it moves the geometry the occlusion test trusts.
+_d29 = ((_np.arange(48 * 64, dtype=_np.uint16).reshape(48, 64) % 4000) + 300)
+_p29 = _CL.encode_frame(0, _col29, _d29, _intr29.as_dict())
+_f29 = _CL.decode_frame(_p29)
+check("29", "depth survives the wire BIT FOR BIT while colour is JPEG",
+      _np.array_equal(_f29.depth_z16, _d29) and len(_p29[1]) < _col29.nbytes,
+      f"depth {_d29.nbytes} -> {len(_p29[2])} B lossless, "
+      f"colour {_col29.nbytes} -> {len(_p29[1])} B lossy")
+_bad29 = [b'{"v": 99}'] + list(_p29[1:])
+check("29", "a frame from an unknown wire version is REFUSED, not read the "
+      "wrong way round", _refused(lambda: _CL.decode_frame(_bad29)))
+
+# THE POSE. Extrapolation is refused, which is CLAUDE.md 20.4's rule: a fit
+# past the end of its own evidence is the window, not a measurement.
+_pb29 = _PB(size=8)
+_pb29.push(0.0, 0.0, 0.0, 0.0)
+_pb29.push(0.02, 1.0, 0.0, 0.0)
+check("29", "the pose buffer interpolates inside its evidence and refuses to "
+      "extrapolate past it",
+      abs(_pb29.at(0.01)[0] - 0.5) < 1e-9 and _pb29.at(1.0) is None
+      and _pb29.at(-1.0) is None)
+
+# PINNED PAIRS. These cannot be shared imports - colour_fusion has to load on
+# the Jetson without box_inspect, and measure_near_field imports pyrealsense2 -
+# so the pairs are pinned here instead, exactly as 21.9 pins
+# LOW_CHANNEL_ENABLED and 25.2 pins the safety arc.
+check("29", "the camera's minimum range agrees with box_inspect's",
+      abs(_CF.MIN_RANGE_M - _BI29.CodeSpec().min_range_m) < 1e-9,
+      f"{_CF.MIN_RANGE_M} vs {_BI29.CodeSpec().min_range_m}. Both are the "
+      "D455 SPEC figure; measure_near_field.py measures the real one ON THE "
+      "TANK and when that table exists BOTH move")
+_mnf29 = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "measure_near_field.py")).read()
+_h29 = float(re.search(r"CAMERA_HEIGHT_M\s*=\s*([0-9.]+)", _mnf29).group(1))
+check("29", "the camera HEIGHT is the same number in the fusion and on the "
+      "bench",
+      abs(_CF.CameraMount().base_z_m - _h29) < 1e-9,
+      f"{_CF.CameraMount().base_z_m} vs {_h29}. REALSENSE_PLAN 18.3 wants "
+      "0.50 m for the rear view and 0.52 m for no floor blind disc at all; "
+      "if the camera is raised BOTH move, or the room colours at the wrong "
+      "height with nothing complaining")
+
+# The camera cannot reach anything that drives. Same shape as the low-channel
+# boundary check: display-only by construction, not by habit.
+_cfsrc29 = open(_CF.__file__, encoding="utf-8").read()
+check("29", "colour_fusion imports nothing that steers",
+      not any(f"import {m}" in _cfsrc29 for m in
+              ("ray_extractor", "world_map", "safety", "control_node",
+               "tank_runtime")),
+      "nothing on the camera path may reach the policy, the planner or the "
+      "wheels - and the camera is on another machine as well "
+      "(REALSENSE_PLAN 16.1), so this is belt and braces")
+
+
+# --help HAS TO RENDER. argparse expands `help % params`, so one literal
+# percent anywhere in any help string takes the WHOLE help output down with a
+# TypeError - not just that flag's line. `--low-channel` did exactly that from
+# 2026-08-24 to 2026-09-04 with "80-96% of fan readings", which made every
+# flag in the node undiscoverable while the node itself ran perfectly.
+#
+# Nothing else can catch this. The failure is on the one path no test and no
+# drive ever takes, and it is invisible to reading: a percent sign in prose
+# looks like prose.
+import argparse as _ap29
+import io as _io29
+import contextlib as _ctx29
+
+_helpfail = []
+for _mod, _maker in (("control_node_v3", "main"),):
+    try:
+        _srcmod = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                    _mod + ".py"), encoding="utf-8").read()
+        _tree29 = ast.parse(_srcmod)
+        for _node in ast.walk(_tree29):
+            if (isinstance(_node, ast.Call)
+                    and getattr(_node.func, "attr", "") == "add_argument"):
+                for _kw in _node.keywords:
+                    if _kw.arg != "help":
+                        continue
+                    try:
+                        _txt = ast.literal_eval(_kw.value)
+                    except Exception:
+                        continue
+                    # argparse only ever substitutes %(name)s style keys, so a
+                    # percent that is not doubled and not followed by "(" is
+                    # the bug. Checked on the SOURCE rather than by rendering,
+                    # so it names the offending flag instead of one TypeError.
+                    _clean = _txt.replace("%%", "")
+                    for _m in re.finditer(r"%(.)", _clean):
+                        if _m.group(1) != "(":
+                            _flag = (ast.literal_eval(_node.args[0])
+                                     if _node.args else "?")
+                            _helpfail.append(f"{_mod} {_flag} line {_node.lineno}")
+                            break
+    except Exception as _e:
+        _helpfail.append(f"{_mod}: {_e}")
+
+check("29", "every argparse help string escapes its literal percent signs",
+      not _helpfail,
+      f"offenders: {_helpfail}. argparse runs `help % params`, so a bare "
+      "'96% of' reads as the format spec %o and --help dies with "
+      "'TypeError: %o format: an integer is required, not dict', taking "
+      "every other flag's documentation with it")
+
 if FAILED:
     print(f"FAILED: {len(FAILED)} of {N} checks")
     for f in FAILED:

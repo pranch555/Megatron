@@ -4,8 +4,8 @@ synthetic Roboflow-shaped tree.
     cd /Users/pranav/Downloads/Megatron
     python3 tests/test_box_dataset_merge.py
 
-WHY THIS EXISTS. `Box_Detector_Train.ipynb` merges eleven Roboflow Universe
-datasets into one single-class set, and every one of its interesting steps is a
+WHY THIS EXISTS. `Box_Detector_Train.ipynb` merges the Roboflow Universe
+datasets listed in its config cell into one single-class set, and every one of its interesting steps is a
 silent-failure shape this project has been bitten by before: a class filter that
 keeps the wrong class, a polygon that becomes the wrong box, a duplicate image
 that leaks an evaluation frame into train, a split carve that fires on datasets

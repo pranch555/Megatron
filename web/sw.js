@@ -6,7 +6,7 @@
  * CACHE_VERSION whenever the shell changes, or a phone keeps an old app.js
  * against a new snapshot schema.
  */
-const CACHE_VERSION = 'tank-console-v3-3';
+const CACHE_VERSION = 'tank-console-v3-5';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js',
                'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png'];
 

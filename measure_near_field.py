@@ -123,7 +123,7 @@ def main() -> int:
     time.sleep(WARMUP_S)
     print(f"\ndepth scale {scale:.6f} m per unit, {WIDTH}x{HEIGHT}@{FPS}, "
           f"{face} face, tilt {tilt_deg:.1f} deg\n")
-    print(f"  {'ground m':>9} {'beam m':>8} {'centre m':>9} "
+    print(f"  {'ground m':>9} {'beam m':>8} {'hits':>5} {'centre m':>9} "
           f"{'valid %':>8} {'near 1% m':>10}")
     rows = []
     try:
@@ -135,13 +135,39 @@ def main() -> int:
             if ans.lower() == "s":
                 continue
             centre, frac, near = sample(pipe, scale)
-            # Ground distance from the bumper -> straight-line range from the
-            # camera, which is what the sensor is actually limited by.
+            # Ground distance from the bumper -> straight-line range along the
+            # CENTRE RAY, which is what the sensor is actually limited by.
+            #
+            # THE DERIVATION, because the first version of this line was wrong
+            # and wrong in a way no reader could see. Camera at height h,
+            # tilted down by t, wall at horizontal distance D. The centre ray
+            # has horizontal component cos(t) and vertical -sin(t), so:
+            #
+            #   it meets the WALL  at range D / cos(t),   height h - D tan(t)
+            #   it meets the FLOOR at range h / sin(t),   horizontal h / tan(t)
+            #
+            # and it reaches whichever comes first. The old line computed
+            # hypot(D, h sin t), which is neither. At t = 30 deg, h = 0.4064,
+            # D = 1.0 m it read 1.020 m; the wall is at 1.155 m and the ray
+            # never gets there, because it meets the floor at 0.813 m. The
+            # printed range was 25% long, in a table whose whole purpose is a
+            # near-field threshold.
+            #
+            # `surf` is reported rather than hidden: with the gimbal tilted
+            # down the image centre often lands on the FLOOR rather than on
+            # the wall, and a table that does not say which surface it
+            # measured is a table of two different experiments.
             horiz = g + offset
-            beam = float(np.hypot(horiz, CAMERA_HEIGHT_M * np.sin(
-                np.radians(tilt_deg)))) if tilt_deg else horiz
-            rows.append((g, beam, centre, frac, near))
-            print(f"  {g:9.2f} {beam:8.3f} {centre:9.3f} "
+            if tilt_deg > 0.0:
+                tr = np.radians(tilt_deg)
+                r_wall = horiz / np.cos(tr)
+                r_floor = CAMERA_HEIGHT_M / np.sin(tr)
+                beam = float(min(r_wall, r_floor))
+                surf = "wall" if r_wall <= r_floor else "FLOOR"
+            else:
+                beam, surf = horiz, "wall"
+            rows.append((g, beam, centre, frac, near, surf))
+            print(f"  {g:9.2f} {beam:8.3f} {surf:>5} {centre:9.3f} "
                   f"{frac * 100:8.1f} {near:10.3f}")
     finally:
         pipe.stop()
@@ -152,6 +178,11 @@ def main() -> int:
           "camera.\n  centre m = depth at the image centre, 0 means NOTHING "
           "RETURNED.\n  valid % = fraction of the whole frame with any depth "
           "at all.\n")
+    if any(r[5] == "FLOOR" for r in rows):
+        print("  NOTE: at this tilt the image CENTRE lands on the FLOOR for "
+              "the rows marked FLOOR,\n  so those rows measure the floor's "
+              "near field and not the wall's. Two different experiments in\n"
+              "  one table is how a near-field threshold ends up wrong.\n")
     dead = [r[0] for r in rows if r[2] <= 0.0]
     if dead:
         print(f"  the centre went blank at: "
