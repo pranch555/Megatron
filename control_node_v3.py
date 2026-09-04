@@ -2398,7 +2398,21 @@ def main() -> int:
                         caps=dict(robot_caps(), policy=policy_kind,
                                   cloud=cloud_caps(ctl.cloud)), log=log)
     server.start()
-    print(f"\n  OPEN THIS ON YOUR LAPTOP OR PHONE:  {server.url}\n")
+    # EVERY address, not one. The console binds 0.0.0.0 and has always been
+    # reachable on all of them; it used to advertise only the address the
+    # kernel would SOURCE internet traffic from, which on a machine running
+    # Tailscale is the TUNNEL. So the banner named the slow path and said
+    # nothing about the LAN the laptop was sitting on, and the LAN address
+    # looked broken when there was never anything wrong with it.
+    _urls = server.urls()
+    print("\n  OPEN THIS ON YOUR LAPTOP OR PHONE:")
+    for _u, _label in _urls:
+        print(f"      {_u:<34}  ({_label})")
+    if len(_urls) > 1:
+        print("  All of them work. The LAN one is direct; Tailscale goes "
+              "through the tunnel,\n  so it is slower and it needs tailscaled "
+              "up on both ends.")
+    print()
     # NOT A STATUS. This is a one-shot banner printed before the loop even
     # starts, so it used to announce "waiting for odometry" over the top of a
     # run whose odometry was already live and whose launcher had just said so

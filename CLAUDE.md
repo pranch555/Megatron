@@ -6773,6 +6773,45 @@ when someone is recording. Group 14 pins that the resulting session is
 byte-identical to a networked one, depth included, with no schema drift, so an
 offline pass never has to know which topology took it.
 
+### 27.6g THE CONSOLE WAS ALWAYS ON EVERY IP - IT ONLY EVER NAMED ONE
+
+Pranav, 2026-09-04: *"the url with the ip of the jetson never opens. i always
+have to use tailscale IP for it to open the webpage. why is that."*
+
+**The server was never the problem.** `TankServer` binds `0.0.0.0` and has
+always listened on every interface. What was wrong is what it PRINTED:
+
+```python
+   s.connect(("8.8.8.8", 80))       # no packet is sent; this picks a route
+   return s.getsockname()[0]        # the source address for INTERNET traffic
+```
+
+On a machine running Tailscale, that is the **tunnel**. So the banner
+advertised 100.91.139.105, the operator used it because it was the address on
+offer, and the LAN address looked broken - while the LAN address was working
+the whole time and is the faster of the two.
+
+`urls()` now enumerates every address (`ip -4 -o addr` on Linux, falling back
+to `getaddrinfo` and then the route pick), labels each one, drops loopback and
+duplicates, and sorts **LAN first and Tailscale last**, because an operator
+reads the first line and the direct path belongs on it. Both banners print all
+of them. An explicit `--host` still reports that address alone - offering
+others would be a lie about what is bound.
+
+The label needs no help from Tailscale itself: it hands out RFC 6598 CGNAT
+space, `100.64.0.0/10`, so the range identifies it even when tailscaled is
+down. `tests/test_web_console.test_addresses` pins both ENDS of that block and
+both sides of it - `100.63` and `100.128` are public space and must not be
+claimed - plus the 172.16-172.31 boundary, which is the other range that is
+easy to get one octet wrong.
+
+> **The rule: a service that binds a wildcard knows what it is LISTENING on
+> and does not know what an operator can REACH. The honest thing is to print
+> every candidate and let them pick, not to guess one and present the guess
+> as the answer. This one cost nothing to find only because it was reported;
+> nothing in the stack could have noticed a banner naming a working address
+> while a better one went unmentioned.**
+
 ### 27.7 VERIFIED, AND WHAT IS NOT
 
 **Verified on this machine** (Windows, python 3.12, numpy 2.4.6, cv2 4.13,
