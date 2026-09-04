@@ -771,6 +771,74 @@ def test_clock_skew():
           w.stats()["clock_skew"] == 6)
 
 
+# -- 14 ------------------------------------------------------------------
+
+def test_local_camera_path():
+    """A directly attached camera records the SAME thing a networked one does.
+
+    The D455 moved off the Pi onto the Jetson on 2026-09-04. That path never
+    encodes anything - the frames stay in the process - so `raw_parts` is None
+    and the DGX recorder has nothing to write. It encodes on demand instead,
+    at the RECORD cadence rather than the frame rate.
+
+    THE THING THAT MUST NOT DRIFT is the recording's schema. An offline pass
+    should not have to know which topology took a session, so this pins that a
+    frame with no raw parts produces a file byte-identical to one that arrived
+    with them.
+    """
+    print("\n14. a directly attached camera records the same session")
+    from camera_client import LOCAL, CameraColourWorker
+    import pi_camera_node as P
+    import json
+
+    check("the local endpoint is a plain sentinel, not a URL to be parsed",
+          LOCAL == "local")
+
+    src = P.FakeSource(64, 48, 30)
+    colour, depth, t_ns = src.read()
+
+    # The two frames differ ONLY in whether the bytes came with them.
+    net = CL.decode_frame(
+        CL.encode_frame(3, colour, depth, src.intrinsics, t_capture_ns=t_ns,
+                        depth_scale=src.depth_scale, meta={"source": "d455"}),
+        t_rx_ns=t_ns, keep_raw=True)
+    loc = CL.Frame(seq=3, t_capture_ns=t_ns, t_pi_ns=t_ns,
+                   intrinsics=dict(src.intrinsics),
+                   depth_scale=src.depth_scale,
+                   colour_bgr=net.colour_bgr,      # post-JPEG, so identical
+                   depth_z16=depth, t_rx_ns=t_ns, raw_parts=None,
+                   meta={"source": "d455"})
+    check("a local frame carries no raw parts, because nothing encoded it",
+          loc.raw_parts is None and net.raw_parts is not None)
+
+    root = tempfile.mkdtemp(prefix="camlocal-")
+    try:
+        rows, files = [], []
+        for tag, frame in (("net", net), ("loc", loc)):
+            rec = SessionRecorder(os.path.join(root, tag), record_hz=0.0)
+            rec.open()
+            w = CameraColourWorker(CloudMap(res=0.04), PoseBuffer(),
+                                   recorder=rec)
+            w._record(frame, (1.0, 2.0, 0.5), 0.004, 100.0)
+            rec.close()
+            rows.append(json.loads(
+                open(os.path.join(rec.root, "frames.jsonl")).readline()))
+            files.append(open(os.path.join(rec.root, "frames",
+                                           "000000.depth.zst"), "rb").read())
+        check("BOTH topologies write a frame, so a local session is not "
+              "silently empty",
+              all(r.get("colour") for r in rows), f"{rows[0].get('colour')}")
+        check("the DEPTH is byte-identical, because zstd is lossless and the "
+              "encode is the same call", files[0] == files[1])
+        drift = {k for k in set(rows[0]) | set(rows[1])
+                 if rows[0].get(k) != rows[1].get(k)}
+        check("and the row schema does not drift between them, so an offline "
+              "pass never has to know which one took the session",
+              not drift, f"fields that differ: {sorted(drift)}")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     print("=" * 74)
     print("COLOUR POINT CLOUD - frames, occlusion, the wire, the recording")
@@ -788,6 +856,7 @@ def main():
     test_boundary()
     test_zmq_loopback()
     test_clock_skew()
+    test_local_camera_path()
     print("\n" + "=" * 74)
     bad = results.count(False)
     print(f"{len(results)} checks, {bad} failed"

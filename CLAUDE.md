@@ -6724,14 +6724,64 @@ on the same true time and agree with each other, which is all this needs. It
 stops being fine on an isolated link, and the fix there is `local stratum 8`
 on the Jetson so it serves confidently with no upstream.
 
+### 27.6f THE CAMERA MOVED ONTO THE JETSON, AND THE CLOCK PROBLEM WENT WITH IT
+
+Pranav, 2026-09-04: *"i connected the intel cam directly to the jetson so it
+does not have to transfer that data to pi and then to jetson. it removes a
+middle man."*
+
+`--camera local` reads a D455 on this machine; `--camera tcp://<pi>:5556`
+still reads one on the Pi. `LocalCamera` wears `camera_link.Subscriber`'s
+shape - same `recv`, `close`, `received`, `malformed` - so the worker and
+everything downstream is identical either way.
+
+**For the colour cloud it is the better topology, and the reason is the
+clock.** 27.6d and 27.6e are a 15 ms skew that would have dropped every frame
+forever, found and fixed over two rounds of bring-up. With one machine there
+is one realtime clock: `clock_offset_ns` is **0 by construction rather than by
+measurement**, and there is nothing left to drift. The whole cross-machine
+chain simply does not apply.
+
+Two more things it buys:
+
+```
+   no JPEG      the network path pays q85 to fit 74 Mbps down the wire.
+                Locally the frames never leave the process, so the colour
+                is pristine.
+   no ceiling   848x480 was chosen to fit Wi-Fi. 1280x720 is affordable
+                here and is not affordable there.
+```
+
+**WHAT IT GIVES UP, and a document says otherwise so it is worth naming.**
+REALSENSE_PLAN section 0 and 16.1 argued the Pi made the isolation a property
+of the WIRING: *"a crash, a hung USB device, a librealsense wedge: none of it
+can stop the tank."* That is discipline in code again. `CameraColourWorker`
+runs on its own daemon thread and `_run` catches everything, so a wedge blocks
+the camera thread alone - but it is now a promise this repo makes rather than
+one the topology makes, and those fail differently.
+
+**THE PI IS NOT RETIRED.** Its Hailo-8 is 26 TOPS of detector on a machine
+with a camera port free, which is step 2 of REALSENSE_PLAN 18.5. The wire
+format's part 3 is still a detection list, and a Pi publishing BOXES needs
+neither depth nor colour to cross the link - which is the shape 16.1 was
+right about all along.
+
+**One thing the local path had to be taught.** It never encodes anything, so
+`raw_parts` is None and the DGX recorder had nothing to write. It now encodes
+ON DEMAND at the RECORD cadence - two frames a second, not thirty, and only
+when someone is recording. Group 14 pins that the resulting session is
+byte-identical to a networked one, depth included, with no schema drift, so an
+offline pass never has to know which topology took it.
+
 ### 27.7 VERIFIED, AND WHAT IS NOT
 
 **Verified on this machine** (Windows, python 3.12, numpy 2.4.6, cv2 4.13,
 zstandard):
 
-- `tests/test_colour_fusion.py` **83 checks**, and it runs clean under
+- `tests/test_colour_fusion.py` **88 checks**, and it runs clean under
   `-W error::RuntimeWarning`. Group 12 is a REAL ZeroMQ round trip (27.6c)
-  and group 13 pins the clock-skew warning (27.6d)
+  and group 13 pins the clock-skew warning (27.6d), group 14 the
+  direct-attach recording path (27.6f)
 - `verify_fixlists.py` **188/188**, 14 of them new in section 29, and the
   argparse-percent check is MUTATION TESTED: put the bare `%` back and it
   fails

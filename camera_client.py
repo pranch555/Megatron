@@ -1,8 +1,18 @@
-"""camera_client.py - the Jetson end of the camera link: take frames, find the
-pose they were taken at, colour the LiDAR's voxels, record the inputs.
+"""camera_client.py - take camera frames, find the pose they were taken at,
+colour the LiDAR's voxels, record the inputs.
 
-    Pi                              Jetson
-    D455 -> camera_link.Publisher   camera_link.Subscriber
+TWO TOPOLOGIES, ONE WORKER. `--camera local` reads a D455 plugged straight
+into the Jetson; `--camera tcp://<pi>:5556` reads one on the Pi over ZeroMQ.
+`LocalCamera` and `camera_link.Subscriber` expose the same three methods, so
+everything below this line is identical either way, and a recorded session
+has one schema whichever took it.
+
+DIRECT ATTACH IS THE SIMPLER OF THE TWO and `LocalCamera`'s docstring has the
+trade in full: one machine means one clock, so the whole cross-machine chain
+below collapses and `clock_offset_ns` is 0 by construction - but the isolation
+REALSENSE_PLAN section 0 got from the wiring becomes discipline in code again.
+
+    D455 -> LocalCamera              or   Pi -> camera_link.Subscriber
                                       |
                               PoseBuffer.at(capture time)
                                       |
@@ -104,6 +114,97 @@ DEFAULT_FUSE_HZ = 5.0
 # slower than these numbers; at 5 Hz even three times slower is a few percent
 # of one core, on a thread that is not the control thread.
 MAX_VOXELS_PER_FUSE = 400_000
+
+
+LOCAL = "local"
+
+
+class LocalCamera:
+    """A D455 plugged straight into the Jetson, wearing `Subscriber`'s shape.
+
+    Same three methods the network path exposes - `recv`, `close`, and the
+    `received`/`malformed` counters - so `CameraColourWorker` does not care
+    which one it was handed. That is the whole reason this class exists rather
+    than a second branch through the worker.
+
+    -- WHY DIRECT ATTACH IS SIMPLER, AND WHAT IT GIVES UP ------------------
+
+    Pranav moved the camera off the Pi on 2026-09-04: *"it removes a middle
+    man"*. For the COLOUR CLOUD it is the better topology and the reason is
+    the clock:
+
+        THE ENTIRE CROSS-MACHINE CLOCK CHAIN COLLAPSES. CLAUDE.md 27.6d and
+        27.6e are the record of a 15 ms skew between the Pi and the Jetson
+        that would have dropped every frame forever. With one machine there
+        is one realtime clock, `clock_offset_ns` is 0 BY CONSTRUCTION rather
+        than by measurement, and there is nothing left to drift.
+
+        NO JPEG. The network path pays q85 to fit 74 Mbps down the wire
+        (pi5-jetson-link-plan section 3). Locally the frames never leave the
+        process, so the colour is pristine and the bandwidth ceiling that set
+        848x480 is gone - 1280x720 is affordable here and is not there.
+
+    WHAT IT GIVES UP, stated plainly because a document says otherwise:
+    REALSENSE_PLAN section 0 and 16.1 argued the Pi made the isolation a
+    property of the WIRING - "a crash, a hung USB device, a librealsense
+    wedge: none of it can stop the tank" - and that is now discipline again.
+    `CameraColourWorker._run` catches everything and this class never touches
+    the control thread, so a wedge blocks the camera thread alone. That is a
+    promise in code rather than a promise in physics, and it is worth knowing
+    which one you are relying on.
+
+    THE PI IS NOT RETIRED. The Hailo-8 is 26 TOPS of detector sitting on the
+    machine with a camera port free, which is step 2 of REALSENSE_PLAN 18.5.
+    Nothing here forecloses it: the wire format's part 3 is still a detection
+    list, and a Pi publishing boxes needs no depth or colour to cross at all.
+    """
+
+    def __init__(self, width: int = 848, height: int = 480, fps: int = 30,
+                 keep_raw: bool = False):
+        # Imported HERE, not at module scope: `camera_client` has to load on
+        # the dev box and on a Jetson with no camera attached, and
+        # pyrealsense2 is present on neither.
+        from pi_camera_node import RealSenseSource
+        self.src = RealSenseSource(width, height, fps)
+        self.keep_raw = bool(keep_raw)
+        self.received = 0
+        self.malformed = 0
+        self._seq = 0
+
+    def recv(self, timeout_ms: int = 1000) -> Optional[CL.Frame]:
+        try:
+            got = self.src.read(timeout_ms)
+        except Exception:
+            # librealsense raises on a timeout as well as on a real fault, and
+            # the two are not worth separating here: both mean "no frame this
+            # time round", and the worker's `quiet_s` already says when that
+            # has been going on too long.
+            self.malformed += 1
+            return None
+        if got is None:
+            return None
+        colour, depth, t_capture_ns = got
+        self.received += 1
+        self._seq += 1
+        # `t_pi_ns` is this machine's realtime clock, and so is `t_rx_ns`, and
+        # so is `t_capture_ns` (librealsense global time). All three are the
+        # SAME clock, which is exactly the property the network path had to
+        # work for. The field keeps its name so a recorded session has one
+        # schema either way; `camera_session` meta says which topology it was.
+        now = time.time_ns()
+        return CL.Frame(
+            seq=self._seq, t_capture_ns=int(t_capture_ns), t_pi_ns=now,
+            intrinsics=dict(self.src.intrinsics),
+            depth_scale=float(self.src.depth_scale),
+            colour_bgr=colour, depth_z16=depth,
+            t_rx_ns=now, raw_parts=None,
+            meta={"source": "d455-local"})
+
+    def close(self) -> None:
+        try:
+            self.src.close()
+        except Exception:
+            pass
 
 
 class PoseBuffer:
@@ -255,14 +356,23 @@ class CameraColourWorker:
     def start(self) -> None:
         if self._thread is not None:
             return
-        # Raw parts are held only when something is going to write them.
-        self._sub = CL.Subscriber(self.endpoint,
-                                  keep_raw=self.recorder is not None)
+        # Raw parts are held only when something is going to write them, and
+        # the LOCAL source has none to hold - it never encoded anything. See
+        # `_record`, which encodes on demand at the record cadence instead.
+        keep = self.recorder is not None
+        if self.endpoint == LOCAL:
+            self._sub = LocalCamera(keep_raw=keep)
+        else:
+            self._sub = CL.Subscriber(self.endpoint, keep_raw=keep)
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name="camera-colour")
         self._thread.start()
-        self.log(f"CAMERA    : subscribing to {self.endpoint}, "
-                 f"clock offset {self.clock_offset_ns / 1e6:+.2f} ms")
+        if self.endpoint == LOCAL:
+            self.log("CAMERA    : D455 attached DIRECTLY - one machine, one "
+                     "clock, no JPEG. clock_offset is 0 by construction.")
+        else:
+            self.log(f"CAMERA    : subscribing to {self.endpoint}, "
+                     f"clock offset {self.clock_offset_ns / 1e6:+.2f} ms")
 
     def close(self, timeout: float = 1.0) -> None:
         self._stop.set()
@@ -411,10 +521,30 @@ class CameraColourWorker:
             return
         parts = frame.raw_parts
         if parts is None:
-            # Only reachable if a recorder was attached after start(), which
-            # would silently record nothing. Counted rather than ignored.
-            self.malformed += 1
-            return
+            # A DIRECTLY ATTACHED camera never encoded anything, because the
+            # frames never left the process. Encode here, at the RECORD
+            # cadence rather than the frame rate, so the local path pays JPEG
+            # and zstd two times a second instead of thirty - and pays it only
+            # when someone is actually recording for the DGX.
+            #
+            # The recording therefore has ONE schema whichever topology took
+            # it, which is what lets an offline pass read both without
+            # branching. `meta.source` in the frame header says which it was.
+            try:
+                parts = CL.encode_frame(
+                    frame.seq, frame.colour_bgr, frame.depth_z16,
+                    frame.intrinsics,
+                    t_capture_ns=frame.t_capture_ns,
+                    t_pi_ns=frame.t_pi_ns,
+                    depth_scale=frame.depth_scale,
+                    detections=frame.detections,
+                    pan_left_deg=frame.pan_left_deg,
+                    tilt_down_deg=frame.tilt_down_deg,
+                    t_gimbal_ns=frame.t_gimbal_ns,
+                    meta=frame.meta)
+            except CL.WireError:
+                self.malformed += 1
+                return
         rec.write(parts, {
             "seq": frame.seq,
             "t_capture_ns": frame.t_capture_ns,

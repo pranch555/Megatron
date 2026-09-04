@@ -64,7 +64,8 @@ from stall_watch import Escape, StallWatch
 # `malformed` climbing at 30 Hz with nothing anywhere saying why, which is
 # exactly the shape of failure CLAUDE.md 26 spent months not noticing.
 from camera_client import (CameraColourWorker, PoseBuffer,
-                           DEFAULT_FUSE_HZ as CAMERA_FUSE_HZ)
+                           DEFAULT_FUSE_HZ as CAMERA_FUSE_HZ,
+                           LOCAL as CAMERA_LOCAL)
 from colour_fusion import CameraMount
 from ray_extractor_v2 import (BAND_Z_MAX, BAND_Z_MIN, N_RAYS, RAY_MAX,
                               OccupancyGridV2, LOW_ENABLED_DEFAULT)
@@ -1730,8 +1731,19 @@ def build_camera_worker(a, cloud_map, log):
         log("CAMERA    : --camera given with --no-cloud. There would be no "
             "voxels to colour, so the camera is OFF.")
         return None
-    for mod, why in (("zmq", "pip install pyzmq"),
-                     ("cv2", "pip install opencv-python-headless")):
+    # WHICH dependencies depends on the topology, and naming the wrong one
+    # sends someone to install a package they do not need while the real gap
+    # stays open. A local camera needs librealsense and never opens a socket;
+    # a networked one needs ZeroMQ and never touches a camera. Both need cv2,
+    # the local one only when recording for the DGX - but a recorder can be
+    # switched on mid-drive from the console, so it is checked up front either
+    # way rather than failing at the first frame someone wanted kept.
+    need = ([("pyrealsense2", "see pi5-jetson-link-plan section 2 - it is "
+              "built from source, not pip-installable on the Jetson")]
+            if a.camera == CAMERA_LOCAL
+            else [("zmq", "pip install pyzmq")])
+    need.append(("cv2", "pip install opencv-python-headless"))
+    for mod, why in need:
         try:
             __import__(mod)
         except ImportError:
@@ -1757,6 +1769,12 @@ def build_camera_worker(a, cloud_map, log):
             log(f"CAMERA    : cannot record to {root}: {e}. Colour is still "
                 "on; the DGX recording is not.")
             rec = None
+    # The worker's clock is left at its default `time.monotonic`, which is
+    # DELIBERATE and not an omission: it has to be the clock the poses are
+    # stamped with, `TankController` in this function is built with its own
+    # default, and that default is monotonic too. A sim_server run passes a
+    # different clock to the controller and does not run a camera. CLAUDE.md
+    # 15.4 is what happens when those two drift apart.
     w = CameraColourWorker(cloud_map, PoseBuffer(),
                            endpoint=a.camera,
                            mount=CameraMount(),
@@ -2139,10 +2157,14 @@ def main() -> int:
                          "count for the same room, so it costs memory and "
                          "wire, not just detail.")
     ap.add_argument("--camera", default="",
-                    help="ZeroMQ endpoint of pi_camera_node.py, e.g. "
-                         "tcp://10.10.10.1:5556. Off by default. The camera "
-                         "COLOURS the LiDAR cloud and can never create, move "
-                         "or delete a voxel; nothing steers on any of it.")
+                    help="'local' for a D455 plugged into this machine, or a "
+                         "ZeroMQ endpoint of pi_camera_node.py such as "
+                         "tcp://10.10.10.1:5556. Off by default. LOCAL is the "
+                         "simpler of the two: one machine means one clock, so "
+                         "--clock-offset-ms stops mattering, and there is no "
+                         "JPEG so the colour is pristine. The camera COLOURS "
+                         "the LiDAR cloud and can never create, move or "
+                         "delete a voxel; nothing steers on any of it.")
     ap.add_argument("--camera-record", default="",
                     help="directory to record the RAW camera frames into, for "
                          "the offline DGX reconstruction. Records the INPUTS "
