@@ -6685,6 +6685,45 @@ Two things that gate did NOT prove, and they are worth being explicit about:
   period and then renders. It is a stand-in artifact and says nothing about
   the camera.
 
+### 27.6e THE SKEW WAS 15 ms, AND THE LINK MEASURED IT BY SUBTRACTION
+
+chrony over Wi-Fi, then the same `--fake` probe again. 20 frames, 0
+malformed, and the link latency came back POSITIVE and tight:
+
+```
+   before chrony   link = transit + (jetson - pi)   median  -3.5 ms
+   after  chrony   link = transit                   median +11.3 ms
+                                                    (a few Wi-Fi outliers
+                                                     to 24 ms)
+   => the Jetson's clock was about 15 ms BEHIND the Pi's
+```
+
+**Roughly 4x REALSENSE_PLAN 16.2's ~4 ms budget**, and it confirms 27.6d's
+prediction exactly: nothing would have coloured, ever, with both machines
+working.
+
+The subtraction is the nice part. Neither number is directly observable on
+its own - a one-way latency between two machines is not measurable without a
+synchronised clock, and a clock offset is not measurable without knowing the
+latency - but running the SAME measurement either side of chrony separates
+them, because chrony drives one term to zero and leaves the other alone.
+
+**AND 11 ms OF TRANSIT COSTS NOTHING, which is the point of measuring it
+rather than minimising it.** The fusion looks up the pose at the SHUTTER
+time, so latency is compensated and what survives is only chrony's residual,
+about 1 ms. At 3 m turning at W_MAX that is 6 mm, comfortably inside a 4 cm
+voxel. An uncompensated 11 ms would have been 6.7 cm at the same range, which
+is nearly two voxels - so this is entirely a story about the CLOCK and not
+about the network.
+
+A practical note for the direct Cat6 link when it is run: the Pi ended up
+following a public pool server rather than the Jetson, because a freshly
+started chrony on the Jetson advertises a huge root dispersion and will not
+be selected. That is fine while both machines have internet - they converge
+on the same true time and agree with each other, which is all this needs. It
+stops being fine on an isolated link, and the fix there is `local stratum 8`
+on the Jetson so it serves confidently with no upstream.
+
 ### 27.7 VERIFIED, AND WHAT IS NOT
 
 **Verified on this machine** (Windows, python 3.12, numpy 2.4.6, cv2 4.13,
@@ -6768,10 +6807,11 @@ colouring. Measured, and it looks like a stall if you do not know it.
 
 1. **Calibrate the extrinsics** (27.7). Everything else here is correct and
    this is the thing that decides whether the room looks right.
-2. **Measure the clock offset** and pass `--clock-offset-ms`.
-   **MEASURED 2026-09-04 AT ROUGHLY 5 TO 10 ms AND IT IS OVER BUDGET** (27.6d).
-   Run chrony over the link; the gate is that the probe's link latency turns
-   POSITIVE, because that leaves only real transit in it.
+2. ~~**Measure the clock offset** and pass `--clock-offset-ms`.~~ **CLOSED
+   2026-09-04.** Measured at about 15 ms, fixed with chrony rather than with
+   the flag, and re-measured through the probe at +11.3 ms of honest transit
+   (27.6e). `--clock-offset-ms` stays at 0 and should stay there: it is a
+   stopgap for a link with no time sync, not a substitute for one.
 3. **`measure_near_field.py` has still not been run**, and its answer replaces
    `colour_fusion.MIN_RANGE_M` - currently the 0.52 m SPEC figure, which
    `verify_fixlists` 29 pins against `box_inspect.CodeSpec`. When the measured
