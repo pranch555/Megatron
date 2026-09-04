@@ -66,6 +66,7 @@ import time
 import numpy as np
 
 from motor_bridge import (MOTOR_TYPE_JGB37_520, REG_SPEED, HiwonderEMM,
+from motor_bridge import battery_state
                           load_config, open_smbus)
 
 SAMPLE_HZ = 100.0
@@ -481,7 +482,9 @@ def main():
     board.set_encoder_polarity(int(cfg["encoder_polarity"]))
     time.sleep(0.2)
     mv = board.read_battery_mv()
-    print(f"battery {mv} mV = {mv / 1000.0:.2f} V" + ("   LOW - charge it; the board dropped writes at 11.36 V" if mv < 11500 else ""))
+    _st, _msg = battery_state(mv / 1000.0)
+    print(f"battery {_msg}"
+          + ("" if _st == "ok" else f"   <-- {_st.upper()}, charge it"))
     print(f"encoders: {metres_per_count(cfg) * 1000:.4f} mm per count")
     reg = read_speed_register(board)
     print(f"speed register readback: {'supported, reads ' + str(reg) if reg is not None else 'not supported'}")

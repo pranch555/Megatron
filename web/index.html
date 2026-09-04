@@ -103,11 +103,22 @@
       <button id="cloud-level" class="chip" type="button">Level</button>
       <button id="cloud-crop" class="chip" type="button"
               aria-pressed="false">Crop</button>
+      <!-- WHICH MAP. Live is the one the robot is building right now; Built
+           is a higher-quality cloud made offline and imported later. They are
+           two different maps with two different buffers, so which one is on
+           screen has to be stated rather than inferred from how it looks. -->
+      <button id="cloud-src" class="chip" type="button"
+              aria-pressed="false">Live</button>
+      <!-- Height ramp / camera colour / one flat grey. The ramp is the better
+           instrument for reading shape, camera colour is what identifies an
+           object, and the operator wants both without leaving the view. -->
+      <button id="cloud-colour-chip" class="chip" type="button">Height</button>
       <label class="chip slider-chip">
         <span>Ceiling</span>
         <input id="cloud-ceil" type="range" min="10" max="400" value="400" step="5">
         <output id="cloud-ceil-out">-</output>
       </label>
+      <span id="cloud-built-when" class="chip flat">live</span>
       <span id="cloud-count" class="chip flat">-</span>
       <!-- LIVENESS. A cloud that has stopped growing sends no map
            frames at all, so silence on the wire is indistinguishable
@@ -132,7 +143,7 @@
       <span id="cloud-z0">0.00 m</span>
       <i class="ramp"></i>
       <span id="cloud-z1">-</span>
-      <span class="legend-note">height above the floor</span>
+      <span id="cloud-legend-note" class="legend-note">height above the floor</span>
     </div>
 
     <div id="scalebar" class="scalebar" aria-hidden="true"><span></span><b>1 m</b></div>
@@ -264,9 +275,14 @@
         <button id="cloud-view" class="btn" type="button">Open the 3D view</button>
         <button id="cloud-fit" class="btn ghost" type="button">Fit</button>
       </div>
+      <p class="hint" id="cloud-src-hint">-</p>
       <div class="row">
         <select id="cloud-colour" aria-label="Point colour">
           <option value="height" selected>Colour by height</option>
+          <!-- Camera colour is blended in BY CONFIDENCE. A voxel no camera
+               has seen has confidence 0 and stays on the height ramp, which
+               is what stops the unseen half of a room rendering black. -->
+          <option value="camera">True colour, where the camera has seen it</option>
           <option value="flat">One colour</option>
         </select>
       </div>

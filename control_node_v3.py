@@ -49,7 +49,12 @@ import world_planner as wp
 import sensor_fan as FAN
 from cloud_map import (CloudMap, MAX_CUTS as CLOUD_MAX_CUTS,
                        MAX_PLANES as CLOUD_MAX_PLANES,
-                       VOXEL_M as CLOUD_VOXEL_M)
+                       VOXEL_M as CLOUD_VOXEL_M,
+                       STATES as CLOUD_STATES, STATE_LIVE as CLOUD_LIVE,
+                       LAYER_LIVE as CLOUD_LAYER, LAYER_BUILT as CLOUD_LAYER_BUILT,
+                       SOURCE_BUILT as CLOUD_BUILT,
+                       PROMOTE_RATIO as CLOUD_PROMOTE_RATIO,
+                       PROMOTE_LATENCY_S as CLOUD_PROMOTE_LATENCY_S)
 from stall_watch import Escape, StallWatch
 from ray_extractor_v2 import (BAND_Z_MAX, BAND_Z_MIN, N_RAYS, RAY_MAX,
                               OccupancyGridV2, LOW_ENABLED_DEFAULT)
@@ -381,6 +386,13 @@ class TankController:
         # The console draws both: the lag between them is real, about 1.3 s for
         # a new wall, and a viewer showing only the planner's map makes the
         # policy look like it is ignoring something it genuinely cannot see yet.
+        # THE OFFLINE-BUILT CLOUD, if the operator has imported one. It is a
+        # SECOND layer, not a replacement: the map the robot is building right
+        # now and a better one built elsewhere are different claims about the
+        # room, and a console that could only show one of them could not be
+        # used to compare them. It never folds a scan and nothing steers on
+        # it, exactly like the live cloud.
+        self.cloud_built: Optional[CloudMap] = None
         self._map_cache: Dict[str, Tuple[int, Dict[str, Any], bytes]] = {}
         self._map_cached_rev = -1
         self._obs_rev = 0
@@ -398,17 +410,30 @@ class TankController:
         either and keys its "already sent" bookkeeping on header["layer"], so
         an older caller passing a bare tuple still works.
 
-        `cursors` is THIS CLIENT'S {layer: last_rev_sent}, which webserver.py
-        passes because this method declares a parameter for it. The two grid
-        layers ignore it and ship whole; the CLOUD layer is append-only and
-        megabytes, so it ships the tail this client is missing. Everything
-        after the first frame is a few hundred voxels.
+        `cursors` is THIS CLIENT'S {layer: last_cursor_sent}, which
+        webserver.py passes because this method declares a parameter for it.
+        The two grid layers ignore it and ship whole; the CLOUD layer is a
+        delta and megabytes, so it ships only what this client is missing.
+        Everything after the first frame is a few hundred voxels.
+
+        The cloud's cursor is handed STRAIGHT THROUGH, never coerced. It used
+        to be `int(...)`, which was true while the cloud was append-only and
+        is a truncation now that it also has to carry how many RETIREMENTS
+        this client has been told about (cloud_map.parse_cursor). A cursor
+        that loses its dead half does not fail, it silently re-sends every
+        deletion on every frame.
         """
         with self._map_lock:
             out = list(self._map_cache.values())
-        if self.cloud is not None:
-            cur = 0 if not cursors else int(cursors.get("cloud", 0))
-            d = self.cloud.delta(cur)
+        for cm in (self.cloud, self.cloud_built):
+            if cm is None:
+                continue
+            # Keyed on the layer the map declares - "cloud" or "cloud_built" -
+            # so the two carry independent cursors. One shared key would make
+            # each layer's arrival suppress the other's, which is the same
+            # trap CLAUDE.md 15.7 records for the two grid layers.
+            cur = 0 if not cursors else cursors.get(cm.layer, 0)
+            d = cm.delta(cur)
             if d is not None:
                 out.append(d)
         return out
@@ -523,7 +548,13 @@ class TankController:
                     # self.cloud.
                     if self.cloud is not None:
                         _t = _mark()
-                        self.cloud.submit(cloud, (x, y))
+                        # `yaw` places the sensor ahead of the centre of
+                        # rotation, and without it the cloud layer will not
+                        # carve at all - a viewpoint it cannot locate cannot
+                        # say what it looked through, so it refuses rather
+                        # than guessing. Still a copy and a thread wake: the
+                        # `cloudm` stage below is that and nothing else.
+                        self.cloud.submit(cloud, (x, y), yaw)
                         self._stage["cloudm"] = _mark() - _t
                     _t = _mark()
                     self.grid.update(cloud, (x, y), yaw)
@@ -776,10 +807,22 @@ class TankController:
 
         `scans_dropped` separates that from the other way the display can
         stall: the worker's mailbox holds one scan, so a worker that cannot
-        keep up silently discards. Measured at 7-18 ms per scan against a
-        100 ms scan interval, so it should stay at zero - which is exactly
+        keep up silently discards. It should stay at zero - which is exactly
         why it is worth logging, since a nonzero value means something
         changed.
+
+        `full` is no longer permanent, because the cloud carves now: a map at
+        the cap gives slots back as the room is re-looked-at. It still means
+        something upstream is wrong, so it is still reported.
+
+        `fold` is the worker's own cost for the last scan, in milliseconds. It
+        is the number that says whether carving is affordable on this host,
+        and it is logged rather than argued about: a fold that creeps past the
+        100 ms scan interval shows up here as `sdrop` climbing, and the two
+        together name the cause. `state` is LIVE or LOCKED, because a frozen
+        map that looks stalled and a stalled map that looks frozen are the
+        same picture (CLAUDE.md 17.3: a run that cannot say what contract it
+        ran under cannot be read).
         """
         c = getattr(self, "cloud", None)
         if c is None:
@@ -788,7 +831,12 @@ class TankController:
         return {"vox": st["voxels"], "drop": st["dropped"],
                 "scans": st["scans"], "sdrop": st["scans_dropped"],
                 "cuts": st["cuts"], "full": bool(st["full"]),
-                "cap": c.max_voxels}
+                "carved": st["carved"], "slots": st["slots"],
+                "dead": st["dead"], "state": st["state"],
+                "fold": st["fold_ms"], "col": st["coloured"],
+                "cap": c.max_voxels,
+                "built": (None if getattr(self, "cloud_built", None) is None
+                          else self.cloud_built.count)}
 
     # -- velocity -----------------------------------------------------------
 
@@ -1300,6 +1348,9 @@ class TankController:
             return Ack(True, name)
         if name in ("cut_cloud", "undo_cut", "clear_cuts"):
             return self._cmd_cloud_cut(name, cmd)
+        if name in ("cloud_state", "save_cloud", "load_cloud",
+                    "unload_cloud"):
+            return self._cmd_cloud_state(name, cmd)
         if name == "import_cloud":
             return self._cmd_import_cloud(cmd)
 
@@ -1369,6 +1420,65 @@ class TankController:
         return Ack(True, "load_map",
                    data={"name": name, "coverage": round(world.coverage(), 3),
                          "meta": meta, "config": self.cfg.snapshot()})
+
+    def _cmd_cloud_state(self, name: str, cmd: Dict[str, Any]) -> Ack:
+        """LIVE / LOCKED, and the saved artifact.
+
+        LOCKED freezes the cloud completely - no folding, no carving, no
+        colouring - which is what a page being LOOKED AT wants and what a
+        saved map is. It touches nothing the tank drives on, for the same
+        reason cropping does not: this layer is display only.
+
+        `load_cloud` is refused while driving. Not because it could steer
+        anything - it cannot - but because the operator loading a room while
+        the tank is moving through a different one is asking for a picture
+        that disagrees with the robot, and the console draws the robot on top
+        of it.
+        """
+        try:
+            if name == "unload_cloud":
+                had = self.cloud_built is not None
+                self.cloud_built = None
+                self._note = "built cloud unloaded"
+                return Ack(True, name, data={"was_loaded": had})
+            if name == "cloud_state":
+                if self.cloud is None:
+                    return Ack(False, name,
+                               reason="the cloud layer is off (--no-cloud)")
+                st = self.cloud.set_state(str(cmd.get("state", CLOUD_LIVE)))
+                self._note = f"point cloud {st}"
+                return Ack(True, name, data={"state": st,
+                                             "cloud": self._cloud_health()})
+            fname = str(cmd.get("name", "cloud"))
+            if not _SAFE_NAME.match(fname):
+                return Ack(False, name,
+                           reason="name must be letters, digits, . _ -")
+            path = os.path.join(MAP_DIR, fname + ".cloud.npz")
+            if name == "save_cloud":
+                if self.cloud is None:
+                    return Ack(False, name,
+                               reason="the cloud layer is off (--no-cloud)")
+                self.cloud.save(path, meta={"step": self.step})
+                self._note = f"saved cloud {fname}"
+                return Ack(True, name, data={"name": fname, "path": path,
+                                             "cloud": self._cloud_health()})
+            if not os.path.isfile(path):
+                return Ack(False, name, reason=f"no saved cloud {fname!r}")
+            # INTO THE BUILT LAYER, never over the live one. The imported map
+            # is a second opinion about the room and the point of having it on
+            # the console is to see it BESIDE what the robot currently
+            # believes; loading it over the top would destroy the comparison
+            # and there would be nothing to say it had happened.
+            built = CloudMap.from_file(path, source=CLOUD_BUILT)
+            self.cloud_built = built
+            out = {"voxels": built.count, "state": built.state,
+                   "source": built.source, "layer": built.layer,
+                   "built_at": built.built_at}
+            self._note = (f"loaded built cloud {fname} "
+                          f"({out['voxels']} voxels, LOCKED)")
+            return Ack(True, name, data=dict(out, name=fname, path=path))
+        except (ValueError, OSError) as exc:
+            return Ack(False, name, reason=str(exc))
 
     def _cmd_cloud_cut(self, name: str, cmd: Dict[str, Any]) -> Ack:
         """Crop the LOOK-AT map. See cloud_map.py's note beside MAX_CUTS.
@@ -1568,7 +1678,21 @@ def cloud_caps(cloud: Optional[CloudMap]) -> Dict[str, Any]:
             "min_hits": cloud.min_hits, "max_voxels": cloud.max_voxels,
             # The console draws a cut budget and must not type its own limit:
             # same rule as every other constant on that page.
-            "max_cuts": CLOUD_MAX_CUTS, "max_cut_planes": CLOUD_MAX_PLANES}
+            "max_cuts": CLOUD_MAX_CUTS, "max_cut_planes": CLOUD_MAX_PLANES,
+            # PROBATION AND FREEZING, so the page can say WHY a thing it can
+            # see out of the window is not on the screen yet. Without these
+            # the honest answer - "it has been there for a third of a second
+            # and needs half" - is indistinguishable from a broken sensor.
+            "promote_hits": cloud.min_hits,
+            "promote_ratio": cloud.promote_ratio,
+            "promote_latency_s": CLOUD_PROMOTE_LATENCY_S,
+            "carve": bool(cloud.carve_enabled),
+            "state": cloud.state, "states": list(CLOUD_STATES),
+            # The two SOURCES the console offers as pickable layers: the map
+            # the robot is building now, and one built offline and imported.
+            # A different axis from `state`, which only says whether a map is
+            # still folding scans - a LOCKED live map is still the live layer.
+            "layer": CLOUD_LAYER, "layer_built": CLOUD_LAYER_BUILT}
 
 
 # ---------------------------------------------------------------------------
@@ -1935,7 +2059,8 @@ def main() -> int:
     actuator = NullActuator()
     if not a.dry_run or not a.no_board:
         from motor_bridge import (DEFAULT_ADDRESS, DEFAULT_BUS, HiwonderEMM,
-                                  MotorBridge, load_config, open_smbus)
+                                  MotorBridge, battery_state, load_config,
+                                  open_smbus)
         try:
             hw = load_config(a.config)
             bus = open_smbus(int(hw.get("i2c_bus", DEFAULT_BUS)))
@@ -1954,7 +2079,10 @@ def main() -> int:
             # power cycle, and with type 0 the board silently refuses to drive.
             bridge.configure_board()
             actuator = BridgeActuator(bridge, vel_source=a.vel_source)
-            log(f"motors    : battery {board.read_battery_v():.2f} V")
+            _bst, _bmsg = battery_state(board.read_battery_v())
+            log(f"motors    : battery {_bmsg}")
+            if _bst != "ok":
+                log(f"            *** BATTERY {_bst.upper()} *** {_bmsg}")
         elif bridge is not None:
             # DRY RUN WITH THE BOARD ATTACHED. Reads the encoders, refuses
             # every write. configure_board() is deliberately NOT called: if

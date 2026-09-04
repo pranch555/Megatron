@@ -35,11 +35,19 @@ for those two. Saying so here rather than discovering it at 40 m.
 
 The CLOUD layer is the exception and it had to be: a voxelised LiDAR cloud is
 megabytes, not kilobytes, and re-sending it twice a second would saturate the
-link within seconds of the room filling in. It is append-only - a published
-voxel is never unpublished - so it is streamed as a tail: `map_source` may
-declare a parameter, and it is then handed this connection's
-{layer: last_rev_sent} dict and returns only what that client is missing. See
-cloud_map.py for why the cursor carries an epoch as well as a count.
+link within seconds of the room filling in. So it is streamed as a delta:
+`map_source` may declare a parameter, and it is then handed this connection's
+{layer: last_cursor_sent} dict and returns only what that client is missing.
+
+THE CURSOR IS OPAQUE HERE, AND DELIBERATELY SO. This server stores whatever
+the layer returned as the first element of its tuple, compares it for equality
+to decide whether anything moved, and hands it straight back. It does not know
+and must not know what is inside it. That matters now the cloud can DELETE:
+its cursor carries an epoch and a count for the append stream AND a position
+in the retirement list, because those two advance independently - a frame that
+retires ten voxels and adds none has the same append count as the frame before
+it, and a server that unpacked the cursor and deduplicated on the count alone
+would never deliver a single deletion. See cloud_map.parse_cursor.
 
 NO AUTHENTICATION BY DEFAULT. This is a robot on a lab LAN. `--token` adds a
 shared secret checked on both the WebSocket upgrade and the REST endpoints,
@@ -235,12 +243,17 @@ class TankServer:
                  needs itself.
 
                  If it declares a parameter, it is handed this connection's
-                 {layer: last_rev_sent} dict. That is what makes an
-                 APPEND-ONLY layer possible: the point cloud is far too big to
-                 re-send whole at MAP_HZ, and it never unpublishes anything,
-                 so each client is sent the tail it does not have. A source
-                 that takes no argument is unchanged and gets nothing, which
-                 is every caller that predates the cloud layer.
+                 {layer: last_cursor_sent} dict. That is what makes a DELTA
+                 layer possible: the point cloud is far too big to re-send
+                 whole at MAP_HZ, so each client is sent only what it does not
+                 have. A source that takes no argument is unchanged and gets
+                 nothing, which is every caller that predates the cloud layer.
+
+                 The cursor is whatever the layer put first in its tuple and
+                 it is OPAQUE: stored, compared for equality, handed back.
+                 The cloud's is a pair - where its append stream and its
+                 retirement list have each reached - and nothing here may
+                 assume it is a number.
     """
 
     def __init__(self, snapshots, commands, map_source: Optional[Callable] = None,
@@ -549,10 +562,17 @@ class _TankHandler(BaseHTTPRequestHandler):
         next_state = next_map = time.monotonic()
         next_ping = time.monotonic() + PING_EVERY_S
         # Keyed by header["layer"], because there is more than one map now:
-        # the planner's remembering WorldMap and the policy's fast-forgetting
-        # observation grid. One shared counter would make each layer's arrival
-        # suppress the other's, and the two revisions are unrelated numbers.
-        sent_map_rev: Dict[str, int] = {}
+        # the planner's remembering WorldMap, the policy's fast-forgetting
+        # observation grid, and the cloud. One shared counter would make each
+        # layer's arrival suppress the other's, and the revisions are
+        # unrelated numbers.
+        #
+        # `Any`, not `int`. The value is the layer's own cursor and this loop
+        # never looks inside it: the two grids return an int revision and the
+        # cloud returns a pair, because its appends and its RETIREMENTS
+        # advance independently and a client can be behind on either. Typing
+        # it as an int is how a dead-list cursor gets quietly truncated.
+        sent_map_rev: Dict[str, Any] = {}
 
         # Hello first: the UI needs to know the schema and the limits before it
         # can draw anything, and it must not have to guess them.
