@@ -374,6 +374,17 @@ def decode_frame(parts: Sequence[bytes],
 # the sockets, which are thin on purpose
 # --------------------------------------------------------------------------
 
+# THERE IS NO ZMQ_TCP_NODELAY, and both sockets below used to set one.
+# pi5-jetson-link-plan section 5 lists "TCP_NODELAY on the ZeroMQ sockets" as a
+# tuning step, which is right about the GOAL and wrong about the mechanism:
+# libzmq sets TCP_NODELAY itself on every TCP connection it opens
+# (`tcp.cpp: tune_tcp_socket`), so there is no option to set and asking for one
+# raises `AttributeError: module 'zmq' has no attribute 'TCP_NODELAY'` the
+# first time a socket is opened. Nagle is already off; nothing is lost by
+# deleting the line, and pyzmq 27.2.0 / libzmq 4.3.5 offers only
+# TCP_KEEPALIVE*, TCP_MAXRT and TCP_ACCEPT_FILTER.
+
+
 def _zmq():
     try:
         import zmq
@@ -397,7 +408,6 @@ class Publisher:
         self.ctx = zmq.Context.instance()
         self.sock = self.ctx.socket(zmq.PUB)
         self.sock.setsockopt(zmq.SNDHWM, int(hwm))
-        self.sock.setsockopt(zmq.TCP_NODELAY, 1)    # or Nagle holds small parts
         self.sock.setsockopt(zmq.LINGER, 0)
         self.sock.bind(endpoint)
         self.endpoint = endpoint
@@ -424,7 +434,6 @@ class Subscriber:
         self.ctx = zmq.Context.instance()
         self.sock = self.ctx.socket(zmq.SUB)
         self.sock.setsockopt(zmq.RCVHWM, int(hwm))
-        self.sock.setsockopt(zmq.TCP_NODELAY, 1)
         self.sock.setsockopt(zmq.LINGER, 0)
         self.sock.setsockopt(zmq.SUBSCRIBE, TOPIC)
         self.sock.connect(endpoint)

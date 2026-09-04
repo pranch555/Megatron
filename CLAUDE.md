@@ -6603,13 +6603,48 @@ applied on the way in rather than after a reviewer finds it.
 > string that is displayed through a format function is CODE, however much of
 > it is prose.**
 
+### 27.6c THE FIRST BRING-UP DIED ON A SOCKET OPTION THAT DOES NOT EXIST
+
+`Publisher` and `Subscriber` both set `zmq.TCP_NODELAY`, taken from
+`pi5-jetson-link-plan` section 5's tuning list. On the Jetson, the moment a
+socket was opened:
+
+```
+AttributeError: module 'zmq' has no attribute 'TCP_NODELAY'
+```
+
+**There is no such ZeroMQ socket option.** libzmq sets `TCP_NODELAY` itself on
+every TCP connection it opens (`tcp.cpp: tune_tcp_socket`), so the plan is
+right about the GOAL and wrong about the MECHANISM, and deleting the line
+loses nothing. Both call sites are gone and the plan is struck through.
+
+**Every one of the 70 checks passed with this bug in.** None of them opened a
+socket, because `pyzmq` was not installed on the machine the code was written
+on, and the module is careful to import zmq lazily so that everything else
+still runs. That carefulness is what let it through: the codec was tested
+exhaustively and the SOCKET was not tested at all.
+
+Fixed by installing pyzmq on the dev box and adding group 12, a real
+loopback - publish a frame on a real socket, receive it on another, and assert
+the depth is still bit-exact. It is SKIPPED where pyzmq is absent, and the
+skip prints that the sockets are untested rather than passing quietly, because
+"passed quietly" is precisely what happened here.
+
+> **The rule: a lazy import keeps a module loadable on a machine that cannot
+> exercise it, and then the tests report green about a path they never
+> entered. If a dependency is optional for IMPORT, the test that needs it must
+> say out loud that it was skipped.**
+
+Mutation tested: put `TCP_NODELAY` back and the suite dies the same way the
+Jetson did.
+
 ### 27.7 VERIFIED, AND WHAT IS NOT
 
 **Verified on this machine** (Windows, python 3.12, numpy 2.4.6, cv2 4.13,
 zstandard):
 
-- `tests/test_colour_fusion.py` **70 checks**, and it runs clean under
-  `-W error::RuntimeWarning`
+- `tests/test_colour_fusion.py` **76 checks**, and it runs clean under
+  `-W error::RuntimeWarning`. Group 12 is a REAL ZeroMQ round trip (27.6c)
 - `verify_fixlists.py` **188/188**, 14 of them new in section 29, and the
   argparse-percent check is MUTATION TESTED: put the bare `%` back and it
   fails

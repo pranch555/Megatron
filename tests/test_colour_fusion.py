@@ -630,6 +630,75 @@ def test_boundary():
               and f"from {forbidden}" not in src)
 
 
+# -- 12 ------------------------------------------------------------------
+
+def test_zmq_loopback():
+    """A REAL socket, because the codec being right proves nothing about it.
+
+    `zmq.TCP_NODELAY` shipped in both `Publisher` and `Subscriber` and killed
+    the first bring-up attempt on the Jetson - `AttributeError: module 'zmq'
+    has no attribute 'TCP_NODELAY'`, raised the moment a socket was opened.
+    Every check in this file passed, because none of them opened one.
+    pi5-jetson-link-plan section 5 names TCP_NODELAY as a tuning step, which
+    is right about the goal and wrong about the mechanism: libzmq sets it
+    itself on every TCP connection, so there is no option to set.
+
+    SKIPPED where pyzmq is absent rather than failing, because this file has
+    to keep running on a machine with no link. That is also exactly how the
+    bug survived, so the skip SAYS SO rather than passing quietly.
+    """
+    print("\n12. a real ZeroMQ round trip, not just the codec")
+    try:
+        import zmq  # noqa: F401
+    except ImportError:
+        print("  SKIP  pyzmq is not installed here, so the SOCKETS are "
+              "untested.\n        This is the gap that let zmq.TCP_NODELAY "
+              "reach hardware.")
+        return
+
+    import pi_camera_node as P
+    W, H = 64, 48
+    src = P.FakeSource(W, H, 30)
+    port = 5590
+    pub = CL.Publisher(f"tcp://127.0.0.1:{port}")
+    sub = CL.Subscriber(f"tcp://127.0.0.1:{port}", keep_raw=True)
+    check("a Publisher and a Subscriber open without raising",
+          pub is not None and sub is not None,
+          "the whole first bring-up attempt died on this line")
+    try:
+        colour, depth, t_ns = src.read()
+        got = None
+        # PUB/SUB drops anything sent before the subscriber has connected, so
+        # a single send is a coin flip. Retrying is the correct shape for the
+        # test AND for any real producer: this is a broadcast, not a queue.
+        for _ in range(40):
+            pub.send(CL.encode_frame(7, colour, depth, src.intrinsics,
+                                     t_capture_ns=t_ns,
+                                     depth_scale=src.depth_scale))
+            got = sub.recv(timeout_ms=100)
+            if got is not None:
+                break
+        check("a frame published on a real socket is received on one",
+              got is not None)
+        if got is not None:
+            check("and it survives the wire intact: sequence, shape, and "
+                  "depth BIT FOR BIT",
+                  got.seq == 7 and got.shape == (H, W)
+                  and np.array_equal(got.depth_z16, depth))
+            check("the receiver stamps its OWN clock on arrival, so the link "
+                  "latency is measurable at all",
+                  got.t_rx_ns is not None and got.link_latency_s() is not None)
+            check("raw_parts survive the socket, which is what the DGX "
+                  "recording writes",
+                  got.raw_parts is not None and len(got.raw_parts) == 4)
+            check("no frame was malformed", sub.malformed == 0,
+                  f"received {sub.received}, malformed {sub.malformed}")
+    finally:
+        pub.close()
+        sub.close()
+
+
+
 def main():
     print("=" * 74)
     print("COLOUR POINT CLOUD - frames, occlusion, the wire, the recording")
@@ -645,6 +714,7 @@ def main():
     test_end_to_end()
     test_recorder()
     test_boundary()
+    test_zmq_loopback()
     print("\n" + "=" * 74)
     bad = results.count(False)
     print(f"{len(results)} checks, {bad} failed"
