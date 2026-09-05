@@ -11,3 +11,17 @@ venv/
 # Training output. Checkpoints that matter are committed under checkpoints/
 # deliberately; a run's live log directory is not.
 logs/tank_v2/
+
+# CAMERA SESSIONS. Raw RGB-D frames recorded for the offline reconstruction.
+# At the shipping settings - 1280x800, q95, 5 Hz - this is about 127 MB per
+# MINUTE, so a single 15 minute capture is roughly 2 GB. `logs/*.jsonl` is
+# already routed through Git LFS by .gitattributes and CLAUDE.md 26.4 records
+# 1.7 GB of drive logs sitting untracked against a 1 GB free LFS quota, so
+# there is no room for these and no reason to keep them in history: they are
+# reproducible by driving again, and what they produce - the mesh or the splat
+# - is the artifact worth keeping.
+sessions/
+
+# Runtime map output from the console's save command. Nothing under maps/ has
+# ever been tracked (CLAUDE.md 26.4 item 4).
+maps/

@@ -1,0 +1,15 @@
+{
+  "base_x_m": -0.096,
+  "base_y_m": 0.0,
+  "base_z_m": 0.4064,
+  "lever_x_m": 0.0,
+  "lever_y_m": 0.0,
+  "lever_z_m": 0.0,
+  "pan_zero_deg": 0.0,
+  "tilt_zero_deg": 4.63,
+  "calibrated": false,
+  "method": "measure_camera_tilt.py - RANSAC floor-plane fit from the D455's own depth, 10 frames",
+  "measured": "2026-09-05",
+  "residual_m": 0.0035,
+  "notes": "tilt_zero_deg 4.63 down, sd 0.03 over 10 frames. CONTROL: the fitted floor came out 0.4104 m below the lens against 0.4064 assumed, 4 mm, so the plane really is the floor. Cross-check: an iPhone inclinometer on the case read 4 deg, and the same method read 29 deg on the LiDAR against a stored 29.719. NOT IN THIS FILE: a measured ROLL of -3.76 deg (left side down, sd 0.03). CameraMount has no roll term by design - see load_mount's docstring - so that error is currently uncorrected and lands at about 6.6 cm at the frame edges at 3 m. Prefer rotating the camera on its mount until measure_camera_tilt.py reads roll near zero. calibrated stays false: the POSITION is still tape and REALSENSE_PLAN 2.1 wants a board solved at five or six pan/tilt pairs."
+}

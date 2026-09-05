@@ -63,10 +63,13 @@ from stall_watch import Escape, StallWatch
 # being discovered per frame: a missing cv2 would otherwise surface as
 # `malformed` climbing at 30 Hz with nothing anywhere saying why, which is
 # exactly the shape of failure CLAUDE.md 26 spent months not noticing.
-from camera_client import (CameraColourWorker, PoseBuffer,
+from camera_client import (CameraColourWorker, PoseBuffer, Pose6Buffer,
                            DEFAULT_FUSE_HZ as CAMERA_FUSE_HZ,
+                           RECORD_JPEG_QUALITY,
                            LOCAL as CAMERA_LOCAL)
+from camera_link import JPEG_QUALITY as CL_JPEG_QUALITY
 from colour_fusion import load_mount
+from sensor_geom import load_lidar_offset, load_yaw_offset
 from ray_extractor_v2 import (BAND_Z_MAX, BAND_Z_MIN, N_RAYS, RAY_MAX,
                               OccupancyGridV2, LOW_ENABLED_DEFAULT)
 from safety import STATE_OK, SafetyConfig, SafetyLayer
@@ -561,6 +564,13 @@ class TankController:
                     # Stamped with `t_odom`, which is on self._clock - the
                     # same clock camera_client converts the shutter time onto.
                     self.camera.poses.push(self.src.t_odom, x, y, yaw)
+                    # The SAME instant, into the recorder's own buffer. Only
+                    # the offline reconstruction reads this; if the source
+                    # has no 6 DOF pose the buffer simply stays empty and
+                    # every recorded frame says `pose6_levelled: null`.
+                    p6 = getattr(self.src, "pose6", None)
+                    if p6 is not None and self.camera.poses6 is not None:
+                        self.camera.poses6.push(self.src.t_odom, p6[:3], p6[3:])
 
                 cloud = self.src.take_cloud()
                 self._stage["grid"] = self._stage["rays"] = 0.0
@@ -1725,7 +1735,7 @@ def robot_caps() -> Dict[str, Any]:
 
 # -- the camera, which is optional and lives on another machine -------------
 
-def build_camera_worker(a, cloud_map, log):
+def build_camera_worker(a, cloud_map, log, src=None):
     """The colour worker, or None with a reason printed. Never raises.
 
     THE NODE MUST STILL DRIVE WITH NO CAMERA. Every failure here - no
@@ -1765,6 +1775,17 @@ def build_camera_worker(a, cloud_map, log):
     # fusion used another if the file changed between the two calls, and the
     # recording exists so the DGX can redo the fusion offline.
     mount = load_mount()
+    # HOW the frames are taken, for a directly attached camera. Parsed HERE so
+    # a bad key fails at startup with the offending name, rather than inside
+    # the camera thread where it would be one log line among thousands.
+    capture = None
+    if a.camera == CAMERA_LOCAL and a.camera_capture:
+        import pi_camera_node as _P
+        try:
+            capture = _P.capture_from_string(a.camera_capture)
+        except Exception as e:
+            log(f"CAMERA    : bad --camera-capture: {e}. Camera OFF.")
+            return None
     rec = None
     if a.camera_record:
         from camera_session import SessionRecorder
@@ -1776,7 +1797,34 @@ def build_camera_worker(a, cloud_map, log):
                                     "cloud_voxel_m": a.cloud_voxel,
                                     "endpoint": a.camera,
                                     "clock_offset_ms": a.clock_offset_ms,
-                                    "mount": mount.as_dict()})
+                                    "mount": mount.as_dict(),
+                                    # THE CALIBRATIONS THE SESSION CANNOT BE
+                                    # READ WITHOUT. `mount` alone is not
+                                    # enough: turning `pose6_levelled` into a
+                                    # chassis pose needs the lidar offset, and
+                                    # the yaw alignment is already folded into
+                                    # that quaternion so an offline pass has to
+                                    # know NOT to apply it again. Recording
+                                    # them here means a session is readable
+                                    # against the numbers it was TAKEN with
+                                    # rather than against whatever the JSON
+                                    # files happen to say later - CLAUDE.md
+                                    # 27.5's "record the inputs" rule, which
+                                    # had a gap in it exactly here.
+                                    "lidar_offset_m": list(load_lidar_offset()),
+                                    "yaw_align_rad": load_yaw_offset(),
+                                    "yaw_align_applied_to_pose6": True,
+                                    # WHICH QUALITY THE COLOUR WAS KEPT AT,
+                                    # because it differs by topology and an
+                                    # offline pass should not have to guess
+                                    # from the file sizes. A local camera is
+                                    # re-encoded here at q95 (no link to fit),
+                                    # while a networked one arrives already at
+                                    # the wire's q85 and is stored unchanged.
+                                    "colour_jpeg_quality":
+                                        (RECORD_JPEG_QUALITY
+                                         if a.camera == CAMERA_LOCAL
+                                         else CL_JPEG_QUALITY)})
         try:
             rec.open()
         except OSError as e:
@@ -1789,12 +1837,28 @@ def build_camera_worker(a, cloud_map, log):
     # default, and that default is monotonic too. A sim_server run passes a
     # different clock to the controller and does not run a camera. CLAUDE.md
     # 15.4 is what happens when those two drift apart.
+    # THE DATUM FOR pose6's z. `src.floor` is refitted every scan, so this
+    # reads it at record time rather than capturing a value now - a plane
+    # sampled at startup would be wrong within seconds and would look right.
+    # `getattr` because a source without a tracked floor (--floor-z pinned,
+    # or sim_server) is a legitimate configuration, not a fault: the row then
+    # says `floor_plane: null` and an offline pass knows to use --z-mode floor.
+    def floor_source():
+        fp = getattr(src, "floor", None)
+        if fp is None or not fp.ready:
+            return None
+        return (fp.a, fp.b, fp.c)
+
     w = CameraColourWorker(cloud_map, PoseBuffer(),
-                           endpoint=a.camera,
+                           endpoint=a.camera, capture=capture,
                            mount=mount,
                            clock_offset_ns=int(a.clock_offset_ms * 1e6),
                            fuse_hz=a.camera_fuse_hz,
-                           recorder=rec, log=log)
+                           # Built ALWAYS, filled only when the source has a
+                           # 6 DOF estimate. An empty buffer records null,
+                           # which is the honest answer under sim_server.
+                           recorder=rec, poses6=Pose6Buffer(),
+                           floor_source=floor_source, log=log)
     try:
         w.start()
     except Exception as e:
@@ -2189,6 +2253,16 @@ def main() -> int:
                          "Separate from --camera-fuse-hz on purpose: colour "
                          "wants every frame, reconstruction wants coverage "
                          "and gains little from near-duplicates.")
+    ap.add_argument("--camera-capture", default="",
+                    help="how a DIRECTLY ATTACHED camera takes its frames, as "
+                         "key=value pairs: "
+                         "width=1280,height=800,lock=1,sharpness=1. "
+                         "lock freezes exposure and white balance after auto "
+                         "settles, which a reconstruction needs because "
+                         "auto-exposure drift is explained away as floaters. "
+                         "An unknown key is refused rather than ignored. "
+                         "Ignored on the network path, where the camera is on "
+                         "the other machine.")
     ap.add_argument("--camera-fuse-hz", type=float, default=CAMERA_FUSE_HZ,
                     help=f"how often a frame may colour (default "
                          f"{CAMERA_FUSE_HZ}). The wire cost is per COLOURED "
@@ -2327,7 +2401,7 @@ def main() -> int:
     logger = StepLogger(a.log_dir,
                         name=time.strftime("drive_v3_%Y-%m-%d_%H-%M-%S.jsonl"))
     cloud_map = None if a.no_cloud else CloudMap(res=a.cloud_voxel)
-    camera = build_camera_worker(a, cloud_map, log)
+    camera = build_camera_worker(a, cloud_map, log, src)
     ctl = TankController(src, actuator, policy, config=cfg, world=world,
                          low_channel=a.low_channel, cloud_map=cloud_map,
                          camera=camera,

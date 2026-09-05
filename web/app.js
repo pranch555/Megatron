@@ -74,6 +74,10 @@ const S = {
   cloud: null,          // the LIVE cloud, the one the robot is building NOW
   cloudBuilt: null,     // the BUILT cloud: made offline, imported later
   cloudSrc: 'live',     // which of the two the 3-D view is showing
+  // The SPLAT reconstruction, which is a different artifact from the point
+  // cloud rather than a third source of it: built offline, photorealistic,
+  // and never drawn at the same time as the points.
+  splatOn: false,
   cloudStat: null,      // the ROBOT's CloudMap counters, off the state channel
   // The camera colour worker's counters, off the same channel and for the
   // same reason: a camera that has stopped sending frames sends nothing, and
@@ -1086,15 +1090,33 @@ function m4Mul(a, b) {
  * voxel, and a fixed 200 m far plane throws the room away when it is 300 m
  * out. Both are ends of the range this camera now reaches. The ratio stays
  * around 4000:1 at every distance, which is what the depth buffer wants. */
-function camMVP() {
+/* The camera, as its two halves.
+ *
+ * The splat renderer needs the VIEW matrix on its own: projecting a gaussian's
+ * covariance is a linearisation about a point in VIEW space, and the MVP has
+ * already thrown that frame away. So the pair is built here, once, and camMVP
+ * is their product rather than a second derivation.
+ *
+ * A viewer with two cameras that almost agree is CLAUDE.md 13.7 item 4 - the
+ * frontend that hard-coded its own ray angles and drew, entirely normally,
+ * where the robot had never looked. `Splat.checkMatrices` asserts at runtime
+ * that the pair handed over still multiplies out to this. */
+function camViewProj() {
   const b = camBasis();
   const near = clamp(cam.dist * 0.01, 0.004, 1.0);
   const far = cam.dist * 20 + 200;
-  const proj = m4Perspective(cam.fov, Math.max(W, 1) / Math.max(H, 1),
-                             near, far);
-  // The basis's own up, not world +Z, so a rolled camera rolls and a camera
-  // looking straight down still has a defined right vector.
-  return m4Mul(proj, m4LookAt(b.eye, [cam.tx, cam.ty, cam.tz], b.u));
+  return {
+    b,
+    // The basis's own up, not world +Z, so a rolled camera rolls and a camera
+    // looking straight down still has a defined right vector.
+    view: m4LookAt(b.eye, [cam.tx, cam.ty, cam.tz], b.u),
+    proj: m4Perspective(cam.fov, Math.max(W, 1) / Math.max(H, 1), near, far),
+  };
+}
+
+function camMVP() {
+  const vp = camViewProj();
+  return m4Mul(vp.proj, vp.view);
 }
 
 /* World point -> screen pixels, or null if it is behind the camera. Every
@@ -1236,6 +1258,19 @@ void main() {
 }`;
 
 let gl = null, glProg = null, glFailed = '';
+
+/* The splat viewer, made on first use and not before. `splat.js` is inert
+ * until `create` is called, so a console that never opens a reconstruction
+ * pays nothing - no second WebGL context, no worker, no buffers. */
+const splatCanvas = $('splat-canvas');
+let splat = null, splatChecked = false;
+
+function splatViewer() {
+  if (!splat && typeof Splat !== 'undefined' && splatCanvas) {
+    splat = Splat.create(splatCanvas, { ceil: cam.ceil });
+  }
+  return splat;
+}
 const glLoc = {};
 
 /* One pair of buffers PER SOURCE. The live cloud and a built one are
@@ -1436,11 +1471,33 @@ function drawCloudGL(mvp) {
 function drawCloudScene() {
   const st = S.state;
   if (cam.follow && st && st.pose) { cam.tx = st.pose.x; cam.ty = st.pose.y; }
-  const mvp = camMVP();
-  drawCloudGL(mvp);
+  const vp = camViewProj();
+  const mvp = m4Mul(vp.proj, vp.view);
+  const sv = S.splatOn ? splatViewer() : null;
+  if (sv) {
+    sv.setCeil(cam.ceil);
+    sv.draw({ view: vp.view, proj: vp.proj, fwd: vp.b.f, eye: vp.b.eye,
+              fov: cam.fov,
+              viewport: [splatCanvas.width, splatCanvas.height] });
+    // ONCE per session. Proves the pair handed to the splat renderer really
+    // does multiply out to the matrix the point shader uses, rather than
+    // trusting that it does. 128 multiplies, and it is the whole defence
+    // against this view growing a second camera that almost agrees.
+    if (!splatChecked) {
+      splatChecked = true;
+      const r = sv.checkMatrices(vp.view, vp.proj, mvp);
+      if (!r.ok) toast('the splat camera disagrees with the map camera', 'bad');
+    }
+  } else if (!S.splatOn) {
+    drawCloudGL(mvp);
+  }
 
   ctx.clearRect(0, 0, W, H);
-  if (!gl) {
+  // The early return is about the POINT renderer. A browser can legitimately
+  // have WebGL2 for the splats and no usable WebGL1 path here, and hiding the
+  // reconstruction behind a message about a different renderer would read as
+  // the splat view being broken.
+  if (!gl && !S.splatOn) {
     cloudMessage(glFailed || 'starting the 3D view...');
     return;
   }
@@ -1454,7 +1511,14 @@ function drawCloudScene() {
   drawCrop();
   const cc = S.caps.cloud || {};
   const shown = curCloud();
-  if (S.cloudSrc === 'built' && (!shown || !shown.n)) {
+  if (S.splatOn) {
+    // The splat renderer explains its own refusals - no file, no WebGL2, a
+    // truncated PLY - and returns '' when it is genuinely drawing. Silence
+    // and failure must not look the same (CLAUDE.md 26.1).
+    const msg = sv ? sv.statusText()
+                   : 'splat.js did not load, so there is no reconstruction view';
+    if (msg) cloudMessage(msg);
+  } else if (S.cloudSrc === 'built' && (!shown || !shown.n)) {
     // The built map is a real thing the console can show and this robot does
     // not have one. Say which, rather than leaving an empty view that reads
     // identically to a LiDAR that has stopped publishing.
@@ -2040,7 +2104,10 @@ function setViewMode(mode) {
     S.crop.pending = null;
     $('cutbar').hidden = true;
   }
-  cloudCanvas.hidden = !on;
+  cloudCanvas.hidden = !on || S.splatOn;
+  // Leaving for the map view hides BOTH canvases. The splat one is not
+  // covered by `cloudCanvas.hidden` and would otherwise sit over the map.
+  if (splatCanvas) splatCanvas.hidden = !on || !S.splatOn;
   $('cloud-bar').hidden = !on;
   $('view-map').classList.toggle('seg-on', !on);
   $('view-cloud').classList.toggle('seg-on', on);
@@ -2087,6 +2154,10 @@ function resize() {
 
   // The GL canvas backs the same CSS box. It takes no 2-D transform: the
   // shader works in device pixels and the projection carries the aspect.
+  if (splatCanvas) {
+    splatCanvas.width = Math.round(W * dpr);
+    splatCanvas.height = Math.round(H * dpr);
+  }
   if (cloudCanvas) {
     cloudCanvas.width = Math.round(W * dpr);
     cloudCanvas.height = Math.round(H * dpr);
@@ -3221,6 +3292,51 @@ $('cloud-colour-chip').onclick = () => {
   const i = CLOUD_COLOUR_MODES.indexOf(cam.colour);
   paintCloudColour(CLOUD_COLOUR_MODES[(i + 1) % CLOUD_COLOUR_MODES.length]);
 };
+$('cloud-splat').addEventListener('click', () => {
+  S.splatOn = !S.splatOn;
+  if (splatCanvas) splatCanvas.hidden = !S.splatOn;
+  cloudCanvas.hidden = S.splatOn || S.viewMode !== 'cloud';
+  $('cloud-splat').classList.toggle('seg-on', S.splatOn);
+  $('cloud-splat').setAttribute('aria-pressed', String(S.splatOn));
+  // The height key names what the POINT colour means, and it means nothing
+  // over a photograph. CLAUDE.md 27.6h's lesson in miniature: a legend that
+  // keeps claiming "height above the floor" over true colour is a view that
+  // looks entirely normal while labelling itself wrong.
+  const key = $('cloud-legend');
+  if (key) key.hidden = S.splatOn;
+  const v = splatViewer();
+  if (S.splatOn && !v) {
+    toast('splat.js did not load', 'bad');
+  } else if (S.splatOn && !v.status().n) {
+    // Offer the picker rather than showing an empty view and waiting to be
+    // asked what went wrong.
+    $('splat-file').click();
+  }
+});
+
+$('splat-file').addEventListener('change', async (e) => {
+  const f = e.target.files && e.target.files[0];
+  if (!f) return;
+  const v = splatViewer();
+  if (!v) { toast('splat.js did not load', 'bad'); return; }
+  v.setLoading('Reading ' + f.name + '...');
+  try {
+    const buf = await f.arrayBuffer();
+    // 'identity' because session_to_colmap.py writes its world in the ODOM
+    // frame, which is the frame this whole view is already in.
+    const d = Splat.parsePly(buf, { axis: 'identity' });
+    v.setData(d, { name: f.name,
+                   when: new Date(f.lastModified).toLocaleString() });
+    toast(d.n.toLocaleString() + ' gaussians', 'good');
+  } catch (err) {
+    v.setLoading('');
+    toast(String(err && err.message).slice(0, 140), 'bad');
+  } finally {
+    // Let the SAME file be picked again after a retrain overwrites it.
+    e.target.value = '';
+  }
+});
+
 $('cloud-src').onclick = () => {
   setCloudSource(S.cloudSrc === 'live' ? 'built' : 'live');
 };

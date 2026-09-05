@@ -50,6 +50,57 @@ def yaw_from_matrix(R) -> float:
     return math.atan2(R[1, 0], R[0, 0])
 
 
+def matrix_to_quat(R):
+    """Quaternion (x, y, z, w) from a rotation matrix - `quat_to_matrix`'s
+    inverse, in the same convention.
+
+    WHY THIS EXISTS. `yaw_from_matrix` is the lossy read that every part of
+    the DRIVING stack wants: the policy reasons in the plane and z, roll and
+    pitch are sub-voxel on a flat floor. An offline RECONSTRUCTION wants the
+    opposite - it needs the whole orientation, because a couple of degrees of
+    unmodelled pitch is enough to smear a photorealistic fit into floaters,
+    and it cannot be recovered from a session that only stored yaw.
+
+    THE BRANCH IS NOT OPTIONAL, and it is why this is not three lines. The
+    naive form divides by `w`, which goes to zero at a 180 degree rotation
+    and turns a perfectly ordinary pose into a NaN that then propagates into
+    every frame downstream. Shepperd's method picks whichever of the four
+    components is largest - guaranteed at least 0.5 - so the divisor can
+    never approach zero. The tank passes through 180 degrees on any turn, so
+    this is a case the robot reaches routinely rather than a corner.
+    """
+    R = np.asarray(R, dtype=np.float64)
+    t = float(R[0, 0] + R[1, 1] + R[2, 2])
+    if t > 0.0:
+        s = math.sqrt(t + 1.0) * 2.0
+        w = 0.25 * s
+        x = (R[2, 1] - R[1, 2]) / s
+        y = (R[0, 2] - R[2, 0]) / s
+        z = (R[1, 0] - R[0, 1]) / s
+    elif R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
+        s = math.sqrt(1.0 + R[0, 0] - R[1, 1] - R[2, 2]) * 2.0
+        w = (R[2, 1] - R[1, 2]) / s
+        x = 0.25 * s
+        y = (R[0, 1] + R[1, 0]) / s
+        z = (R[0, 2] + R[2, 0]) / s
+    elif R[1, 1] > R[2, 2]:
+        s = math.sqrt(1.0 + R[1, 1] - R[0, 0] - R[2, 2]) * 2.0
+        w = (R[0, 2] - R[2, 0]) / s
+        x = (R[0, 1] + R[1, 0]) / s
+        y = 0.25 * s
+        z = (R[1, 2] + R[2, 1]) / s
+    else:
+        s = math.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1]) * 2.0
+        w = (R[1, 0] - R[0, 1]) / s
+        x = (R[0, 2] + R[2, 0]) / s
+        y = (R[1, 2] + R[2, 1]) / s
+        z = 0.25 * s
+    n = math.sqrt(x * x + y * y + z * z + w * w)
+    if n == 0.0:
+        return (0.0, 0.0, 0.0, 1.0)
+    return (x / n, y / n, z / n, w / n)
+
+
 LEVEL_CALIB_PATH = "tank_level_calib.json"
 LIDAR_OFFSET_PATH = "tank_lidar_offset.json"
 YAW_ALIGN_PATH = "tank_yaw_align.json"

@@ -68,6 +68,11 @@
          quarter of a million points is what GL is for, and keeping it
          separate means the map view costs exactly what it always did: in Map
          view this canvas is hidden and never drawn. -->
+    <!-- The splat reconstruction renders on its own WebGL2 canvas, in the
+         same slot as the point cloud and never at the same time. A canvas can
+         hold only ONE context type and #cloud-canvas already holds a WebGL1
+         one, so this cannot share it. -->
+    <canvas id="splat-canvas" aria-hidden="true" hidden></canvas>
     <canvas id="cloud-canvas" aria-hidden="true" hidden></canvas>
     <canvas id="map-canvas" tabindex="0"
             aria-label="Top-down map of the room. Click or tap a spot to choose a goal."></canvas>
@@ -135,6 +140,13 @@
            screen has to be stated rather than inferred from how it looks. -->
       <button id="cloud-src" class="chip" type="button"
               aria-pressed="false">Live</button>
+      <!-- WHICH THING YOU ARE LOOKING AT. The point cloud is the robot's own
+           instrument; the splat is an offline photorealistic reconstruction
+           of the same room. They are two different artifacts and only one is
+           on screen at a time, so it is stated rather than inferred. -->
+      <button id="cloud-splat" class="chip" type="button"
+              aria-pressed="false">Splat</button>
+      <input id="splat-file" type="file" accept=".ply" hidden>
       <!-- Height ramp / camera colour / one flat grey. The ramp is the better
            instrument for reading shape, camera colour is what identifies an
            object, and the operator wants both without leaving the view. -->
@@ -371,6 +383,7 @@
 
 <div id="toasts" class="toasts" role="log" aria-live="polite"></div>
 
+<script src="splat.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

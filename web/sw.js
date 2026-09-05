@@ -6,8 +6,8 @@
  * CACHE_VERSION whenever the shell changes, or a phone keeps an old app.js
  * against a new snapshot schema.
  */
-const CACHE_VERSION = 'tank-console-v3-5';
-const SHELL = ['./', 'index.html', 'style.css', 'app.js',
+const CACHE_VERSION = 'tank-console-v3-6';
+const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'splat.js',
                'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', (e) => {
@@ -27,6 +27,13 @@ self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET' || url.pathname.startsWith('/api')
       || url.pathname.startsWith('/ws')) return;
+  // NEVER cache a reconstruction. The handler below caches every successful
+  // GET, and a .ply is hundreds of megabytes: putting one through it either
+  // blows the browser's storage quota or evicts the shell to make room, which
+  // turns "I looked at a big room once" into "the console no longer opens
+  // offline". The shell is a few hundred kB and is the whole point of this
+  // worker; a reconstruction is bulk data and belongs nowhere near it.
+  if (url.pathname.endsWith('.ply')) return;
   // Network first, so a redeployed console is picked up on the next load and
   // the cache is only ever the fallback.
   e.respondWith(

@@ -36,7 +36,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import camera_link as CL
 import colour_fusion as CF
-from camera_client import MAX_POSE_GAP_S, PoseBuffer
+from camera_client import MAX_POSE_GAP_S, Pose6Buffer, PoseBuffer
 from camera_session import SessionRecorder
 from cloud_map import CloudMap
 from colour_fusion import (CameraMount, Intrinsics, camera_to_odom, fuse_frame,
@@ -798,8 +798,21 @@ def test_local_camera_path():
     colour, depth, t_ns = src.read()
 
     # The two frames differ ONLY in whether the bytes came with them.
+    #
+    # `t_pi_ns` is passed EXPLICITLY, and omitting it is what made the drift
+    # check below fail on every machine it was ever run on. `encode_frame`
+    # defaults that field to `time_ns()` at encode, so a `net` frame built
+    # without it carries the wall clock of its own construction while `loc`
+    # carries the capture stamp - measured 18.7 us apart on the Jetson. The
+    # check is named "the row schema does not drift" and compares VALUES, so
+    # a legitimately different clock reading fails it as though the local
+    # recording path were writing a different field set. Pinning both to the
+    # same instant leaves TOPOLOGY as the only difference, which is what the
+    # check exists to test, and a local frame writing null where the network
+    # one writes a number still fails it.
     net = CL.decode_frame(
         CL.encode_frame(3, colour, depth, src.intrinsics, t_capture_ns=t_ns,
+                        t_pi_ns=t_ns,
                         depth_scale=src.depth_scale, meta={"source": "d455"}),
         t_rx_ns=t_ns, keep_raw=True)
     loc = CL.Frame(seq=3, t_capture_ns=t_ns, t_pi_ns=t_ns,
@@ -931,6 +944,232 @@ def test_no_reset_churn():
           "tidy", DEAD_COMPACT_FRAC >= 0.25)
 
 
+
+# --------------------------------------------------------------------------
+# 16. the FULL pose, which only the recorder reads
+#
+# The live colour fusion is happy with (x, y, yaw): on a flat floor the
+# discarded z, roll and pitch are sub-voxel against a 4 cm grid. An offline
+# photorealistic reconstruction is not - a couple of degrees of unmodelled
+# pitch smears surfaces into floaters, and it reads as the technique failing
+# rather than as the poses being wrong.
+#
+# THE PROPERTY THAT MAKES THIS URGENT RATHER THAN NICE: it is not recoverable
+# afterwards. A session recorded without roll, pitch and z has lost them for
+# good, so this has to be right BEFORE a capture, and there is no drive log
+# that can tell you it was wrong.
+# --------------------------------------------------------------------------
+
+def test_pose6():
+    print("\n16. the full 6 DOF pose, for the offline reconstruction")
+    from sensor_geom import matrix_to_quat, quat_to_matrix
+
+    rng = np.random.default_rng(7)
+    worst = 0.0
+    for _ in range(2000):
+        q = rng.normal(size=4)
+        q /= np.linalg.norm(q)
+        R = quat_to_matrix(*q)
+        worst = max(worst, float(np.abs(
+            quat_to_matrix(*matrix_to_quat(R)) - R).max()))
+    check("matrix_to_quat inverts quat_to_matrix over random rotations",
+          worst < 1e-12, f"worst |R - roundtrip(R)| {worst:.2e}")
+
+    # THE BRANCH, and it is the case the tank reaches on every U-turn. The
+    # naive form divides by w, which is 0 at 180 degrees; a NaN here would
+    # propagate into every recorded frame and be found in a training run.
+    bad = []
+    for name, q in (("180 about Z, a U-turn", (0, 0, 1, 0)),
+                    ("180 about X", (1, 0, 0, 0)),
+                    ("180 about Y", (0, 1, 0, 0))):
+        R = quat_to_matrix(*q)
+        got = matrix_to_quat(R)
+        if (not all(np.isfinite(got))
+                or np.abs(quat_to_matrix(*got) - R).max() > 1e-12):
+            bad.append(name)
+    check("and it survives all three 180 degree rotations, where the naive "
+          "w-division produces NaN", not bad, f"failed: {bad}")
+
+    # -- the buffer ---------------------------------------------------------
+    b = Pose6Buffer(size=8)
+    check("an empty buffer brackets nothing rather than guessing",
+          b.at(0.5) is None)
+    b.push(0.0, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
+    check("and one sample is still not a bracket", b.at(0.0) is None)
+
+    b = Pose6Buffer(size=64)
+    for i in range(10):
+        t = i * 0.025                       # FAST-LIO's measured 40 Hz
+        yaw = i * 0.10
+        b.push(t, (i * 0.1, 2.0, 0.35 + 0.01 * i),
+               (0.0, 0.0, math.sin(yaw / 2), math.cos(yaw / 2)))
+    got = b.at(0.0125)                      # exactly between samples 0 and 1
+    check("position interpolates linearly, INCLUDING z - the component the "
+          "3 DOF path throws away", got is not None
+          and abs(got[0] - 0.05) < 1e-9 and abs(got[2] - 0.355) < 1e-9,
+          f"z {got[2]:.4f}, want 0.3550")
+    yaw_mid = math.atan2(2 * got[6] * got[5], 1 - 2 * got[5] ** 2)
+    check("and orientation interpolates to the midpoint rotation",
+          abs(yaw_mid - 0.05) < 1e-6, f"{yaw_mid:.6f} rad, want 0.050000")
+
+    check("it refuses to extrapolate past its own evidence, both ends",
+          b.at(-0.01) is None and b.at(1.0) is None)
+
+    g = Pose6Buffer(size=8)
+    g.push(0.0, (0, 0, 0), (0, 0, 0, 1))
+    g.push(MAX_POSE_GAP_S * 3, (1, 0, 0), (0, 0, 0, 1))
+    check("and refuses across a gap wider than MAX_POSE_GAP_S rather than "
+          "interpolating over a dropout",
+          g.at(MAX_POSE_GAP_S * 1.5) is None)
+
+    # -- THE ONE THAT IS NOT A COPY OF PoseBuffer ---------------------------
+    #
+    # q and -q are the SAME rotation, and FAST-LIO is free to emit either.
+    # Lerping across a sign flip without aligning first goes the long way
+    # round the sphere: the midpoint of two nearly identical rotations comes
+    # out as something ~180 degrees away, which places one frame's colour on
+    # the opposite wall. This is PoseBuffer's sin/cos argument one dimension
+    # up, and it is the reason this class exists rather than four more arrays.
+    a_ang, b_ang = 0.20, 0.30
+    qa = np.array([0.0, 0.0, math.sin(a_ang / 2), math.cos(a_ang / 2)])
+    qb = np.array([0.0, 0.0, math.sin(b_ang / 2), math.cos(b_ang / 2)])
+    f = Pose6Buffer(size=8)
+    f.push(0.0, (0, 0, 0), qa)
+    f.push(0.02, (0, 0, 0), -qb)            # same rotation, opposite sign
+    got = f.at(0.01)
+    yaw = math.atan2(2 * got[6] * got[5], 1 - 2 * got[5] ** 2)
+    check("a SIGN-FLIPPED neighbour still interpolates the short way - the "
+          "bug here puts one frame's colour on the opposite wall",
+          abs(abs(yaw) - 0.25) < 1e-6, f"{yaw:+.6f} rad, want +0.250000")
+
+    # -- THE INVARIANT THE _record COMMENT CLAIMS ---------------------------
+    #
+    # `pose6_levelled` and `pose_xy_yaw` are built from ONE odom sample, so
+    # they must agree in the plane exactly rather than approximately. They
+    # did not: `_odom` publishes `yaw + yaw_off` (the -5.33 deg LiDAR mount
+    # yaw, CLAUDE.md 11.3 defect 4) and the first version of pose6 stored the
+    # UNCORRECTED matrix, leaving the two 5.33 deg apart. An offline pass
+    # following the comment literally would have built a room rotated 5.33
+    # deg from every drive log, which looks like a bad calibration rather
+    # than like a bug. This asserts the claim instead of trusting it.
+    import control_node_v2 as CN2
+    from sensor_geom import quat_to_matrix, yaw_from_matrix
+
+    class _Stub:
+        pass
+
+    def _msg(px, py, pz, q):
+        m, m.pose, m.twist = _Stub(), _Stub(), _Stub()
+        m.pose.pose, m.twist.twist = _Stub(), _Stub()
+        m.pose.pose.position, m.pose.pose.orientation = _Stub(), _Stub()
+        m.pose.pose.position.x = px
+        m.pose.pose.position.y = py
+        m.pose.pose.position.z = pz
+        (m.pose.pose.orientation.x, m.pose.pose.orientation.y,
+         m.pose.pose.orientation.z, m.pose.pose.orientation.w) = q
+        m.twist.twist.linear, m.twist.twist.angular = _Stub(), _Stub()
+        m.twist.twist.linear.x = m.twist.twist.linear.y = 0.0
+        m.twist.twist.angular.z = 0.0
+        return m
+
+    worst = 0.0
+    rng2 = np.random.default_rng(11)
+    for yaw_off in (0.0, math.radians(-5.33), math.radians(30.0)):
+        st = _Stub()
+        # A non-identity level rotation, so the R M R.T composition is
+        # actually exercised rather than collapsing to the identity.
+        tilt = math.radians(29.7)
+        st.R = np.array([[math.cos(tilt), 0.0, math.sin(tilt)],
+                         [0.0, 1.0, 0.0],
+                         [-math.sin(tilt), 0.0, math.cos(tilt)]])
+        st.off = (0.0575, 0.0)
+        st.yaw_off = yaw_off
+        st.floor = None
+        for _ in range(40):
+            q = rng2.normal(size=4)
+            q /= np.linalg.norm(q)
+            CN2.Ros2SourceV2._odom(st, _msg(*rng2.normal(size=3), q))
+            got = yaw_from_matrix(quat_to_matrix(*st.pose6[3:]))
+            d = abs(math.atan2(math.sin(got - st.pose[2]),
+                               math.cos(got - st.pose[2])))
+            worst = max(worst, d)
+    check("pose6's orientation and pose_xy_yaw's yaw agree EXACTLY, so the "
+          "yaw alignment is applied once and only once",
+          worst < 1e-12, f"worst disagreement {math.degrees(worst):.2e} deg "
+                         f"across 3 yaw offsets x 40 random orientations")
+
+    # -- the recorded row ---------------------------------------------------
+    from camera_client import CameraColourWorker
+    import pi_camera_node as P
+    import json
+
+    src = P.FakeSource(64, 48, 30)
+    colour, depth, t_ns = src.read()
+    frame = CL.Frame(seq=0, t_capture_ns=t_ns, t_pi_ns=t_ns,
+                     intrinsics=dict(src.intrinsics),
+                     depth_scale=src.depth_scale, colour_bgr=colour,
+                     depth_z16=depth, t_rx_ns=t_ns, raw_parts=None, meta={})
+    root = tempfile.mkdtemp(prefix="pose6-")
+    try:
+        rows = {}
+        for tag, p6 in (("with", f), ("without", None)):
+            rec = SessionRecorder(os.path.join(root, tag), record_hz=0.0)
+            rec.open()
+            w = CameraColourWorker(CloudMap(res=0.04), PoseBuffer(), poses6=p6,
+                                   recorder=rec)
+            w._record(frame, (1.0, 2.0, 0.5), 0.004, 0.01)
+            rec.close()
+            rows[tag] = json.loads(
+                open(os.path.join(rec.root, "frames.jsonl")).readline())
+
+        # A floor plane that IS available must reach the row, and a
+        # floor_source that RAISES must cost the frame nothing: a recorder
+        # taking the camera thread down over a datum it can do without is a
+        # worse failure than the missing datum itself.
+        fl = SessionRecorder(os.path.join(root, "floor"), record_hz=0.0)
+        fl.open()
+        CameraColourWorker(CloudMap(res=0.04), PoseBuffer(), recorder=fl,
+                           floor_source=lambda: (0.01, -0.02, -0.2490)
+                           )._record(frame, (1.0, 2.0, 0.5), 0.004, 0.01)
+        CameraColourWorker(
+            CloudMap(res=0.04), PoseBuffer(), recorder=fl,
+            floor_source=lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+        )._record(frame, (1.0, 2.0, 0.5), 0.004, 0.01)
+        fl.close()
+        flrows = [json.loads(x) for x in
+                  open(os.path.join(fl.root, "frames.jsonl"))]
+        check("a recorded frame carries the full pose when one is available",
+              isinstance(rows["with"].get("pose6_levelled"), list)
+              and len(rows["with"]["pose6_levelled"]) == 7,
+              str(rows["with"].get("pose6_levelled")))
+        # NULL, not absent. A missing key and a key absent for a reason read
+        # identically to an offline pass, and only one of them is a fault.
+        check("and writes it as NULL rather than omitting the key when there "
+              "is no 6 DOF estimate, so a session can say which it was",
+              "pose6_levelled" in rows["without"]
+              and rows["without"]["pose6_levelled"] is None)
+        check("the FLOOR PLANE rides every row, which is what makes pose6's z "
+              "mean anything at all - it is on FAST-LIO's origin while the "
+              "cloud is on a plane refitted every scan",
+              "floor_plane" in rows["with"]
+              and rows["with"]["floor_plane"] is None)
+        check("a fitted plane reaches the row, so z_above_floor = pose6_z - "
+              "(a*x + b*y + c) is computable offline",
+              flrows[0]["floor_plane"] == [0.01, -0.02, -0.249],
+              str(flrows[0]["floor_plane"]))
+        check("and a floor_source that RAISES costs the frame nothing: the "
+              "row is still written, with a null datum",
+              len(flrows) == 2 and flrows[1]["floor_plane"] is None
+              and bool(flrows[1]["colour"]))
+        check("the two rows differ ONLY in that field, so nothing else on the "
+              "recording path depends on having a 6 DOF pose",
+              {k for k in set(rows["with"]) | set(rows["without"])
+               if rows["with"].get(k) != rows["without"].get(k)}
+              == {"pose6_levelled"})
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     print("=" * 74)
     print("COLOUR POINT CLOUD - frames, occlusion, the wire, the recording")
@@ -950,6 +1189,7 @@ def main():
     test_clock_skew()
     test_local_camera_path()
     test_no_reset_churn()
+    test_pose6()
     print("\n" + "=" * 74)
     bad = results.count(False)
     print(f"{len(results)} checks, {bad} failed"

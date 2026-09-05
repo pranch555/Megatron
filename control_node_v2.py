@@ -58,7 +58,8 @@ from safety import SafetyConfig, SafetyLayer
 from startup_scan import PivotScan
 from sensor_geom import (body_forward_velocity, load_level_rotation,
                          load_lidar_offset, load_yaw_offset, pointcloud2_to_xyz,
-                         quat_to_matrix, yaw_from_matrix)
+                         quat_to_matrix, yaw_from_matrix,
+                         matrix_to_quat)
 from step_logger import StepLogger
 from tank_runtime_v2 import LOOKAHEADS_M, TankPolicyV2, cmd_to_wheels
 
@@ -176,6 +177,7 @@ class Ros2SourceV2:
         self.floor = FloorPlane() if floor_z is None else None
 
         self.pose = None
+        self.pose6 = None               # full 6 DOF, for the recorder only
         self.twist = None
         self.sensor_z = None
         self._cloud = None
@@ -192,7 +194,37 @@ class Ros2SourceV2:
         # the floor is always LIDAR_HEIGHT_M below this, whatever FAST-LIO's
         # z does, because cloud and odometry drift together.
         self.sensor_z = float(xyz[2])
-        yaw = yaw_from_matrix(self.R @ quat_to_matrix(q.x, q.y, q.z, q.w) @ self.R.T)
+        # R M R.T, not R M, and it is worth knowing why before touching it.
+        # FAST-LIO initialises its world frame on the sensor's own attitude,
+        # so `self.R` is BOTH the FL-world -> levelled rotation AND the
+        # lidar -> chassis one, they are the same mount tilt. Composing
+        # levelled <- FLworld <- lidar <- chassis therefore gives R M R.T, and
+        # what comes out is the CHASSIS orientation rather than the sensor's.
+        Rc = self.R @ quat_to_matrix(q.x, q.y, q.z, q.w) @ self.R.T
+        yaw = yaw_from_matrix(Rc)
+        # THE WHOLE ORIENTATION, kept for the offline reconstruction only.
+        # `yaw_from_matrix` on the line above is the lossy read the policy
+        # wants; roll, pitch and z are sub-voxel on a flat floor and fatal to
+        # a photorealistic fit, and they cannot be recovered from a session
+        # that never stored them. Nothing on the driving path reads this.
+        #
+        # THE YAW ALIGNMENT IS APPLIED HERE AND IT IS NOT OPTIONAL. `Rc` above
+        # is the orientation FAST-LIO reports, which is aligned to the LIDAR;
+        # the LiDAR is mounted -5.33 deg off the tank's forward axis
+        # (CLAUDE.md 11.3 defect 4) and `self.pose` below corrects for it with
+        # `yaw + self.yaw_off`. Storing the uncorrected `Rc` would leave this
+        # field 5.33 deg from the pose the same row's `pose_xy_yaw` carries,
+        # and an offline pass following the comment in `_record` literally
+        # would build a room rotated 5.33 deg from every drive log - a small
+        # enough error to look like a bad calibration rather than a bug.
+        # Pre-multiplying by Rz is exactly additive in yaw, so the corrected
+        # matrix reads back `yaw + yaw_off`, which is `self.pose[2]` exactly.
+        # THE DRIVING PATH IS UNTOUCHED: `yaw` above is still read off the
+        # uncorrected matrix, so `self.pose` is computed as it always was.
+        cy, sy = math.cos(self.yaw_off), math.sin(self.yaw_off)
+        r_align = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]])
+        self.pose6 = (float(xyz[0]), float(xyz[1]), float(xyz[2]),
+                      *matrix_to_quat(r_align @ Rc))
         px, py = self.off
         c, s = math.cos(yaw), math.sin(yaw)
         # FAST-LIO reports the SENSOR pose; the policy reasons about the chassis

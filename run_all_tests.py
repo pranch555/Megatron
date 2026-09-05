@@ -39,6 +39,12 @@ TESTS = [
     ("test_startup_scan.py", "startup pivot scan state machine", []),
     ("test_web_console.py",
      "console boundary: arbiter, config, world map, planner, websocket", []),
+    ("test_session_to_mesh.py",
+     "textured mesh: 6 DOF frame chain, TSDF, known room", []),
+    ("test_session_to_colmap.py",
+     "session -> COLMAP: the 6 DOF pose chain and the world-to-camera flip", []),
+    ("test_splat_viewer.py",
+     "the gaussian splat viewer: PLY decode, covariance projection, sort", []),
     ("test_frontend.py",
      "the browser half: assets, JS syntax, map decoder vs python", []),
     ("test_steering_response.py",
@@ -58,6 +64,9 @@ TESTS = [
     ("test_colour_fusion.py",
      "the colour point cloud: the frame chain, the OCCLUSION test, the "
      "Pi-to-Jetson wire and the DGX recording", []),
+    ("test_camera_capture.py",
+     "D455 capture settings: the exposure UNIT, the latch, the blur ceiling "
+     "and that an empty config writes nothing to the camera", []),
     ("test_box_inspect.py",
      "box faces, the reachability predicate and the inspection tour - every "
      "REJECTION REASON pinned by name", []),

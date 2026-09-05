@@ -2159,8 +2159,8 @@ _seen29 = []
 
 
 class _FakeLocal29:
-    def __init__(self, keep_raw=False):
-        _seen29.append(keep_raw)
+    def __init__(self, keep_raw=False, capture=None):
+        _seen29.append((keep_raw, capture))
 
 
 _real_local29 = _CC.LocalCamera
@@ -2170,11 +2170,43 @@ try:
 finally:
     _CC.LocalCamera = _real_local29
 check("29", "the bench probe can be pointed at a DIRECTLY ATTACHED camera, not only at the Pi",
-      isinstance(_src29, _FakeLocal29) and _seen29 == [False]
+      isinstance(_src29, _FakeLocal29) and _seen29 == [(False, None)]
       and "open_source(" in open(_CC.__file__, encoding="utf-8").read()
       .split("def _probe")[1],
       "both the worker and --probe go through open_source(), so bringing the "
       "camera up needs no ROS, no FAST-LIO and no motors")
+
+_seen29.clear()
+_net29 = []
+
+
+class _FakeSub29:
+    # Stubbed rather than constructed for real: a Subscriber opens a ZeroMQ
+    # socket, and this machine may not even have pyzmq (CLAUDE.md 27.6c). The
+    # question here is which BRANCH was taken and with what, not whether a
+    # socket can be opened.
+    def __init__(self, endpoint, keep_raw=False, **kw):
+        _net29.append(sorted(kw))
+
+
+_real_sub29 = _CC.CL.Subscriber
+_CC.LocalCamera = _FakeLocal29
+_CC.CL.Subscriber = _FakeSub29
+try:
+    _CC.open_source(_CC.LOCAL, capture="CFG")
+    _sub29 = _CC.open_source("tcp://198.51.100.1:5556", capture="CFG")
+finally:
+    _CC.LocalCamera = _real_local29
+    _CC.CL.Subscriber = _real_sub29
+check("29", "and the capture settings REACH that camera rather than being parsed and dropped",
+      _seen29 == [(False, "CFG")],
+      "--camera-capture carries width, height and the exposure lock. A "
+      "reconstruction needs the lock: auto-exposure drift between views is "
+      "explained away by the fit as floaters and haze")
+check("29", "while the NETWORK path ignores them, because that camera is on another machine",
+      isinstance(_sub29, _FakeSub29) and _net29 == [[]],
+      "pi_camera_node owns the capture settings there; silently accepting "
+      "them here would read as configuring a camera this process cannot touch")
 
 # The run total and the last frame share the name `coloured`, and a blind
 # merge let the frame win. A wall that is ALREADY coloured legitimately

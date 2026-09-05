@@ -75,7 +75,7 @@ import math
 import os
 import threading
 import time
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -116,10 +116,32 @@ DEFAULT_FUSE_HZ = 5.0
 MAX_VOXELS_PER_FUSE = 400_000
 
 
+# JPEG quality for a RECORDING taken from a DIRECTLY ATTACHED camera.
+#
+# `camera_link.JPEG_QUALITY` is 85 because the NETWORK path has to fit 74 Mbps
+# down a Wi-Fi link (pi5-jetson-link-plan section 3). A local camera crosses no
+# link at all, so that constraint simply does not apply to it, and the frames
+# a recording keeps are the input to an offline photorealistic reconstruction
+# rather than to a voxel tint. Measured on real frames at 1280x720:
+#
+#     q85    225.7 kB    PSNR 36.36 dB
+#     q95    422.7 kB    PSNR 40.65 dB
+#     PNG   1670   kB    lossless, but 145-214 ms to encode
+#
+# PNG is out: that encode is on the camera thread and would not hold the record
+# cadence. 4.3 dB for 197 kB a frame is worth it here, where 2 Hz of recording
+# is about 50 MB a minute either way.
+#
+# THE NETWORK PATH IS NOT RE-ENCODED. Its bytes already exist at q85 and
+# re-encoding them would only lose more, so this applies exactly where the
+# worker is the thing doing the encoding.
+RECORD_JPEG_QUALITY = 95
+
+
 LOCAL = "local"
 
 
-def open_source(endpoint: str, keep_raw: bool = False):
+def open_source(endpoint: str, keep_raw: bool = False, capture=None):
     """The frame source named by `endpoint`: a D455 on this machine, or a
     ZeroMQ subscriber to one on another.
 
@@ -131,7 +153,9 @@ def open_source(endpoint: str, keep_raw: bool = False):
     run in the mode you told someone to run it in is not a check.
     """
     if endpoint == LOCAL:
-        return LocalCamera(keep_raw=keep_raw)
+        return LocalCamera(keep_raw=keep_raw, capture=capture)
+    # `capture` is a property of the machine holding the CAMERA, so on the
+    # network path it belongs to pi_camera_node and there is nothing to pass.
     return CL.Subscriber(endpoint, keep_raw=keep_raw)
 
 
@@ -175,13 +199,28 @@ class LocalCamera:
     list, and a Pi publishing boxes needs no depth or colour to cross at all.
     """
 
-    def __init__(self, width: int = 848, height: int = 480, fps: int = 30,
-                 keep_raw: bool = False):
+    # 1280x800, NOT the 848x480 this used to hardcode. 848x480 was a Wi-Fi
+    # decision for the network path (74 Mbps, pi5-jetson-link-plan section 3)
+    # and a directly attached camera crosses no link. Measured on the real
+    # D455: 1280x800 colour with 848x480 depth runs 30.0/30.0 fps with ZERO
+    # drops at 932 Mbps on a USB 3.2 descriptor, and 1280x800 is a SUPERSET of
+    # 1280x720 rather than a different framing - fx 643.5 against 644.6, so
+    # 720 is a vertical crop and the extra 80 rows are free field of view
+    # (63.9 deg VFOV against 58.5). 1920x1080 is not offered by this device.
+    def __init__(self, width: int = 1280, height: int = 800, fps: int = 30,
+                 keep_raw: bool = False, capture=None):
         # Imported HERE, not at module scope: `camera_client` has to load on
         # the dev box and on a Jetson with no camera attached, and
         # pyrealsense2 is present on neither.
-        from pi_camera_node import RealSenseSource
-        self.src = RealSenseSource(width, height, fps)
+        from pi_camera_node import RealSenseSource, capture_from_env, CaptureConfig
+        # The env var still overrides, because `capture_from_env` is what the
+        # bench tooling drives and a run started by hand should be able to say
+        # so. A passed config wins over the constructor defaults, and the env
+        # wins over both - the ordinary precedence, least specific first.
+        cfg = capture if capture is not None else CaptureConfig(
+            width=width, height=height, fps=fps)
+        cfg = capture_from_env(cfg)
+        self.src = RealSenseSource(cfg.width, cfg.height, cfg.fps, capture=cfg)
         self.keep_raw = bool(keep_raw)
         self.received = 0
         self.malformed = 0
@@ -214,7 +253,15 @@ class LocalCamera:
             depth_scale=float(self.src.depth_scale),
             colour_bgr=colour, depth_z16=depth,
             t_rx_ns=now, raw_parts=None,
-            meta={"source": "d455-local"})
+            # WHAT THIS FRAME WAS TAKEN UNDER, carried so the recording can
+            # say it. Without this the header is dropped by the recorder and
+            # the capture settings and the per-frame sharpness never reach the
+            # session at all - and sharpness in particular cannot be recovered
+            # later, because recomputing it from the stored JPEG measures the
+            # JPEG. Same key set as the network path, so one schema either way.
+            meta={"source": "d455-local",
+                  "capture": self.src.capture_meta.get("applied", {}),
+                  **self.src.frame_meta})
 
     def close(self) -> None:
         try:
@@ -312,6 +359,118 @@ class PoseBuffer:
         return float(x), float(y), math.atan2(s, c)
 
 
+class Pose6Buffer:
+    """The FULL levelled sensor pose - position and orientation - for the
+    RECORDER only. Nothing on the driving path reads it.
+
+    -- WHY A SECOND BUFFER RATHER THAN A WIDER `PoseBuffer` ----------------
+
+    `PoseBuffer` carries (x, y, yaw) because that is what the live colour
+    fusion wants, and `control_node_v2._odom` has already thrown the rest
+    away by the time it is pushed: it takes FAST-LIO's whole quaternion and
+    reduces it with `yaw_from_matrix`. On a flat floor the discarded z, roll
+    and pitch are sub-voxel against a 4 cm grid, so for DRIVING that is the
+    right trade and it stays exactly as it is.
+
+    AN OFFLINE RECONSTRUCTION CANNOT LIVE WITH IT. A photorealistic fit is
+    brutally sensitive to pose error - a couple of degrees of unmodelled
+    pitch smears surfaces into floaters, and it reads as the technique
+    failing rather than as the poses being wrong. And it is not recoverable
+    afterwards: a session recorded without roll, pitch and z has lost them
+    permanently, so this has to exist BEFORE a capture rather than after one.
+
+    So this is additive. The validated 3 DOF path keeps its own ring and its
+    own reader, and a bug here can cost a recording but cannot move a wheel.
+
+    -- WHAT IS STORED, AND WHY IT IS THE RAWEST THING AVAILABLE ------------
+
+    The LEVELLED SENSOR pose: FAST-LIO's own output with the level rotation
+    applied and nothing else composed onto it. NOT the chassis, and NOT the
+    camera. CLAUDE.md 27.5's rule is to record the INPUTS rather than the
+    output, so the offline pass composes sensor -> chassis -> camera itself,
+    in full 6 DOF, and can revise that composition later when the extrinsics
+    are finally calibrated. Baking a camera pose in here would freeze today's
+    tape measurements into every session ever recorded.
+
+    -- THE ONE THING THAT IS NOT A COPY OF `PoseBuffer` --------------------
+
+    Orientation interpolates as a QUATERNION with the neighbours' signs
+    aligned first. q and -q are the same rotation, so two consecutive
+    FAST-LIO samples can straddle a sign flip; lerping across one takes the
+    short way round the wrong side of the sphere and produces a pose pointing
+    somewhere the robot never was. Aligning by the dot product is the whole
+    fix. This is `PoseBuffer`'s sin/cos argument one dimension up: the reason
+    it does not store a bare angle is the reason this does not store bare
+    quaternion components.
+
+    Normalised lerp rather than true slerp, deliberately: the samples are
+    25 ms apart at FAST-LIO's measured 40 Hz (CLAUDE.md 23.4), so the arc
+    between them is well under a degree and nlerp differs from slerp by less
+    than the estimator's own noise.
+    """
+
+    def __init__(self, size: int = 256):
+        self._n = int(size)
+        self._t = np.zeros(self._n, dtype=np.float64)
+        self._p = np.zeros((self._n, 3), dtype=np.float64)
+        self._q = np.zeros((self._n, 4), dtype=np.float64)   # x, y, z, w
+        self._w = 0                     # total writes, monotone
+
+    def push(self, t: float, xyz, quat) -> None:
+        i = self._w % self._n
+        self._t[i] = float(t)
+        self._p[i] = np.asarray(xyz, dtype=np.float64)
+        q = np.asarray(quat, dtype=np.float64)
+        nq = float(np.linalg.norm(q))
+        self._q[i] = q / nq if nq > 0.0 else np.array([0.0, 0.0, 0.0, 1.0])
+        self._w += 1                    # published last, same as PoseBuffer
+
+    def __len__(self) -> int:
+        return min(self._w, self._n)
+
+    def at(self, t: float, max_gap_s: float = MAX_POSE_GAP_S):
+        """(x, y, z, qx, qy, qz, qw) at `t`, or None if `t` cannot be
+        bracketed. Never a nearest-neighbour fallback, for `PoseBuffer.at`'s
+        reason: a recording is worth less than a recording that is wrong."""
+        n = len(self)
+        if n < 2:
+            return None
+        w = self._w
+        if w <= self._n:
+            ts = self._t[:w]
+            off = 0
+        else:
+            k = w % self._n
+            ts = np.concatenate((self._t[k:], self._t[:k]))
+            off = k
+        if t < ts[0] or t > ts[-1]:
+            return None
+        j = int(np.searchsorted(ts, t))
+        if j == 0:
+            j = 1
+        i0, i1 = j - 1, j
+        t0, t1 = float(ts[i0]), float(ts[i1])
+        if (t1 - t0) > max_gap_s:
+            return None
+        a = 0.0 if t1 <= t0 else (t - t0) / (t1 - t0)
+        r0 = (i0 + off) % self._n
+        r1 = (i1 + off) % self._n
+        p = self._p[r0] + (self._p[r1] - self._p[r0]) * a
+        q0 = self._q[r0]
+        q1 = self._q[r1]
+        # ALIGN THE SIGN FIRST. See the class docstring: without this a sign
+        # flip between two samples interpolates the long way round.
+        if float(q0 @ q1) < 0.0:
+            q1 = -q1
+        q = q0 + (q1 - q0) * a
+        nq = float(np.linalg.norm(q))
+        if nq < 1e-9:
+            return None                 # two exactly opposite orientations
+        q = q / nq
+        return (float(p[0]), float(p[1]), float(p[2]),
+                float(q[0]), float(q[1]), float(q[2]), float(q[3]))
+
+
 class CameraColourWorker:
     """Subscribes, fuses, colours, records. One daemon thread.
 
@@ -329,9 +488,34 @@ class CameraColourWorker:
                  min_range_m: float = MIN_RANGE_M,
                  max_range_m: float = MAX_RANGE_M,
                  recorder: Optional[SessionRecorder] = None,
+                 capture=None,
+                 poses6: Optional["Pose6Buffer"] = None,
+                 floor_source: Optional[Callable[[], Optional[Sequence[float]]]] = None,
                  log: Optional[Callable[[str], None]] = None):
         self.cloud = cloud
         self.poses = poses
+        # Optional and read ONLY by the recorder. None under sim_server and
+        # anywhere else that has no 6 DOF estimate, and a session taken there
+        # says `pose6: null` per frame rather than carrying a flattened pose
+        # that an offline pass would trust. See `Pose6Buffer`.
+        # HOW the frames are taken. Only a directly attached camera can act on
+        # it; on the network path the camera is on the other machine and the
+        # setting belongs to pi_camera_node there.
+        self.capture = capture
+        self.poses6 = poses6
+        # THE DATUM FOR pose6's z, and without it that z cannot be used at
+        # all. `pose6_levelled` is on FAST-LIO's own origin, while the cloud,
+        # `CameraMount.base_z_m` and the whole live fusion are on a floor that
+        # `floor_plane.FloorPlane` REFITS EVERY SCAN (CLAUDE.md 12.2) and that
+        # nothing recorded. So a recorded z of 0.31 m meant nothing offline:
+        # it is 0.31 above an origin whose height above the floor is unknown
+        # and drifting. This returns the current plane (a, b, c) so an offline
+        # pass can level the session itself, which is strictly more than a
+        # single height would give - it recovers a sloped or ramped floor too.
+        # Sampled at RECORD time rather than at the shutter, which is right
+        # because the plane is an EMA over scans and moves in seconds, not in
+        # the 20 ms a frame is old.
+        self.floor_source = floor_source
         self.endpoint = endpoint
         self.mount = mount or CameraMount()
         self.clock = clock
@@ -376,7 +560,8 @@ class CameraColourWorker:
         # the LOCAL source has none to hold - it never encoded anything. See
         # `_record`, which encodes on demand at the record cadence instead.
         keep = self.recorder is not None
-        self._sub = open_source(self.endpoint, keep_raw=keep)
+        self._sub = open_source(self.endpoint, keep_raw=keep,
+                                capture=self.capture)
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name="camera-colour")
         self._thread.start()
@@ -554,10 +739,36 @@ class CameraColourWorker:
                     pan_left_deg=frame.pan_left_deg,
                     tilt_down_deg=frame.tilt_down_deg,
                     t_gimbal_ns=frame.t_gimbal_ns,
+                    quality=RECORD_JPEG_QUALITY,
                     meta=frame.meta)
             except CL.WireError:
                 self.malformed += 1
                 return
+        # THE FULL POSE, looked up at the SAME shutter instant as the 3 DOF
+        # one beside it, so an offline pass can check the two agree in the
+        # plane rather than having to trust that they were sampled together.
+        # None when no 6 DOF estimate exists, and written as null rather than
+        # silently omitted: a missing key and a key that is absent for a
+        # reason read identically to a reader, and only one of them is a fault
+        # (CLAUDE.md 17.3 - a log that cannot say what contract it ran under).
+        floor = None
+        if self.floor_source is not None:
+            try:
+                got = self.floor_source()
+                if got is not None:
+                    floor = [round(float(v), 6) for v in got]
+            except Exception:
+                # A recorder must never take the camera thread down over a
+                # datum it can do without: the frame is still worth keeping
+                # and the row says `floor_plane: null`.
+                floor = None
+
+        p6 = None
+        if self.poses6 is not None:
+            got6 = self.poses6.at(t_node)
+            if got6 is not None:
+                p6 = [round(v, 6) for v in got6]
+
         rec.write(parts, {
             "seq": frame.seq,
             "t_capture_ns": frame.t_capture_ns,
@@ -568,6 +779,45 @@ class CameraColourWorker:
             "age_s": round(age_s, 6),
             "pose_xy_yaw": [round(pose[0], 5), round(pose[1], 5),
                             round(pose[2], 6)],
+            # (x, y, z, qx, qy, qz, qw), levelled. IT IS A MIXED PAIR AND THE
+            # NAME CANNOT SAY SO, so read this: the POSITION is the SENSOR's
+            # (FAST-LIO's own, levelled, nothing composed onto it) and the
+            # ORIENTATION is the CHASSIS's. That is not an oversight, it is
+            # exactly the pair `_odom` computes and the pair the driving
+            # stack has been validated on - `pose_xy_yaw` above is this same
+            # orientation's yaw and this same position minus the lidar offset,
+            # so the two rows agree in the plane BY CONSTRUCTION rather than
+            # by having been sampled at the same moment and hoped about.
+            # THE YAW ALIGNMENT IS ALREADY IN THE QUATERNION, so an offline
+            # pass must NOT apply `tank_yaw_align.json` again. Read
+            # `Ros2SourceV2._odom` for why it has to be: without it this
+            # field sat 5.33 deg from `pose_xy_yaw` in the same row.
+            # Offline, and the Rz(-yaw_off) IS REQUIRED - measured, not
+            # argued. `_odom` rotates the LiDAR lever arm by the UNCORRECTED
+            # yaw and only then publishes `yaw + yaw_off`, so the corrected
+            # quaternion has to be un-corrected again before the arm is
+            # subtracted. Over 300 samples at the robot's own attitude, worst
+            # disagreement with the `pose_xy_yaw` in the same row:
+            #     xyz - R(quat) @ off                  5.422 mm   WRONG
+            #     xyz - Rz(-yaw_off) @ R(quat) @ off   0.089 mm   right
+            # The 0.089 mm residual is the arm swinging with roll and pitch,
+            # which this 6 DOF form models and `_odom`'s planar one cannot.
+            #     chassis_pos = xyz - Rz(-yaw_off) @ R(quat) @ lidar_offset_xyz
+            # and yaw_from_matrix(R(quat)) == pose_xy_yaw[2] exactly.
+            "pose6_levelled": p6,
+            # (a, b, c) of the floor in the SAME frame as pose6, so
+            # z_above_floor = pose6_z - (a * pose6_x + b * pose6_y + c).
+            # null when no plane has been fitted yet, which is a real state
+            # for the first seconds of a run rather than an error.
+            "floor_plane": floor,
+            # THE FRAME'S OWN METADATA, carried through rather than dropped.
+            # It is where the capture side records what it knows about this
+            # particular frame and cannot recompute later - the sharpness of
+            # the image, whether exposure was locked, which source took it.
+            # An offline pass wanting to drop blurred frames needs a number
+            # measured when the frame was taken; recomputing it from a JPEG
+            # measures the JPEG.
+            "meta": frame.meta,
             "pan_left_deg": frame.pan_left_deg,
             "tilt_down_deg": frame.tilt_down_deg,
             "t_gimbal_ns": frame.t_gimbal_ns,
