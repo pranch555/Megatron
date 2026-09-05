@@ -1,4 +1,4 @@
-# HANDOFF - the colour point cloud, 2026-09-04
+# HANDOFF - the colour cloud and the room reconstruction, 2026-09-05
 
 **Read CLAUDE.md section 27 first, then this.** Section 27 is the design and
 the measurements; this is the state of play and what to do next.
@@ -7,22 +7,72 @@ the measurements; this is the state of play and what to do next.
 
 ## 0. WHERE THINGS STAND
 
-**The geometry half is DONE and confirmed on the robot.** Tagged
-`pointcloud-good-2026-09-04`. The cloud fills in and stays, a person or a
-moved object is forgotten from where it was, and the console is no longer
-told to redownload the room every few seconds. Pranav: *"now it looks great.
-exactly how i want it."*
+**The colour cloud WORKS on the robot.** A D455 is attached directly to the
+Jetson (`--camera local`), `pyrealsense2` 2.58.4 enumerates it, and the room
+colours. Pranav's reaction is the thing to understand before going further:
 
-**The colour half is BUILT AND TESTED BUT HAS NEVER COLOURED A REAL ROOM.**
-Every module exists, 96 checks pass, and the link has been proved end to end
-with a synthetic camera. What has not happened is a D455 pointed at a wall
-with the result on screen.
+> *"i just see colors on teh dots not the actual image. what i want it to look
+> like is the real thing not just teh dots."*
+
+He is right, and it is not a bug. `CloudMap` is a **4 cm occupancy grid built
+for the planner**. A room is about 34 000 coarse cubes in it, so even perfectly
+coloured it can never look like a photograph. A photorealistic room has to be
+built from the **camera frames**, which is exactly what `camera_session.py` has
+been recording for (CLAUDE.md 27.5). That offline half now exists.
 
 ```
-   git checkout pointcloud-good-2026-09-04     the known-good geometry
+   LIVE   : coloured voxels          the robot's instrument, unchanged
+   OFFLINE: gaussian splats or a textured mesh, from the recorded frames
 ```
 
----
+**NOTHING HAS BEEN RECONSTRUCTED FROM A REAL SESSION.** Every accuracy figure
+below is against SYNTHETIC ground truth. No session has ever been recorded.
+That is the next action and it is Pranav's, not a machine's.
+
+**Tagged `pointcloud-good-2026-09-04` for the known-good geometry.** Today's
+work is `f4581b9`.
+
+### 0.1 THE ONE THING THAT HAD TO LAND BEFORE ANY CAPTURE
+
+`PoseBuffer` carried `(x, y, yaw)`. `control_node_v2._odom` took FAST-LIO's
+whole quaternion and reduced it with `yaw_from_matrix`, so **z, roll and pitch
+were gone before the camera ever saw them**. Sub-voxel for tinting; fatal for a
+reconstruction. Measured on a synthetic room, the SAME frames placed from the
+two poses:
+
+```
+   6 DOF pose      wall rms   0.54 mm
+   3 DOF pose      wall rms  46.65 mm
+```
+
+**And it is not recoverable.** A session recorded without them has lost them
+permanently, so this had to be right BEFORE a capture rather than after one.
+`Pose6Buffer` is additive: the validated 3 DOF path keeps its own ring and its
+own reader, so a bug there can cost a recording but cannot move a wheel.
+
+### 0.2 THE CAMERA IS TILTED AND ROLLED, AND ONE OF THOSE IS UNCORRECTED
+
+`measure_camera_tilt.py` (new) fits the floor plane from the camera's own depth
+and reports both, with the implied camera height as the CONTROL that says
+whether it found the floor or a table.
+
+```
+   tilt down   +4.63 deg   sd 0.03 over 10 frames    IN tank_camera_mount.json
+   roll        -3.76 deg   sd 0.03                   NOT MODELLED AT ALL
+   height       0.4104 m   against 0.4064 assumed    the control, 4 mm
+```
+
+`CameraMount` has no roll term. At 3 m that is about **22 cm of colour
+displacement at the frame edges**, zero at the centre, growing linearly
+outward. Three separate reviews called it the largest quality item ahead of any
+reconstruction.
+
+**PREFER THE SCREWDRIVER.** `measure_camera_tilt.py --live` prints a line a
+second so the camera can be ROTATED against a moving readout; rotating takes
+the error to zero everywhere, while a correction term is exact only at the pose
+it was solved for (CLAUDE.md 19.5b). `--write` then updates
+`tank_camera_mount.json` itself, because a number a human has to copy is a
+number that will one day be copied wrong (CLAUDE.md 11.6).
 
 ## 1. WHAT IS ALREADY WORKING, AND MUST NOT REGRESS
 
@@ -106,61 +156,129 @@ produces a wrongly coloured room and never an invented one.
 
 ---
 
-## 4. WHAT TO DO NEXT, IN ORDER
+## 4. THE RECONSTRUCTION PIPELINE, AS BUILT
 
-### 4.1 Get colour on the screen at all
+```
+   ./run_tank.sh --camera local --camera-record sessions
+        |                                sessions/cam_<stamp>/
+        |                                  meta.json      calibrations, mount, quality
+        |                                  frames.jsonl   pose6_levelled, floor_plane, meta
+        |                                  frames/*.jpg   colour, q95
+        |                                  frames/*.zst   depth, LOSSLESS
+        |
+        +--> session_to_colmap.py  --> COLMAP model --> gsplat on the DGX --> .ply
+        |                                                                      |
+        |                                              web/splat.js, the console's Splat chip
+        |
+        +--> session_to_mesh.py + tsdf_volume.py --> .ply / .glb textured mesh
+```
+
+**Both reconstruction paths compose the 6 DOF pose independently**, and each is
+pinned to reduce EXACTLY to `colour_fusion.camera_to_odom` in the flat case
+(|dR| and |dt| both 0.00e+00). That function is the single definition and both
+are anchored to it by test, which is why they were not merged into a shared
+helper - the anchor is the code the robot actually drives on.
+
+They also agree WITH EACH OTHER to 1.11e-16 on rotation and 0.0000 mm on
+translation. That cross-check is how the 5.4 mm bug in section 4.1 was found.
+
+### 4.1 THE THREE POSE SUBTLETIES, ALL MEASURED, ALL PINNED
+
+Every one of these produced plausible output while being wrong.
+
+**`R M R.T` in `_odom` looks wrong and is right.** FAST-LIO initialises its
+world frame on the sensor's attitude, so the level rotation is BOTH the world
+levelling AND the lidar-to-chassis rotation - the same mount tilt - and what
+comes out is the CHASSIS orientation, not the sensor's.
+
+**The yaw alignment must be IN the quaternion.** Storing the uncorrected
+matrix left `pose6_levelled` 5.33 deg from the `pose_xy_yaw` in its own row.
+Pinned by driving the real `_odom` with a stub over 3 yaw offsets x 40 random
+orientations.
+
+**And OUT of the lever arm.** `_odom` rotates the LiDAR offset by the
+UNCORRECTED yaw and only then publishes `yaw + yaw_off`, so the corrected
+quaternion has to be un-corrected again before the arm is subtracted:
+
+```
+   xyz - R(quat) @ off                    5.422 mm    wrong
+   xyz - Rz(-yaw_off) @ R(quat) @ off     0.089 mm    right
+   xyz - Rz(yaw(R(quat)) - yaw_off) @ off 0.000 mm    _odom exactly
+```
+
+The 0.089 mm residual is the arm swinging with roll and pitch, which the 6 DOF
+form models and `_odom`'s planar one cannot.
+
+### 4.2 WHAT THE SESSION RECORDS, AND WHY EACH FIELD IS THERE
+
+| field | why it exists |
+|---|---|
+| `pose6_levelled` | the whole pose. Position is the levelled SENSOR's, orientation is the CHASSIS's - a mixed pair, because that is what `_odom` computes and what the driving stack is validated on |
+| `floor_plane` | `pose6`'s z is on FAST-LIO's origin while the cloud sits on a plane refitted every scan. Without this the z cannot be placed in the cloud's frame AT ALL. `z_above_floor = z - (a*x + b*y + c)` |
+| `meta` | the frame's own capture settings and sharpness. It was being DROPPED, and sharpness cannot be recomputed later because a stored JPEG measures the JPEG |
+| `lidar_offset_m`, `yaw_align_rad`, `yaw_align_applied_to_pose6` | in `meta.json`, so a session is readable against the numbers it was TAKEN with rather than whatever the JSON files say later |
+
+`yaw_align_applied_to_pose6` defaults to **False** when absent, because that is
+what every session written before 2026-09-05 actually is.
+
+### 4.3 CAPTURE SETTINGS - THE READBACK LIES
+
+**The D455 reports its auto-exposure and the report is wrong.** Auto settles at
+image luma 114.2 and reports exposure 167 / gain 64; setting those same values
+by hand gives luma 32.1, **3.6x darker**. `actual_exposure` frame metadata is
+unsupported on this kernel, so there is no way to ask. Latching the readback -
+the obvious design - would have frozen every capture 3.6x dark while looking
+correct in the log. The latch instead matches auto's MEASURED image brightness
+by search, validated on the camera at -0.0% error.
+
+Other measured results: **1280x800 is free** (same fx as 1280x720, so 720 is a
+vertical crop and 800 is 80 more rows); 1080p is not offered by this device;
+**leave the IR emitter on** (its dots are below noise in the colour image and
+it is worth 82.2% vs 65.1% valid depth); **q95 not PNG** (PNG's 145-214 ms
+encode will not hold the cadence).
+
+**Blur is not free.** The latch settles at 29-31 ms at maximum gain just to
+match the room, and an 8 ms ceiling comes out a stop underexposed with no gain
+left. At W_MAX that is 42 px of smear. **Driving slowly during a capture is the
+only term with no cost in the image.**
+
+### 4.4 WHAT TO DO NEXT, IN ORDER
+
+**1. Rotate the camera to kill the roll**, then record the tilt:
 
 ```bash
 cd /mnt/ssd/Megatron
-/mnt/ssd/tank_venv/bin/python -c "import pyrealsense2; print('rs ok')"
-./run_tank.sh --camera local
+/mnt/ssd/tank_venv/bin/python measure_camera_tilt.py --live    # twist, Ctrl-C
+/mnt/ssd/tank_venv/bin/python measure_camera_tilt.py --write   # clear floor
 ```
 
-Console -> Cloud view -> point colour **Camera**. The hint line under it says
-how many voxels carry colour and, when none do, WHY: no frames, no pose,
-malformed, or every voxel refused.
-
-`pyrealsense2` on the JETSON is the one real unknown. It was built from
-source on the Pi (pi5-jetson-link-plan section 2) and the Jetson venv has
-never needed it. If it will not import, that is the whole job.
-
-### 4.2 CALIBRATE THE EXTRINSICS - this is the item that decides quality
-
-**Everything else is correct and this is what makes the room look right.**
-`CameraMount`'s defaults are TAPE MEASUREMENTS. REALSENSE_PLAN 2.1:
-
-> "Calibrate the extrinsics against the LiDAR, not against a tape. Put a
-> board where both sensors see it and solve for the transform. Then repeat at
-> five or six pan/tilt pairs to recover the joint axes and the servo zero
-> offsets. ONE POSE GIVES A TRANSFORM THAT IS RIGHT AT THAT POSE AND WRONG
-> EVERYWHERE ELSE, and it will look correct in the one photo you check."
-
-Until then the room colours slightly wrong - hard to see in a screenshot,
-obvious as a smear where two walls meet. The launch banner says so every run.
-
-### 4.3 Run `measure_near_field.py`
-
-Five minutes, no ROS. It answers "how close can the D455 see, on the tank",
-which is the number that replaces `colour_fusion.MIN_RANGE_M` - currently the
-0.52 m SPEC figure. `verify_fixlists` section 29 pins it against
-`box_inspect.CodeSpec.min_range_m`, so **when the measured table exists BOTH
-move.**
-
-A bug in its range column was fixed on 2026-09-04 (it was 25% long whenever
-the gimbal was tilted); it now prints whether the centre ray hit the wall or
-the FLOOR.
-
-### 4.4 Record for the DGX
+**2. Capture.** Drive SLOWLY, TRANSLATE rather than spin (rotation alone is a
+panorama with no depth information), and look at each thing from two or three
+positions. Do not change the lighting mid-capture; exposure is frozen at start.
 
 ```bash
-./run_tank.sh --camera local --camera-record sessions
+./run_tank.sh --drive --camera local --camera-record sessions \
+  --camera-capture width=1280,height=800,lock=1,sharpness=1 \
+  --camera-record-hz 5
 ```
 
-Writes the four wire parts VERBATIM plus the pose used and every clock named.
-2 Hz by default, about 35 MB a minute. Read the size back off the `camera`
-event in the drive log before leaving it running.
+About 127 MB/min. `sessions/` and `maps/` are gitignored deliberately.
 
----
+**3. Check the first row before trusting the session:**
+
+```bash
+head -1 sessions/cam_*/frames.jsonl
+```
+
+If `pose6_levelled` or `floor_plane` is null the session is unusable for
+reconstruction, and it is better to know in ten seconds than after training.
+
+**4. Reconstruct.** `session_to_mesh.py` needs no GPU and is the fast answer;
+`session_to_colmap.py` feeds a splat trainer on the DGX.
+
+**5. CALIBRATE THE EXTRINSICS.** This is what decides whether the room looks
+right, and it is still tape (REALSENSE_PLAN 2.1 - one pose gives a transform
+right at that pose and wrong everywhere else). Everything else is in place.
 
 ## 5. OPEN, WITH THE MEASUREMENT ALREADY DONE
 
@@ -183,24 +301,32 @@ angles ride the header as null. The Hailo detector is not wired in.
 
 ---
 
-## 6. THE STATE, VERIFIED 2026-09-04
+## 6. THE STATE, VERIFIED 2026-09-05
 
 ```
-   tests/test_colour_fusion.py     96 checks, clean under -W error::RuntimeWarning
-   tests/test_cloud_map.py         all checks passed
-   verify_fixlists.py              188/188
-   tests/test_web_console.py       all checks passed
-   tests/test_frontend.py          all checks passed
+   run_all_tests.py          21 passed, 0 failed, 3 skipped   Mac AND Jetson
+   verify_fixlists.py        192/192                          Mac
+   tests/test_colour_fusion  106 Mac / 112 Jetson (zmq group skips without pyzmq)
+   tests/test_session_to_colmap   43
+   tests/test_session_to_mesh     54
+   tests/test_splat_viewer        68
+   tests/test_camera_capture      39
 ```
 
-**Not verified:** no D455 has ever produced a coloured voxel. The occlusion
-test, the wire, the recording and the fusion are all measured against
-synthetic scenes only. `tests/test_ray_extractor.py` fails 4 of 12 and has
-done since before any of this work - it tests the retired v1 stack against
-`C:/tank_rl`, and it is SKIPPED on the Jetson and the Mac where that path
-does not exist.
+`verify_fixlists.py` CANNOT complete on the Jetson: it imports `tank_env_v2`,
+which needs `tensordict`, a TRAINING dependency the deployment venv correctly
+does not carry. Run it on the Mac. That is not a regression.
 
----
+**NOT VERIFIED, and it is the whole point:** no real session has been recorded,
+so nothing has been reconstructed from real data. Every accuracy number is
+against synthetic ground truth. The extrinsics are tape measurements and the
+launch banner says so every run.
+
+**The mesh accuracy figures, for reference** - synthetic 4.00 x 3.00 x 2.40 m
+room through the REAL recorder and codec, 2 cm voxels: walls 0.4-1.7 mm rms,
+extent 4.007 x 3.010 x 2.408. Note **1 cm voxels come out WORSE than 2 cm**
+under realistic noise, because fewer samples average into each. 1 cm buys
+detail, not accuracy.
 
 ## 7. HOW TO WORK ON THIS
 
@@ -215,3 +341,23 @@ Two rules this session paid for twice, both worth repeating:
 > it, and then the tests report green about a path they never entered.**
 > `zmq.TCP_NODELAY` does not exist and shipped anyway, because 70 checks
 > passed without one of them opening a socket.
+
+> **A SELF-CONSISTENT TEST IS BLIND TO A RIGID OFFSET IN THE THING IT IS
+> CONSISTENT ABOUT.** The mesh's synthetic room both RENDERS and RECONSTRUCTS
+> through its own pose chain, so a constant 5.4 mm camera-position error
+> cancelled exactly and the walls still landed at 0.54 mm rms. Fifty checks,
+> all green, all blind to it. Reducing to `camera_to_odom` did not catch it
+> either, because that function takes the chassis pose as GIVEN and never
+> touches the LiDAR lever arm - so the arm was outside every guard that
+> existed. It was visible only against an INDEPENDENT implementation of the
+> same chain. When two agents build the same transform separately, run them
+> against each other before believing either; it costs minutes and it is the
+> only test that can see this class of error.
+
+> **A PERFORMANCE ASSERTION USUALLY MEASURES THE WRONG MACHINE.** The splat
+> sort was pinned at "inside a 60 Hz frame budget on this box". The sort runs
+> in the OPERATOR'S BROWSER; the box running the suite is a dev Mac or the
+> robot's Orin, neither of which is drawing anything. Identical correct code
+> measures 5.9 ms on one and 35.4 ms on the other, so it failed on the robot
+> while defending nothing about the robot. Assert the property that is
+> machine-independent - here, that the sort stays linear - and PRINT the time.
