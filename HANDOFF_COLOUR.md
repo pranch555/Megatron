@@ -317,6 +317,33 @@ angles ride the header as null. The Hailo detector is not wired in.
 which needs `tensordict`, a TRAINING dependency the deployment venv correctly
 does not carry. Run it on the Mac. That is not a regression.
 
+### 6.1 THE CHAIN HAS BEEN RUN END TO END, ON SYNTHETIC DATA
+
+Every link has now passed real bytes, 2026-09-05. The converter and the trainer
+agreed a dataset contract between themselves, and two agents agreeing a
+contract is NOT the same as bytes having crossed the join - an interface
+mismatch found during a real capture costs the capture.
+
+```
+   synthetic session   through the REAL SessionRecorder and camera_link codec
+        -> session_to_colmap.py     4 images, cameras/images/points3D.bin
+        -> rsync to the DGX
+        -> gsplat train             psnr 8.78 -> 20.35 over 300 steps, 1.1 s
+        -> point_cloud.ply
+        -> web/splat.js parsed it   432 gaussians, all centres finite
+```
+
+**The check that means something is the EXTENT, not the parse.** The converter
+reported the scene as `0.00 x 3.18 x 1.79 m` and the viewer measured the
+trained file at `0.02 x 3.18 x 1.79 m`. So the SCALE and the FRAME survive
+conversion, training and parsing - which a file that merely loaded would not
+have shown. A chain that silently rescaled or flipped an axis would still parse
+perfectly and look plausible on screen.
+
+The probe is left at `/home/dgx/splat/data/e2e_probe` and
+`/home/dgx/splat/runs/e2e_probe` as the reference for what a working model
+looks like on disk.
+
 **NOT VERIFIED, and it is the whole point:** no real session has been recorded,
 so nothing has been reconstructed from real data. Every accuracy number is
 against synthetic ground truth. The extrinsics are tape measurements and the
