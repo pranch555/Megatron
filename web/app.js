@@ -1868,6 +1868,48 @@ function setCropMode(on) {
  * cloud is still empty - otherwise the one automatic fit is spent on nothing
  * and the operator arrives at an empty screen once the points turn up. */
 function fitCloud() {
+  // IN SPLAT MODE, FRAME THE SPLAT. The point cloud's bounds are the wrong
+  // box entirely: a reconstruction is loaded from a file and has nothing to
+  // do with whatever the robot has mapped, so fitting to the cloud drops the
+  // camera INSIDE the gaussians and renders a smear of close-up splats. That
+  // reads as a broken renderer rather than as a camera in the wrong place,
+  // and there was no other control that would get you out of it.
+  if (S.splatOn) {
+    const v = splatViewer();
+    // The CORE box, not the full one: a splat's min/max is stretched by
+    // low-opacity strays well outside the geometry, and framing on it aims
+    // the camera at empty space.
+    const st = v && v.status();
+    const b = st && (st.core || st.bounds);
+    if (b && Number.isFinite(b.x0)) {
+      cam.tx = (b.x0 + b.x1) / 2;
+      cam.ty = (b.y0 + b.y1) / 2;
+      cam.tz = b.z0 + Math.min(0.6, 0.3 * (b.z1 - b.z0));
+      // FRAME THE WHOLE THING, from outside, and that IS the right default
+      // even though it is not the flattering view.
+      //
+      // A gaussian fit is photorealistic near the viewpoints it was trained
+      // on and degenerates into coloured haze far outside them, because
+      // nothing ever constrained it there. So the pretty view is from along
+      // the capture path - which this file does not carry, and cannot be
+      // guessed from the geometry.
+      //
+      // Starting close was tried and is worse: it drops the camera INSIDE the
+      // gaussians at an arbitrary heading, which looks like a smear and gives
+      // no way to tell a bad reconstruction from a badly aimed camera. The
+      // whole-room view is honest and orienting - you can see what you have
+      // and fly in - so it is the default, and the operator navigates from
+      // there rather than being dropped somewhere arbitrary.
+      const span = Math.max(b.x1 - b.x0, b.y1 - b.y0, 1.0);
+      cam.dist = clamp(span / (2 * Math.tan(cam.fov / 2)) * 1.6, 1.5, 60);
+      // Following the tank would drag the camera off a reconstruction that
+      // has no tank in it.
+      cam.follow = false;
+      $('cloud-follow').checked = false;
+      cam.placed = true;
+      return true;
+    }
+  }
   const c = curCloud();
   if (!c || !c.n || !Number.isFinite(c.x0)) {
     // Nothing to frame yet. Sit on the tank and KEEP following it, so the
@@ -3327,6 +3369,11 @@ $('splat-file').addEventListener('change', async (e) => {
     const d = Splat.parsePly(buf, { axis: 'identity' });
     v.setData(d, { name: f.name,
                    when: new Date(f.lastModified).toLocaleString() });
+    // FRAME IT NOW. Loading a room and being shown the inside of a gaussian
+    // is indistinguishable from a renderer that does not work, and the
+    // operator has no way to know which they are looking at.
+    if (!S.splatOn) $('cloud-splat').click();
+    fitCloud();
     toast(d.n.toLocaleString() + ' gaussians', 'good');
   } catch (err) {
     v.setLoading('');

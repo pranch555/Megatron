@@ -374,7 +374,31 @@
       rgba[i * 4 + 2] = clamp255((0.5 + SH_C0 * v[13]) * 255);
       rgba[i * 4 + 3] = clamp255(a * 255);
     }
-    return { n, pos, cov, rgba, bounds, axis: axisName,
+    // ROBUST BOUNDS, for framing. The min/max box is the right answer for
+    // "does anything sit outside the world" and the WRONG one for "where is
+    // the room": a splat fit puts a scatter of low-opacity floaters well
+    // outside the geometry, and on the first real capture they stretched the
+    // box to 8.5 m tall for a room about 2.5 m high. Framing on that aims the
+    // camera into empty space and shows the operator a blank view of a
+    // reconstruction that is actually fine.
+    //
+    // Percentiles instead, which is the same reasoning floor_plane.py uses
+    // against clutter: throw away the tails and the bulk is what is left. 2%
+    // per end, so a genuinely large room is untouched while a thin halo of
+    // strays cannot set the frame.
+    const core = (() => {
+      const q = (arr, f) => {
+        const a = Float32Array.from(arr);
+        a.sort();
+        return a[Math.min(a.length - 1, Math.max(0, Math.floor(f * a.length)))];
+      };
+      const xs = new Float32Array(n), ys = new Float32Array(n), zs = new Float32Array(n);
+      for (let i = 0; i < n; i++) { xs[i] = pos[i*3]; ys[i] = pos[i*3+1]; zs[i] = pos[i*3+2]; }
+      return { x0: q(xs, 0.02), x1: q(xs, 0.98), y0: q(ys, 0.02),
+               y1: q(ys, 0.98), z0: q(zs, 0.02), z1: q(zs, 0.98) };
+    })();
+
+    return { n, pos, cov, rgba, bounds, core, axis: axisName,
              degenerate, header: hdr, bytes: n * 40 };
   }
 
@@ -1099,6 +1123,9 @@ void main() {
         name: V.name,
         when: V.when,
         bounds: V.data ? V.data.bounds : null,
+        // What to FRAME on. See parsePly: the full box is stretched by
+        // floaters and is not where the room is.
+        core: V.data ? (V.data.core || V.data.bounds) : null,
         axis: V.data ? V.data.axis : null,
         sortWhere: V.sortWhere,
         sortMs: V.sortMs,
