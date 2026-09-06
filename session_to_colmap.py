@@ -166,11 +166,39 @@ IMAGES_SUBDIR = "images"
 POSE_AGREE_M = 1e-3
 POSE_AGREE_RAD = 1e-3
 
-# A voxel the camera never coloured has no colour to write. Mid grey is the
-# neutral start for a splat's spherical-harmonic DC term - it optimises away
-# within a few hundred iterations - and it is deliberately NOT black, because
-# black initialisation biases the early fit toward removing the primitive
-# rather than toward correcting it.
+# A voxel the camera never coloured has no colour to write. Mid grey, and
+# the alternative - dropping it - is MEASURED to be worse rather than argued
+# to be. Four arms on one 40-view synthetic room, identical seed, held-out
+# PSNR, run on the DGX trainer 2026-09-05:
+#
+#   iters   true colour 30k   GREY 30k   random 30k   true colour, 6k pts
+#     250        25.30          16.79      22.98            -
+#    1000        31.78          29.20      29.76          27.81
+#    3000        34.72          34.36      34.23          33.60
+#
+# Two things fall out. A WRONG INITIAL COLOUR IS A WARM START, NOT A
+# CONSTRAINT: grey costs 8.5 dB at 250 steps and 0.36 dB at 3000, about 500
+# to 750 iterations of delay, and RANDOM colour lands in the same place -
+# which is the control that matters, because it says the optimiser is not
+# exploiting the grey value, it is simply learning the colour. And DROPPING
+# uncoloured points is strictly worse: the last column simulates "keep only
+# what has colour" by initialising from 6k points instead of 30k, roughly
+# what a first real capture would retain, and it is behind grey at every
+# checkpoint from 1000 on. MISSING GEOMETRY COSTS MORE THAN WRONG COLOUR.
+#
+# Seeding the colour by projecting a voxel into the nearest recorded frame
+# was considered and rejected on the same evidence: it can buy at most the
+# 0.36 dB between the grey and true columns, and it introduces a way to be
+# confidently wrong - a voxel projected into a frame that does not actually
+# see it takes the colour of whatever is in front of it, and that error is
+# systematic and correlated across neighbouring voxels where grey is merely
+# uninformative.
+#
+# NOT MEASURED, and it used to be asserted here: that black would be worse
+# than grey because it biases the early fit toward pruning. The random-colour
+# arm makes that unlikely - the initial value barely matters by 1000 steps -
+# so it is withdrawn rather than left standing as a reason nobody checked.
+# Grey stays because it is the honest midpoint, not because black was tested.
 UNCOLOURED_RGB = (128, 128, 128)
 
 # Deprojection subsample. A 848x480 frame is 407k pixels and a hundred frames
@@ -404,11 +432,32 @@ def chassis_xy_yaw_from_pose6(pose6: Sequence[float], geo: Geometry
             yaw + geo.yaw_off)
 
 
+def _roll_optical(deg: float) -> np.ndarray:
+    """A rotation about the camera's OWN optical +Z (forward) axis.
+
+    THE SIGN IS DEFINED BY THE INSTRUMENT, not by a name, because the
+    instrument already exists and prints one number. `measure_camera_tilt.py`
+    fits the floor plane in the optical frame and reports
+    `roll = asin(-n[0])`, which works out to exactly this rotation angle:
+    a camera rolled by +phi about optical +Z sees the world-up vector
+    (0, -1, 0) as (-sin phi, -cos phi, 0), so its `-n[0]` IS phi. Pass that
+    line's value in, sign included, and nothing has to be translated.
+
+    Geometrically, +phi raises the LEFT side of the image, so the -3.76 deg
+    that tool measured on this robot is the left side DOWN, which is what its
+    own note says.
+    """
+    a = math.radians(float(deg))
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
+
 def camera_pose_6dof(r_chassis: np.ndarray,
                      p_chassis: np.ndarray,
                      mount: CameraMount,
                      pan_left_deg: float = 0.0,
-                     tilt_down_deg: float = 0.0
+                     tilt_down_deg: float = 0.0,
+                     roll_deg: float = 0.0
                      ) -> Tuple[np.ndarray, np.ndarray]:
     """`(R, t)`: the camera OPTICAL frame's pose in the levelled odom frame,
     from a FULL chassis rotation instead of a yaw.
@@ -428,6 +477,31 @@ def camera_pose_6dof(r_chassis: np.ndarray,
     reached through its own symbols, so a change there reaches here without
     anybody remembering to make it. The order is mechanical and cannot be
     swapped: PAN carries TILT.
+
+    `roll_deg` IS THE ONE TERM THIS FILE HAS AND THE LIVE FUSION DOES NOT.
+    `CameraMount` carries a pan and a tilt zero and no third angle, and
+    `load_mount`'s docstring says to add one when a calibration residual shows
+    it. One has: `measure_camera_tilt.py` measured -3.76 deg, sd 0.03, on
+    2026-09-05, and `tank_camera_mount.json`'s own note records it as
+    uncorrected. It matters far more here than it does for the occupancy map,
+    because a roll is a rotation about the VIEW axis: it does not partly
+    cancel between views the way a constant translation can, so every frame's
+    pixels sit rotated against the geometry and the only way a splat fit can
+    absorb that is by smearing. At 3 m it is 6.6 cm at the frame edges,
+    against a 4 cm voxel - the edge of every frame disagreeing with the
+    initialisation by more than its own spacing.
+
+    IT DEFAULTS TO ZERO, so the reduction to `camera_to_odom` is untouched
+    and the default output is bit-identical to a build without this term. It
+    is applied LAST, on the optical frame, because that is where the error
+    physically is: the camera is rotated on its own mount about its own lens
+    axis, after pan and tilt have aimed it.
+
+    Correcting it here while the LIVE fusion does not means a `--cloud`
+    whose voxel colours were assigned through the uncorrected chain is now
+    being viewed through a corrected one, so `self_check_colour` will read
+    slightly WORSE, by about the roll's own pixel error. That is the
+    measurement showing you a real disagreement rather than a regression.
     """
     pan = math.radians(float(pan_left_deg) + mount.pan_zero_deg)
     tilt = math.radians(float(tilt_down_deg) + mount.tilt_zero_deg)
@@ -436,7 +510,10 @@ def camera_pose_6dof(r_chassis: np.ndarray,
     base = np.array([mount.base_x_m, mount.base_y_m, mount.base_z_m])
     t = np.asarray(p_chassis, dtype=np.float64) + r_chassis @ base \
         + r_body @ lever
-    return r_body @ CF._R_OPT_BODY.T, t
+    r_opt = r_body @ CF._R_OPT_BODY.T
+    if roll_deg:
+        r_opt = r_opt @ _roll_optical(roll_deg)
+    return r_opt, t
 
 
 def world_to_camera(r_wc: np.ndarray, t_wc: np.ndarray
@@ -548,6 +625,7 @@ def pose_frames(root: str,
                 floor_z: Optional[float] = None,
                 allow_3dof: bool = False,
                 strict_agree: bool = True,
+                roll_deg: float = 0.0,
                 ) -> Tuple[List[PosedFrame], Refusals, Dict[str, float]]:
     """Every row that can be placed, as a `PosedFrame`, plus why the rest could not.
 
@@ -652,7 +730,8 @@ def pose_frames(root: str,
         # only coincide while the camera is bolted down.
         pan = r.get("pan_left_deg") or 0.0
         tilt = r.get("tilt_down_deg") or 0.0
-        r_wc, t_wc = camera_pose_6dof(r_chassis, p_chassis, mount, pan, tilt)
+        r_wc, t_wc = camera_pose_6dof(r_chassis, p_chassis, mount, pan, tilt,
+                                      roll_deg)
         out.append(PosedFrame(
             index=int(r.get("i", len(out))),
             name=os.path.basename(r.get("colour", f"{len(out):06d}.jpg")),
@@ -671,7 +750,8 @@ def pose_frames(root: str,
 # --------------------------------------------------------------------------
 
 def points_from_cloud(path: str, max_points: int, rng: np.random.Generator
-                      ) -> Tuple[np.ndarray, np.ndarray, Dict[str, int]]:
+                      ) -> Tuple[np.ndarray, np.ndarray, np.ndarray,
+                                 Dict[str, int]]:
     """`(xyz, rgb, info)` from a saved `cloud_map.CloudMap`.
 
     THIS IS THE PREFERRED INITIALISATION and the reason is not convenience.
@@ -685,15 +765,18 @@ def points_from_cloud(path: str, max_points: int, rng: np.random.Generator
     Voxels the camera never coloured are written mid grey and counted, rather
     than dropped. Dropping them would remove the initialisation from exactly
     the surfaces the camera could not see, which are the ones a fit most
-    needs help with.
+    needs help with. The third return is which points carry a REAL colour;
+    only those can be used by `self_check_colour`, since a grey placeholder
+    would score as a frame error.
     """
     from cloud_map import CloudMap
     cm = CloudMap.from_file(path)
     xyz = cm.points()
     rgb, conf = cm.colours()
     rgb = np.asarray(rgb, dtype=np.uint8).copy()
-    uncoloured = int((np.asarray(conf) == 0).sum())
-    rgb[np.asarray(conf) == 0] = np.array(UNCOLOURED_RGB, dtype=np.uint8)
+    real = np.asarray(conf) > 0
+    uncoloured = int((~real).sum())
+    rgb[~real] = np.array(UNCOLOURED_RGB, dtype=np.uint8)
     info = {"voxels": int(xyz.shape[0]), "uncoloured": uncoloured,
             "dropped_cap": 0}
     if xyz.shape[0] > max_points:
@@ -704,13 +787,14 @@ def points_from_cloud(path: str, max_points: int, rng: np.random.Generator
         keep = rng.choice(xyz.shape[0], size=max_points, replace=False)
         keep.sort()
         info["dropped_cap"] = int(xyz.shape[0] - max_points)
-        xyz, rgb = xyz[keep], rgb[keep]
-    return xyz, rgb, info
+        xyz, rgb, real = xyz[keep], rgb[keep], real[keep]
+    return xyz, rgb, real, info
 
 
 def points_from_depth(frames: Sequence[PosedFrame], max_points: int,
                       rng: np.random.Generator, stride: int = DEPTH_STRIDE
-                      ) -> Tuple[np.ndarray, np.ndarray, Dict[str, int]]:
+                      ) -> Tuple[np.ndarray, np.ndarray, np.ndarray,
+                                 Dict[str, int]]:
     """`(xyz, rgb, info)` by deprojecting a subsample of the depth frames.
 
     The fallback for a session with no cloud beside it. It is strictly worse
@@ -750,6 +834,7 @@ def points_from_depth(frames: Sequence[PosedFrame], max_points: int,
         used += 1
     if not xs:
         return (np.zeros((0, 3)), np.zeros((0, 3), np.uint8),
+                np.zeros(0, bool),
                 {"frames_used": 0, "raw": 0, "dropped_cap": 0})
     xyz = np.concatenate(xs, axis=0)
     rgb = np.concatenate(cs, axis=0)
@@ -759,7 +844,9 @@ def points_from_depth(frames: Sequence[PosedFrame], max_points: int,
         keep.sort()
         info["dropped_cap"] = int(xyz.shape[0] - max_points)
         xyz, rgb = xyz[keep], rgb[keep]
-    return xyz, rgb, info
+    # Every deprojected point was sampled from a real pixel, so all of them
+    # carry a real colour.
+    return xyz, rgb, np.ones(xyz.shape[0], bool), info
 
 
 # --------------------------------------------------------------------------
@@ -855,6 +942,265 @@ def write_points3d(path: str, xyz: np.ndarray, rgb: np.ndarray) -> None:
                     f"{int(r)} {int(g)} {int(b)} 0\n")
 
 
+# --------------------------------------------------------------------------
+# the self-check the trainer's own author asked for
+# --------------------------------------------------------------------------
+
+# The bar, from the DGX trainer's author: a correct synthetic scene scores
+# 0.018 mean absolute error on this test and "anything above ~0.15 means the
+# poses and points are not in the same frame". A real capture sits between
+# the two - JPEG loss, the running mean a voxel's colour is, and the camera
+# seeing a surface from a different angle than the point was coloured from
+# all cost something - so this WARNS at 0.15 rather than refusing, and prints
+# the number either way.
+SELF_CHECK_WARN = 0.15
+SELF_CHECK_IMAGES = 8
+
+
+def self_check_colour(frames: Sequence[PosedFrame],
+                      xyz: np.ndarray,
+                      rgb: np.ndarray,
+                      real: np.ndarray,
+                      n_images: int = SELF_CHECK_IMAGES,
+                      ) -> Dict[str, Any]:
+    """Project the points into a few images and compare the colours.
+
+    WHY THIS IS THE RIGHT CHECK AND NOT ANOTHER GEOMETRY ASSERTION: it is the
+    only thing in this file that tests the POSES AND THE POINTS TOGETHER.
+    Every other check here is internally consistent by construction - a
+    converter that put the whole room a metre to the left would pass all of
+    them, because it would reproject perfectly into its own wrong poses. This
+    one cannot: the pixel colours come from the camera and the point colours
+    came from somewhere else, so they only agree if both are in the same
+    frame at the same scale.
+
+    That is the failure the trainer's author names as the most common way to
+    produce a dataset that trains to grey fog, and it costs two seconds here
+    against half an hour of GPU.
+
+    Nearest point per pixel, which is a z-buffer: without it a point on the
+    wall behind a box is compared against the box's pixel and the score is
+    dominated by occlusion rather than by frame error.
+
+    WHAT IT CANNOT SEE, because it is a projection: an error that does not
+    move anything in the image. Measured on a deliberately weak scene - four
+    cameras all facing ONE textured wall - sliding the cloud 0.4 m along that
+    common view axis scores 0.103 and a 15 percent scale scores 0.072, both
+    under the bar, while the same 0.4 m SIDEWAYS scores 0.317 and the
+    5.33 deg yaw alignment applied twice scores 0.218. A real room is several
+    surfaces at several depths, where a depth error does move pixels, so this
+    is the worst case rather than the expected one. Do not read a passing
+    score on a single flat wall as proof of scale.
+    """
+    out: Dict[str, Any] = {"images": 0, "samples": 0, "mae": None}
+    if xyz.shape[0] == 0 or not len(frames):
+        out["skipped"] = "no points"
+        return out
+    keep = np.asarray(real, bool)
+    if not keep.any():
+        # Grey placeholders would score as a frame error, so a cloud with no
+        # camera colour in it cannot be checked this way. Saying so is the
+        # honest answer; scoring it would be a false alarm, and CLAUDE.md
+        # 16.12 is the record of what a false-alarming check does to an
+        # operator.
+        out["skipped"] = "no point carries a camera colour"
+        return out
+    p = xyz[keep]
+    c = rgb[keep].astype(np.float64)
+
+    step = max(1, len(frames) // max(1, n_images))
+    errs: List[float] = []
+    n_used = 0
+    n_samp = 0
+    for fr in frames[::step][:n_images]:
+        with open(fr.colour_path, "rb") as f:
+            img = CL.decode_colour(f.read())[:, :, ::-1].astype(np.float64)
+        if img.shape[:2] != (fr.intr.height, fr.intr.width):
+            continue
+        r_cw = fr.r_wc.T
+        p_cam = (p - fr.t_wc[None, :]) @ fr.r_wc
+        live = p_cam[:, 2] > 1e-6
+        if not live.any():
+            continue
+        pc, cc = p_cam[live], c[live]
+        u = np.round(fr.intr.fx * pc[:, 0] / pc[:, 2] + fr.intr.ppx)
+        v = np.round(fr.intr.fy * pc[:, 1] / pc[:, 2] + fr.intr.ppy)
+        on = ((u >= 0) & (u < fr.intr.width) & (v >= 0) & (v < fr.intr.height))
+        if not on.any():
+            continue
+        u, v, z, cc = (u[on].astype(np.int64), v[on].astype(np.int64),
+                       pc[on, 2], cc[on])
+        # Z-BUFFER: sort by (pixel, depth) and keep the first of each pixel.
+        pix = v * fr.intr.width + u
+        order = np.lexsort((z, pix))
+        pix, z, cc = pix[order], z[order], cc[order]
+        first = np.ones(pix.size, bool)
+        first[1:] = pix[1:] != pix[:-1]
+        pix, cc = pix[first], cc[first]
+        got = img.reshape(-1, 3)[pix]
+        errs.append(float(np.abs(got - cc).mean() / 255.0))
+        n_used += 1
+        n_samp += int(pix.size)
+    if not errs:
+        out["skipped"] = "no point projected into any sampled image"
+        return out
+    out.update({"images": n_used, "samples": n_samp,
+                "mae": float(np.mean(errs)),
+                "worst_image_mae": float(np.max(errs))})
+    return out
+
+
+# The range window a point-to-camera distance has to sit in to be physically
+# possible. Both ends are DERIVED rather than chosen: nothing can be nearer
+# than the D455's own minimum depth, because `colour_fusion` refuses to
+# colour inside it and no depth deprojection produces one either; and nothing
+# can be further than the LiDAR's own maximum range, because every voxel in
+# the cloud was measured by it. A value outside either is not a marginal
+# reading, it is arithmetic that has gone wrong.
+SANITY_MIN_M = CF.MIN_RANGE_M
+# A COPY of `cloud_map.MAX_RANGE_M`, not an import: that module is loaded
+# lazily here so a conversion with no --cloud never pays for it. A copy that
+# nothing compares is a copy that goes stale, so the test pins the two equal.
+SANITY_MAX_M = 12.0
+
+
+def check_scale(frames: Sequence[PosedFrame], xyz: np.ndarray
+                ) -> Dict[str, Any]:
+    """Is the cloud a physically possible distance from the cameras?
+
+    THIS DOES NOT GO THROUGH A PROJECTION, and that is the whole reason it
+    exists beside `self_check_colour`. A projection cannot see an error that
+    does not move pixels: on a capture where every view faces one wall,
+    sliding the cloud along that common axis or scaling it about the origin
+    barely moves a pixel and scores clean. This is a metric test on the same
+    two things - it asks how far the points are from the cameras and whether
+    that is a distance the sensors could have produced.
+
+    It is deliberately a WIDE bracket rather than a tight one. It catches the
+    gross failure - a cloud in centimetres against poses in metres puts every
+    point 100x too far out, and a room 40 m across is not a room - and it
+    says nothing about a 15 percent error, which is what `self_check_colour`
+    is for. Two cheap checks with different blind spots beat one that claims
+    to cover both.
+
+    The bounding box goes in the report because the trainer's author asked
+    for it: the initial gaussian scale is derived from a k-NN distance, so a
+    4 cm voxel spacing is fine for a 6 x 5 m room and would be thin for a
+    much larger one at the same voxel budget, and he can only say which from
+    the numbers.
+    """
+    out: Dict[str, Any] = {"points": int(xyz.shape[0])}
+    if xyz.shape[0] == 0 or not len(frames):
+        out["skipped"] = "no points or no cameras"
+        return out
+    c = np.array([f.t_wc for f in frames])
+    # Nearest camera centre per point. Chunked so a 200k x 200 pair matrix is
+    # never built: this is a diagnostic and must not be the reason a
+    # conversion needs a gigabyte.
+    near = np.empty(xyz.shape[0], dtype=np.float64)
+    step = 20000
+    for i in range(0, xyz.shape[0], step):
+        blk = xyz[i:i + step]
+        d = np.linalg.norm(blk[:, None, :] - c[None, :, :], axis=2)
+        near[i:i + step] = d.min(axis=1)
+    lo = np.percentile(near, 1)
+    hi = np.percentile(near, 99)
+    bb_min = xyz.min(axis=0)
+    bb_max = xyz.max(axis=0)
+    out.update({
+        "near_p1_m": float(lo), "near_median_m": float(np.median(near)),
+        "near_p99_m": float(hi), "near_max_m": float(near.max()),
+        "room_m": [float(v) for v in (bb_max - bb_min)],
+        "track_m": [float(v) for v in (c.max(axis=0) - c.min(axis=0))],
+        "impossible_near": int((near < SANITY_MIN_M).sum()),
+        "impossible_far": int((near > SANITY_MAX_M).sum()),
+    })
+    out["ok"] = (out["impossible_far"] == 0
+                 and out["impossible_near"] <= 0.01 * xyz.shape[0])
+    return out
+
+
+# --------------------------------------------------------------------------
+# the binary model, byte for byte per the trainer's own spec
+# --------------------------------------------------------------------------
+
+# COLMAP model ids. Only the two undistorted models are emitted, because the
+# trainer IGNORES distortion coefficients and warns loudly when it sees them,
+# and a D455 colour stream is legitimately pinhole after the SDK rectifies it.
+# Emitting OPENCV with real coefficients and hoping is the thing that quietly
+# supervises the wrong pixels.
+MODEL_PINHOLE = 1
+
+
+def _write_bin(path: str, chunks: List[bytes]) -> None:
+    with open(path, "wb") as f:
+        for c in chunks:
+            f.write(c)
+
+
+def write_model_bin(sparse: str, frames: Sequence[PosedFrame],
+                    cam_ids: Dict[Tuple, int],
+                    xyz: np.ndarray, rgb: np.ndarray) -> None:
+    """`cameras.bin`, `images.bin`, `points3D.bin`. Little-endian throughout.
+
+    ONE FORM IS EMITTED, NOT BOTH, on the trainer author's instruction: a
+    directory holding both a .txt and a .bin is a directory where nobody can
+    say which one was read, and they can disagree.
+
+    The layout is the trainer's own spec and the test round-trips every field
+    through an INDEPENDENT reader rather than through these functions, so a
+    struct string that is wrong in both directions cannot pass.
+    """
+    import struct
+
+    cams = [struct.pack("<Q", len(cam_ids))]
+    for k, cid in sorted(cam_ids.items(), key=lambda kv: kv[1]):
+        w, h, fx, fy, cx, cy = k
+        cams.append(struct.pack("<iiQQ", cid, MODEL_PINHOLE, w, h))
+        cams.append(struct.pack("<4d", fx, fy, cx, cy))
+    _write_bin(os.path.join(sparse, "cameras.bin"), cams)
+
+    imgs = [struct.pack("<Q", len(frames))]
+    for i, fr in enumerate(frames, 1):
+        (qw, qx, qy, qz), t = world_to_camera(fr.r_wc, fr.t_wc)
+        imgs.append(struct.pack("<i", i))
+        imgs.append(struct.pack("<7d", qw, qx, qy, qz, t[0], t[1], t[2]))
+        imgs.append(struct.pack("<i", cam_ids[_camera_key(fr.intr)]))
+        # NUL-TERMINATED, and the name is joined to <scene>/images/ verbatim.
+        imgs.append(fr.name.encode("utf-8") + b"\x00")
+        imgs.append(struct.pack("<Q", 0))       # no 2D observations
+    _write_bin(os.path.join(sparse, "images.bin"), imgs)
+
+    pts = [struct.pack("<Q", xyz.shape[0])]
+    for i in range(xyz.shape[0]):
+        pts.append(struct.pack("<Q", i + 1))
+        pts.append(struct.pack("<3d", *[float(v) for v in xyz[i]]))
+        pts.append(struct.pack("<3B", *[int(v) for v in rgb[i]]))
+        pts.append(struct.pack("<d", 0.0))      # error, written and unused
+        pts.append(struct.pack("<Q", 0))        # empty track
+    _write_bin(os.path.join(sparse, "points3D.bin"), pts)
+
+
+def check_images_match(frames: Sequence[PosedFrame]) -> Dict[str, Any]:
+    """Do the declared intrinsics match the pixels that will be supervised?
+
+    The trainer RESIZES an image whose size disagrees with `cameras.bin`
+    rather than refusing, and then every intrinsic is wrong for the pixels
+    being trained on - a silent, plausible-looking blur. The sizes come off
+    the camera on every frame and `camera_link.encode_frame` already refuses
+    a mismatch, so this should never fire; it costs one JPEG header per
+    frame and it is the difference between believing that and knowing it.
+    """
+    bad = []
+    for fr in frames:
+        with open(fr.colour_path, "rb") as f:
+            img = CL.decode_colour(f.read())
+        if img.shape[:2] != (fr.intr.height, fr.intr.width):
+            bad.append(f"{fr.name}: file {img.shape[1]}x{img.shape[0]}, "
+                       f"intrinsics {fr.intr.width}x{fr.intr.height}")
+    return {"checked": len(frames), "mismatched": bad}
+
+
 def stage_images(frames: Sequence[PosedFrame], images_dir: str,
                  how: str = "copy") -> int:
     """Put the JPEGs where a trainer will look for them.
@@ -894,6 +1240,9 @@ def convert(root: str, out: str, *,
             allow_3dof: bool = False,
             strict_agree: bool = True,
             images: str = "copy",
+            fmt: str = "bin",
+            roll_deg: Optional[float] = None,
+            self_check: bool = True,
             max_points: int = DEFAULT_MAX_POINTS,
             seed: int = 0,
             quiet: bool = False) -> Dict[str, Any]:
@@ -905,10 +1254,23 @@ def convert(root: str, out: str, *,
     meta, rows = load_session(root)
     mount, mount_src = mount_from_meta(meta, mount_path)
     geo = geometry_from_meta(meta, lidar_offset, yaw_offset_rad)
+    # THE ROLL TERM `CameraMount` DOES NOT HAVE. Read from the recorded mount
+    # dict if a future build ever puts one there - `CameraMount.from_dict`
+    # filters to its own fields and would drop it silently - and overridden
+    # by the flag. Zero unless one of those says otherwise, so the default
+    # output is bit-identical to a build without this term.
+    roll_src = "not corrected"
+    if roll_deg is not None:
+        roll, roll_src = float(roll_deg), "--camera-roll-deg"
+    elif isinstance(meta.get("mount"), dict) \
+            and meta["mount"].get("roll_deg") is not None:
+        roll, roll_src = float(meta["mount"]["roll_deg"]), "meta.json mount"
+    else:
+        roll = 0.0
 
     frames, ref, agree = pose_frames(
         root, rows, mount, geo, z_mode=z_mode, floor_z=floor_z,
-        allow_3dof=allow_3dof, strict_agree=strict_agree)
+        allow_3dof=allow_3dof, strict_agree=strict_agree, roll_deg=roll)
 
     say(f"[session] {root}")
     say(f"[session] {len(rows)} rows, {len(frames)} placed, "
@@ -923,6 +1285,15 @@ def convert(root: str, out: str, *,
            "NOT calibrated - tape measurements, REALSENSE_PLAN 2.1. Every "
            "pose below inherits that.")
     say(f"[mount]   from {mount_src}, {cal}")
+    if roll:
+        say(f"[mount]   camera roll {roll:+.2f} deg corrected [{roll_src}] - "
+            f"a term the LIVE fusion does not have, so a --cloud coloured by "
+            f"it was coloured through the UNcorrected chain")
+    else:
+        say("[mount]   camera roll NOT corrected. measure_camera_tilt.py "
+            "measured -3.76 deg on this robot and CameraMount has no roll "
+            "term; a roll does not cancel between views, so it smears a "
+            "splat fit. Pass --camera-roll-deg.")
     say(f"[chain]   {geo.describe()}")
     say(f"[check]   pose6 vs pose_xy_yaw: worst "
         f"{agree['worst_xy_m'] * 1e3:.4f} mm, "
@@ -949,18 +1320,100 @@ def convert(root: str, out: str, *,
 
     sparse = os.path.join(out, SPARSE_SUBDIR)
     os.makedirs(sparse, exist_ok=True)
-    cam_ids = write_cameras(os.path.join(sparse, "cameras.txt"), frames)
-    write_images(os.path.join(sparse, "images.txt"), frames, cam_ids)
+
+    # BEFORE ANY PIXELS ARE READ IN ANGER. A frame whose file disagrees with
+    # its declared intrinsics fails deprojection with a wire error that names
+    # neither the frame nor the reason, so the specific complaint has to come
+    # first. It is also the cheap check, and failing fast on it costs nothing.
+    sz = check_images_match(frames)
+    if sz["mismatched"]:
+        raise SessionError(
+            f"{len(sz['mismatched'])} frame(s) are not the size their own "
+            f"intrinsics declare, e.g. {sz['mismatched'][0]}. The trainer "
+            f"would RESIZE them and supervise the wrong pixels.")
 
     rng = np.random.default_rng(seed)
     if cloud:
-        xyz, rgb, pinfo = points_from_cloud(cloud, max_points, rng)
+        xyz, rgb, real, pinfo = points_from_cloud(cloud, max_points, rng)
         psrc = f"lidar cloud {cloud}"
     else:
-        xyz, rgb, pinfo = points_from_depth(frames, max_points, rng)
+        xyz, rgb, real, pinfo = points_from_depth(frames, max_points, rng)
         psrc = "deprojected depth (no --cloud given; the LiDAR is better)"
-    write_points3d(os.path.join(sparse, "points3D.txt"), xyz, rgb)
+
+    # ONE FORM, NOT BOTH. A directory holding a .txt and a .bin is one where
+    # nobody can say which was read and they are free to disagree, so the
+    # other form is removed if a previous run left it here.
+    cam_ids = {}
+    for fr in frames:
+        k = _camera_key(fr.intr)
+        if k not in cam_ids:
+            cam_ids[k] = len(cam_ids) + 1
+    other = "bin" if fmt == "txt" else "txt"
+    for stem in ("cameras", "images", "points3D"):
+        stale = os.path.join(sparse, f"{stem}.{other}")
+        if os.path.isfile(stale):
+            os.remove(stale)
+    if fmt == "bin":
+        write_model_bin(sparse, frames, cam_ids, xyz, rgb)
+    else:
+        write_cameras(os.path.join(sparse, "cameras.txt"), frames)
+        write_images(os.path.join(sparse, "images.txt"), frames, cam_ids)
+        write_points3d(os.path.join(sparse, "points3D.txt"), xyz, rgb)
     staged = stage_images(frames, os.path.join(out, IMAGES_SUBDIR), images)
+
+    # THE TRAINER RAISES ON A MISSING IMAGE rather than skipping it, which is
+    # the right choice and means an unresolvable name is a run that dies at
+    # startup instead of a view that quietly vanishes. Confirm every name
+    # resolves the way the trainer will resolve it - joined to <out>/images/
+    # verbatim, subdirectories included.
+    missing = [fr.name for fr in frames
+               if not os.path.isfile(os.path.join(out, IMAGES_SUBDIR,
+                                                  fr.name))]
+    if missing and images != "none":
+        raise SessionError(
+            f"{len(missing)} image name(s) in the model do not resolve under "
+            f"{os.path.join(out, IMAGES_SUBDIR)}, e.g. {missing[:3]}. The "
+            f"trainer joins the name verbatim and raises on a miss.")
+    if images == "none":
+        say(f"[out]     --images none: {len(frames)} name(s) written but no "
+            f"pixels staged. The trainer RAISES on a missing image, so put "
+            f"them under {os.path.join(out, IMAGES_SUBDIR)} before training.")
+
+    scale = check_scale(frames, xyz)
+    if scale.get("points"):
+        say(f"[scale]   {scale['points']} points, room "
+            f"{scale['room_m'][0]:.2f} x {scale['room_m'][1]:.2f} x "
+            f"{scale['room_m'][2]:.2f} m, camera track "
+            f"{scale['track_m'][0]:.2f} x {scale['track_m'][1]:.2f} m, "
+            f"point-to-nearest-camera p1 {scale['near_p1_m']:.2f} / median "
+            f"{scale['near_median_m']:.2f} / p99 {scale['near_p99_m']:.2f} m")
+        if not scale["ok"]:
+            say(f"[scale]   IMPOSSIBLE DISTANCES: "
+                f"{scale['impossible_near']} point(s) nearer than "
+                f"{SANITY_MIN_M:.2f} m and {scale['impossible_far']} further "
+                f"than {SANITY_MAX_M:.0f} m from every camera. Neither "
+                f"sensor can produce those, so the points and the poses are "
+                f"not in the same frame or not at the same scale.")
+
+    sc = self_check_colour(frames, xyz, rgb, real) if self_check else \
+        {"mae": None, "skipped": "--no-self-check"}
+    if sc.get("mae") is None:
+        say(f"[colour]  self-check skipped: {sc.get('skipped')}")
+    else:
+        verdict = ("OK" if sc["mae"] <= SELF_CHECK_WARN else
+                   "SUSPECT - the points and the poses look like they are in "
+                   "different frames or at different scales, which is the "
+                   "commonest way to train to grey fog")
+        say(f"[colour]  points reprojected into {sc['images']} image(s), "
+            f"{sc['samples']} samples: mean abs error {sc['mae']:.3f}, "
+            f"worst image {sc['worst_image_mae']:.3f} "
+            f"(bar {SELF_CHECK_WARN:.2f}) {verdict}")
+
+    if pinfo.get("uncoloured"):
+        say(f"[points]  {pinfo['uncoloured']} of {xyz.shape[0]} voxels carry "
+            f"no camera colour and are written mid grey. That is measured to "
+            f"cost about 500-750 of 3000 training iterations and to beat "
+            f"dropping them, which loses geometry - see UNCOLOURED_RGB.")
 
     centres = np.array([f.t_wc for f in frames])
     say(f"[model]   {len(frames)} images, {len(cam_ids)} camera(s), "
@@ -978,7 +1431,9 @@ def convert(root: str, out: str, *,
             "yaw_offset_rad": geo.yaw_off,
             "yaw_applied_to_pose6": geo.yaw_applied,
             "geometry_source": geo.sources,
-            "z_mode": z_mode, "staged": staged}
+            "z_mode": z_mode, "staged": staged, "format": fmt,
+            "roll_deg": roll, "roll_source": roll_src,
+            "self_check": sc, "size_check": sz, "scale_check": scale}
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1017,6 +1472,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         "in the plane. They should agree by construction.")
     p.add_argument("--images", choices=("copy", "link", "none"),
                    default="copy")
+    p.add_argument("--format", choices=("bin", "txt"), default="bin",
+                   dest="fmt",
+                   help="COLMAP model encoding, bin by default: the trainer "
+                        "prefers it and 200k points of points3D.txt is about "
+                        "20 MB of ASCII to parse per run. txt is the only "
+                        "form a human can read. One is written, never both, "
+                        "and a previous run's other form is removed.")
+    p.add_argument("--camera-roll-deg", type=float, default=None,
+                   help="rotation about the camera's own optical axis, the "
+                        "term CameraMount has no field for. Pass exactly the "
+                        "number measure_camera_tilt.py prints on its `roll` "
+                        "line, sign included. Uncorrected by default.")
+    p.add_argument("--no-self-check", action="store_true",
+                   help="skip reprojecting the points into the images to "
+                        "compare colours. It is the only check that tests "
+                        "the poses and the points TOGETHER; skip it only if "
+                        "the images are not staged.")
     p.add_argument("--max-points", type=int, default=DEFAULT_MAX_POINTS)
     p.add_argument("--seed", type=int, default=0,
                    help="thinning seed, so a rerun gives the same model")
@@ -1031,7 +1503,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 z_mode=a.z_mode, floor_z=a.floor_z,
                 allow_3dof=a.allow_3dof,
                 strict_agree=not a.no_agree_check,
-                images=a.images, max_points=a.max_points, seed=a.seed)
+                images=a.images, fmt=a.fmt, roll_deg=a.camera_roll_deg,
+                self_check=not a.no_self_check,
+                max_points=a.max_points, seed=a.seed)
     except SessionError as e:
         print(f"session_to_colmap: {e}", file=sys.stderr)
         return 1

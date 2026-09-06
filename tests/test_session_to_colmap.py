@@ -423,10 +423,29 @@ def build_session(root, poses=POSES, with_pose6=True, off=OFF,
         # A depth image with those points written into it, and a colour image
         # that is not uniform so a channel swap would show.
         depth = np.zeros((H, W), dtype=np.uint16)
-        colour = np.zeros((H, W, 3), dtype=np.uint8)
-        colour[:, :, 0] = 40
-        colour[:, :, 1] = 90
-        colour[:, :, 2] = 200
+        # FULL-RANGE RANDOM BLOCKS, and the range is the point. The
+        # self-check compares a point's own colour against the pixel it
+        # projects into, so the score it can reach when the poses are wrong
+        # is bounded by the image's own colour VARIANCE. A flat fill scores
+        # 0 however wrong the model is; a two-tone checker in one channel
+        # tops out near 0.10, under the trainer's 0.15 bar, so the test would
+        # have been unable to fail. Independent blocks over the whole cube
+        # give an expected 255/3 = 85 error, or 0.33, when a point lands on
+        # the wrong pixel. 16 px blocks so JPEG q85 has nothing to ring
+        # across.
+        #
+        # THE BLOCKS ARE OFFSET BY 4 PX ON PURPOSE. The depth grid this
+        # fixture writes sits on multiples of DEPTH_STRIDE (8), so unshifted
+        # 16 px blocks would put half the sample points exactly on a block
+        # BOUNDARY, where JPEG ringing is largest and a correct converter
+        # still scores 0.106 against the trainer's 0.15 bar. Shifting the
+        # pattern by 4 puts every boundary at 12, 28, 44 and every sample
+        # point at least 4 px inside a flat block, so what the test measures
+        # is the conversion rather than the codec.
+        big = np.repeat(np.repeat(
+            rng.integers(0, 256, ((H + 32) // 16, (W + 32) // 16, 3),
+                         dtype=np.uint8), 16, axis=0), 16, axis=1)
+        colour = np.ascontiguousarray(big[4:4 + H, 4:4 + W])
         for k in range(n):
             ui, vi = int(round(u[k])), int(round(v[k]))
             depth[vi, ui] = int(round(z[k] / DEPTH_SCALE))
@@ -448,6 +467,10 @@ def build_session(root, poses=POSES, with_pose6=True, off=OFF,
         grid_world = g_opt @ r_wc.T + t_wc[None, :]
         depth[gv.astype(int), gu.astype(int)] = np.round(
             gz / DEPTH_SCALE).astype(np.uint16)
+        # The colour each of those points MUST come out carrying, in RGB,
+        # taken before the JPEG so the test is against the truth rather than
+        # against the codec.
+        grid_rgb = colour[gv.astype(int), gu.astype(int)][:, ::-1].copy()
         parts = CL.encode_frame(i, colour, depth, INTR.as_dict(),
                                 t_capture_ns=1_000_000_000 + i * 200_000_000,
                                 t_pi_ns=1_000_000_000 + i * 200_000_000,
@@ -484,7 +507,7 @@ def build_session(root, poses=POSES, with_pose6=True, off=OFF,
         }
         assert rec.write(parts, row)
         truth.append((r_wc, t_wc, world, np.stack([u, v], axis=1),
-                      grid_world))
+                      grid_world, grid_rgb))
     rec.close()
     return truth
 
@@ -532,6 +555,100 @@ def project_through(img, cams, world):
                      fy * p_cam[:, 1] / p_cam[:, 2] + cy], axis=1), p_cam
 
 
+
+# --------------------------------------------------------------------------
+# a SHARED-SCENE fixture, which the self-check needs and the others do not
+# --------------------------------------------------------------------------
+
+WW, WH = 96, 72
+WINTR = Intrinsics(width=WW, height=WH, fx=120.0, fy=120.0, ppx=47.5,
+                   ppy=35.5)
+WALL_X = 3.0                    # a textured wall the whole session looks at
+
+
+def _wall_texture(rng):
+    """A colour per 0.4 m block of the wall, in WORLD coordinates.
+
+    The self-check compares a point's colour against the pixel it projects
+    into IN A DIFFERENT VIEW, so the fixture has to be a scene rather than a
+    pile of per-frame points: a point that only ever existed in one camera's
+    frustum lands on an unrelated pixel in every other camera and scores as a
+    frame error when nothing is wrong. That is what the first version of this
+    group did, and it read 0.126 on a perfectly correct model.
+
+    0.4 m blocks are about 19 px at 2.5 m through this lens, so JPEG q85 has
+    a flat field to work on and the codec is not what is being measured.
+    """
+    return rng.integers(0, 256, (16, 16, 3), dtype=np.uint8)
+
+
+def _wall_rgb(tex, y, z):
+    iy = np.clip(((y + 3.0) / 0.4).astype(int), 0, tex.shape[1] - 1)
+    iz = np.clip(((z + 1.0) / 0.4).astype(int), 0, tex.shape[0] - 1)
+    return tex[iz, iy]
+
+
+def build_wall_session(root, poses=None):
+    """A session whose cameras all look at one textured wall.
+
+    Returns the ground-truth camera poses. Every pixel of every frame is a
+    real ray cast at the wall, so the depth is dense, the points deproject
+    onto one surface, and every camera agrees about the colour of any point
+    on it - which is exactly the property the self-check exists to measure.
+    """
+    poses = poses or [
+        # (x, y, z, yaw, pitch, roll, pan, tilt)
+        (0.30, -0.35, 0.00, 0.12, 0.02, -0.01, 0.0, 0.0),
+        (0.55, 0.30, 0.04, -0.15, -0.03, 0.02, 0.0, 0.0),
+        (0.20, 0.05, -0.02, 0.02, 0.04, 0.03, 6.0, -3.0),
+        (0.70, -0.10, 0.03, -0.05, 0.01, -0.04, -8.0, 2.0),
+    ]
+    rng = np.random.default_rng(19)
+    tex = _wall_texture(rng)
+    rec = SessionRecorder(root, record_hz=0.0,
+                          meta={"mount": MOUNT.as_dict(),
+                                "lidar_offset_m": list(OFF),
+                                "yaw_align_rad": YAW_OFF,
+                                "yaw_align_applied_to_pose6": True})
+    rec.open()
+    truth = []
+    uu, vv = np.meshgrid(np.arange(WW, dtype=np.float64),
+                         np.arange(WH, dtype=np.float64))
+    for i, p in enumerate(poses):
+        cR, cp = chassis_of(p)
+        r_wc, t_wc = ref_camera_pose(cR, cp, MOUNT, p[6], p[7])
+        # One ray per pixel, intersected with the plane x = WALL_X.
+        d_opt = np.stack([(uu - WINTR.ppx) / WINTR.fx,
+                          (vv - WINTR.ppy) / WINTR.fy,
+                          np.ones_like(uu)], axis=-1)
+        d_world = d_opt @ r_wc.T
+        with np.errstate(divide="ignore", invalid="ignore"):
+            sc = (WALL_X - t_wc[0]) / d_world[:, :, 0]
+        assert np.isfinite(sc).all() and (sc > 0).all(), \
+            "every ray must reach the wall in front of the camera"
+        hit = t_wc[None, None, :] + d_world * sc[:, :, None]
+        colour = _wall_rgb(tex, hit[:, :, 1].ravel(),
+                           hit[:, :, 2].ravel()).reshape(WH, WW, 3)
+        colour = np.ascontiguousarray(colour[:, :, ::-1])       # RGB -> BGR
+        depth = np.round(sc / DEPTH_SCALE).astype(np.uint16)
+        parts = CL.encode_frame(i, colour, depth, WINTR.as_dict(),
+                                depth_scale=DEPTH_SCALE)
+        p6 = pose6_for(cR, cp, OFF, YAW_OFF, True, z_bias=0.0)
+        xy = ref_pose_xy_yaw(p6, OFF, YAW_OFF, True)
+        assert rec.write(parts, {
+            "seq": i, "t_capture_ns": i, "t_pi_ns": i, "t_rx_ns": i,
+            "t_node_s": float(i), "clock_offset_ns": 0, "age_s": 0.004,
+            "pose_xy_yaw": [round(v, 5) for v in xy],
+            "pose6_levelled": [round(float(v), 6) for v in p6],
+            "floor_plane": [0.0, 0.0, 0.0],
+            "pan_left_deg": p[6] or None, "tilt_down_deg": p[7] or None,
+            "t_gimbal_ns": None, "depth_scale": DEPTH_SCALE,
+            "intrinsics": WINTR.as_dict(), "detections": []})
+        truth.append((r_wc, t_wc))
+    rec.close()
+    return truth
+
+
 # --------------------------------------------------------------------------
 # 4. THE ONE THAT MATTERS: reproject through the written model
 # --------------------------------------------------------------------------
@@ -543,7 +660,8 @@ def test_reprojection():
         sess = os.path.join(root, "session")
         out = os.path.join(root, "model")
         truth = build_session(sess)
-        rep = S2C.convert(sess, out, z_mode="pose6", quiet=True)
+        rep = S2C.convert(sess, out, z_mode="pose6", fmt="txt",
+                          quiet=True)
         check("every frame was placed",
               rep["images"] == len(POSES)
               and set(rep["refused"].values()) == {0},
@@ -565,7 +683,7 @@ def test_reprojection():
 
         worst = 0.0
         in_front = True
-        for img, (r_wc, t_wc, world, gt, _g) in zip(images, truth):
+        for img, (r_wc, t_wc, world, gt, _g, _c) in zip(images, truth):
             got, p_cam = project_through(img, cams, world)
             worst = max(worst, float(np.abs(got - gt).max()))
             in_front = in_front and bool((p_cam[:, 2] > 0).all())
@@ -599,13 +717,14 @@ def test_inversion_is_load_bearing():
         sess = os.path.join(root, "session")
         out = os.path.join(root, "model")
         truth = build_session(sess)
-        S2C.convert(sess, out, z_mode="pose6", images="none", quiet=True)
+        S2C.convert(sess, out, z_mode="pose6", images="none", fmt="txt",
+                    quiet=True)
         cams, images, _ = read_model(out)
 
         # Read the model back as if the stored pose were camera-to-world,
         # which is the mistake this file exists to make impossible.
         worst = 0.0
-        for img, (r_wc, t_wc, world, gt, _g) in zip(images, truth):
+        for img, (r_wc, t_wc, world, gt, _g, _c) in zip(images, truth):
             qw, qx, qy, qz = img["q"]
             r = quat_to_matrix(qx, qy, qz, qw)
             p_cam = (world - img["t"][None, :]) @ r
@@ -630,10 +749,10 @@ def test_inversion_is_load_bearing():
         mp = os.path.join(root, "bad_mount.json")
         json.dump(bad.as_dict(), open(mp, "w"))
         S2C.convert(sess, out2, z_mode="pose6", images="none",
-                    mount_path=mp, quiet=True)
+                    mount_path=mp, fmt="txt", quiet=True)
         cams2, images2, _ = read_model(out2)
         worst = 0.0
-        for img, (r_wc, t_wc, world, gt, _g) in zip(images2, truth):
+        for img, (r_wc, t_wc, world, gt, _g, _c) in zip(images2, truth):
             got, _ = project_through(img, cams2, world)
             worst = max(worst, float(np.abs(got - gt).max()))
         check("a 5 cm error in the mount height reprojects WRONG",
@@ -730,7 +849,7 @@ def test_points():
 
         out = os.path.join(root, "model")
         rep = S2C.convert(sess, out, cloud=cpath, z_mode="pose6",
-                          images="none", quiet=True)
+                          images="none", fmt="txt", quiet=True)
         cams, images, pts3 = read_model(out)
         check("points3D comes from the LiDAR cloud when one is given",
               rep["points"] == n_before and len(pts3) == n_before
@@ -744,31 +863,48 @@ def test_points():
               f"wall built at x=2, z=0.1..1.2")
         rgb = np.array([p[1] for p in pts3])
         greys = int((rgb == np.array(S2C.UNCOLOURED_RGB)).all(axis=1).sum())
-        check("uncoloured voxels are written mid grey, not dropped or black",
+        # THE POLICY IS MEASURED, not chosen: on the DGX trainer, grey
+        # initialisation costs about 500-750 of 3000 iterations and lands
+        # 0.36 dB back at 3000, while DROPPING the uncoloured points loses
+        # geometry and finishes 0.76 dB behind grey. Missing geometry costs
+        # more than wrong colour, so they are kept and counted.
+        check("uncoloured voxels are written mid grey, not dropped",
               greys > 0 and greys + 200 >= n_before
-              and rep["point_info"]["uncoloured"] == greys,
-              f"{greys} grey of {n_before}, {200} coloured")
+              and rep["point_info"]["uncoloured"] == greys
+              and len(pts3) == n_before,
+              f"{greys} grey of {n_before}, 200 coloured, and all "
+              f"{len(pts3)} written - dropping the grey ones would leave "
+              f"{n_before - greys} and score worse")
 
         # And the depth fallback.
         out2 = os.path.join(root, "model_depth")
         rep2 = S2C.convert(sess, out2, z_mode="pose6", images="none",
-                           quiet=True, max_points=50_000)
+                           fmt="txt", quiet=True, max_points=50_000)
         _, _, pts3b = read_model(out2)
         check("with no cloud it deprojects depth instead, and says so",
               len(pts3b) > 0 and "depth" in rep2["point_source"],
               f"{len(pts3b)} points from {rep2['point_info']}")
 
-        # THE CHANNEL ORDER. cv2 decodes a JPEG to BGR and COLMAP wants RGB,
-        # and a swap survives every geometric check ever written: the model
-        # loads, the poses are right, and the room comes out with the walls
-        # the wrong colour, which reads as a white balance problem. The
-        # fixture paints BGR (40, 90, 200), so a correct file says R=200.
-        rgbd = np.array([p[1] for p in pts3b])
-        check("BGR from the JPEG is written to points3D as RGB",
-              abs(rgbd[:, 0].mean() - 200) < 12
-              and abs(rgbd[:, 2].mean() - 40) < 12,
-              f"mean {rgbd.mean(axis=0).round(1)} against a BGR (40, 90, 200) "
-              f"frame; the spread is JPEG q85, not a swap")
+        # PER-POINT COLOUR ATTRIBUTION, which subsumes the channel order.
+        # cv2 decodes a JPEG to BGR and COLMAP wants RGB, and a swap survives
+        # every geometric check ever written: the model loads, the poses are
+        # right, and the room comes out with the walls the wrong colour,
+        # which reads as a white balance problem. This asserts that each
+        # deprojected point carries the colour of the pixel it came from,
+        # matched by POSITION rather than by index so a reordering cannot
+        # hide in it.
+        rgbd = np.array([p[1] for p in pts3b], dtype=np.int64)
+        gxyz = np.concatenate([t[4] for t in truth], axis=0)
+        grgb = np.concatenate([t[5] for t in truth], axis=0).astype(np.int64)
+        near = np.linalg.norm(np.array([p[0] for p in pts3b])[:, None, :]
+                              - gxyz[None, :, :], axis=2).argmin(axis=1)
+        dmax = int(np.abs(rgbd - grgb[near]).max())
+        swapped = int(np.abs(rgbd[:, ::-1] - grgb[near]).max())
+        check("each point carries the colour of the pixel it came from, in "
+              "RGB", dmax < 30 and swapped > 60,
+              f"worst channel error {dmax} over {len(pts3b)} points against "
+              f"JPEG q85 on 16 px blocks; reading them as BGR instead would "
+              f"be off by {swapped}")
 
         # THE DEPROJECTION IS THE FRAME CHAIN RUN BACKWARDS, so a point
         # deprojected from a frame must land on the world point it was
@@ -903,6 +1039,428 @@ def test_z_and_mount():
         shutil.rmtree(root, ignore_errors=True)
 
 
+
+# --------------------------------------------------------------------------
+# 9. the colour self-check: the only test of poses AND points together
+# --------------------------------------------------------------------------
+
+def test_self_check():
+    print("\n9. the colour self-check")
+    root = tempfile.mkdtemp(prefix="s2c_")
+    try:
+        sess = os.path.join(root, "wall")
+        build_wall_session(sess)
+        out = os.path.join(root, "model")
+        rep = S2C.convert(sess, out, z_mode="pose6", quiet=True)
+        sc = rep["self_check"]
+        check("a correct model scores well under the trainer's bar",
+              sc["mae"] is not None and sc["mae"] < 0.05
+              and sc["samples"] > 200,
+              f"mean abs error {sc['mae']:.4f} over {sc['samples']} samples "
+              f"in {sc['images']} images, worst image "
+              f"{sc['worst_image_mae']:.4f}, bar {S2C.SELF_CHECK_WARN}. The "
+              f"trainer's author measures 0.018 on his own synthetic scene "
+              f"and what is left here is JPEG q85.")
+
+        meta, rows = S2C.load_session(sess)
+        posed, _, _ = S2C.pose_frames(sess, rows, MOUNT,
+                                      S2C.geometry_from_meta(meta),
+                                      z_mode="pose6")
+        rng = np.random.default_rng(1)
+        xyz, rgb, real, _ = S2C.points_from_depth(posed, 200_000, rng)
+        good = S2C.self_check_colour(posed, xyz, rgb, real)
+
+        # THE MUTATIONS, and they are the whole point of the check. Every
+        # other test in this file still passes on a moved cloud - the model
+        # is internally consistent, it simply describes a room that is
+        # somewhere else - and the trainer's author names that as the
+        # commonest way to produce a dataset that trains to grey fog.
+        lat = S2C.self_check_colour(posed, xyz + np.array([0.0, 0.4, 0.0]),
+                                    rgb, real)
+        vert = S2C.self_check_colour(posed, xyz + np.array([0.0, 0.0, 0.4]),
+                                     rgb, real)
+        check("moving the points 0.4 m sideways or vertically FAILS it",
+              good["mae"] < S2C.SELF_CHECK_WARN
+              and lat["mae"] > S2C.SELF_CHECK_WARN
+              and vert["mae"] > S2C.SELF_CHECK_WARN,
+              f"correct {good['mae']:.4f}, lateral {lat['mae']:.4f}, "
+              f"vertical {vert['mae']:.4f}, bar {S2C.SELF_CHECK_WARN}")
+
+        # A ROTATED cloud, which is the frame error this whole file is
+        # written against and the one a reprojection test cannot see.
+        cs, sn = math.cos(0.093026), math.sin(0.093026)
+        rot = np.array([[cs, -sn, 0], [sn, cs, 0], [0, 0, 1.0]])
+        turned = S2C.self_check_colour(posed, xyz @ rot.T, rgb, real)
+        check("and so does rotating the cloud by the yaw alignment - the "
+              "exact error a double-applied Rz(yaw_off) would make",
+              turned["mae"] > S2C.SELF_CHECK_WARN, f"{turned['mae']:.4f}")
+
+        # -- THE BLIND SPOT, ASSERTED RATHER THAN DISCOVERED LATER ---------
+        #
+        # This check is a projection, so it cannot see an error that does not
+        # move anything in the image. In THIS fixture every camera looks at
+        # ONE plane along roughly one axis, so sliding the cloud along that
+        # axis, or scaling it a little about the origin, barely moves a
+        # pixel. Measured: 0.4 m along the view axis scores 0.103 and a 15
+        # percent scale 0.072, both under the bar, while 0.4 m sideways
+        # scores 0.317. A real room is several surfaces at several depths and
+        # orientations, where a depth error DOES move pixels - so this is the
+        # weakest geometry the check can be given, and it is pinned here so
+        # nobody reads a passing score on a flat wall as proof of scale.
+        depth_shift = S2C.self_check_colour(
+            posed, xyz + np.array([0.4, 0.0, 0.0]), rgb, real)
+        small_scale = S2C.self_check_colour(posed, xyz * 1.15, rgb, real)
+        big_scale = S2C.self_check_colour(posed, xyz * 1.5, rgb, real)
+        check("a shift ALONG the view axis of a single-plane scene is this "
+              "check's known blind spot, and a large scale error is not",
+              depth_shift["mae"] < S2C.SELF_CHECK_WARN
+              and small_scale["mae"] < S2C.SELF_CHECK_WARN
+              and big_scale["mae"] > S2C.SELF_CHECK_WARN,
+              f"0.4 m along the axis {depth_shift['mae']:.4f}, scale 1.15 "
+              f"{small_scale['mae']:.4f}, scale 1.50 "
+              f"{big_scale['mae']:.4f}; sideways is {lat['mae']:.4f}")
+
+        # It must REFUSE rather than false-alarm on a cloud with no camera
+        # colour in it: grey placeholders would score as a frame error, and a
+        # check that cries wolf gets ignored (CLAUDE.md 16.12).
+        grey = S2C.self_check_colour(
+            posed, xyz, np.tile(np.array([[128, 128, 128]], np.uint8),
+                                (xyz.shape[0], 1)),
+            np.zeros(xyz.shape[0], bool))
+        check("an uncoloured cloud is SKIPPED with a reason, not scored",
+              grey["mae"] is None and "camera colour" in grey["skipped"],
+              grey.get("skipped"))
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------
+# 10. the binary model, read back by an independent parser
+# --------------------------------------------------------------------------
+
+def read_model_bin(out):
+    """Parse the .bin model with struct, from the spec and not from the
+    writer. Sharing the format strings with `write_model_bin` would let one
+    that is wrong in both directions round-trip perfectly."""
+    import struct
+    sparse = os.path.join(out, S2C.SPARSE_SUBDIR)
+    b = open(os.path.join(sparse, "cameras.bin"), "rb").read()
+    n, = struct.unpack_from("<Q", b, 0)
+    at = 8
+    cams = {}
+    for _ in range(n):
+        cid, model, w, h = struct.unpack_from("<iiQQ", b, at)
+        at += 24
+        params = struct.unpack_from("<4d", b, at)
+        at += 32
+        cams[cid] = (model, w, h, list(params))
+    assert at == len(b), "cameras.bin has trailing bytes"
+
+    b = open(os.path.join(sparse, "images.bin"), "rb").read()
+    n, = struct.unpack_from("<Q", b, 0)
+    at = 8
+    images = []
+    for _ in range(n):
+        iid, = struct.unpack_from("<i", b, at)
+        at += 4
+        q = struct.unpack_from("<4d", b, at)
+        at += 32
+        t = struct.unpack_from("<3d", b, at)
+        at += 24
+        cid, = struct.unpack_from("<i", b, at)
+        at += 4
+        end = b.index(b"\x00", at)
+        name = b[at:end].decode()
+        at = end + 1
+        npt, = struct.unpack_from("<Q", b, at)
+        at += 8 + npt * 24
+        images.append({"id": iid, "q": list(q), "t": np.array(t),
+                       "cam": cid, "name": name, "n2d": npt})
+    assert at == len(b), "images.bin has trailing bytes"
+
+    b = open(os.path.join(sparse, "points3D.bin"), "rb").read()
+    n, = struct.unpack_from("<Q", b, 0)
+    at = 8
+    pts = []
+    for _ in range(n):
+        at += 8
+        xyz = struct.unpack_from("<3d", b, at)
+        at += 24
+        rgb = struct.unpack_from("<3B", b, at)
+        at += 3
+        at += 8
+        tl, = struct.unpack_from("<Q", b, at)
+        at += 8 + tl * 8
+        pts.append((list(xyz), list(rgb)))
+    assert at == len(b), "points3D.bin has trailing bytes"
+    return cams, images, pts
+
+
+def test_binary():
+    print("\n10. the binary model")
+    root = tempfile.mkdtemp(prefix="s2c_")
+    try:
+        sess = os.path.join(root, "session")
+        truth = build_session(sess)
+        ot = os.path.join(root, "txt")
+        ob = os.path.join(root, "bin")
+        S2C.convert(sess, ot, z_mode="pose6", fmt="txt", quiet=True)
+        S2C.convert(sess, ob, z_mode="pose6", fmt="bin", quiet=True)
+
+        ct, it_, pt = read_model(ot)
+        cb, ib, pb = read_model_bin(ob)
+        check("the binary model carries the same cameras as the text one",
+              len(cb) == len(ct) and cb[1][0] == S2C.MODEL_PINHOLE
+              and cb[1][1] == W and cb[1][2] == H
+              and max(abs(a - b) for a, b in zip(cb[1][3], ct[1][3])) < 1e-12,
+              f"PINHOLE {cb[1][1]}x{cb[1][2]} {cb[1][3]}")
+        dq = max(max(abs(a - b) for a, b in zip(x["q"], y["q"]))
+                 for x, y in zip(ib, it_))
+        dt = max(float(np.abs(x["t"] - y["t"]).max())
+                 for x, y in zip(ib, it_))
+        check("and the same poses, to the text form's own precision",
+              len(ib) == len(it_) and dq < 1e-11 and dt < 1e-9
+              and [x["name"] for x in ib] == [y["name"] for y in it_]
+              and all(x["n2d"] == 0 for x in ib),
+              f"worst |dq| {dq:.1e}, |dt| {dt:.1e}, names match, "
+              f"no 2D observations")
+        check("and the same points",
+              len(pb) == len(pt)
+              and max(abs(a - b) for x, y in zip(pb, pt)
+                      for a, b in zip(x[0], y[0])) < 1e-6
+              and all(x[1] == y[1] for x, y in zip(pb, pt)),
+              f"{len(pb)} points")
+
+        # THE ONE THAT MATTERS, again: reproject through the BINARY file.
+        # Agreeing with the text model proves the struct packing round-trips;
+        # it does not prove either is right.
+        worst = 0.0
+        for img, (r_wc, t_wc, world, gt, _g, _c) in zip(ib, truth):
+            got, _ = project_through(img, {1: (None, W, H, cb[1][3])}, world)
+            worst = max(worst, float(np.abs(got - gt).max()))
+        check("known 3D points reproject through the BINARY model too",
+              worst < 0.01, f"worst {worst:.2e} px")
+
+        # THE DEFAULT IS BIN, on the trainer author's instruction: his
+        # reader prefers it and 200k points of ASCII is about 20 MB to parse
+        # per run. txt stays available because it is the only form a human
+        # can eyeball.
+        od = os.path.join(root, "default")
+        S2C.convert(sess, od, z_mode="pose6", images="none", quiet=True)
+        check("the default encoding is binary",
+              set(os.listdir(os.path.join(od, S2C.SPARSE_SUBDIR)))
+              == {"cameras.bin", "images.bin", "points3D.bin"})
+
+        # ONE FORM, NOT BOTH.
+        names = set(os.listdir(os.path.join(ob, S2C.SPARSE_SUBDIR)))
+        check("only one encoding is written, never both",
+              names == {"cameras.bin", "images.bin", "points3D.bin"},
+              f"{sorted(names)}")
+        S2C.convert(sess, ob, z_mode="pose6", fmt="txt", quiet=True)
+        names = set(os.listdir(os.path.join(ob, S2C.SPARSE_SUBDIR)))
+        check("and re-running in the other form REMOVES the stale one, so a "
+              "reader can never pick the wrong file",
+              names == {"cameras.txt", "images.txt", "points3D.txt"},
+              f"{sorted(names)}")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------
+# 11. what the trainer will actually open
+# --------------------------------------------------------------------------
+
+def test_trainer_contract():
+    print("\n11. the trainer's own preconditions")
+    root = tempfile.mkdtemp(prefix="s2c_")
+    try:
+        sess = os.path.join(root, "session")
+        build_session(sess)
+        out = os.path.join(root, "model")
+        rep = S2C.convert(sess, out, z_mode="pose6", fmt="txt",
+                          quiet=True)
+        _, images, _ = read_model(out)
+        # The trainer joins the name to <scene>/images/ VERBATIM and RAISES
+        # on a miss, so an unresolvable name is a run that dies at startup.
+        check("every image name in the model resolves under images/",
+              all(os.path.isfile(os.path.join(out, S2C.IMAGES_SUBDIR,
+                                              i["name"])) for i in images),
+              f"{len(images)} names")
+        check("and the size check ran over every frame",
+              rep["size_check"]["checked"] == len(POSES)
+              and not rep["size_check"]["mismatched"])
+
+        # A frame whose file does not match its declared intrinsics would be
+        # RESIZED by the trainer and supervised through the wrong focal
+        # length. Refuse instead.
+        sess2 = os.path.join(root, "s2")
+        build_session(sess2)
+        rows = open(os.path.join(sess2, "frames.jsonl")).read().splitlines()
+        r0 = json.loads(rows[0])
+        r0["intrinsics"] = dict(r0["intrinsics"], width=W * 2, height=H)
+        rows[0] = json.dumps(r0)
+        open(os.path.join(sess2, "frames.jsonl"), "w").write(
+            "\n".join(rows) + "\n")
+        raised = ""
+        try:
+            S2C.convert(sess2, os.path.join(root, "m2"), z_mode="pose6",
+                        quiet=True)
+        except S2C.SessionError as e:
+            raised = str(e)
+        check("a frame that is not the size its intrinsics declare is "
+              "REFUSED, not silently resized",
+              "RESIZE" in raised and "128x48" in raised, raised[:130])
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+
+# --------------------------------------------------------------------------
+# 12. the roll term, which the live fusion does not have
+# --------------------------------------------------------------------------
+
+def test_roll():
+    print("\n12. the camera roll term")
+    cR, cp = chassis_of(POSES[1])
+    r0, t0 = S2C.camera_pose_6dof(cR, cp, MOUNT, 0.0, 0.0)
+    r1, t1 = S2C.camera_pose_6dof(cR, cp, MOUNT, 0.0, 0.0, roll_deg=-3.76)
+    check("roll 0 is bit-identical, so the reduction to camera_to_odom and "
+          "every default output are untouched",
+          float(np.abs(S2C.camera_pose_6dof(cR, cp, MOUNT, 0.0, 0.0,
+                                            roll_deg=0.0)[0] - r0).max()) == 0.0)
+    check("a roll does NOT move the camera or change where it looks",
+          float(np.abs(t1 - t0).max()) < 1e-15
+          and float(np.abs(r1 @ np.array([0.0, 0.0, 1.0])
+                           - r0 @ np.array([0.0, 0.0, 1.0])).max()) < 1e-15,
+          "it is a rotation about the view axis, which is exactly why it "
+          "cannot cancel between views the way a translation partly can")
+
+    # THE DIRECTION, not the matrix. `measure_camera_tilt.py` fits the floor
+    # normal in the optical frame and reports asin(-n[0]); a camera rolled by
+    # +phi must make that read +phi, or the number it prints cannot be passed
+    # in as-is.
+    worst = 0.0
+    for phi in (-3.76, +2.5, +11.0):
+        n_opt = S2C._roll_optical(phi).T @ np.array([0.0, -1.0, 0.0])
+        worst = max(worst, abs(math.degrees(math.asin(-n_opt[0])) - phi))
+    check("the sign matches the instrument: a roll of phi makes "
+          "measure_camera_tilt.py read phi", worst < 1e-9,
+          f"worst {worst:.2e} deg over -3.76, +2.5, +11.0. The tool prints "
+          f"one number and it goes in unchanged.")
+    up = S2C._roll_optical(5.0).T @ np.array([0.0, -1.0, 0.0])
+    check("and a POSITIVE roll raises the LEFT side of the image",
+          up[0] < 0.0,
+          f"world-up lands at optical x {up[0]:+.4f}, i.e. toward -x which "
+          f"is the left of the frame; so the -3.76 deg measured on this "
+          f"robot is the left side DOWN, as its note says")
+
+    # It reaches the written model, and it is worth what the DGX says it is.
+    root = tempfile.mkdtemp(prefix="s2c_")
+    try:
+        sess = os.path.join(root, "wall")
+        build_wall_session(sess)
+        a = S2C.convert(sess, os.path.join(root, "a"), z_mode="pose6",
+                        fmt="txt", quiet=True)
+        b = S2C.convert(sess, os.path.join(root, "b"), z_mode="pose6",
+                        fmt="txt", roll_deg=-3.76, quiet=True)
+        _, ia, _ = read_model(os.path.join(root, "a"))
+        _, ib, _ = read_model(os.path.join(root, "b"))
+        dq = max(max(abs(x - y) for x, y in zip(p["q"], q["q"]))
+                 for p, q in zip(ia, ib))
+        dt = max(float(np.abs(p["t"] - q["t"]).max())
+                 for p, q in zip(ia, ib))
+        check("--camera-roll-deg changes the written poses and the report "
+              "says so", dq > 1e-3 and a["roll_deg"] == 0.0
+              and b["roll_deg"] == -3.76
+              and b["roll_source"] == "--camera-roll-deg",
+              f"worst |dq| {dq:.4f}, |dt| {dt:.2f} m. `t` in images.txt is "
+              f"the world-to-camera translation -R_cw @ C, so it MUST move "
+              f"when the rotation does; the camera CENTRE is unchanged and "
+              f"the check above asserts that directly.")
+        # A future CameraMount with a roll field is picked up without a flag,
+        # because from_dict would silently DROP an unknown key.
+        meta = json.load(open(os.path.join(sess, "meta.json")))
+        meta["mount"] = dict(meta["mount"], roll_deg=-3.76)
+        json.dump(meta, open(os.path.join(sess, "meta.json"), "w"))
+        c = S2C.convert(sess, os.path.join(root, "c"), z_mode="pose6",
+                        fmt="txt", quiet=True)
+        check("a roll recorded in the session's own mount is used without a "
+              "flag", c["roll_deg"] == -3.76
+              and c["roll_source"] == "meta.json mount")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------
+# 13. the metric sanity check, which does NOT go through a projection
+# --------------------------------------------------------------------------
+
+def test_scale_check():
+    print("\n13. the metric sanity check")
+    root = tempfile.mkdtemp(prefix="s2c_")
+    try:
+        sess = os.path.join(root, "wall")
+        build_wall_session(sess)
+        rep = S2C.convert(sess, os.path.join(root, "m"), z_mode="pose6",
+                          quiet=True)
+        sk = rep["scale_check"]
+        check("a correct model reports a room and a sane range distribution",
+              sk["ok"] and sk["impossible_far"] == 0
+              and 1.0 < sk["near_median_m"] < 4.0,
+              f"room {np.round(sk['room_m'], 2)} m, track "
+              f"{np.round(sk['track_m'], 2)} m, nearest-camera p1 "
+              f"{sk['near_p1_m']:.2f} median {sk['near_median_m']:.2f} p99 "
+              f"{sk['near_p99_m']:.2f} m")
+
+        meta, rows = S2C.load_session(sess)
+        posed, _, _ = S2C.pose_frames(sess, rows, MOUNT,
+                                      S2C.geometry_from_meta(meta),
+                                      z_mode="pose6")
+        xyz, _, _, _ = S2C.points_from_depth(posed, 200_000,
+                                             np.random.default_rng(1))
+        # THE FAILURE IT EXISTS FOR, and it is the one self_check_colour
+        # cannot see on a single-plane capture: points in centimetres against
+        # poses in metres. Every point ends up 100x too far out.
+        cm = S2C.check_scale(posed, xyz * 100.0)
+        check("a cloud in centimetres against poses in metres is caught",
+              not cm["ok"] and cm["impossible_far"] == xyz.shape[0],
+              f"all {cm['impossible_far']} points beyond "
+              f"{S2C.SANITY_MAX_M:.0f} m, median "
+              f"{cm['near_median_m']:.0f} m")
+        colour_blind = S2C.self_check_colour(
+            posed, xyz * 100.0, *(lambda a: (a[1], a[2]))(
+                S2C.points_from_depth(posed, 200_000,
+                                      np.random.default_rng(1))))
+        check("and it is a DIFFERENT blind spot from the colour check, which "
+              "is the point of having both",
+              colour_blind["mae"] is not None,
+              f"the colour check scores {colour_blind['mae']:.3f} on the same "
+              f"100x cloud - it sees it too here, but on the single-wall "
+              f"geometry a scale error along the view axis scored 0.072 and "
+              f"passed, and this one does not go through a projection at all")
+
+        # Both ends of the window, and the bounds are derived rather than
+        # chosen: nothing can be nearer than the camera's own minimum depth
+        # or further than the LiDAR's own maximum range.
+        # PINNED AGAINST THE SOURCES, not merely commented as coming from
+        # them. cloud_map is imported lazily by the converter on purpose, so
+        # the constant is a copy; a copy that nothing compares is a copy that
+        # goes stale (CLAUDE.md 18.1).
+        import cloud_map as CM
+        check("the window is pinned to the two sensors' own limits",
+              S2C.SANITY_MIN_M == S2C.CF.MIN_RANGE_M
+              and S2C.SANITY_MAX_M == CM.MAX_RANGE_M,
+              f"{S2C.SANITY_MIN_M} m from colour_fusion.MIN_RANGE_M, "
+              f"{S2C.SANITY_MAX_M} m from cloud_map.MAX_RANGE_M")
+        tiny = S2C.check_scale(posed, xyz * 0.001)
+        check("and a cloud collapsed onto the cameras is caught at the near "
+              "end too", not tiny["ok"] and tiny["impossible_near"] > 0,
+              f"{tiny['impossible_near']} points nearer than "
+              f"{S2C.SANITY_MIN_M} m")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     print("=" * 74)
     print("SESSION -> COLMAP: the pose chain and the world-to-camera "
@@ -916,6 +1474,11 @@ def main():
     test_refusals()
     test_points()
     test_z_and_mount()
+    test_self_check()
+    test_binary()
+    test_trainer_contract()
+    test_roll()
+    test_scale_check()
     print("\n" + "=" * 74)
     bad = results.count(False)
     print(f"{len(results)} checks, {bad} failed"
