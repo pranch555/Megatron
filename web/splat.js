@@ -217,8 +217,29 @@
     let format = '', count = 0, stride = 0;
     const props = [];
     let inVertex = false;
+    // THE CAPTURE PATH, if the file carries one. `splat_viewpath.py` writes
+    // `comment viewpath ex ey ez fx fy fz` lines, one per smoothed viewpoint.
+    //
+    // WHY A VIEWER NEEDS THIS AT ALL: a gaussian fit is photorealistic near
+    // the views it was trained on and coloured haze outside them, because
+    // nothing ever constrained it outside. A .ply records none of that, so
+    // every viewer frames the bounding box - which is the one place the fit
+    // has nothing to say. The first real reconstruction here rendered
+    // beautifully along its own path and looked like abstract art in this
+    // console, from the same bytes.
+    //
+    // A file without the comments still loads: `views` is simply empty and
+    // the caller falls back to framing the box, which is what it did before.
+    const views = [];
     for (const raw of lines) {
       const tok = raw.trim().split(/\s+/);
+      if (tok[0] === 'comment' && tok[1] === 'viewpath' && tok.length >= 8) {
+        const v = tok.slice(2, 8).map(Number);
+        if (v.every(Number.isFinite)) {
+          views.push({ eye: [v[0], v[1], v[2]], fwd: [v[3], v[4], v[5]] });
+        }
+        continue;
+      }
       if (tok[0] === 'format') {
         format = tok[1];
       } else if (tok[0] === 'element') {
@@ -239,7 +260,7 @@
       throw new Error('PLY format "' + (format || 'missing')
                       + '" is not supported; export binary_little_endian');
     }
-    return { format, count, props, stride, dataStart: end };
+    return { format, count, props, stride, dataStart: end, views };
   }
 
   /* Turn a scale triple and a rotation quaternion into the six independent
@@ -398,7 +419,8 @@
                y1: q(ys, 0.98), z0: q(zs, 0.02), z1: q(zs, 0.98) };
     })();
 
-    return { n, pos, cov, rgba, bounds, core, axis: axisName,
+    return { n, pos, cov, rgba, bounds, core, views: hdr.views || [],
+             axis: axisName,
              degenerate, header: hdr, bytes: n * 40 };
   }
 
@@ -1126,6 +1148,8 @@ void main() {
         // What to FRAME on. See parsePly: the full box is stretched by
         // floaters and is not where the room is.
         core: V.data ? (V.data.core || V.data.bounds) : null,
+        // The capture path, empty when the file carries none.
+        views: V.data ? (V.data.views || []) : [],
         axis: V.data ? V.data.axis : null,
         sortWhere: V.sortWhere,
         sortMs: V.sortMs,

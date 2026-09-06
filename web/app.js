@@ -74,6 +74,8 @@ const S = {
   cloud: null,          // the LIVE cloud, the one the robot is building NOW
   cloudBuilt: null,     // the BUILT cloud: made offline, imported later
   cloudSrc: 'live',     // which of the two the 3-D view is showing
+  // Which capture viewpoint the splat view is sitting on. Fit steps it.
+  splatView: -1,
   // The SPLAT reconstruction, which is a different artifact from the point
   // cloud rather than a third source of it: built offline, photorealistic,
   // and never drawn at the same time as the points.
@@ -1876,6 +1878,35 @@ function fitCloud() {
   // and there was no other control that would get you out of it.
   if (S.splatOn) {
     const v = splatViewer();
+    // ON THE CAPTURE PATH, if the file carries one, and pressing Fit again
+    // walks along it. A splat is only defined near the views it was trained
+    // on; framing its bounding box from outside puts the camera exactly where
+    // the fit has nothing to say, which renders as coloured haze and reads as
+    // a broken reconstruction rather than as a misplaced camera.
+    const vw = v && v.status().views;
+    if (vw && vw.length) {
+      S.splatView = ((S.splatView | 0) + 1) % vw.length;
+      const p = vw[S.splatView];
+      const f = p.fwd;
+      // camBasis builds eye from target + dist*(cp*cy, cp*sy, sp) and looks
+      // along -that, so inverting for a wanted forward direction gives:
+      cam.pitch = Math.asin(clamp(-f[2], -1, 1));
+      cam.yaw = Math.atan2(-f[1], -f[0]);
+      cam.roll = 0;
+      // Target ahead of the eye, so the orbit pivot sits in the room rather
+      // than behind the viewer - dragging then swings the view about
+      // something you can see.
+      const d = 2.5;
+      cam.dist = d;
+      cam.tx = p.eye[0] + f[0] * d;
+      cam.ty = p.eye[1] + f[1] * d;
+      cam.tz = p.eye[2] + f[2] * d;
+      cam.follow = false;
+      $('cloud-follow').checked = false;
+      cam.placed = true;
+      toast(`capture viewpoint ${S.splatView + 1} of ${vw.length}`, 'good');
+      return true;
+    }
     // The CORE box, not the full one: a splat's min/max is stretched by
     // low-opacity strays well outside the geometry, and framing on it aims
     // the camera at empty space.
@@ -3373,6 +3404,7 @@ $('splat-file').addEventListener('change', async (e) => {
     // is indistinguishable from a renderer that does not work, and the
     // operator has no way to know which they are looking at.
     if (!S.splatOn) $('cloud-splat').click();
+    S.splatView = -1;          // so the first fit lands on viewpoint 1
     fitCloud();
     toast(d.n.toLocaleString() + ' gaussians', 'good');
   } catch (err) {
