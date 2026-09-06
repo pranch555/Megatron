@@ -270,6 +270,57 @@ def test_env():
     os.environ.pop(P.ENV_CAPTURE, None)
 
 
+def test_depth_resolution_is_separate():
+    """Depth and colour do NOT offer the same resolutions, and asking for one
+    number on both is refused outright.
+
+    Measured on the real D455 on 2026-09-05, from the device's own table:
+
+        colour   424x240 .. 1280x720, AND 1280x800
+        depth    256x144 .. 1280x720             no 1280x800 at all
+
+    So `--camera-capture width=1280,height=800` died with librealsense's
+    "Couldn't resolve requests" - which reads as a broken camera rather than
+    as an unsupported pairing. 1280x800 is worth having: it is the sensor's
+    native frame, 1280x720 is a vertical CROP of it with the same fx, so the
+    extra 80 rows are free field of view (63.9 deg VFOV against 58.5).
+
+    The working pair, measured at 30.0/30.0 fps with zero drops and confirmed
+    on the robot afterwards, is colour 1280x800 with depth 848x480. Depth is
+    aligned to colour and therefore resampled to the colour grid whatever it
+    was captured at, so the smaller depth stream costs USB bandwidth and not
+    geometry.
+    """
+    print("\n9. depth and colour resolutions are set separately")
+    from pi_camera_node import CaptureConfig, capture_from_string
+
+    d = CaptureConfig()
+    check("None means 'the same as colour', so every caller that predates "
+          "this keeps its old behaviour exactly",
+          d.depth_width is None and d.depth_height is None)
+
+    c = capture_from_string("width=1280,height=800,"
+                            "depth_width=848,depth_height=480")
+    check("and the pair is expressible through --camera-capture",
+          (c.width, c.height, c.depth_width, c.depth_height)
+          == (1280, 800, 848, 480),
+          f"{c.width}x{c.height} colour, {c.depth_width}x{c.depth_height} depth")
+
+    # The DEFAULT on the direct-attach path must be the measured pair, or the
+    # documented capture command fails on a camera that is working perfectly.
+    import camera_client as CC
+    import inspect
+    sig = inspect.signature(CC.LocalCamera.__init__)
+    got = {k: sig.parameters[k].default
+           for k in ("width", "height", "depth_width", "depth_height")}
+    check("LocalCamera defaults to the pair the device actually offers, not "
+          "to one number on both",
+          got == {"width": 1280, "height": 800,
+                  "depth_width": 848, "depth_height": 480}, str(got))
+    check("and the depth default is NOT 1280x800, which the device refuses",
+          not (got["depth_width"] == 1280 and got["depth_height"] == 800))
+
+
 def test_default_writes_nothing():
     print("\n-- 4. OFF BY DEFAULT, and off means bit-identical --")
     src = build(P.CaptureConfig())
@@ -455,6 +506,7 @@ def main():
     test_units()
     test_mains()
     test_env()
+    test_depth_resolution_is_separate()
     test_default_writes_nothing()
     test_latch()
     test_ceiling()

@@ -207,8 +207,16 @@ class LocalCamera:
     # 1280x720 rather than a different framing - fx 643.5 against 644.6, so
     # 720 is a vertical crop and the extra 80 rows are free field of view
     # (63.9 deg VFOV against 58.5). 1920x1080 is not offered by this device.
+    # DEPTH IS 848x480 AND COLOUR IS 1280x800, and they differ because the
+    # DEVICE offers different lists: depth stops at 1280x720 and has no
+    # 1280x800 at all, so asking for one number on both is refused. This pair
+    # is the one measured at 30.0/30.0 fps with ZERO drops, 932 Mbps on a USB
+    # 3.2 link. Depth is aligned to colour and therefore resampled to the
+    # colour grid regardless, so the smaller depth stream costs bandwidth
+    # rather than geometry.
     def __init__(self, width: int = 1280, height: int = 800, fps: int = 30,
-                 keep_raw: bool = False, capture=None):
+                 keep_raw: bool = False, capture=None,
+                 depth_width: int = 848, depth_height: int = 480):
         # Imported HERE, not at module scope: `camera_client` has to load on
         # the dev box and on a Jetson with no camera attached, and
         # pyrealsense2 is present on neither.
@@ -218,7 +226,8 @@ class LocalCamera:
         # so. A passed config wins over the constructor defaults, and the env
         # wins over both - the ordinary precedence, least specific first.
         cfg = capture if capture is not None else CaptureConfig(
-            width=width, height=height, fps=fps)
+            width=width, height=height, fps=fps,
+            depth_width=depth_width, depth_height=depth_height)
         cfg = capture_from_env(cfg)
         self.src = RealSenseSource(cfg.width, cfg.height, cfg.fps, capture=cfg)
         self.keep_raw = bool(keep_raw)

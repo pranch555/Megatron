@@ -158,6 +158,27 @@ class CaptureConfig:
     height: int = HEIGHT
     fps: int = FPS
 
+    # DEPTH RESOLUTION, SEPARATELY, and it is not a refinement - the streams
+    # genuinely do not offer the same list. Measured on the real D455:
+    #
+    #     colour   424x240 .. 1280x720, and 1280x800
+    #     depth    256x144 .. 1280x720            NO 1280x800
+    #
+    # so asking for 1280x800 on both is refused outright with "Couldn't
+    # resolve requests", which reads as a broken camera. 1280x800 is worth
+    # having - it is the sensor's native frame and 1280x720 is a vertical CROP
+    # of it, same fx, 80 more rows, 63.9 deg VFOV against 58.5 - so the pair
+    # has to be expressible.
+    #
+    # None means "the same as colour", which is what every caller wanted
+    # before this existed and keeps the old behaviour exactly.
+    #
+    # Depth is ALIGNED to colour (`rs.align`), so it is resampled to the
+    # colour grid whatever it was captured at: a smaller depth stream costs
+    # USB bandwidth, not geometry.
+    depth_width: Optional[int] = None
+    depth_height: Optional[int] = None
+
     # Let auto exposure and auto white balance settle, then freeze them.
     lock: bool = False
     settle_s: float = 2.0
@@ -282,7 +303,8 @@ def capture_from_string(raw: str, base: Optional[CaptureConfig] = None,
         return cfg
     ENV_CAPTURE = where          # so the messages below name the real source
     fields = {f: type(getattr(cfg, f)) for f in cfg.__dict__}
-    ints = {"width", "height", "fps", "mains_hz", "ae_priority"}
+    ints = {"width", "height", "fps", "mains_hz", "ae_priority",
+            "depth_width", "depth_height"}
     bools = {"lock", "sharpness"}
     for item in raw.split(","):
         item = item.strip()
@@ -437,9 +459,12 @@ class RealSenseSource:
         width, height, fps = (self.capture.width, self.capture.height,
                               self.capture.fps)
 
+        dw = self.capture.depth_width or width
+        dh = self.capture.depth_height or height
+
         self.pipe = rs.pipeline()
         cfg = rs.config()
-        cfg.enable_stream(rs.stream.depth, width, height, rs.format.z16, fps)
+        cfg.enable_stream(rs.stream.depth, dw, dh, rs.format.z16, fps)
         cfg.enable_stream(rs.stream.color, width, height, rs.format.bgr8, fps)
         try:
             self.profile = self.pipe.start(cfg)
@@ -449,8 +474,8 @@ class RealSenseSource:
             # broken camera rather than as an unsupported combination, and the
             # answer is a table only the device has.
             raise SystemExit(
-                f"the D455 refused {width}x{height}@{fps} "
-                f"(colour bgr8 + depth z16):\n    {e}\n\n"
+                f"the D455 refused colour {width}x{height} + depth "
+                f"{dw}x{dh} @ {fps} fps:\n    {e}\n\n"
                 + self._profile_table()
                 + "\n  Note depth need not match colour: rs.align(color) "
                   "resamples it either way,\n  so a smaller depth stream "
