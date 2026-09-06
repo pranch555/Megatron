@@ -367,6 +367,67 @@ def snap_to_mains(us: float, hz: Optional[int]) -> float:
     return us if n < 1 else n * half_us
 
 
+def depth_profiles(fps: Optional[int] = None):
+    """Every (width, height) the DEPTH sensor offers, largest area first.
+
+    Exists so a depth resolution can be CHOSEN rather than asserted. The
+    colour and depth sensors publish different lists - this D455 offers colour
+    at 1280x800 and depth only to 1280x720 - and a request for a depth mode
+    that is not on the list is refused with "Couldn't resolve requests", which
+    reads as a broken camera.
+    """
+    try:
+        import pyrealsense2 as rs
+        dev = list(rs.context().query_devices())[0]
+    except Exception:                                # pragma: no cover
+        return []
+    out = set()
+    for sensor in dev.query_sensors():
+        for prof in sensor.get_stream_profiles():
+            try:
+                v = prof.as_video_stream_profile()
+            except Exception:
+                continue
+            if str(prof.stream_type()).split(".")[-1] != "depth":
+                continue
+            if str(prof.format()).split(".")[-1] != "z16":
+                continue
+            if fps is not None and int(v.fps()) != int(fps):
+                continue
+            out.add((int(v.width()), int(v.height())))
+    return sorted(out, key=lambda wh: -(wh[0] * wh[1]))
+
+
+def choose_depth_size(want_w: int, want_h: int, fps: int):
+    """The depth mode to actually ask for. Returns (w, h, why) or None.
+
+    DEPTH IS ALLOWED TO FALL BACK AND COLOUR IS NOT, and the asymmetry is the
+    point. Depth is ALIGNED to colour (`rs.align`), so it is resampled onto
+    the colour grid whatever it was captured at: its capture resolution is a
+    bandwidth and detail knob, not a correctness one. The colour stream IS the
+    image, so an unavailable colour mode has to fail loudly rather than
+    quietly hand back a different picture than the one that was asked for.
+
+    Falling back is still SAID OUT LOUD. A silently substituted setting is how
+    a session ends up recorded at something nobody chose, with nothing
+    anywhere saying so (CLAUDE.md 19.2).
+    """
+    have = depth_profiles(fps)
+    if not have:
+        return None
+    if (want_w, want_h) in have:
+        return (want_w, want_h, "")
+    # The largest offered mode no bigger than the request, so the fallback can
+    # only ever reduce bandwidth. If the request is smaller than everything on
+    # offer, take the smallest thing there is.
+    fits = [wh for wh in have if wh[0] <= want_w and wh[1] <= want_h]
+    w, h = (fits[0] if fits else have[-1])
+    return (w, h,
+            f"depth {want_w}x{want_h} is not offered at {fps} fps; using "
+            f"{w}x{h}. Depth is aligned to colour and resampled onto its "
+            f"grid, so this costs USB bandwidth rather than geometry.")
+
+
 def profile_table() -> str:
     """What the attached camera actually offers, as a table.
 
@@ -461,6 +522,17 @@ class RealSenseSource:
 
         dw = self.capture.depth_width or width
         dh = self.capture.depth_height or height
+        # AND THEN CHECK IT AGAINST THE DEVICE. "None means the same as
+        # colour" is the right default for a caller that says nothing, and it
+        # is exactly wrong for a caller that sets a COLOUR size the depth
+        # sensor cannot match: `--camera-capture width=1280,height=800` then
+        # propagated 1280x800 into a depth stream that stops at 1280x720, and
+        # the run died on a pairing nobody typed.
+        picked = choose_depth_size(dw, dh, fps)
+        if picked is not None:
+            dw, dh, why = picked
+            if why:
+                self.log(f"[camera] {why}")
 
         self.pipe = rs.pipeline()
         cfg = rs.config()
