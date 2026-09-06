@@ -34,6 +34,7 @@ independent.
 from __future__ import annotations
 
 import json
+import copy
 import math
 import os
 import shutil
@@ -1453,10 +1454,49 @@ def test_scale_check():
               f"{S2C.SANITY_MIN_M} m from colour_fusion.MIN_RANGE_M, "
               f"{S2C.SANITY_MAX_M} m from cloud_map.MAX_RANGE_M")
         tiny = S2C.check_scale(posed, xyz * 0.001)
-        check("and a cloud collapsed onto the cameras is caught at the near "
-              "end too", not tiny["ok"] and tiny["impossible_near"] > 0,
-              f"{tiny['impossible_near']} points nearer than "
-              f"{S2C.SANITY_MIN_M} m")
+        check("and a cloud collapsed onto the cameras is caught too, by the "
+              "ROOM SPAN rather than by proximity to a camera",
+              not tiny["ok"] and tiny["room_span_m"] < S2C.SANITY_ROOM_MIN_M,
+              f"span {tiny['room_span_m']:.4f} m against a floor of "
+              f"{S2C.SANITY_ROOM_MIN_M} m")
+
+        # THE FALSE ALARM THIS REPLACED, pinned so it cannot come back.
+        #
+        # The old test counted points nearer than MIN_RANGE_M to the NEAREST
+        # camera and concluded "the points and the poses are not in the same
+        # frame". On the first real session - 277 frames, a 2 m hand push, a
+        # conversion that was correct - it fired on 41393 of 200000 points and
+        # said exactly that.
+        #
+        # The bound binds on the camera that OBSERVED a point, and the tank
+        # then drives on: a wall seen at 0.6 m from one pose is 0.3 m from a
+        # pose two metres later. That is what moving means, and the better the
+        # coverage the more the old test fired.
+        moved = []
+        for i in range(12):
+            f0 = posed[0]
+            g = copy.deepcopy(f0)
+            g.t_wc = np.array([0.2 * i, 0.0, 0.0])
+            moved.append(g)
+        # Points strung along the same line the cameras travel, so many of
+        # them are inside MIN_RANGE_M of SOME camera while being a normal
+        # 1.0 m from the one that saw them.
+        # y = 0.35 puts the points closer to the TRACK than MIN_RANGE_M
+        # while each one is still a perfectly ordinary distance from the pose
+        # that saw it - which is exactly the real geometry: you drive past a
+        # wall you photographed from further back.
+        walk = np.stack([np.linspace(0.0, 2.2, 400),
+                         np.full(400, 0.35), np.zeros(400)], axis=1)
+        rep = S2C.check_scale(moved, walk)
+        near_some = sum(
+            1 for p in walk
+            if min(float(np.linalg.norm(p - f.t_wc)) for f in moved)
+            < S2C.SANITY_MIN_M)
+        check("a MOVING camera does not trip the scale check just by driving "
+              "past its own points - the bug this replaced",
+              rep["ok"] and near_some > 0,
+              f"{near_some} of {len(walk)} points sit within "
+              f"{S2C.SANITY_MIN_M} m of some camera, and the report is OK")
     finally:
         shutil.rmtree(root, ignore_errors=True)
 

@@ -1063,6 +1063,16 @@ SANITY_MIN_M = CF.MIN_RANGE_M
 # nothing compares is a copy that goes stale, so the test pins the two equal.
 SANITY_MAX_M = 12.0
 
+# The bounding box of a believable indoor capture, longest side. This replaces
+# a "points too close to a camera" test that was unsound for a MOVING camera
+# (see scale_report). A gross scale error - a cloud in centimetres against
+# poses in metres, or the reverse - moves this by 100x and cannot hide in it,
+# while an honest room or warehouse sits comfortably inside. Deliberately very
+# wide: this catches the catastrophe, and `self_check_colour` is the test that
+# catches a 15 percent error.
+SANITY_ROOM_MIN_M = 0.5
+SANITY_ROOM_MAX_M = 60.0
+
 
 def check_scale(frames: Sequence[PosedFrame], xyz: np.ndarray
                 ) -> Dict[str, Any]:
@@ -1112,11 +1122,36 @@ def check_scale(frames: Sequence[PosedFrame], xyz: np.ndarray
         "near_p99_m": float(hi), "near_max_m": float(near.max()),
         "room_m": [float(v) for v in (bb_max - bb_min)],
         "track_m": [float(v) for v in (c.max(axis=0) - c.min(axis=0))],
-        "impossible_near": int((near < SANITY_MIN_M).sum()),
         "impossible_far": int((near > SANITY_MAX_M).sum()),
     })
+    # THERE IS NO "IMPOSSIBLE NEAR" TEST, AND THE ONE THAT WAS HERE WAS WRONG.
+    #
+    # It counted points nearer than MIN_RANGE_M to the NEAREST camera and
+    # called that proof the points and poses were in different frames. On the
+    # first real session it fired on 41393 of 200000 points and said exactly
+    # that, about a conversion that was correct.
+    #
+    # The min-range bound binds on the camera that OBSERVED a point, not on
+    # every camera that ever existed. `points_from_depth` already filters each
+    # frame's depth to (MIN_RANGE_M, MAX_RANGE_M), so a point is within range
+    # of its observer BY CONSTRUCTION - and then the tank drives on. Push it
+    # two metres and a wall seen at 0.6 m from an early pose is 0.3 m from a
+    # later one, which is not an error, it is what moving means. The better
+    # the coverage, the more the old test fired.
+    #
+    # It is not salvageable by checking against the observing camera either,
+    # since that is the tautology above. The FAR half survives and is kept: a
+    # point further than SANITY_MAX_M from EVERY camera is one no camera could
+    # have seen at any range, whoever observed it.
+    #
+    # What the near half was reaching for - a gross scale error - is caught by
+    # the bounding box instead, which is scale-sensitive and has no such
+    # ambiguity. A cloud in centimetres against poses in metres does not make
+    # a 100x too-small room look like a room.
+    span = float(np.max(bb_max - bb_min))
+    out["room_span_m"] = span
     out["ok"] = (out["impossible_far"] == 0
-                 and out["impossible_near"] <= 0.01 * xyz.shape[0])
+                 and SANITY_ROOM_MIN_M <= span <= SANITY_ROOM_MAX_M)
     return out
 
 
@@ -1388,12 +1423,13 @@ def convert(root: str, out: str, *,
             f"point-to-nearest-camera p1 {scale['near_p1_m']:.2f} / median "
             f"{scale['near_median_m']:.2f} / p99 {scale['near_p99_m']:.2f} m")
         if not scale["ok"]:
-            say(f"[scale]   IMPOSSIBLE DISTANCES: "
-                f"{scale['impossible_near']} point(s) nearer than "
-                f"{SANITY_MIN_M:.2f} m and {scale['impossible_far']} further "
-                f"than {SANITY_MAX_M:.0f} m from every camera. Neither "
-                f"sensor can produce those, so the points and the poses are "
-                f"not in the same frame or not at the same scale.")
+            say(f"[scale]   IMPLAUSIBLE GEOMETRY: {scale['impossible_far']} "
+                f"point(s) further than {SANITY_MAX_M:.0f} m from EVERY "
+                f"camera, and the room's longest side is "
+                f"{scale.get('room_span_m', 0.0):.1f} m against a plausible "
+                f"{SANITY_ROOM_MIN_M:.1f} to {SANITY_ROOM_MAX_M:.0f} m. "
+                f"Neither sensor can produce that, so the points and the "
+                f"poses are probably not at the same scale.")
 
     sc = self_check_colour(frames, xyz, rgb, real) if self_check else \
         {"mae": None, "skipped": "--no-self-check"}
