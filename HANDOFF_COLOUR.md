@@ -1,5 +1,11 @@
 # HANDOFF - the colour cloud and the room reconstruction, 2026-09-05
 
+> **A SESSION HAS HAPPENED SINCE. READ `HANDOFF_ROOMS.md` FIRST** - a real room
+> has been captured, reconstructed and served from the DGX, and the reason it
+> came out soft is measured there. The headline correction: the limit is
+> per-frame inconsistency, NOT coverage, and two offline changes worth +1.12 dB
+> beat quadrupling the training by eleven times.
+
 **Read CLAUDE.md section 27 first, then this.** Section 27 is the design and
 the measurements; this is the state of play and what to do next.
 
