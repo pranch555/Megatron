@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Room library</title>
+<style>
+  :root { color-scheme: dark; --fg:#e8e8ea; --dim:#8b8b93; --bg:#101012;
+          --card:#1a1a1e; --line:#2c2c32; --accent:#7cc4ff; }
+  * { box-sizing: border-box; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--fg);
+              font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+              overscroll-behavior:none; }
+  h1 { font-size:17px; margin:0; font-weight:600; }
+  #library { padding:16px; }
+  .grid { display:grid; gap:12px; margin-top:14px;
+          grid-template-columns:repeat(auto-fill,minmax(240px,1fr)); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px;
+          overflow:hidden; cursor:pointer; }
+  .card img { width:100%; aspect-ratio:8/5; object-fit:cover; display:block;
+              background:#000; }
+  .card .meta { padding:9px 11px; }
+  .card .name { font-weight:600; }
+  .card .sub { color:var(--dim); font-size:12px; margin-top:2px; }
+  /* The viewer is a full-bleed image with controls floating over it. On a
+     phone the picture is the interface; anything with a fixed sidebar wastes
+     the half of the screen that is the point. */
+  #viewer { position:fixed; inset:0; display:none; background:#000;
+            touch-action:none; }
+  #frame { position:absolute; inset:0; width:100%; height:100%;
+           object-fit:cover; user-select:none; -webkit-user-drag:none; }
+  .bar { position:absolute; left:0; right:0; padding:10px 12px;
+         background:linear-gradient(#000c,#0000); display:flex; gap:10px;
+         align-items:center; }
+  .bar.top { top:0; }
+  .bar.bottom { bottom:0; background:linear-gradient(#0000,#000c); }
+  .bar.bottom button { flex:0 0 auto; padding:7px 9px; }
+  button { background:#26262c; color:var(--fg); border:1px solid var(--line);
+           border-radius:7px; padding:7px 11px; font-size:13px; cursor:pointer; }
+  button:active { background:#33333a; }
+  input[type=range] { flex:1; min-width:120px; accent-color:var(--accent); }
+  #hud { position:absolute; right:10px; top:46px; max-width:60vw; text-align:right;
+         font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;
+         color:var(--dim); text-shadow:0 1px 2px #000; pointer-events:none; }
+  #err { position:absolute; left:12px; right:12px; top:50%; text-align:center;
+         color:#ff9a9a; display:none; }
+  .hint { color:var(--dim); font-size:12px; }
+</style>
+</head>
+<body>
+
+<div id="library">
+  <h1>Room library</h1>
+  <div class="hint" id="libsub">loading...</div>
+  <div class="grid" id="grid"></div>
+</div>
+
+<div id="viewer">
+  <img id="frame" alt="">
+  <div class="bar top">
+    <button id="back">&larr; rooms</button>
+    <strong id="title"></strong>
+  </div>
+  <div id="hud"></div>
+  <div id="err"></div>
+  <div class="bar bottom">
+    <span class="hint">along the capture</span>
+    <input type="range" id="path" min="0" max="100" value="50">
+    <button id="reset">centre</button>
+    <button id="quality">q: auto</button>
+  </div>
+</div>
+
+<script>
+"use strict";
+// Everything below sends a CAMERA POSE and displays the JPEG that comes back.
+// There is no geometry in this page and nothing is downloaded but pixels, which
+// is the whole point: a 528k-gaussian room is 131 MB and this client never sees
+// a byte of it.
+
+const $ = (id) => document.getElementById(id);
+const TOKEN = new URLSearchParams(location.search).get("token") || "";
+const auth = (u) => TOKEN ? u + (u.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(TOKEN) : u;
+
+// One session id per browser tab. The server drops any QUEUED frame from the
+// same session when a newer one arrives, so dragging shows where the camera is
+// now rather than working through where it has been.
+const SESSION = Math.random().toString(36).slice(2);
+
+let room = null, vp = [], idx = 0, yaw = 0, pitch = 0, off = [0, 0, 0];
+let inflight = false, pending = false, lastUrl = null;
+let quality = 0;                                  // 0 = auto
+const times = [];
+
+// ---------------------------------------------------------------- library
+
+async function loadLibrary() {
+  const r = await fetch(auth("/api/rooms"));
+  const j = await r.json();
+  $("libsub").textContent =
+    `${j.rooms.length} room(s), listed in ${j.scan_ms} ms. Rendering happens on the server.`;
+  $("grid").innerHTML = "";
+  for (const rm of j.rooms) {
+    const el = document.createElement("div");
+    el.className = "card";
+    const g = (rm.n_gaussians || 0).toLocaleString();
+    const psnr = rm.psnr ? rm.psnr.toFixed(1) + " dB" : "no metric";
+    el.innerHTML =
+      `<img loading="lazy" src="${auth("/api/rooms/" + rm.id + "/thumb.jpg")}"
+            onerror="this.style.opacity=0.25">
+       <div class="meta"><div class="name"></div>
+       <div class="sub">${g} gaussians &middot; ${psnr} &middot; ${rm.n_viewpoints} viewpoints</div>
+       <div class="sub">${(rm.captured_utc || rm.added_utc || "").replace("T", " ").replace("Z", "")}</div>
+       </div>`;
+    el.querySelector(".name").textContent = rm.name;   // never innerHTML a name
+    el.onclick = () => open_(rm.id);
+    $("grid").appendChild(el);
+  }
+}
+
+// ----------------------------------------------------------------- viewer
+
+async function open_(id) {
+  room = await (await fetch(auth("/api/rooms/" + id))).json();
+  vp = room.viewpath || [];
+  idx = vp.length ? Math.floor(vp.length / 2) : 0;
+  yaw = 0; pitch = 0; off = [0, 0, 0];
+  $("title").textContent = room.name;
+  $("path").max = Math.max(0, vp.length - 1);
+  $("path").value = idx;
+  $("path").disabled = vp.length < 2;
+  $("library").style.display = "none";
+  $("viewer").style.display = "block";
+  location.hash = id;
+  request();
+}
+
+function close_() {
+  $("viewer").style.display = "none";
+  $("library").style.display = "block";
+  location.hash = "";
+  room = null;
+}
+
+// The camera is a point ON the capture path plus a small free offset, because a
+// gaussian fit is photorealistic near its training views and haze outside them.
+// Letting the user fly anywhere is a good way to make a good reconstruction
+// look broken.
+function pose() {
+  const base = vp.length ? vp[Math.max(0, Math.min(vp.length - 1, idx))]
+                         : [0, 0, 1.2, 1, 0, 0];
+  const eye = [base[0] + off[0], base[1] + off[1], base[2] + off[2]];
+  const f = [base[3], base[4], base[5]];
+  const baseYaw = Math.atan2(f[1], f[0]) * 180 / Math.PI;
+  const basePitch = Math.asin(Math.max(-1, Math.min(1, f[2]))) * 180 / Math.PI;
+  return { eye, yaw: baseYaw + yaw, pitch: Math.max(-85, Math.min(85, basePitch + pitch)) };
+}
+
+function targetSize() {
+  // Ask for the pixels the screen can actually show, capped at the capture
+  // resolution. devicePixelRatio on a phone is 2 to 3, and rendering 3x costs
+  // 9x for detail the fit does not contain: these rooms were captured at
+  // 1280x800.
+  //
+  // SCALE BOTH AXES BY THE SAME FACTOR. Clamping width and height
+  // independently changes the aspect ratio, and `object-fit: cover` then
+  // silently crops the sides of every frame - which is exactly what a phone in
+  // portrait got before this: a 860x1800 screen asking for 860x800 and losing
+  // the top and bottom of the room to the crop.
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  let w = $("viewer").clientWidth * dpr, h = $("viewer").clientHeight * dpr;
+  const k = Math.min(1, 1280 / w, 800 / h);
+  return [Math.max(160, Math.round(w * k)), Math.max(100, Math.round(h * k))];
+}
+
+function request() {
+  if (!room) return;
+  if (inflight) { pending = true; return; }
+  inflight = true; pending = false;
+  const p = pose();
+  const [w, h] = targetSize();
+  const q = quality || autoQuality();
+  const u = auth(`/api/render?room=${encodeURIComponent(room.id)}` +
+    `&eye=${p.eye.map(v => v.toFixed(4)).join(",")}` +
+    `&yaw=${p.yaw.toFixed(2)}&pitch=${p.pitch.toFixed(2)}` +
+    `&w=${w}&h=${h}&q=${q}&s=${SESSION}`);
+  const t0 = performance.now();
+  fetch(u).then(async (r) => {
+    if (!r.ok) {
+      // 503 is the server shedding load on purpose: it is behind, and the
+      // right response is to wait rather than to queue deeper.
+      if (r.status === 503) { setTimeout(() => { inflight = false; request(); }, 120); return; }
+      throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
+    }
+    const blob = await r.blob();
+    const dt = performance.now() - t0;
+    times.push(dt); if (times.length > 30) times.shift();
+    const st = r.headers.get("Server-Timing") || "";
+    const grab = (k) => (st.match(new RegExp(k + ";dur=([\\d.]+)")) || [0, "?"])[1];
+    const url = URL.createObjectURL(blob);
+    $("frame").src = url;
+    if (lastUrl) URL.revokeObjectURL(lastUrl);
+    lastUrl = url;
+    const med = [...times].sort((a, b) => a - b)[Math.floor(times.length / 2)];
+    $("hud").textContent =
+      `${w}x${h}  q${q}\n` +
+      `render ${grab("render")} ms  encode ${grab("encode")} ms\n` +
+      `round trip ${dt.toFixed(0)} ms  median ${med.toFixed(0)} ms\n` +
+      `${(blob.size / 1024).toFixed(0)} kB  ${(1000 / med).toFixed(1)} fps`;
+    $("err").style.display = "none";
+  }).catch((e) => {
+    $("err").textContent = String(e);
+    $("err").style.display = "block";
+  }).finally(() => {
+    inflight = false;
+    if (pending) request();
+  });
+}
+
+function autoQuality() {
+  // Drop quality when the round trip is slow. Bytes are the part of the budget
+  // a phone on a weak link controls; the render time is fixed on the server.
+  if (times.length < 5) return 80;
+  const med = [...times].sort((a, b) => a - b)[Math.floor(times.length / 2)];
+  return med > 400 ? 55 : med > 200 ? 70 : 80;
+}
+
+// ---------------------------------------------------------------- controls
+
+let drag = null;
+const el = $("viewer");
+el.addEventListener("pointerdown", (e) => {
+  el.setPointerCapture(e.pointerId);
+  drag = { x: e.clientX, y: e.clientY };
+});
+el.addEventListener("pointermove", (e) => {
+  if (!drag) return;
+  // 0.25 degrees per CSS pixel: a full 360 takes about one and a half swipes
+  // across a phone, which is the rate that feels like turning your head.
+  yaw -= (e.clientX - drag.x) * 0.25;
+  pitch += (e.clientY - drag.y) * 0.25;
+  pitch = Math.max(-85, Math.min(85, pitch));
+  drag = { x: e.clientX, y: e.clientY };
+  request();
+});
+const endDrag = () => { drag = null; };
+el.addEventListener("pointerup", endDrag);
+el.addEventListener("pointercancel", endDrag);
+el.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  step(Math.sign(e.deltaY));
+}, { passive: false });
+
+function step(d) {
+  if (!vp.length) return;
+  idx = Math.max(0, Math.min(vp.length - 1, idx + d));
+  $("path").value = idx;
+  request();
+}
+
+$("path").addEventListener("input", (e) => { idx = +e.target.value; request(); });
+$("back").onclick = close_;
+$("reset").onclick = () => { yaw = 0; pitch = 0; off = [0, 0, 0]; request(); };
+$("quality").onclick = () => {
+  quality = quality === 0 ? 95 : quality === 95 ? 60 : 0;
+  $("quality").textContent = "q: " + (quality ? quality : "auto");
+  request();
+};
+addEventListener("keydown", (e) => {
+  if (!room) return;
+  const k = e.key.toLowerCase();
+  if (k === "escape") return close_();
+  if (k === "arrowright" || k === "d") return step(1);
+  if (k === "arrowleft" || k === "a") return step(-1);
+  // w and s nudge the eye along the current view direction, bounded, so a user
+  // can lean in without leaving the region the fit supports.
+  if (k === "w" || k === "s") {
+    const p = pose(), r = Math.PI / 180;
+    const f = [Math.cos(p.pitch * r) * Math.cos(p.yaw * r),
+               Math.cos(p.pitch * r) * Math.sin(p.yaw * r),
+               Math.sin(p.pitch * r)];
+    const d = (k === "w" ? 0.15 : -0.15);
+    for (let i = 0; i < 3; i++) off[i] = Math.max(-1.5, Math.min(1.5, off[i] + f[i] * d));
+    request();
+  }
+});
+addEventListener("resize", () => { if (room) request(); });
+
+loadLibrary().then(() => {
+  const h = location.hash.replace("#", "");
+  if (h) open_(h).catch(() => {});
+});
+</script>
+</body>
+</html>
