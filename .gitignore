@@ -25,3 +25,23 @@ sessions/
 # Runtime map output from the console's save command. Nothing under maps/ has
 # ever been tracked (CLAUDE.md 26.4 item 4).
 maps/
+
+# CAPTURE STUDY BULK. `capture_study/` is 28 MB, and all but about 200 KB of
+# it is intermediate data regenerable by the scripts beside it: a copy of a
+# COLMAP model (9.7M), the per-view covariance and coverage arrays (7.4M and
+# 2.4M), and copies of session frames (~5M). Git keeps blobs forever and
+# .gitattributes routes only `logs/*` through LFS, so this would land in
+# normal history against a repo CLAUDE.md 26.4 already records as carrying
+# 1.7 GB of logs against a 1 GB free LFS quota.
+#
+# WHAT IS KEPT, deliberately: the scripts, `results_table.txt` (the measured
+# summary every conclusion in HANDOFF_ROOMS.md rests on), and the two
+# comparison PNGs, which are the visual evidence for the sharpness-selection
+# and pose-lead results.
+capture_study/*.npz
+capture_study/*.json
+capture_study/*.jsonl
+capture_study/samples/
+capture_study/model_room2/
+capture_study/leadbins/
+capture_study/compare/

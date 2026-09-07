@@ -1,0 +1,13 @@
+run          what                                train  test    PSNR    grad  refined         N
+room1        existing 7k baseline                  242    35   20.18       -        -    241974
+room2        existing 30k, roll corrected          242    35   20.28       -        -    528551
+cs_base      my harness, 7k (control)              242    35   20.33   0.074    22.45    251211
+cs_pose      + free per-view pose opt              242    35   19.12   0.028    21.65    186432
+cs_rand121   121 RANDOM views (control)            121    35   19.90   0.106    22.15    293089
+cs_sharp     121 SHARPEST views                    121    35   18.85   0.149    21.40    349267
+cs_both      121 sharpest + pose opt               121    35   18.42   0.057    20.79    227945
+cs_lead25    + pose lookup shifted 0.25 s          242    35   21.02   0.108    23.34    297210
+cs_undist    + lens undistorted                    242    35   20.68   0.096    22.98    254698
+cs_ul        + undistorted AND 0.25 s lead         242    35   21.45   0.136    23.94    301749
+cs_best      + both, quality-selected frames       136    35   18.59   0.166    21.18    351925
+room_hd_30k  SYNTHETIC control                     175    25   38.88       -        -   4366462
