@@ -351,8 +351,16 @@ def test_shader_transcription():
     for want, why in [
         ("#version 300 es", "WebGL2, which is what texelFetch needs"),
         ("uFocal / t", "the f/t term of the Jacobian"),
-        ("uFocal * vpos.x / (t * t)", "the x depth term of the Jacobian"),
-        ("uFocal * vpos.y / (t * t)", "the y depth term of the Jacobian"),
+        # The Jacobian's depth terms, on the CLAMPED off-axis position. They
+        # read cxy rather than vpos because the ratio vx/t must be limited to
+        # about 1.3x the frustum before the linearisation is built: without
+        # that, 5.5% of visible gaussians in a real 242k reconstruction
+        # projected to an ellipse wider than half the screen, up to 1.2e8
+        # pixels, and the view washed out to flat colour.
+        ("uFocal * cxy.x / (t * t)", "the x depth term of the Jacobian"),
+        ("uFocal * cxy.y / (t * t)", "the y depth term of the Jacobian"),
+        ("clamp(rt, -lim, lim)", "the frustum clamp the Jacobian needs"),
+        ("uMaxPx2", "the cull for splats that would swallow the viewport"),
         ("uLowpass", "the sub-pixel low pass"),
         ("mat3(uView)", "the view rotation W"),
         ("gl_VertexID", "the four corner quad"),

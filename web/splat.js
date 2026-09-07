@@ -595,7 +595,7 @@
    * (a = xx, b = xy, c = yy) in pixels squared, low pass already added, and
    * (cx, cy) is the centre in the same focal-scaled units the shader uses.
    */
-  function projectCov2D(view, focal, cov6, x, y, z, out) {
+  function projectCov2D(view, focal, cov6, x, y, z, out, lim) {
     out = out || {};
     // World -> view. Column major: element (row r, col c) is view[c * 4 + r].
     const vx = view[0] * x + view[4] * y + view[8] * z + view[12];
@@ -614,9 +614,38 @@
      * The vz terms are positive because dt/dvz = -1 and d(1/t)/dvz = 1/t^2;
      * a sign slip there does not change the ellipse SIZE, it mirrors its
      * lean, so a room drawn with it looks sheared rather than broken. */
+    /* CLAMP THE OFF-AXIS RATIO BEFORE BUILDING THE JACOBIAN, and this is a
+     * part of the algorithm rather than a safety net.
+     *
+     * The linearisation is only valid near the optical axis. `j02` carries
+     * vx / t^2, which blows up for a gaussian close to the eye or far outside
+     * the frustum - and the resulting ellipse is not merely wrong, it is
+     * enormous. Measured on a real 242k reconstruction from a real capture
+     * viewpoint, WITHOUT this clamp:
+     *
+     *     major-axis sigma, pixels:  median 13.5   p99 6938   max 1.2e8
+     *     over half the screen:      5.5% of visible gaussians
+     *
+     * A few hundred splats each covering the whole viewport composite to a
+     * flat wash of colour, which reads as a broken renderer or a broken
+     * reconstruction. The reference implementation clamps to about 1.3x the
+     * frustum; the ellipse for anything out there is meaningless anyway,
+     * since it is off screen, and the clamp keeps it finite.
+     *
+     * `lim` is [x, y] half-extents in the vx/t sense, i.e. 1.3 * (W/2)/focal.
+     * It is OPTIONAL and absent means no clamp, so the tests that check this
+     * function against finite differences of the true projection still
+     * measure the true projection.
+     */
+    let cx = vx, cy = vy;
+    if (lim) {
+      const rx = vx / t, ry = vy / t;
+      cx = Math.min(lim[0], Math.max(-lim[0], rx)) * t;
+      cy = Math.min(lim[1], Math.max(-lim[1], ry)) * t;
+    }
     const f_t = focal / t;
-    const j02 = focal * vx / (t * t);
-    const j12 = focal * vy / (t * t);
+    const j02 = focal * cx / (t * t);
+    const j12 = focal * cy / (t * t);
 
     // T = J * W, where W is the rotation part of the view matrix. Written
     // out because J has only four nonzero entries and the general product
@@ -678,6 +707,7 @@ uniform float uSigma;       // how many standard deviations the quad covers
 uniform float uLowpass;     // px^2 added to the screen cov diagonal
 uniform float uSize;        // operator scale on the splat, 1.0 = as trained
 uniform float uCeil;        // hide anything above this z, matching the cloud
+uniform float uMaxPx2;      // drop splats whose screen variance exceeds this
 uniform int uTexW;
 
 uniform sampler2D uTexPos;  // rgba32f: xyz, unused
@@ -714,9 +744,15 @@ void main() {
 
   // -- projectCov2D, transcribed. Keep these lines and that function the
   // -- same shape, in the same order, so a diff between them is readable.
+  // CLAMP THE OFF-AXIS RATIO. See projectCov2D for the measurement: without
+  // this, 5.5% of visible gaussians project to an ellipse wider than half the
+  // screen and the view washes out to flat colour.
+  vec2 lim = 1.3 * (0.5 * uViewport) / uFocal;
+  vec2 rt = vpos.xy / t;
+  vec2 cxy = clamp(rt, -lim, lim) * t;
   float f_t = uFocal / t;
-  float j02 = uFocal * vpos.x / (t * t);
-  float j12 = uFocal * vpos.y / (t * t);
+  float j02 = uFocal * cxy.x / (t * t);
+  float j12 = uFocal * cxy.y / (t * t);
   mat3 W = mat3(uView);          // column major, same as the JS reference
   vec3 T0 = vec3(f_t * W[0][0] + j02 * W[0][2],
                  f_t * W[1][0] + j02 * W[1][2],
@@ -736,6 +772,18 @@ void main() {
   float cA = dot(A0, T0) + uLowpass;
   float cB = dot(A0, T1);
   float cC = dot(B0, T1) + uLowpass;
+
+  // DROP A SPLAT THAT WOULD SWALLOW THE VIEWPORT. After the frustum clamp
+  // the remaining monsters are genuinely large gaussians very close to the
+  // eye, where the flat quad this renderer draws cannot represent the
+  // ellipse anyway - the linearisation has stopped meaning anything by then.
+  // Measured on the real reconstruction, 1.18% of visible splats still
+  // exceeded half the screen after clamping, and a few hundred of those
+  // composite to flat colour over everything behind them. gsplat's tiled
+  // rasteriser bounds this implicitly by tile count; a quad has to be told.
+  float mx = max(cA, cC);
+  if (mx > uMaxPx2) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); vCol = vec4(0.0);
+                      vDelta = vec2(0.0); vConic = vec3(1.0, 0.0, 1.0); return; }
 
   float det = cA * cC - cB * cB;
   if (det <= 0.0) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); vCol = vec4(0.0);
@@ -872,7 +920,7 @@ void main() {
       V.gl = gl;
       V.prog = prog;
       for (const k of ['uView', 'uProj', 'uViewport', 'uFocal', 'uSigma',
-                       'uLowpass', 'uSize', 'uCeil', 'uTexW', 'uAlphaMin',
+                       'uLowpass', 'uSize', 'uCeil', 'uMaxPx2', 'uTexW', 'uAlphaMin',
                        'uTexPos', 'uTexCovA', 'uTexCovB', 'uTexCol']) {
         V.loc[k] = gl.getUniformLocation(prog, k);
       }
@@ -1096,6 +1144,10 @@ void main() {
       gl.uniform1f(V.loc.uSigma, SIGMA_CUTOFF);
       gl.uniform1f(V.loc.uLowpass, LOWPASS_PX2);
       gl.uniform1f(V.loc.uSize, V.size);
+      // Half the viewport's shorter side, squared: a splat whose one-sigma
+      // extent is larger than that is covering the screen on its own.
+      const halfMin = 0.5 * Math.min(vw, vh);
+      gl.uniform1f(V.loc.uMaxPx2, halfMin * halfMin);
       gl.uniform1f(V.loc.uCeil, V.ceil);
       gl.uniform1f(V.loc.uAlphaMin, ALPHA_MIN);
       gl.uniform1i(V.loc.uTexW, V.tex.w);
