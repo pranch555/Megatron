@@ -4216,7 +4216,14 @@ check("30SC.12", "and every range CONTAINS its spec value, so the "
       (_CS30.RAND_CAM_HFOV_DEG[1] == _CS30.HFOV_DEG
        and _CS30.RAND_CAM_VFOV_DEG[1] == _CS30.VFOV_DEG
        and _CS30.RAND_CAM_MIN_RANGE_M[0] == _CS30.CAM_MIN_RANGE_M
-       and _CS30.RAND_CAM_SIGMA_SCALE[0] == 1.0),
+       and _CS30.RAND_CAM_SIGMA_SCALE[0] == 1.0
+       # The height is the one range the spec value sits INSIDE rather than
+       # at an end, because the mount is meant to MOVE: 0.4064 today and
+       # about 0.52 after REALSENSE_PLAN 18.3's raise, and the band has to
+       # hold both or the raise costs a retrain.
+       and (_CS30.RAND_CAM_HEIGHT_M[0] <= _CS30.LENS_HEIGHT_M
+            <= _CS30.RAND_CAM_HEIGHT_M[1])
+       and _CS30.RAND_CAM_HEIGHT_M[1] >= 0.52),
       "CLAUDE.md 16.3: a randomisation that excludes reality trains against "
       "a machine that does not exist")
 check("30SC.13", "the drawn floor tilt never exceeds the bound the GATE "

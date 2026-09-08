@@ -550,6 +550,36 @@ RAND_CAM_FLOOR_BIAS_M = (-CAM_FLOOR_BIAS_MAX_M, CAM_FLOOR_BIAS_MAX_M)
 # reports sd 0.03 deg over 10 frames on the FIT; the transform it feeds is
 # uncalibrated (`tank_camera_mount.json` has `calibrated: false`), so a degree
 # either way is the honest bound until REALSENSE_PLAN 2.1's board solve.
+# THE LENS HEIGHT, RANDOMISED SO THE CAMERA CAN BE RAISED WITHOUT A RETRAIN.
+#
+# `LENS_HEIGHT_M` (0.4064) stays exactly what it is: the REAL mount, mirrored
+# from colour_fusion.CameraMount.base_z_m, pinned bit-equal to the robot's by
+# verify_fixlists 30SC.1/30SC.2/30C.2 and by tests/test_camera_parity. This is
+# an ADDITION to it, not a replacement - the per-env draw the fleet trains
+# across, with the nominal still equal to the real robot.
+#
+# WHY IT EXISTS. REALSENSE_PLAN 18.3 wants the lens at about 0.52 m and there
+# are THREE independent reasons: at 0.52 the floor blind disc vanishes
+# entirely (it is sqrt(min_range^2 - h^2), which is 0 once h >= min_range),
+# the tank's own LiDAR mast stops shadowing the near floor - measured 0.768 m
+# at today's height against 0.426 m at 0.52 - and the 20 mm crossable
+# obstacle class, which today has NO usable range at all, opens up.
+#
+# A policy trained at ONE height learns that height into every angle it reads,
+# so raising the camera afterwards costs a whole training run. Trained across
+# a RANGE it does not: the hardware can move anywhere inside the band and the
+# policy still holds. That is the same argument the rest of this block makes
+# for the field of view and the minimum range, applied to the one dimension
+# the operator actually intends to change.
+#
+# THE BAND. 0.3564 is today's height minus 0.05, so a mount that sags or is
+# shimmed down is still inside it; 0.5700 is above REALSENSE_PLAN's 0.52
+# target with room to spare. It CONTAINS 0.4064 (today) and 0.52 (the target),
+# which is the property that matters - verify_fixlists 30SC.12 checks exactly
+# that for every range in this block, because a randomisation that excludes
+# reality trains against a machine that does not exist (CLAUDE.md 17.1).
+RAND_CAM_HEIGHT_M = (0.3564, 0.5700)
+
 RAND_CAM_TILT_BIAS_DEG = (-1.0, 1.0)
 
 # ---------------------------------------------------------------------------
@@ -719,7 +749,8 @@ def _body_geometry(pan_deg=0.0, tilt_deg=0.0, device=None, dtype=torch.float32):
 
 
 def body_horizon_slope(bearing_rad, pan_deg=0.0, tilt_deg=0.0,
-                       device=None, dtype=torch.float32) -> torch.Tensor:
+                       device=None, dtype=torch.float32,
+                       lens_h_m=None) -> torch.Tensor:
     """Max elevation SLOPE (dz/dt) the tank's own body subtends from the lens.
 
     `bearing_rad` is measured in the CHASSIS frame - the tank's nose is 0 and
@@ -754,13 +785,34 @@ def body_horizon_slope(bearing_rad, pan_deg=0.0, tilt_deg=0.0,
     t_far = torch.maximum(t0, t1).amin(-1)
     # A box behind the lens has t_far <= 0; an unmet box has t_far < t_near.
     live = (t_far >= t_near) & (t_far > 0.0)
-    slope = (hi[:, 2] - lens[2]) / t_far.clamp_min(1e-9)
+    # THE HEIGHT IS THE ONLY THING A PER-ENV LENS CHANGES HERE, and that is
+    # exact rather than convenient: `t0`/`t1` and therefore `t_far` are built
+    # from `lens[:2]` alone, so moving the lens UP or DOWN cannot change which
+    # boxes a bearing meets or how far away their far edges are. Only the
+    # numerator moves. So a fleet at many heights still shares ONE cached
+    # geometry and there is no re-caching per environment.
+    #
+    # `hi[:, 2]` are absolute floor-referenced box tops, so `hi[:,2] - h` is
+    # right for any h. Broadcasting: hi[:,2] is (K,), t_far is (..., K), so a
+    # per-env height arrives as (E, 1, 1) and gives (E, 1, K) / (E, A, K).
+    #
+    # IT MUST BE THE SAME HEIGHT THE MARCH USES. If the body horizon believed
+    # the lens were at 0.4064 while `horizon_visible` marched from 0.52, the
+    # occluder and the ray would disagree about where the camera is - which is
+    # exactly the divergence `_body_geometry`'s lever-arm guard refuses. It is
+    # also the whole point of raising the camera: the mast shadow measured
+    # 0.768 m at 0.4064 and 0.426 m at 0.52, so a sim that randomised the
+    # height but kept the shadow fixed would model the one thing the raise is
+    # meant to fix as unchanged.
+    h = lens[2] if lens_h_m is None else lens_h_m
+    slope = (hi[:, 2] - h) / t_far.clamp_min(1e-9)
     neg_inf = torch.full_like(slope, -float("inf"))
     return torch.where(live, slope, neg_inf).amax(-1)
 
 
 def body_horizon_range_m(bearing_rad, z_m=0.0, pan_deg=0.0, tilt_deg=0.0,
-                         device=None, dtype=torch.float32) -> torch.Tensor:
+                         device=None, dtype=torch.float32,
+                         lens_h_m=None) -> torch.Tensor:
     """Ground range FROM THE LENS at which a surface at height `z_m` clears
     the body, per chassis-frame bearing. `inf` where the body never reaches.
 
@@ -773,8 +825,14 @@ def body_horizon_range_m(bearing_rad, z_m=0.0, pan_deg=0.0, tilt_deg=0.0,
     rotation centre, so `self_mask`'s published "0.77 m ahead" of the rotation
     centre is 0.864 m here. Add `LENS_BASE_X_M` to convert.
     """
-    s = body_horizon_slope(bearing_rad, pan_deg, tilt_deg, device, dtype)
-    drop = float(LENS_HEIGHT_M) - float(z_m)
+    s = body_horizon_slope(bearing_rad, pan_deg, tilt_deg, device, dtype,
+                           lens_h_m)
+    # READ AT CALL TIME, not bound as a default argument. This module says so
+    # itself in floor_gate_m's note: a height captured at import is a silently
+    # inert knob the moment the caller has a per-env one.
+    h = LENS_HEIGHT_M if lens_h_m is None else lens_h_m
+    drop = (h if torch.is_tensor(h) else float(h)) - (
+        z_m if torch.is_tensor(z_m) else float(z_m))
     inf = torch.full_like(s, float("inf"))
     return torch.where(s < 0.0, drop / torch.where(s < 0.0, -s,
                                                    torch.ones_like(s)), inf)
@@ -957,6 +1015,8 @@ class CameraSensor:
         self.floor_gy = z(0.0)
         self.floor_bias = z(0.0)
         self.tilt_bias = z(0.0)
+        # Per-env LENS HEIGHT. Nominal is the real mount; see RAND_CAM_HEIGHT_M.
+        self.height = z(LENS_HEIGHT_M)
         self.lag_steps = torch.full((self.n_envs,), CAM_LAG_STEPS_NOMINAL,
                                     dtype=torch.long, device=self.device)
 
@@ -1042,6 +1102,11 @@ class CameraSensor:
         self.lag_steps[idx] = torch.randint(
             lo, hi + 1, (idx.numel(),), generator=self._gen,
             device=self.device, dtype=torch.long)
+        # DRAWN LAST, ON PURPOSE. `_u` and `randint` pull from `self._gen` in
+        # call order, so inserting a draw anywhere above would shift every
+        # value after it for a given seed and silently change every existing
+        # seeded fixture. Appending cannot.
+        self.height[idx] = self._u(idx, *RAND_CAM_HEIGHT_M)
 
     def set_nominal(self) -> None:
         """Pin every draw at its nominal, for tests and for the expert gate.
@@ -1059,6 +1124,10 @@ class CameraSensor:
         self.floor_bias[:] = 0.0
         self.tilt_bias[:] = 0.0
         self.lag_steps[:] = CAM_LAG_STEPS_NOMINAL
+        # Back to the REAL mount. tests/test_camera_parity calls set_nominal()
+        # before comparing against camera_channel, which is a single physical
+        # camera at one height, so parity depends on this line.
+        self.height[:] = LENS_HEIGHT_M
 
     def reset_idx(self, idx: torch.Tensor,
                   x=None, y=None, yaw=None, pan_deg=0.0, tilt_deg=0.0) -> None:
@@ -1228,9 +1297,17 @@ class CameraSensor:
             # arm zero (which `_body_geometry` refuses to proceed without) the
             # lens does not move with the joints, so the pan is carried
             # entirely by the BEARING and one geometry serves the whole fleet.
+            #
+            # THE PER-ENV LENS HEIGHT, (E, 1, 1), used by all four places
+            # below that need to know where the camera is: the body horizon,
+            # the ray march, the range the noise is scaled by, and the floor
+            # gate. One tensor, so they cannot disagree about it - which is
+            # the failure `_body_geometry`'s guard exists to refuse.
+            h3 = self.height[eids].view(-1, 1, 1)
+
             if self.self_occlusion:
                 seed = body_horizon_slope(pan[eids].view(-1, 1) + fan,
-                                          device=self.device)
+                                          device=self.device, lens_h_m=h3)
             else:
                 seed = None
 
@@ -1253,9 +1330,15 @@ class CameraSensor:
             z = torch.where(inside, flat_h[lin],
                             torch.zeros_like(ca * t))
 
+            # `h3` is already (E, 1, 1). That shape is REQUIRED, not tidy:
+            # horizon_visible does `dz = heights - lens_h_m` against a
+            # (E, A, S) height field and does NOT put this argument through
+            # `_lead()` the way it does tilt, vfov and min_range - so a bare
+            # (E,) would broadcast from the right and silently pair each
+            # environment with a RANGE SAMPLE.
             seen = horizon_visible(z, self.t,
                                    theta[eids], self.vfov_half[eids],
-                                   LENS_HEIGHT_M, self.min_range[eids],
+                                   h3, self.min_range[eids],
                                    self.max_range_m, seed) & inside
 
             # -- the measurement, and then the gate --------------------------
@@ -1272,7 +1355,7 @@ class CameraSensor:
             # of this function, and `torch.randn` is the reason; see the cost
             # note in test group 11 before trading it away.
             sc = self.sigma_scale[eids].view(-1, 1, 1)
-            dz = z - LENS_HEIGHT_M
+            dz = z - h3
             rng_m = torch.sqrt(t * t + dz * dz)
             sig_h = DEPTH_SIGMA_COEF_PER_M * sc * rng_m * torch.abs(dz)
             off = int(torch.randint(0, self._noise_span + 1, (1,),
@@ -1284,7 +1367,7 @@ class CameraSensor:
             z_meas = (z + sig_h * noise + plane
                       + self.floor_bias[eids].view(-1, 1, 1))
 
-            gate = floor_gate_m(t, LENS_HEIGHT_M, sc)
+            gate = floor_gate_m(t, h3, sc)
             # Classified on the MEASURED height at both ends, the way the
             # robot would have to: above the floor gate, and still below this
             # episode's LiDAR band floor. A wall, a bin or a person measures

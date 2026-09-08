@@ -801,7 +801,7 @@ def test_potential_and_cost():
     same = all(bool(torch.equal(getattr(p1, f), getattr(p2, f)))
                for f in ("hfov", "vfov_half", "min_range", "sigma_scale",
                          "floor_gx", "floor_gy", "floor_bias", "tilt_bias",
-                         "lag_steps"))
+                         "lag_steps", "height"))
     check("the same seed draws the same fleet of cameras", same)
     check("and a different seed draws a different one",
           not bool(torch.equal(p1.hfov, p3.hfov)))
@@ -813,7 +813,9 @@ def test_potential_and_cost():
           and bool((p1.min_range <= C.RAND_CAM_MIN_RANGE_M[1] + 1e-6).all())
           and bool((p1.sigma_scale >= C.RAND_CAM_SIGMA_SCALE[0] - 1e-6).all())
           and bool((p1.lag_steps >= C.CAM_LAG_STEPS_RANGE[0]).all())
-          and bool((p1.lag_steps <= C.CAM_LAG_STEPS_RANGE[1]).all()))
+          and bool((p1.lag_steps <= C.CAM_LAG_STEPS_RANGE[1]).all())
+          and bool((p1.height >= C.RAND_CAM_HEIGHT_M[0] - 1e-6).all())
+          and bool((p1.height <= C.RAND_CAM_HEIGHT_M[1] + 1e-6).all()))
     check("every draw lands inside its declared RAND_* range", ok)
     slope = torch.hypot(p1.floor_gx, p1.floor_gy)
     check("and the floor tilt never exceeds the bound the GATE budgets for, "
@@ -913,6 +915,163 @@ def test_potential_and_cost():
         print("   (the 4096-env grid alone is about 2 GB of float32 layers)")
 
 
+
+def test_camera_height():
+    print("\n12. the LENS HEIGHT is randomised, and it CHANGES WHAT IS SEEN")
+
+    # A randomised parameter nothing reads is worse than no randomisation: it
+    # buys the appearance of robustness and costs sample efficiency. CLAUDE.md
+    # 12.3's rule - measure the contribution, do not reason about it - so every
+    # check here is behavioural, and the last one is the one that matters.
+
+    check("the range CONTAINS the real mount, so the fleet trains through the "
+          "height the robot actually has",
+          C.RAND_CAM_HEIGHT_M[0] <= C.LENS_HEIGHT_M <= C.RAND_CAM_HEIGHT_M[1],
+          f"{C.RAND_CAM_HEIGHT_M} contains {C.LENS_HEIGHT_M}")
+    check("and it reaches REALSENSE_PLAN 18.3's 0.52 m target, which is the "
+          "whole reason for randomising it rather than pinning it",
+          C.RAND_CAM_HEIGHT_M[1] >= 0.52,
+          f"upper bound {C.RAND_CAM_HEIGHT_M[1]}")
+
+    # -- IT IS ACTUALLY DRAWN. The check that catches a dead randomiser. ---
+    # A range check alone cannot: if `randomise_idx` never touches `height`
+    # it stays at LENS_HEIGHT_M, which is INSIDE the range, so "every draw
+    # lands in its range" passes on a randomisation that never happened. That
+    # is CLAUDE.md 22.10 defect 5 - a one-sided assertion on a tuning
+    # constant - and it was found by mutation-testing this very group.
+    fleet = C.CameraSensor(64, seed=7)
+    spread = float(fleet.height.max() - fleet.height.min())
+    band = C.RAND_CAM_HEIGHT_M[1] - C.RAND_CAM_HEIGHT_M[0]
+    check("a randomised fleet really holds MANY heights, not one",
+          spread > 0.5 * band,
+          f"64 cameras span {spread:.4f} m of a {band:.4f} m band, "
+          f"{fleet.height.min():.4f} to {fleet.height.max():.4f}")
+
+    # -- the MAST SHADOW, which is what raising the camera is FOR -----------
+    # HANDOFF_GIMBAL 2.2 tabulates the floor becoming visible at 1.395 m from
+    # a 0.3564 m lens and 0.426 m from a 0.52 m one. Those are quoted from the
+    # rotation centre; this function measures from the LENS, which sits
+    # -LENS_BASE_X_M further forward, so the numbers here are larger by that
+    # much and only the TREND is compared.
+    ahead = torch.zeros(1)
+    rows = []
+    for h in (0.3564, 0.4064, 0.5000, 0.5200, 0.5700):
+        rng = float(C.body_horizon_range_m(ahead, 0.0, lens_h_m=h)[0])
+        disc = math.sqrt(max(C.CAM_MIN_RANGE_M ** 2 - h ** 2, 0.0))
+        rows.append((h, rng, disc))
+        print(f"      lens {h:.4f} m   floor clears the body at {rng:6.3f} m"
+              f"   blind disc {disc:.3f} m")
+    check("a HIGHER lens sees the floor closer - the mast shadow shortens "
+          "monotonically, which is the point of raising it",
+          all(rows[i][1] > rows[i + 1][1] for i in range(len(rows) - 1)),
+          f"{rows[0][1]:.3f} m at {rows[0][0]} down to {rows[-1][1]:.3f} m "
+          f"at {rows[-1][0]}")
+    check("and the floor blind disc shrinks with height, vanishing once the "
+          "lens is above the minimum range",
+          all(rows[i][2] >= rows[i + 1][2] for i in range(len(rows) - 1))
+          and rows[-1][2] == 0.0,
+          f"{rows[0][2]:.3f} m down to {rows[-1][2]:.3f} m")
+
+    # -- IT REACHES fold(). The check that makes the rest mean anything. ----
+    band = torch.full((1,), BAND_LO)
+    h = torch.zeros(1, N, N)
+    iy, ix = cell(1.0, 0.0)
+    h[0, iy, ix - 1:ix + 2] = 0.05
+    lidar = (h >= BAND_LO)
+
+    def channel_at(height_m):
+        g = make_grid(1)
+        g.prefill(lidar, torch.zeros(1), torch.zeros(1), torch.zeros(1),
+                  scans=6)
+        cam = nominal_cam(1, seed=3)
+        cam.height[:] = height_m
+        park(cam, 1, tilt=20.0)
+        for _ in range(6):
+            cam.fold(g, h, band)
+        return g.low_rays(torch.zeros(1), torch.zeros(1), torch.zeros(1),
+                          torch.tensor([0.0]), max_range=C.CAM_RAY_MAX_M)
+
+    lo_ch = channel_at(C.RAND_CAM_HEIGHT_M[0])
+    hi_ch = channel_at(C.RAND_CAM_HEIGHT_M[1])
+    print(f"      the same 5 cm object at 1.0 m reads "
+          f"{float(lo_ch[0, 0]):.3f} m from a {C.RAND_CAM_HEIGHT_M[0]:.4f} m "
+          f"lens and {float(hi_ch[0, 0]):.3f} m from a "
+          f"{C.RAND_CAM_HEIGHT_M[1]:.4f} m one")
+    check("the drawn height REACHES fold - two heights give different "
+          "channels on an identical scene, so the knob is not inert",
+          not bool(torch.equal(lo_ch, hi_ch)),
+          "identical channels would mean fold ignored self.height")
+
+    # -- SEEING OVER SOMETHING, which is the geometric half ----------------
+    # The check above catches the BODY HORIZON reading a stale height. It does
+    # NOT catch `horizon_visible` reading one, because on an open floor the
+    # marched sight line barely cares. Occlusion is where it bites, and it is
+    # also the physical reason to raise a camera at all: a taller lens looks
+    # OVER things. Mutation-tested - pinning fold's `h3` back to LENS_HEIGHT_M
+    # in the horizon_visible call makes this check fail and the one above pass.
+    def behind_occluder(height_m, occ_h=0.20, occ_t=1.0, tgt_h=0.05,
+                        tgt_t=1.6):
+        band = torch.full((1,), BAND_LO)
+        hf = torch.zeros(1, N, N)
+        iy, ix = cell(occ_t, 0.0)
+        hf[0, iy - 1:iy + 2, ix - 1:ix + 2] = occ_h
+        iy, ix = cell(tgt_t, 0.0)
+        hf[0, iy - 1:iy + 2, ix - 1:ix + 2] = tgt_h
+        g = make_grid(1)
+        cam = C.CameraSensor(1, seed=3, self_occlusion=False)
+        cam.set_nominal()
+        cam.height[:] = height_m
+        park(cam, 1, tilt=20.0)
+        for _ in range(6):
+            cam.fold(g, hf, band)
+        return float(g.low_rays(torch.zeros(1), torch.zeros(1),
+                                torch.zeros(1), torch.tensor([0.0]),
+                                max_range=C.CAM_RAY_MAX_M)[0, 0])
+
+    r_lo = behind_occluder(C.RAND_CAM_HEIGHT_M[0])
+    r_now = behind_occluder(C.LENS_HEIGHT_M)
+    r_hi = behind_occluder(C.RAND_CAM_HEIGHT_M[1])
+    print(f"      a 5 cm target at 1.6 m behind a 20 cm occluder at 1.0 m: "
+          f"lens {C.RAND_CAM_HEIGHT_M[0]:.4f} -> {r_lo:.2f} m, "
+          f"{C.LENS_HEIGHT_M:.4f} -> {r_now:.2f} m, "
+          f"{C.RAND_CAM_HEIGHT_M[1]:.4f} -> {r_hi:.2f} m")
+    check("a RAISED lens sees over an occluder that hides the target from "
+          "the mount's real height - the ray march reads the per-env height",
+          r_lo >= C.CAM_RAY_MAX_M - 1e-6
+          and r_now >= C.CAM_RAY_MAX_M - 1e-6
+          and r_hi < C.CAM_RAY_MAX_M - 1e-6,
+          f"low {r_lo:.2f}, nominal {r_now:.2f}, high {r_hi:.2f}; the high "
+          f"one must SEE it and the other two must not")
+
+    # -- AN HONEST GAP, named rather than papered over ---------------------
+    # `fold` uses the height in two more places - `dz`, which scales the depth
+    # noise, and `floor_gate_m`, whose threshold is derived from that noise.
+    # BOTH ARE PURELY NOISE-MAGNITUDE TERMS: with sigma_scale at 0 the gate is
+    # 25.9 mm at every height, and the noise is stochastic and accumulates
+    # over folds, so neither is separately observable by a deterministic
+    # check. Mutating either to a fixed height does NOT fail this group.
+    # The function's own contract is pinned instead, and the gap is recorded
+    # rather than hidden - the same call test_camera_parity makes about the
+    # height-field gap it cannot close.
+    tg = torch.tensor([2.5])
+    g_lo = float(C.floor_gate_m(tg, C.RAND_CAM_HEIGHT_M[0], 1.0)[0])
+    g_hi = float(C.floor_gate_m(tg, C.RAND_CAM_HEIGHT_M[1], 1.0)[0])
+    check("the floor gate itself does depend on the lens height, so the "
+          "per-env value has somewhere real to land",
+          abs(g_hi - g_lo) > 1e-4,
+          f"{g_lo * 1000:.2f} mm at {C.RAND_CAM_HEIGHT_M[0]} against "
+          f"{g_hi * 1000:.2f} mm at {C.RAND_CAM_HEIGHT_M[1]}, at 2.5 m")
+
+    # -- and nominal still means the REAL robot -----------------------------
+    cam = C.CameraSensor(8, seed=5)
+    drawn_spread = float(cam.height.max() - cam.height.min())
+    cam.set_nominal()
+    check("set_nominal pins the height back to the real mount, which is what "
+          "sim-to-robot parity is compared at",
+          bool((cam.height == C.LENS_HEIGHT_M).all()),
+          f"drawn spread was {drawn_spread:.4f} m before set_nominal")
+
+
 def main():
     print("=" * 74)
     print("sim/camera_sim.py verification")
@@ -926,6 +1085,7 @@ def main():
     test_isolation()
     test_camera_low_flag()
     test_potential_and_cost()
+    test_camera_height()
 
     print("\n" + "=" * 74)
     if FAILURES:
