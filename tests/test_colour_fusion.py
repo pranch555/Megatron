@@ -1181,39 +1181,65 @@ def test_pose_gate_split():
     the pose track written beside it.
     """
     import json
-    from camera_client import (CameraColourWorker, MAX_RECORD_POSE_GAP_S)
+    from camera_client import (CameraColourWorker, MAX_RECORD_POSE_GAP_S,
+                               POSE_LERP_MAX_YAW_RAD,
+                               POSE_LERP_SAGITTA_M)
     import pi_camera_node as P
 
     print("\n16. THE TWO POSE GATES")
-    check("the recorder's gate is WIDER than the colour gate, which is the "
-          "whole point of there being two",
-          MAX_RECORD_POSE_GAP_S > MAX_POSE_GAP_S,
+    # THE TWO GATES STOPPED DIFFERING BY THRESHOLD ON 2026-09-08. Both time
+    # caps are now 0.25 s, because ABSENCE is absence on either path. What
+    # separates them is that the COLOUR path additionally bounds the
+    # interpolation ERROR - how far the tank turned between the two poses -
+    # while the recorder does not, since an offline pass can interpolate
+    # properly from the full 6 DOF stream.
+    #
+    # The old gate was a flat 60 ms, sized as "a little over two poses at
+    # 39-41 Hz". Odom actually arrives every 80 ms, so it sat UNDER one pose
+    # interval and discarded 91.7% and 88.2% of frames on the two 2026-09-04
+    # camera drives. These checks pin the PROPERTY the 60 ms was protecting
+    # rather than the number, so the property survives the number moving.
+    check("both gates clear the p99 of the MEASURED odom arrival interval, "
+          "which the old 60 ms colour gate did not",
+          MAX_RECORD_POSE_GAP_S > 0.1856 and MAX_POSE_GAP_S > 0.1856,
           f"colour {MAX_POSE_GAP_S * 1e3:.0f} ms, "
-          f"record {MAX_RECORD_POSE_GAP_S * 1e3:.0f} ms")
+          f"record {MAX_RECORD_POSE_GAP_S * 1e3:.0f} ms, against a measured "
+          f"median of 80.1 ms and p99 of 185.6")
 
-    # The measured odom arrival interval on a camera-loaded run, from
-    # HANDOFF_ROOMS.md 2. The gate has to clear the p99 or it is still
-    # rejecting healthy data.
-    check("and it clears the p99 of the MEASURED odom arrival interval on a "
-          "camera-loaded run, which the 60 ms gate did not",
-          MAX_RECORD_POSE_GAP_S > 0.1856 > MAX_POSE_GAP_S,
-          f"median 60.8 ms, p90 114.8, p99 185.6 - the colour gate sits on "
-          f"the MEDIAN")
+    check("and the colour path is still the STRICTER of the two, now on "
+          "interpolation error rather than on time",
+          POSE_LERP_MAX_YAW_RAD > 0.0
+          and POSE_LERP_SAGITTA_M > 0.0
+          and math.degrees(POSE_LERP_MAX_YAW_RAD) < 20.0,
+          f"{math.degrees(POSE_LERP_MAX_YAW_RAD):.2f} deg of yaw swept, from "
+          f"a {POSE_LERP_SAGITTA_M * 1e3:.0f} mm budget at "
+          f"{CF.MAX_RANGE_M} m - half a voxel, so a colour cannot land in the "
+          f"wrong one on this account")
 
-    GAP = 0.5 * (MAX_POSE_GAP_S + MAX_RECORD_POSE_GAP_S)   # between the two
+    # A LONG GAP WHILE TURNING HARD is the case the colour gate exists for.
+    # The recorder must still keep that frame, or the split does nothing.
+    GAP = 0.200
     pb, p6 = PoseBuffer(), Pose6Buffer()
-    for t in (0.0, 0.025, 0.050):
-        pb.push(t, t, 0.0, 0.0)
-        p6.push(t, (t, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
-    for t in (0.050 + GAP, 0.075 + GAP):
-        pb.push(t, t, 0.0, 0.0)
-        p6.push(t, (t, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
-    t_mid = 0.050 + GAP / 2.0
+    for k, t in enumerate((0.0, GAP, 2.0 * GAP)):
+        pb.push(t, 0.0, 0.0, 2.0 * t)                 # turning at W_MAX
+        p6.push(t, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
+    t_mid = GAP / 2.0
 
-    check("a frame landing in a gap between the two thresholds is REFUSED by "
-          "the colour gate", pb.at(t_mid) is None)
+    check("a frame taken mid-TURN across a long gap is REFUSED by the colour "
+          "gate", pb.at(t_mid) is None)
     check("and ACCEPTED by the record gate - the same instant, two answers",
-          pb.at(t_mid, MAX_RECORD_POSE_GAP_S) is not None)
+          pb.at(t_mid, MAX_RECORD_POSE_GAP_S,
+                max_yaw_rad=float("inf")) is not None)
+
+    # AND THE CASE THAT WAS COSTING 90% OF FRAMES: the same long gap while
+    # driving straight is now coloured, where the flat 60 ms refused it.
+    _straight = PoseBuffer()
+    for t in (0.0, GAP, 2.0 * GAP):
+        _straight.push(t, t * 0.3, 0.0, 0.0)
+    check("the SAME long gap while driving straight is coloured, which is the "
+          "90% of frames the flat gate was throwing away",
+          _straight.at(t_mid) is not None
+          and _straight.at(t_mid, 0.060) is None)
 
     src = P.FakeSource(64, 48, 30)
     colour, depth, t_ns = src.read()

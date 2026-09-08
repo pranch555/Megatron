@@ -69,7 +69,36 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from sim import tank_spec_sim as S                 # noqa: E402
 from tank_api import deployed_ckpt_path            # noqa: E402
-from sim.tank_task import N_ACT, OBS_DIM, TankTask, to_sensor  # noqa: E402
+
+# `from sim.tank_task import ...` USED TO LIVE HERE AND CANNOT ANY MORE, for
+# the reason train_v2.py gives at the same spot: `sim/tank_task.py` DERIVES
+# OBS_DIM, N_ACT and PRICED_ACT from the gimbal flags AT IMPORT. With the
+# import up here, `--gimbal learned` would have built a 258-input network for
+# a 263-dim checkpoint - which `load_actor`'s strict=True rejects loudly, so
+# a 263 policy simply could not be graded at all. `configure_gimbal` REFUSES
+# if it is called too late, so the ordering fails loudly either way.
+_TASK_NAMES = ("N_ACT", "OBS_DIM", "TankTask", "to_sensor")
+
+
+def bind_task() -> None:
+    """Import `sim.tank_task` and publish what this file uses. Idempotent."""
+    global N_ACT, OBS_DIM, TankTask, to_sensor
+    if "TankTask" in globals():
+        return
+    import sim.tank_task as _TT                                   # noqa: PLC0415
+    N_ACT, OBS_DIM, TankTask, to_sensor = (_TT.N_ACT, _TT.OBS_DIM,
+                                           _TT.TankTask, _TT.to_sensor)
+
+
+def __getattr__(name: str):
+    """Bind the task on first ATTRIBUTE access (PEP 562), so reading
+    `play_v2_deadband.OBS_DIM` from outside behaves as it did when the import
+    was static. This file's own function bodies are global lookups and never
+    reach here, which is why `main()` calls `bind_task()` explicitly."""
+    if name in _TASK_NAMES:
+        bind_task()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -200,7 +229,14 @@ class Metrics:
         self.leg_start[idx, 1] = y[idx]
 
 
-def main():
+def build_parser() -> argparse.ArgumentParser:
+    """This script's flags, as a function so a test can read them.
+
+    Pulled out of `main()` on 2026-09-08 so `verify_fixlists` section 32 can
+    assert that `--gimbal` agrees with `train_v2.py --gimbal` by reading the
+    argparse action rather than by grepping for it (CLAUDE.md 14.10 - a grep
+    tests the prose, only running the code tests the code).
+    """
     p = argparse.ArgumentParser(description="Tank v2 deterministic evaluation")
     p.add_argument("--checkpoint", type=str, default="")
     p.add_argument("--log_root", type=str, default="",
@@ -226,7 +262,32 @@ def main():
                    help="path to room_band.npz for --room. Empty means look "
                         "next to this script, then the Colab Drive folder, "
                         "then C:/tank_rl/room_band.npz")
-    args = p.parse_args()
+    # THE SAME FLAG train_v2.py TAKES, and the same three spellings. Grade a
+    # checkpoint in the contract it was TRAINED in: off is 258 obs and 2
+    # actions, scripted and learned are both 263 and 4. Getting it wrong is
+    # not silent - load_actor below is strict=True and a width mismatch
+    # names both numbers - but it is only not silent because this flag
+    # exists, and without it a 263-dim policy could not be graded at all.
+    p.add_argument("--gimbal", type=str, default=S.gimbal_mode(),
+                   choices=list(S.GIMBAL_MODES),
+                   help="which observation and action contract to grade in. "
+                        "Must match the run that produced the checkpoint; a "
+                        "mismatch fails loudly on the first layer's width. "
+                        "scripted and learned are the same widths and differ "
+                        "only in who aims the camera, so grading a learned "
+                        "policy as scripted runs it with its aim outputs "
+                        "discarded.")
+    return p
+
+
+def main():
+    args = build_parser().parse_args()
+
+    # BEFORE the task is imported, and `configure_gimbal` raises if it is
+    # not. `load_actor` builds an OBS_DIM x ... x N_ACT network, and both of
+    # those are derived from these flags.
+    S.configure_gimbal(args.gimbal)
+    bind_task()
 
     dev = torch.device(args.device if torch.cuda.is_available()
                        or "cpu" in args.device else "cpu")
@@ -259,6 +320,8 @@ def main():
                               "per episode (P.4)" if args.room else
                               f"procedural, level {args.level}, "
                               f"curriculum FROZEN"))
+    print(f"contract   : gimbal {args.gimbal}, obs {OBS_DIM}, "
+          f"{N_ACT} actions")
     print(f"envs       : {args.num_envs} on {dev}, deterministic mean action")
     print(f"randomised : {'no - nominal' if args.nominal else 'yes'}\n")
 

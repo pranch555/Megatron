@@ -182,6 +182,30 @@ MIN_RANGE_M = 0.35
 #                           is separate physics and stands.
 NEAR_FIELD_BLIND_M = math.sqrt(max(0.0, MIN_RANGE_M ** 2 - CAMERA_HEIGHT_M ** 2))
 
+# MIRROR of colour_fusion.CameraMount.tilt_zero_deg, MEASURED 2026-09-05 by
+# `measure_camera_tilt.py` - a RANSAC floor-plane fit from the D455's own
+# depth over 10 frames, sd 0.03, cross-checked with an iPhone inclinometer on
+# the case reading 4 deg.
+#
+# WHAT IT MEANS, AND IT IS THE ONE FRAME CONVERSION IN THIS FILE. The camera
+# points this much FURTHER DOWN than the servo says it does. So:
+#
+#     true camera angle = commanded angle + TILT_ZERO_DEG
+#
+# EVERY ANGLE IN THIS FILE IS A COMMANDED ANGLE, because every one of them is
+# on its way to `clamp` and then to a servo, and `TILT_MIN_DEG`/`TILT_MAX_DEG`
+# are servo limits. `colour_fusion.camera_to_odom` adds this offset to get the
+# direction the lens actually looks, which is why the colour path is right
+# without this file knowing anything about it.
+#
+# A COMMENT HERE CLAIMED "the driver applies it, so commanded equals true by
+# the time it reaches this file". THAT WAS WRONG - nothing on the command path
+# touches it, only `camera_to_odom` on the way back out. The error was worth
+# 4.63 degrees in `_TILT_CLASS_HORIZON_DEG`, which compared a TRUE angle
+# against a COMMANDED limit. Same shape as CLAUDE.md 14.1, where obs 6/7
+# carried a world-frame angle into a robot-frame observation.
+TILT_ZERO_DEG = 4.63
+
 # MIRROR of ray_extractor_v2.BAND_Z_MIN, which `camera_channel` re-exports as
 # LOW_Z_MAX_M: the TOP of the class the camera channel reports. Above it the
 # LiDAR's own sensing band already sees the obstacle and the main fan keeps
@@ -240,13 +264,39 @@ class GimbalLimits:
     #
     # THE DOWN LIMIT WAS +25 UNTIL 2026-09-07 and that was a MISSION figure,
     # not a mechanical stop: REALSENSE_PLAN 11.1's table asks for "-25 to +65"
-    # because that covers floor to 1.5 m at the box mission's standoffs. The
-    # FIRMWARE allows +30 down (`gimbal_driver.FW_TILT_UP_MIN_DEG` -30 through
-    # the tilt sign), so 25 was leaving 5 degrees of real near field on the
-    # table for no reason once `measure_near_field.py` showed the near floor
-    # is a tilt question at all. 25 -> 30 moves the frame's bottom edge from
-    # 0.230 m to 0.185 m of the lens. Past 30 is a FIRMWARE clamp and no
-    # constant here reaches it.
+    # because that covers floor to 1.5 m at the box mission's standoffs. So 25
+    # was leaving real near field on the table for no reason, once
+    # `measure_near_field.py` showed the near floor is a tilt question at all.
+    #
+    # +30 IS NOW MEASURED AND IS THE CEILING. 2026-09-08, `find_tilt_stop.py`:
+    # with BOTH our clamps opened to 60, the board accepted 30 and refused 35,
+    # holding at 29.89 while `clamped` stayed at zero - so the refusal was the
+    # board's, not ours. Waveshare's own UI clamps at the same place
+    # (`ugv_rpi/cv_ctrl.py:467`). Three independent confirmations.
+    #
+    # THE BENCH NEVER FOUND THIS. `measure_gimbal.py` phase S logged
+    # "commanded +30.0 clamped to +25.0 reached +24.9 ... no stop found": it
+    # asked for 30, OUR OWN limit cut it to 25, and it wrote down that it had
+    # found nothing. A travel test that cannot exceed the limit it is testing
+    # measures the limit, which is why `find_tilt_stop.py` widens both clamps
+    # before it asks.
+    #
+    # CONFIRMED BY THE OPERATOR TOO, which closes the one loose end. Pranav
+    # could tilt further with Waveshare's own UI than our commands reached,
+    # which would have meant a path we were not using. Checked and settled
+    # 2026-09-08: "ya 30 is max". Their UI is UP-POSITIVE, so a LOWER NUMBER
+    # there means further down and -30 is already its bottom - the same place.
+    #
+    # So: 30 degrees down is the limit, from the firmware source, from the
+    # board's own refusal, from the vendor's Python, and from the operator.
+    # Do not re-open it without a reflash.
+    #
+    # ONE THING STILL UNSETTLED, and it is not about the limit. A servo
+    # CLAMPED at 30 and one pressed against a MECHANICAL stop at 30 report the
+    # same angle, so which of the two this is remains unknown. It does not
+    # matter for any current decision - either way 30 is what we get - but it
+    # would matter to anyone considering a reflash, because a reflash only
+    # helps in the first case.
     tilt_min_deg: float = -65.0
     tilt_max_deg: float = +30.0
 
@@ -542,10 +592,23 @@ SCAN_FAST_FRAC = 0.90
 # the number is set by the shadow it has to clear: at CAMERA_HEIGHT_M the rear
 # floor shadow is 0.82 m, and a tilt of t degrees down puts the centre ray on
 # the floor at CAMERA_HEIGHT_M / tan(t) metres out. 20 degrees down lands at
-# 1.12 m, comfortably BEYOND the 0.82 m shadow, and stays inside the +25 down
-# limit with 5 degrees to spare. Raising the camera to the 0.50 m
-# REALSENSE_PLAN 18.3 wants shrinks the shadow to 0.41 m and this still clears
-# it.
+# 1.12 m, comfortably BEYOND the 0.82 m shadow. Raising the camera to the
+# 0.50 m REALSENSE_PLAN 18.3 wants shrinks the shadow to 0.41 m and this still
+# clears it.
+#
+# AND THIS IS WHY CRUISE DOES NOT USE THE FULL TILT while SCAN does. Asked
+# 2026-09-08 after watching a live sweep reach only +19.7 deg: at 30 degrees
+# down the centre ray lands at 0.4064 / tan(30) = 0.70 m, which is INSIDE the
+# 0.82 m shadow - the middle of the picture would be aimed at floor the tank's
+# own body is blocking. So the two regimes differ on purpose:
+#
+#     CRUISE  20 deg down astern   centre ray at 1.12 m, clear of the shadow
+#     SCAN    30 deg down          near field beats range when you are wedged
+#
+# The clause that USED to be here, "stays inside the +25 down limit with 5
+# degrees to spare", is deleted rather than updated: the limit is +30 now
+# (measured 2026-09-08, three ways), so it justified nothing even before it
+# went stale. The shadow is the whole reason.
 SWEEP_TILT_FRONT_DEG = 5.0
 SWEEP_TILT_REAR_DEG = 20.0
 
@@ -571,15 +634,23 @@ SWEEP_TILT_REAR_DEG = 20.0
 # case does not get a regime of its own (see `SweepRegime`). A measured stop
 # past 35.5 separates them.
 #
-# ANGLES HERE ARE TRUE ANGLES. The servo zero offset lives in
-# `colour_fusion.CameraMount.tilt_zero_deg` and the driver applies it, so
-# commanded equals true by the time it reaches this file. That slot is 0.0 and
-# UNCALIBRATED today, and a bench reading of about 6 degrees nose-down is
-# outstanding; until it is written there, every angle in this file is short by
-# whatever it turns out to be.
-_TILT_CLASS_HORIZON_DEG = (
+# THE CLASS HORIZON IS A TRUE ANGLE AND THE LIMIT IS A COMMANDED ONE, so one
+# has to be converted before they can be compared. `TILT_ZERO_DEG` is that
+# conversion and it is applied here rather than left to the reader.
+#
+#     class horizon, TRUE       35.47 deg   the geometry above
+#     the same, as a COMMAND    30.84 deg   minus TILT_ZERO_DEG
+#     firmware max command      30.00 deg   -> the camera truly at 34.63
+#     so the LIMIT binds        30.00 commanded
+#
+# At commanded 30 the frame's bottom edge lands 0.201 m from the lens and the
+# top of the class stays in frame out to 3.46 m, past the 3.0 m the channel
+# reports. So nothing is lost at the far end and this is the whole of the
+# available travel.
+_TILT_CLASS_HORIZON_TRUE_DEG = (
     math.degrees(math.atan((CAMERA_HEIGHT_M - LOW_CLASS_TOP_M) / CAM_RAY_MAX_M))
     + DEPTH_VFOV_HALF_DEG)
+_TILT_CLASS_HORIZON_DEG = _TILT_CLASS_HORIZON_TRUE_DEG - TILT_ZERO_DEG
 SCAN_TILT_DOWN_DEG = min(_TILT_CLASS_HORIZON_DEG,
                          GimbalLimits().tilt_max_deg)
 
@@ -1154,7 +1225,7 @@ __all__ = [
     "FRONT_BAND_DEG", "FLANK_BAND_DEG", "QUARTER_BAND_DEG",
     "SWEEP_FAST_FRAC", "SWEEP_DWELL_RATIO", "SCAN_FAST_FRAC",
     "SWEEP_TILT_FRONT_DEG", "SWEEP_TILT_REAR_DEG", "SCAN_TILT_DOWN_DEG",
-    "LOW_CLASS_TOP_M", "CAM_RAY_MAX_M",
+    "LOW_CLASS_TOP_M", "CAM_RAY_MAX_M", "TILT_ZERO_DEG",
     "ALERT_CLOSE_M", "ALERT_ON_RAYS", "ALERT_OFF_RAYS", "ALERT_CLOSE_NORM",
     "tight_for", "close_ray_count",
     "clamp", "sweep_angles", "step_towards", "action_to_target", "obs_block",

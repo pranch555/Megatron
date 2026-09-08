@@ -40,10 +40,48 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from sim import tank_spec_sim as S                    # noqa: E402
-from sim.tank_task import (CENTER_LEFT, CENTER_RIGHT,  # noqa: E402
-                           FWD_SECTORS, N_ACT, N_DRIVE_ACT, O_LOW, O_RAY,
-                           O_REAR, O_VALID, TankTask)
 from sim.world_gen import N_LEVELS                    # noqa: E402
+
+# `from sim.tank_task import ...` USED TO LIVE HERE AND CANNOT ANY MORE, for
+# exactly the reason train_v2.py gives at the same spot: `sim/tank_task.py`
+# DERIVES OBS_DIM, N_ACT and PRICED_ACT from the gimbal flags AT IMPORT, so
+# `--gimbal` has to be applied before anything pulls the task in. Importing
+# it up here would have made `--gimbal learned` gate a 2-action task while
+# printing that it was 4 - a gate that passes on a contract nobody is about
+# to train. `configure_gimbal` REFUSES if it is called too late, so the
+# ordering fails loudly rather than quietly measuring the wrong task.
+#
+# `bind_task()` publishes the names into this module's globals, so the two
+# functions below read them exactly as they did when the import was static.
+_TASK_NAMES = ("CENTER_LEFT", "CENTER_RIGHT", "FWD_SECTORS", "N_ACT",
+               "N_DRIVE_ACT", "O_LOW", "O_RAY", "O_REAR", "O_VALID",
+               "TankTask")
+
+
+def bind_task() -> None:
+    """Import `sim.tank_task` and publish what this file uses. Idempotent."""
+    global CENTER_LEFT, CENTER_RIGHT, FWD_SECTORS, N_ACT, N_DRIVE_ACT
+    global O_LOW, O_RAY, O_REAR, O_VALID, TankTask
+    if "TankTask" in globals():
+        return
+    import sim.tank_task as _TT                                   # noqa: PLC0415
+    (CENTER_LEFT, CENTER_RIGHT, FWD_SECTORS, N_ACT, N_DRIVE_ACT,
+     O_LOW, O_RAY, O_REAR, O_VALID, TankTask) = (
+        _TT.CENTER_LEFT, _TT.CENTER_RIGHT, _TT.FWD_SECTORS, _TT.N_ACT,
+        _TT.N_DRIVE_ACT, _TT.O_LOW, _TT.O_RAY, _TT.O_REAR, _TT.O_VALID,
+        _TT.TankTask)
+
+
+def __getattr__(name: str):
+    """Bind the task on first ATTRIBUTE access (PEP 562), so that reading
+    `expert_gate.N_ACT` from outside behaves as it did when the import was
+    static. It does NOT cover this file's own function bodies - a bare
+    `N_ACT` there is a global lookup and never reaches here - which is why
+    `main()` calls `bind_task()` explicitly after choosing the mode."""
+    if name in _TASK_NAMES:
+        bind_task()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -244,7 +282,15 @@ def run_level(level: int, num_envs: int, episodes: int, device: str,
     }
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """The gate's flags, as a function so a test can read them.
+
+    Pulled out of `main()` on 2026-09-08 for one reason: `--gimbal` has to
+    agree with `train_v2.py --gimbal` - same name, same choices, same
+    default - and a check that greps for that agreement tests the prose
+    rather than the code (CLAUDE.md 14.10). `verify_fixlists` section 32
+    calls this and reads the argparse action.
+    """
     p = argparse.ArgumentParser(description="scripted-expert pre-run gate")
     p.add_argument("--num_envs", type=int, default=64)
     p.add_argument("--episodes", type=int, default=200,
@@ -255,7 +301,31 @@ def main() -> int:
                    default="cuda:0" if torch.cuda.is_available() else "cpu")
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--n_cells", type=int, default=160)
-    args = p.parse_args()
+    # THE SAME FLAG train_v2.py TAKES, and the same three spellings, because
+    # a gate run in a different contract from the training run is not a gate
+    # on the task about to be trained. The choices and the default are read
+    # from `tank_spec_sim` rather than typed, so there is one spelling of the
+    # three modes in the tree.
+    p.add_argument("--gimbal", type=str, default=S.gimbal_mode(),
+                   choices=list(S.GIMBAL_MODES),
+                   help="which observation and action contract to gate. "
+                        "off: 258 obs, 2 actions. scripted / learned: 263 "
+                        "and 4. The expert drives on the DRIVE columns in "
+                        "every mode and holds the gimbal still - see the "
+                        "comment at the end of PurePursuitExpert.act for "
+                        "why zero is the right expert aim and why the gate "
+                        "deliberately does not measure aiming.")
+    return p
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+
+    # BEFORE the task is imported, and `configure_gimbal` raises if it is
+    # not. Everything the gate touches - the expert's action width, the
+    # observation it reads, the task itself - is derived from these flags.
+    S.configure_gimbal(args.gimbal)
+    bind_task()
 
     levels = ([int(x) for x in args.levels.split(",") if x != ""]
               if args.levels else list(range(N_LEVELS)))
@@ -264,6 +334,10 @@ def main() -> int:
     print("EXPERT GATE - pure pursuit on the task's own waypoint stream")
     print(f"  {args.num_envs} envs on {args.device}, "
           f"{args.episodes} episodes per level, levels {levels}")
+    import sim.tank_task as _TT                                   # noqa: PLC0415
+    print(f"  gimbal {args.gimbal}: obs {_TT.OBS_DIM}, {_TT.N_ACT} actions"
+          + ("" if args.gimbal == "off" else
+             ", and the expert holds the gimbal still in both gimbal modes"))
     print("=" * 78)
     print(f"{'lv':>2} {'eps':>4} {'success':>8} {'ratio':>6} {'flips/m':>8}"
           f" {'minclr':>7} {'bump':>6} {'stuck':>6} {'tmout':>6}"

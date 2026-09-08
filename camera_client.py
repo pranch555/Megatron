@@ -82,20 +82,77 @@ import numpy as np
 import camera_link as CL
 import self_mask as SM
 from camera_session import SessionRecorder
+from cloud_map import VOXEL_M as _CM_VOXEL_M
 from colour_fusion import (CameraMount, Intrinsics, MAX_RANGE_M, MIN_RANGE_M,
                            camera_to_odom, fuse_frame, load_mount)
 
-# The age of the POSE either side of a frame's capture time. 60 ms is a little
-# over two poses at the measured 39-41 Hz odom rate (CLAUDE.md 23.4), so an
-# ordinary dropped odom message still colours and a real estimator gap does
-# not. Note this is NOT the clock-offset budget (about 4 ms, REALSENSE_PLAN
-# 16.2) - it is how far apart the two poses being interpolated between may be.
+# How far apart the two poses being interpolated between may be. NOT the
+# clock-offset budget (about 4 ms, REALSENSE_PLAN 16.2).
 #
-# THIS IS THE COLOUR GATE AND IT STAYS AT 60 ms. A wrongly placed colour is
-# PERMANENT: it enters `CloudMap.colour()`'s running mean and no later frame
-# undoes it. Interpolating across 60 ms of a 2 rad/s turn puts the chord
-# 1.8 mm from the arc at 1 m, and that is the error being bought.
-MAX_POSE_GAP_S = 0.060
+# -- 0.060 -> 0.25 ON 2026-09-08, AND THE OLD VALUE'S OWN REASON IS WHY -----
+#
+# It read 60 ms, justified as "a little over two poses at the measured
+# 39-41 Hz odom rate (CLAUDE.md 23.4)". THAT RATE IS WRONG. Measured from the
+# node's own `oage` field across three drive logs - the sawtooth of
+# `now - t_odom` resetting on each callback - new odom arrives every
+# **80.1 / 80.3 / 83.2 ms median**, i.e. 12.0 to 12.5 Hz, one per LiDAR scan.
+# The ray array refreshes on the identical cadence, which is the corroboration.
+#
+# So 60 ms was not "a little over two poses". It was UNDER ONE, and the gate
+# could almost never be satisfied. Measured cost, straight out of the `camera`
+# events in the two 2026-09-04 drives:
+#
+#     drive 12-44-02    frames  1051   fused  23   no_pose   964    91.7%
+#     drive 13-05-26    frames 13151   fused 482   no_pose 11605    88.2%
+#
+# Nine frames in ten discarded, on a camera whose whole job is to refill the
+# 63 observation dims section 22 turned off. The constant was correct for its
+# stated reason and the reason was false, which is CLAUDE.md 22.9's shape: a
+# REASON that names a specific artefact goes stale as silently as a name does.
+#
+# -- WHY THE FIX IS NOT SIMPLY A BIGGER NUMBER -----------------------------
+#
+# The old comment's safety argument is sound and survives: a wrongly placed
+# colour is PERMANENT, because it enters `CloudMap.colour()`'s running mean
+# and no later frame undoes it. But the gap is the wrong thing to gate on.
+# Straight-line interpolation across a turn cuts the chord, and the error is
+# the sagitta - which depends on how far the tank TURNED between the two
+# poses, not on how long it took. A 250 ms gap while creeping straight is
+# harmless; a 60 ms gap at W_MAX is not.
+#
+# So there are TWO gates, per CLAUDE.md 20.3's rule that one number serving
+# two claims should be two numbers: this one bounds ESTIMATOR ABSENCE, and
+# `POSE_LERP_MAX_YAW_RAD` below bounds INTERPOLATION ERROR.
+#
+# 0.25 s for the absence gate is not a new number - it is what the recorder
+# gate below and `driftwatch/thresholds.pose_max_gap_s` both independently
+# landed on, and only 0.0 to 0.2% of measured odom intervals exceed it.
+MAX_POSE_GAP_S = 0.25
+
+# The interpolation error budget, DERIVED. Lerping the pose across a turn of
+# `dyaw` puts a point at range `r` off by `r * (1 - cos(dyaw/2))`. Budget half
+# a voxel at the furthest range the camera is trusted to colour, so a colour
+# cannot land in the wrong voxel on this account:
+#
+#     0.5 * CloudMap VOXEL_M / MAX_RANGE_M  ->  0.02 m at 6 m  ->  9.36 deg
+#
+# What that allows, against W_MAX 2.0 rad/s:
+#
+#      gap     yaw rate it permits
+#      80 ms        2.04 rad/s     normal driving passes, W_MAX included
+#     120 ms        1.36 rad/s
+#     250 ms        0.65 rad/s     a long gap is only allowed while turning slowly
+#
+# So it recovers the frames the flat 60 ms was refusing while refusing the
+# ones that would actually smear. And it is self-scaling: if the odom rate
+# changes again this needs no edit, which is the whole reason it replaced a
+# constant sized off a rate that turned out wrong.
+#
+# ERRED TOWARD REFUSING. `MAX_RANGE_M` is the worst range rather than a
+# typical one, so a voxel nearer than 6 m has more margin than this buys.
+POSE_LERP_SAGITTA_M = 0.5 * _CM_VOXEL_M
+POSE_LERP_MAX_YAW_RAD = 2.0 * math.acos(
+    max(-1.0, min(1.0, 1.0 - POSE_LERP_SAGITTA_M / MAX_RANGE_M)))
 
 # THE RECORDER'S OWN GATE, and it is deliberately 4x wider. Two gates rather
 # than one number, per CLAUDE.md 20.3: "this cell is free" and "stop
@@ -372,7 +429,8 @@ class PoseBuffer:
     def __len__(self) -> int:
         return min(self._w, self._n)
 
-    def at(self, t: float, max_gap_s: float = MAX_POSE_GAP_S
+    def at(self, t: float, max_gap_s: float = MAX_POSE_GAP_S,
+           max_yaw_rad: float = POSE_LERP_MAX_YAW_RAD
            ) -> Optional[Tuple[float, float, float]]:
         """(x, y, yaw) at `t`, or None if `t` cannot be bracketed.
 
@@ -401,9 +459,24 @@ class PoseBuffer:
         t0, t1 = float(ts[i0]), float(ts[i1])
         if (t1 - t0) > max_gap_s:
             return None
-        a = 0.0 if t1 <= t0 else (t - t0) / (t1 - t0)
         r0 = (i0 + off) % self._n
         r1 = (i1 + off) % self._n
+        # THE SECOND GATE: how far the tank TURNED between these two poses,
+        # not how long it took. Lerping across a turn cuts the chord, and the
+        # error that buys is permanent once it reaches CloudMap.colour()'s
+        # running mean. Both stored as sin/cos on the unit circle, so their
+        # dot product is cos(dyaw) directly and no atan2 is needed.
+        # THE RECORDER PASSES INFINITY HERE and that is the whole reason this
+        # is a parameter. A frame taken mid-turn is one the COLOUR path must
+        # refuse, because the placement error is permanent - but it is still a
+        # frame worth keeping on disk, where an offline pass can interpolate
+        # properly with the full 6 DOF pose stream. Applying this test to both
+        # would have thrown the frame away entirely, which is the opposite of
+        # what the two-gate split exists for.
+        dot = (self._c[r0] * self._c[r1] + self._s[r0] * self._s[r1])
+        if math.acos(max(-1.0, min(1.0, float(dot)))) > max_yaw_rad:
+            return None
+        a = 0.0 if t1 <= t0 else (t - t0) / (t1 - t0)
         x = self._x[r0] + (self._x[r1] - self._x[r0]) * a
         y = self._y[r0] + (self._y[r1] - self._y[r0]) * a
         s = self._s[r0] + (self._s[r1] - self._s[r0]) * a
@@ -727,7 +800,10 @@ class CameraColourWorker:
         # the fused path is byte for byte what it was.
         pose_rec = pose
         if want_record and pose_rec is None:
-            pose_rec = self.poses.at(t_node, MAX_RECORD_POSE_GAP_S)
+            # No yaw budget on the RECORD path: see `PoseBuffer.at`. A frame
+            # taken mid-turn is refused for colour and kept on disk.
+            pose_rec = self.poses.at(t_node, MAX_RECORD_POSE_GAP_S,
+                                     max_yaw_rad=float("inf"))
 
         if pose is None and pose_rec is None:
             # A FRAME THAT CANNOT BE PLACED BY EITHER IS NOT RECORDED, and

@@ -96,6 +96,10 @@ TESTS = [
     ("test_gimbal_node.py",
      "the gimbal in the NODE: its own thread, so a wedged port cannot stall "
      "the loop, and the angle matched to the SHUTTER", []),
+    ("test_gimbal_link.py",
+     "the gimbal on ANOTHER MACHINE: the Pi-to-Jetson wire, the latency "
+     "measured on named clocks, and the deadman that parks a latched servo",
+     []),
     ("test_camera_planner.py",
      "camera evidence into the PLANNER's map: a PHANTOM gap opens and a "
      "REAL wall does not", []),

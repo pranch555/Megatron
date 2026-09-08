@@ -2312,7 +2312,10 @@ import io as _io29
 import contextlib as _ctx29
 
 _helpfail = []
-for _mod, _maker in (("control_node_v3", "main"),):
+for _mod, _maker in (("control_node_v3", "main"),
+                     # gimbal_server runs unattended on the Pi and --help is
+                     # the only documentation an operator has out there.
+                     ("gimbal_server", "main")):
     try:
         _srcmod = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                     _mod + ".py"), encoding="utf-8").read()
@@ -3634,23 +3637,69 @@ check("ROOMS 2.4b", "a drain across a ring wrap returns what survives, with "
       f"in a recording is not recoverable offline")
 
 # -- 3. the two pose gates, BOTH SIDES --------------------------------------
-check("ROOMS 2.5", "the COLOUR gate is still 60 ms",
-      abs(_CC.MAX_POSE_GAP_S - 0.060) < 1e-9,
-      f"{_CC.MAX_POSE_GAP_S} - a wrongly placed colour is permanent, so "
-      f"widening the RECORD gate must not have loosened the live path")
-_pbv = _CC.PoseBuffer()
-for _tt in (0.0, 0.025, 0.050, 0.170, 0.195):
-    _pbv.push(_tt, _tt, 0.0, 0.0)
-check("ROOMS 2.5b", "a 120 ms hole is refused to colour and accepted to "
-      "record - both sides",
-      _pbv.at(0.110) is None
-      and _pbv.at(0.110, _CC.MAX_RECORD_POSE_GAP_S) is not None,
-      "neither constant can move unnoticed")
-check("ROOMS 2.5c", "and the record gate clears the MEASURED odom p99",
-      _CC.MAX_RECORD_POSE_GAP_S > 0.1856 > _CC.MAX_POSE_GAP_S,
-      "median 60.8 ms, p90 114.8, p99 185.6 on a camera-loaded run. The "
-      "colour gate sat ON the median and discarded 89.5% of frames - "
-      "CLAUDE.md 17.6, a threshold set from a believed rate")
+# THE COLOUR GATE STOPPED BEING A TIME LIMIT ON 2026-09-08. It was a flat
+# 60 ms, justified as "a little over two poses at the measured 39-41 Hz odom
+# rate". Odom actually arrives every 80 ms (12.5 Hz, measured off `oage` on
+# three drive logs), so 60 ms was UNDER ONE pose interval and could almost
+# never be met: the two 2026-09-04 camera drives discarded 91.7% and 88.2% of
+# frames as `no_pose`. The old check pinned the value; these pin the PROPERTY
+# the value was protecting, which survives the value changing.
+import cloud_map as _CM30                                     # noqa: E402
+import math as _math30_r                                      # noqa: E402
+_math30 = _math30_r
+
+check("ROOMS 2.5", "the colour gate bounds interpolation ERROR, derived from "
+      "the voxel size and the range, rather than being a typed time limit",
+      (abs(_CC.POSE_LERP_SAGITTA_M - 0.5 * _CM30.VOXEL_M) < 1e-12
+       and abs(_CC.POSE_LERP_MAX_YAW_RAD
+               - 2.0 * _math30.acos(
+                   1.0 - _CC.POSE_LERP_SAGITTA_M / _CFx.MAX_RANGE_M)) < 1e-9
+       # and the absence cap is the recorder's, so a dead estimator still
+       # refuses on both paths at the same place
+       and abs(_CC.MAX_POSE_GAP_S - _CC.MAX_RECORD_POSE_GAP_S) < 1e-12),
+      f"budget {_CC.POSE_LERP_SAGITTA_M * 1000:.0f} mm (half a "
+      f"{_CM30.VOXEL_M * 100:.0f} cm voxel) at {_CFx.MAX_RANGE_M} m gives "
+      f"{_math30.degrees(_CC.POSE_LERP_MAX_YAW_RAD):.2f} deg of yaw swept. "
+      f"Lerping a pose across a turn cuts the chord and the error is the "
+      f"sagitta, which depends on how far the tank TURNED and not on how long "
+      f"it took - so a 250 ms gap while creeping straight is harmless and a "
+      f"60 ms gap at W_MAX is not. A wrongly placed colour is still PERMANENT "
+      f"(it enters CloudMap.colour's running mean); this bounds the error "
+      f"that makes it wrong instead of bounding a proxy for it")
+
+def _pb30(gap_s, w_rad_s):
+    """A buffer with one `gap_s` hole, the tank turning at `w_rad_s`."""
+    b = _CC.PoseBuffer()
+    for k, t in enumerate((0.0, gap_s, 2.0 * gap_s)):
+        b.push(t, 0.0, 0.0, w_rad_s * t)
+    return b
+
+check("ROOMS 2.5b", "a long gap is ACCEPTED while going straight and REFUSED "
+      "while turning hard - the whole point of gating on error",
+      (_pb30(0.200, 0.0).at(0.100) is not None
+       and _pb30(0.200, 2.0).at(0.100) is None
+       # the old flat gate refused BOTH of those, which is the 90% loss
+       and _pb30(0.200, 0.0).at(0.100, 0.060) is None
+       # and nothing the old gate allowed has become refused: at 60 ms even
+       # W_MAX sweeps only 6.9 deg, inside the 9.36 budget
+       and _pb30(0.060, 2.0).at(0.030) is not None),
+      "both directions, and the no-regression case. Gating on the gap alone "
+      "could only ever be a proxy for the error, and it was a proxy sized off "
+      "a publish rate that turned out to be three times wrong")
+
+check("ROOMS 2.5c", "both gates clear the MEASURED odom p99, so an ordinary "
+      "estimator hiccup no longer costs a frame on either path",
+      (_CC.MAX_RECORD_POSE_GAP_S > 0.1856
+       and _CC.MAX_POSE_GAP_S > 0.1856
+       # measured intervals: median 80.1 ms, p90 100.1, p99 185.6. A gate at
+       # or under the MEDIAN cannot be met by construction, which is what the
+       # 60 ms one was doing.
+       and _CC.MAX_POSE_GAP_S > 0.0801),
+      f"colour {_CC.MAX_POSE_GAP_S:.3f} s, record "
+      f"{_CC.MAX_RECORD_POSE_GAP_S:.3f} s, against a measured odom median of "
+      f"80.1 ms and p99 of 185.6 ms. CLAUDE.md 17.6's rule, which the old "
+      f"60 ms broke twice over: a threshold set from a BELIEVED rate is a bug "
+      f"waiting for a log to be read")
 
 # -- 4. distortion is READ, never asserted ----------------------------------
 # THE POINT OF THIS ONE: two files in this tree stated opposite facts about
@@ -6807,6 +6856,8 @@ import numpy as _np30A
 import torch as _t30A
 
 import gimbal as _G30A
+import gimbal as _GB30A
+import inspect as _inspect30A
 import sensor_fan as _F30A
 from sim import gimbal_sim as _GS30A
 import camera_channel as _CC30A
@@ -6922,6 +6973,158 @@ check("30A.6", "the two mirrors the SCAN tilt is derived from are the numbers "
       f"policy reads. gimbal.py must load on the Jetson with numpy alone so "
       f"it cannot import any of the three")
 
+# -- the mass numbers are provenance, and nothing could falsify them --------
+#
+# MASS_KG, MASS_MEASURED_KG and MASS_RATIO appear in FIVE places repo-wide,
+# all inside sim/tank_spec_sim.py: their own definitions and two comment lines.
+# Nothing imports them and no test asserted on them, so if the tank gained
+# another kilo and someone updated MASS_KG alone, the tau band would silently
+# stop covering the new weight and every suite would stay green. That is the
+# shape of CLAUDE.md 18.1 - a stale number is still a valid number.
+# -- the policy's aim actually reaches the servo (added 2026-09-08) --------
+class _AimDrv30A:
+    """Enough of a gimbal driver to see what target the worker asked for."""
+    def __init__(self):
+        self.targets = []
+        self.park_pan_deg = 0.0
+        self.park_tilt_down_deg = 0.0
+    def set_target(self, pan, tilt, confirm=True, **kw):
+        self.targets.append((float(pan), float(tilt))); return True
+    def read(self):
+        return 0.0, 0.0, 0
+    def state(self):
+        return _GB30A.GimbalState(0.0, 0.0, 0.0, 0.0)
+    def snapshot(self):
+        return {}
+    def close(self, timeout=None):
+        pass
+
+def _aim_tick30A(aim, keep_fresh, ticks=60):
+    """Run the worker for `ticks` and return where the camera ended up.
+
+    ONE TICK IS NOT ENOUGH and that is not a detail. `step_towards` rate
+    limits to `MAX_PAN_RATE_DPS * dt` = 3.6 deg per 20 ms step, so after a
+    single tick an aimed camera and a sweeping one have both moved 3.6 deg
+    and are indistinguishable. The first version of this check compared one
+    tick, got (3.6, 3.6) three times over, and proved nothing.
+
+    `keep_fresh` says whether the control thread is still feeding the aim.
+    True is a policy that is deciding; False sets it once and lets it age,
+    which is a policy that has stopped - IDLE, MANUAL, no route, a watchdog.
+    """
+    drv = _AimDrv30A()
+    t = [100.0]
+    w = _CN30W.GimbalWorker(drv, clock=lambda: t[0], log=lambda s: None)
+    w._state = _GB30A.GimbalState(0.0, 0.0, 0.0, 0.0)
+    w._t0 = 0.0
+    w.seeded_from = "test"
+    if aim is not None:
+        w.set_aim(aim[0], aim[1], t_s=t[0])
+    for _ in range(ticks):
+        t[0] += 0.02
+        if aim is not None and keep_fresh:
+            w.set_aim(aim[0], aim[1], t_s=t[0])
+        # (now, dt) - THAT ORDER. Calling it (dt, now) made `now` 0.02 and the
+        # staleness test `0.02 - 97.6 <= 0.24` true, so a ten-times-stale aim
+        # read as FRESH. The code was right; the call was backwards.
+        w._tick(t[0], 0.02)
+    return drv.targets[-1] if drv.targets else None
+
+_src_aim30A = _inspect30A.getsource(_CN30W.GimbalWorker.set_aim)
+_fresh30A = _aim_tick30A((90.0, 20.0), True)
+_stale30A = _aim_tick30A((90.0, 20.0), False)
+_none30A = _aim_tick30A(None, False)
+check("30A.10", "a FRESH policy aim reaches the servo and a STALE one falls "
+      "back to the scripted sweep, so a policy that stops deciding cannot "
+      "freeze the camera",
+      (_fresh30A is not None and _stale30A is not None
+       # fresh: the worker moved TOWARD the aim, not toward the sweep
+       # fresh: it converged ON the aim, which the sweep never targets
+       and abs(_fresh30A[0] - 90.0) < 1.0
+       and abs(_fresh30A[1] - 20.0) < 1.0
+       # stale and never-aimed end in the SAME place, which is the sweep
+       and abs(_stale30A[0] - _none30A[0]) < 1e-9
+       and abs(_stale30A[1] - _none30A[1]) < 1e-9
+       # and that place is not the aim
+       and abs(_stale30A[0] - 90.0) > 1.0),
+      f"fresh aim -> {_fresh30A}, stale -> {_stale30A}, never aimed -> "
+      f"{_none30A}. Until 2026-09-08 the runtime computed an aim that NOTHING "
+      f"read: `_tick` called sweep_angles unconditionally, so a model trained "
+      f"to aim would have aimed in the simulator and been ignored by the "
+      f"robot with every suite green. The staleness fallback is why a policy "
+      f"that stops deciding leaves the camera sweeping rather than staring")
+
+check("30A.11", "the aim is a plain store on the 50 Hz thread, like the other "
+      "two, and the staleness window is a few policy periods",
+      (abs(_CN30W.AIM_STALE_S - 3.0 * _S30A.POLICY_DT) < 1e-9
+       # LOCK USAGE, not the WORD - the docstring says "no lock" and a
+       # substring test on the prose fails on the sentence that promises the
+       # property. Same trap as 30W.12's boundary grep.
+       and "acquire(" not in _src_aim30A
+       and "with self._" not in _src_aim30A),
+      f"{_CN30W.AIM_STALE_S * 1000:.0f} ms = 3 x the {_S30A.POLICY_DT * 1000:.0f} ms "
+      f"policy period, so a couple of missed decisions ride through and a "
+      f"genuinely stopped policy hands the camera back within a quarter "
+      f"second. No lock: the control thread must never wait on a serial port")
+
+check("30A.9", "the coast randomisation still COVERS the tank's current mass, "
+      "so a future weight change cannot silently escape it",
+      (# the band is DERIVED from the range, both ends
+       abs(_S30A.RAND_TAU_SCALE[0]
+           - 0.7 * _S30A.MASS_RANGE_KG[0] / _S30A.MASS_MEASURED_KG) < 1e-12
+       and abs(_S30A.RAND_TAU_SCALE[1]
+               - 1.4 * _S30A.MASS_RANGE_KG[1] / _S30A.MASS_MEASURED_KG) < 1e-12
+       # the nominal mass sits INSIDE the range it is drawn from
+       and (_S30A.MASS_RANGE_KG[0] <= _S30A.MASS_KG
+            <= _S30A.MASS_RANGE_KG[1])
+       # and the band contains the whole mass bracket at both ends, which is
+       # the property that matters: a coast can scale anywhere from 1.0 to
+       # mass/mass_measured, so the band must hold the extremes of BOTH.
+       and _S30A.RAND_TAU_SCALE[0] <= _S30A.MASS_SCALE_RANGE[0]
+       and _S30A.RAND_TAU_SCALE[1] >= _S30A.MASS_SCALE_RANGE[1]
+       # both sides, per CLAUDE.md 22.10 defect 5: a one-sided test would pass
+       # for an absurdly wide band that trains against nothing real
+       and _S30A.RAND_TAU_SCALE[1] <= 2.5
+       and abs(_S30A.MASS_RATIO
+               - _S30A.MASS_KG / _S30A.MASS_MEASURED_KG) < 1e-12),
+      f"tank is {_S30A.MASS_KG} kg, expected to vary over "
+      f"{_S30A.MASS_RANGE_KG}, against the {_S30A.MASS_MEASURED_KG} kg every "
+      f"time constant was fitted at. Mass is not a parameter here, so the way "
+      f"to train against that range is for the COAST band to cover it: "
+      f"{tuple(round(x, 3) for x in _S30A.RAND_TAU_SCALE)} against a mass "
+      f"bracket of "
+      f"{tuple(round(x, 3) for x in _S30A.MASS_SCALE_RANGE)}. NOT covered by "
+      f"this: BODY_OFFSET_X_M, the pressure centre, which the forward-shifted "
+      f"payload moved and which nothing randomises - CLAUDE.md 14.9's "
+      f"360 degree pivot-marker test is what settles that one")
+
+check("30A.8", "the tilt ZERO is colour_fusion's measured one, and the class "
+      "horizon is converted into the COMMANDED frame before it is compared "
+      "against a servo limit",
+      # load_mount(), NOT CameraMount(): the dataclass default is 0.0 and the
+      # MEASURED 4.63 lives in tank_camera_mount.json. Pinning against the
+      # default would pass on a build where the mirror had gone stale, and
+      # pinning against the file means a re-measurement fails this check
+      # loudly instead of leaving gimbal.py quietly wrong - which is the
+      # entire point of mirroring a value this file cannot import.
+      (abs(_G30A.TILT_ZERO_DEG
+           - float(_CF30.load_mount().tilt_zero_deg)) < 1e-9
+       and abs(_G30A._TILT_CLASS_HORIZON_DEG
+               - (_G30A._TILT_CLASS_HORIZON_TRUE_DEG
+                  - _G30A.TILT_ZERO_DEG)) < 1e-9
+       # and the two frames are genuinely different, or this check would pass
+       # on a build where the conversion had been quietly dropped
+       and _G30A.TILT_ZERO_DEG > 0.5),
+      f"tilt zero {_G30A.TILT_ZERO_DEG:+.2f} deg, measured 2026-09-05 by "
+      f"measure_camera_tilt.py (RANSAC floor fit, 10 frames, sd 0.03, an "
+      f"iPhone inclinometer agreeing at 4 deg). The camera points that much "
+      f"further down than the servo reports, so a TRUE angle "
+      f"({_G30A._TILT_CLASS_HORIZON_TRUE_DEG:.2f}) and a COMMANDED limit "
+      f"({_G30A.GimbalLimits().tilt_max_deg:.1f}) cannot be compared until "
+      f"one is converted. A comment claimed the driver applied this offset; "
+      f"nothing on the command path touches it, only camera_to_odom on the "
+      f"way back out, and the mistake was worth 4.63 degrees")
+
 _want30A = min(_G30A._TILT_CLASS_HORIZON_DEG, _G30A.GimbalLimits().tilt_max_deg)
 _near30A = _G30A.CAMERA_HEIGHT_M / _m30A.tan(_m30A.radians(
     _G30A.SCAN_TILT_DOWN_DEG + _G30A.DEPTH_VFOV_HALF_DEG))
@@ -6944,6 +7147,957 @@ check("30A.7", "the SCAN tilt is DERIVED from the two requirements rather "
       f"edge {_near30A:.3f} m from the lens. It read a typed 20.0 until "
       f"2026-09-07, argued from a 0.324 m floor blind disc that "
       f"measure_near_field.py has since measured out of existence")
+
+
+# ===========================================================================
+"""verify_fixlists section 31 - THE GIMBAL ON ANOTHER MACHINE.
+
+The board is wired to the Pi's GPIO UART and the control node runs on the
+Jetson, which has ttyTHS1, ttyTHS2 and no USB serial adapter, so
+`--gimbal /dev/ttyUSB0` names a port that does not exist on the machine the
+policy runs on. `gimbal_server.py` serves the board from the Pi and
+`gimbal_link.NetworkGimbal` wears `gimbal_driver.SerialGimbal`'s surface on
+the Jetson.
+
+Every check here is BEHAVIOURAL. CLAUDE.md 14.10: "a grep tests the prose;
+only running the code tests the code", and 22.10 defect 5 is the same lesson
+one turn further out - a one-sided `>=` on a constant passed while the
+constant was mutated to a value that made the feature structurally
+impossible.
+
+NOTHING HERE HAS TOUCHED A BOARD, A PI OR A JETSON. `tests/test_gimbal_link.py`
+is the suite; this file is the cross-reference.
+"""
+import argparse                                                # noqa: E402
+import time                                                    # noqa: E402
+
+import gimbal_link as _GL31                                    # noqa: E402
+import gimbal_server as _GS31                                  # noqa: E402
+import gimbal_driver as _GD31                                  # noqa: E402
+import control_node_v3 as _CN31                                # noqa: E402
+
+# -- 31.1  ONE endpoint names both sockets, and both ends derive the second
+# with the same function. Two flags would be two chances to typo one number
+# into a link that half works, and a link that half works is worse than one
+# that does not: commands land and no angle ever comes back, which reads
+# exactly like a dead board.
+_srv31 = _GL31.ZmqServerLink.__new__(_GL31.ZmqServerLink)
+_cli31 = _GL31.ZmqClientLink.__new__(_GL31.ZmqClientLink)
+_refused31 = ""
+try:
+    _GL31.cmd_endpoint_for("tcp://pi5-ts")
+except _GL31.LinkError as _e31:
+    _refused31 = str(_e31)
+check("31.1", "the command endpoint is DERIVED from the state endpoint by "
+      "one function, and an endpoint with no port is refused rather than "
+      "guessed at",
+      (_GL31.cmd_endpoint_for("tcp://*:5557") == "tcp://*:5558"
+       and _GL31.cmd_endpoint_for("tcp://pi5-ts:5557") == "tcp://pi5-ts:5558"
+       and _GL31.cmd_endpoint_for("tcp://[::1]:5557") == "tcp://[::1]:5558"
+       and "no port" in _refused31
+       # and both socket wrappers reach for that one function rather than
+       # each computing a port of their own
+       and "cmd_endpoint_for" in inspect.getsource(_GL31.ZmqServerLink.__init__)
+       and "cmd_endpoint_for" in inspect.getsource(
+           _GL31.ZmqClientLink.__init__)),
+      f"state {_GL31.DEFAULT_BIND} -> commands "
+      f"{_GL31.cmd_endpoint_for(_GL31.DEFAULT_BIND)}, offset "
+      f"{_GL31.CMD_PORT_OFFSET}")
+
+# -- 31.2  the two cadences are the SAME quantity seen from two ends -------
+# `control_node_v3.GIMBAL_TICKS_PER_FEEDBACK` is how often the client rewrites
+# its target and `gimbal_link.PUBLISH_PER_FEEDBACK` is how often the server
+# answers. They cannot be a shared import - `control_node_v3` will not load on
+# the Pi (torch) and `gimbal_link` must - so this is the pin that keeps a
+# mirrored constant from drifting, which is the failure this whole file exists
+# for.
+check("31.2", "the client's command rate and the server's publish rate are "
+      "the same number, mirrored because they cannot be imported across",
+      (_GL31.PUBLISH_PER_FEEDBACK == _CN31.GIMBAL_TICKS_PER_FEEDBACK
+       and _GL31.TICK_MIN_S == _CN31.GIMBAL_TICK_MIN_S
+       and _GL31.TICK_MIN_S == _GD31.POLL_S
+       # and it is genuinely derived from the board's report rate rather than
+       # typed: a 12.5 Hz board must give a 16 Hz publish and a 1000 Hz one
+       # must be floored at one control period
+       and abs(_GL31.publish_period_s(1 / 12.5)
+               - (1 / 12.5) / _GL31.PUBLISH_PER_FEEDBACK) < 1e-12
+       and _GL31.publish_period_s(0.001) == _GL31.TICK_MIN_S),
+      f"{_GL31.PUBLISH_PER_FEEDBACK} publishes per feedback period, floored "
+      f"at {_GL31.TICK_MIN_S * 1e3:.0f} ms; a 12.5 Hz board publishes at "
+      f"{1 / _GL31.publish_period_s(1 / 12.5):.1f} Hz")
+
+# -- 31.3  NetworkGimbal answers EVERYTHING GimbalWorker touches -----------
+# READ from the worker's source rather than listed, because a hand-written
+# list of a surface goes stale exactly the way CLAUDE.md 18.1's checkpoint
+# default did: silently, while still being a valid name. `_tick` aliases
+# `self.driver` to `d`, so the aliases are followed too.
+_src31 = (inspect.getsource(_CN31.GimbalWorker) + "\n"
+          + inspect.getsource(_CN31.build_gimbal_worker))
+_tree31 = ast.parse(inspect.cleandoc(_src31))
+_names31 = {"driver", "d", "drv"}
+_touch31 = set()
+for _n31 in ast.walk(_tree31):
+    if isinstance(_n31, ast.Attribute):
+        _v31 = _n31.value
+        if isinstance(_v31, ast.Name) and _v31.id in _names31:
+            _touch31.add(_n31.attr)
+        elif (isinstance(_v31, ast.Attribute) and _v31.attr == "driver"
+              and isinstance(_v31.value, ast.Name) and _v31.value.id == "self"):
+            _touch31.add(_n31.attr)
+    elif (isinstance(_n31, ast.Call) and isinstance(_n31.func, ast.Name)
+          and _n31.func.id == "getattr" and len(_n31.args) >= 2):
+        _t31, _k31 = _n31.args[0], _n31.args[1]
+        if (((isinstance(_t31, ast.Name) and _t31.id in _names31)
+             or (isinstance(_t31, ast.Attribute) and _t31.attr == "driver"))
+                and isinstance(_k31, ast.Constant)):
+            _touch31.add(str(_k31.value))
+_touch31 = {a for a in _touch31 if not a.startswith("_")}
+
+
+class _NoLink31:
+    """A link that says nothing, so an instance can be built with no socket."""
+    malformed = 0
+
+    def send(self, cmd): return True
+
+    def drain(self, timeout_ms=0): return []
+
+    def close(self): pass
+
+
+_net31 = _GL31.NetworkGimbal("inproc://verify", link=_NoLink31(),
+                             handshake_s=0.0)
+_missing31 = sorted(a for a in _touch31
+                    if not (hasattr(_net31, a)
+                            or hasattr(_GL31.NetworkGimbal, a)))
+_sigbad31 = []
+for _a31 in sorted(_touch31):
+    _fs31 = getattr(_GD31.SerialGimbal, _a31, None)
+    _fn31 = getattr(_GL31.NetworkGimbal, _a31, None)
+    if not (callable(_fs31) and callable(_fn31)):
+        continue
+    _ps31 = inspect.signature(_fs31).parameters
+    _pn31 = inspect.signature(_fn31).parameters
+    for _nm31 in _ps31:
+        if _nm31 != "self" and _nm31 not in _pn31:
+            _sigbad31.append(f"{_a31} will not take {_nm31}")
+    for _nm31, _pp31 in _pn31.items():
+        if (_nm31 not in ("self",) and _nm31 not in _ps31
+                and _pp31.default is inspect.Parameter.empty):
+            _sigbad31.append(f"{_a31} demands extra {_nm31}")
+check("31.3", "the network client answers every attribute GimbalWorker reads "
+      "off its driver, with every shared signature compatible",
+      (len(_touch31) >= 8 and not _missing31 and not _sigbad31
+       and "read" in _touch31 and "set_target" in _touch31),
+      f"{len(_touch31)} attributes read from the worker's own source: "
+      f"{sorted(_touch31)}"
+      + (f"; MISSING {_missing31}" if _missing31 else "")
+      + (f"; SIGNATURES {_sigbad31}" if _sigbad31 else ""))
+
+# -- 31.4  NULL IS NOT ZERO, and a dead link cannot invent an angle --------
+# The client has said nothing at all, which is what a Pi that is not running
+# gimbal_server looks like. `GimbalState(0, 0, 0, 0)` is a valid state meaning
+# "centred and still", so returning one here would be camera_link.py:221's
+# null-versus-zero confusion with a servo attached.
+_stale0_31 = _net31.stale_reads
+_r31 = _net31.read()
+_snap31 = _net31.snapshot()
+check("31.4", "a client that has heard nothing reports NO ANGLE, not zero, "
+      "and counts the read",
+      (_r31 == (None, None, None) and _net31.state() is None
+       and _snap31["pan_left_deg"] is None
+       and _snap31["tilt_down_deg"] is None
+       and _net31.stale_reads > _stale0_31),
+      "GimbalWorker then counts `no_read` and seeds the sweep from the parked "
+      "pose after the driver's own staleness window, exactly as it does for a "
+      "board that never reports a position")
+
+# -- 31.5  the client NEVER waits on the network ---------------------------
+# CLAUDE.md 21.4 and 22.12: the planner on the control thread blocked AUTO for
+# 67% of every autonomous second and took the loop from 50 Hz to 6.8. The
+# sweep thread exists so nothing near a port can do that, and `set_target` is
+# what it calls twenty times a second.
+class _Wedged31:
+    malformed = 0
+
+    def send(self, cmd): raise RuntimeError("wedged")
+
+    def drain(self, timeout_ms=0): raise RuntimeError("wedged")
+
+    def close(self): raise RuntimeError("wedged")
+
+
+_wg31 = _GL31.NetworkGimbal("inproc://wedged", link=_Wedged31(),
+                            handshake_s=0.0)
+_t031 = time.perf_counter()
+for _i31 in range(200):
+    _wg31.set_target(1.0, 2.0, confirm=False)
+    _wg31.read()
+_dt31 = time.perf_counter() - _t031
+_closed31 = True
+try:
+    _wg31.close()
+except Exception:                                              # noqa: BLE001
+    _closed31 = False
+check("31.5", "200 set_target and read calls against a WEDGED link return in "
+      "under one control period, none of them raises, and close() survives it",
+      (_dt31 < 0.02 and _wg31.link_send_errors == 200 and _closed31
+       and _wg31.read() == (None, None, None)),
+      f"{_dt31 * 1e6:.0f} us for 200 rounds, {_wg31.link_send_errors} send "
+      f"errors counted rather than raised. The control period is 20 ms")
+
+# -- 31.6  the LIMITS are not copied to a machine that cannot see the board
+# The clamp lives in `gimbal.clamp` and `gimbal_driver.set_target`, which is
+# also what counts `clamped`. A second copy on the Jetson would swallow the
+# out-of-range target before the counter that names it ever saw one, and would
+# be a second set of limits to keep in agreement - the drift this project has
+# paid for repeatedly.
+_lsrc31 = open(os.path.join(HERE, "gimbal_link.py"), encoding="utf-8").read()
+_ssrc31 = open(os.path.join(HERE, "gimbal_server.py"), encoding="utf-8").read()
+_over31 = _GD31.PAN_MAX_DEG + 40.0
+_sent31 = {}
+
+
+class _Spy31(_NoLink31):
+    def send(self, cmd):
+        _sent31.update(cmd)
+        return True
+
+
+_spy31 = _GL31.NetworkGimbal("inproc://spy", link=_Spy31(), handshake_s=0.0)
+_spy31.set_target(_over31, 999.0, confirm=False)
+_LIMIT_NAMES31 = {"FW_PAN_MIN_DEG", "FW_PAN_MAX_DEG", "FW_TILT_UP_MIN_DEG",
+                  "FW_TILT_UP_MAX_DEG", "PAN_MIN_DEG", "PAN_MAX_DEG",
+                  "TILT_MIN_DEG", "TILT_MAX_DEG"}
+_limitrefs31 = set()
+for _f31 in (_lsrc31, _ssrc31):
+    for _n31 in ast.walk(ast.parse(_f31)):
+        if isinstance(_n31, ast.Name) and _n31.id in _LIMIT_NAMES31:
+            _limitrefs31.add(_n31.id)
+        elif isinstance(_n31, ast.Attribute) and _n31.attr in _LIMIT_NAMES31:
+            _limitrefs31.add(_n31.attr)
+check("31.6", "the client does NOT clamp - the raw target crosses the wire "
+      "and the driver on the Pi is the one thing that applies the limits",
+      (abs(_sent31.get("pan_left_deg", 0.0) - _over31) < 1e-9
+       and abs(_sent31.get("tilt_down_deg", 0.0) - 999.0) < 1e-9
+       # and neither new file has grown a copy of the window. Read from the
+       # AST rather than grepped, so a comment that NAMES a limit constant is
+       # not mistaken for code that uses one - CLAUDE.md 14.10 again.
+       and not _limitrefs31),
+      f"asked for {_over31:+.0f} deg and {_over31:+.0f} crossed the wire, "
+      f"and neither new file references a limit constant in code"
+      + (f" (found {sorted(_limitrefs31)})" if _limitrefs31 else "")
+      + ". gimbal.clamp and the firmware window are applied by "
+        "SerialGimbal.set_target on the Pi, which is also what increments "
+        "`clamped`")
+
+# -- 31.7  THERE IS NO zmq.TCP_NODELAY, and there must never be one again --
+# CLAUDE.md 27.6c: it shipped in `camera_link` and killed the first bring-up
+# on the Jetson with `AttributeError: module 'zmq' has no attribute
+# 'TCP_NODELAY'`, raised the moment a socket was opened - while all 70 checks
+# passed, because pyzmq was absent and none of them opened one. libzmq sets
+# TCP_NODELAY itself on every TCP connection (`tcp.cpp: tune_tcp_socket`), so
+# there is no option to set and nothing is lost.
+#
+# AND IT IS READ FROM THE AST, NOT GREPPED. The first version of this check
+# failed on `gimbal_link`'s own docstring, which explains why there is no
+# TCP_NODELAY - which is CLAUDE.md 14.10's recorded trap verbatim: "`_inflate`
+# 'contains no roll' failed on the docstring that explains the old bug ... a
+# grep tests the prose; only running the code tests the code". So the option
+# names are pulled out of the `setsockopt` calls themselves, and where pyzmq
+# is importable every one of them is RESOLVED against the module, which is
+# the check that would actually have caught the original bug.
+_opts31 = set()
+for _f31 in (_lsrc31, _ssrc31):
+    for _n31 in ast.walk(ast.parse(_f31)):
+        if (isinstance(_n31, ast.Call)
+                and getattr(_n31.func, "attr", "") == "setsockopt"
+                and _n31.args
+                and isinstance(_n31.args[0], ast.Attribute)):
+            _opts31.add(_n31.args[0].attr)
+try:
+    import zmq as _zmq31                                       # noqa: PLC0415
+    _unreal31 = sorted(o for o in _opts31 if not hasattr(_zmq31, o))
+    _how31 = f"resolved against pyzmq {_zmq31.__version__}"
+except ImportError:                                            # pragma: no cover
+    _unreal31 = sorted(o for o in _opts31 if o == "TCP_NODELAY")
+    _how31 = ("pyzmq is NOT installed here, so the names could only be "
+              "checked against the one that is known not to exist")
+check("31.7", "every ZeroMQ socket option the two wrappers ask for actually "
+      "EXISTS, read out of the setsockopt calls rather than grepped",
+      not _unreal31 and _opts31,
+      f"{sorted(_opts31)}, {_how31}"
+      + (f"; NOT REAL: {_unreal31}" if _unreal31 else "")
+      + ". CLAUDE.md 27.6c: zmq.TCP_NODELAY shipped in camera_link and killed "
+        "the first Jetson bring-up, while all 70 checks passed because pyzmq "
+        "was absent and none of them opened a socket. libzmq sets TCP_NODELAY "
+        "itself on every TCP connection (tcp.cpp: tune_tcp_socket)")
+
+# -- 31.8  the state channel keeps transmitting when the board goes quiet --
+# CLAUDE.md 26.1: "a health flag that travels on the channel it reports the
+# health OF cannot report that channel stopping". A board that has stopped
+# reporting and a link that has died must not look the same on the wire.
+class _RecordLink31(_NoLink31):
+    def __init__(self): self.frames = []
+
+    def publish(self, st):
+        self.frames.append(st)
+        return True
+
+
+class _MuteDriver31:
+    """A board that answers nothing at all."""
+    port_name = "mute"
+    feedback_period_s = 0.1
+    stale_s = 0.3
+    park_pan_deg = park_tilt_down_deg = 0.0
+    calibrated = False
+
+    def read(self): return None, None, None
+
+    def snapshot(self): return {"pan_left_deg": None, "tilt_down_deg": None,
+                                "t_gimbal_ns": None, "pan_rate_dps": 0.0,
+                                "tilt_rate_dps": 0.0, "target": None,
+                                "measured": False}
+
+    def counters(self): return {"retries": 0, "failures": 0, "errors": 0,
+                                "read_failures": 0, "clamped": 0, "frames": 0,
+                                "positionless": 7, "stale": 3, "pos_ok": False}
+
+    def confirm_deadline_s(self, p, t): return 1.0
+
+    def banner(self): return ["  gimbal: mute"]
+
+    def set_target(self, *a, **k): return True
+
+    def park(self, confirm=True): return True
+
+    def close(self): pass
+
+
+_rl31 = _RecordLink31()
+_ms31 = _GS31.GimbalServer(_MuteDriver31(), _rl31, log=lambda s: None)
+_tt31 = [0.0]
+_ms31._clock = lambda: _tt31[0]
+for _i31 in range(5):
+    _tt31[0] += _ms31.pub_period_s
+    _ms31.tick(timeout_ms=0)
+check("31.8", "the server publishes on EVERY tick with a NULL angle when the "
+      "board says nothing, so silence on the wire means the server and null "
+      "angles mean the board",
+      (len(_rl31.frames) >= 4
+       and all(f["pan_left_deg"] is None for f in _rl31.frames)
+       and all(f["t_gimbal_ns"] is None for f in _rl31.frames)
+       and len({f["seq"] for f in _rl31.frames}) == len(_rl31.frames)),
+      f"{len(_rl31.frames)} frames, every angle null, sequence numbers "
+      f"distinct. Two faults, two signatures - collapsing them into one is "
+      f"CLAUDE.md 26.1 exactly")
+
+# -- 31.9  THE DEADMAN, BOTH DIRECTIONS ------------------------------------
+# The board's controller holds its last target forever with no timeout of its
+# own (CLAUDE.md 16.12 is the motor board's version and it is the same
+# hardware family), so silence must not leave the camera latched. And a check
+# that false-alarms is worse than no check, so the talking case is pinned too.
+class _CountingDriver31(_MuteDriver31):
+    def __init__(self): self.parks = 0
+
+    def park(self, confirm=True):
+        self.parks += 1
+        return True
+
+
+_dd31 = _CountingDriver31()
+_srvd31 = _GS31.GimbalServer(_dd31, _RecordLink31(), deadman_s=2.0,
+                             log=lambda s: None)
+_td31 = [0.0]
+_srvd31._clock = lambda: _td31[0]
+_srvd31._serve([{"v": 1, "seq": 1, "t_cmd_ns": 0, "kind": "target",
+                 "pan_left_deg": 30.0, "tilt_down_deg": 0.0}])
+_quiet_parks31 = []
+for _i31 in range(200):                       # 4 s of silence at 20 Hz
+    _td31[0] += 0.02
+    _srvd31.tick(timeout_ms=0)
+_quiet_parks31.append(_dd31.parks)
+_talk31 = _CountingDriver31()
+_srvt31 = _GS31.GimbalServer(_talk31, _RecordLink31(), deadman_s=2.0,
+                             log=lambda s: None)
+_tt2_31 = [0.0]
+_srvt31._clock = lambda: _tt2_31[0]
+for _i31 in range(300):                       # 6 s of commands at 20 Hz
+    _tt2_31[0] += 0.02
+    _srvt31._serve([{"v": 1, "seq": _i31 + 1, "t_cmd_ns": 0, "kind": "target",
+                     "pan_left_deg": 30.0, "tilt_down_deg": 0.0}])
+    _srvt31.tick(timeout_ms=0)
+check("31.9", "silence PARKS the servo exactly once per silent episode, and a "
+      "client that keeps talking is never parked at all",
+      (_srvd31.deadman_parks == 1 and _srvd31.deadman is True
+       and _dd31.parks == 1
+       and _srvt31.deadman_parks == 0 and _srvt31.deadman is False),
+      f"4 s of silence -> {_srvd31.deadman_parks} park; 6 s of commands "
+      f"(three whole deadman periods) -> {_srvt31.deadman_parks}. "
+      f"{_GL31.DEADMAN_S:.1f} s is forty of the client's own 50 ms command "
+      f"periods and 83x the 24 ms worst Pi-to-Jetson transit measured in "
+      f"CLAUDE.md 27.6e, so a Wi-Fi hiccup cannot fire it")
+
+# -- 31.9b  a REPEATED park is served ONCE ---------------------------------
+# The client writes the same park STOP_WRITES times so that one survives a
+# dropped datagram - MotorBridge's discipline (CLAUDE.md 16.12), and on a PUB
+# socket, which drops rather than queues, it is the only thing there is. The
+# repeats exist so ONE arrives, not so the servo parks five times.
+#
+# FOUND BY RUNNING IT, NOT BY READING IT. Two processes over a real TCP
+# socket, 2026-09-08: five parks arrived, the server ran five CONFIRMING
+# moves back to back at up to 1.4 s each, and the client timed out and
+# reported the park FAILED on a board that had obeyed the first one
+# perfectly. That is 16.12's false alarm exactly.
+_pk31 = _CountingDriver31()
+_srvp31 = _GS31.GimbalServer(_pk31, _RecordLink31(), log=lambda s: None)
+_tp31 = [0.0]
+_srvp31._clock = lambda: _tp31[0]
+for _i31 in range(_GD31.STOP_WRITES):
+    _srvp31._serve([{"v": 1, "seq": 77, "t_cmd_ns": 0, "kind": "park"}])
+_srvp31._serve([{"v": 1, "seq": 78, "t_cmd_ns": 0, "kind": "park"}])
+check("31.9b", "a park repeated to beat a dropped datagram is served ONCE "
+      "per sequence number, and a genuinely new one is served again",
+      (_pk31.parks == 2 and _srvp31.parks == 2
+       and _srvp31.park_repeats == _GD31.STOP_WRITES - 1
+       and _srvp31.park_seq == 78),
+      f"{_GD31.STOP_WRITES} datagrams of seq 77 plus one of seq 78 -> "
+      f"{_pk31.parks} moves, {_srvp31.park_repeats} repeats recognised. "
+      f"SerialGimbal.park already repeats and confirms internally, so a "
+      f"second layer of repeats multiplies a deadline that is already "
+      f"generous by design")
+
+# -- 31.10  an IMPOSSIBLE latency is NAMED, not averaged in ----------------
+# CLAUDE.md 27.6d, on these exact two machines: the camera probe reported
+# link latencies of -1.2 to -6.6 ms, which was the Jetson's realtime clock
+# behind the Pi's. Uncorrected it was total and silent - every frame dropped
+# as `no_pose` while both machines worked perfectly.
+_said31 = []
+_sk31 = _GL31.NetworkGimbal("inproc://skew", link=_NoLink31(),
+                            handshake_s=0.0, log=_said31.append)
+_now31 = _sk31._now_ns()
+_frame31 = {"v": 1, "seq": 1, "t_pi_ns": _now31 + 15_000_000,
+            "pan_left_deg": 0.0, "tilt_down_deg": 0.0,
+            "t_gimbal_ns": _now31 + 15_000_000, "pub_period_s": 0.05,
+            "counters": {}, "ack_seq": 1,
+            "ack_t_cmd_ns": _now31 + 500_000_000}
+_sk31._measure(_frame31, _now31)
+_sk31._measure(dict(_frame31, seq=2), _now31)
+check("31.10", "a state frame that arrives before it was published is named "
+      "as a CLOCK OFFSET, an impossible round trip is named separately, and "
+      "each is said ONCE",
+      (_sk31.clock_skew == 2 and _sk31.clock_backwards == 1
+       and _sk31.rtt_ms is not None and _sk31.rtt_ms < 0
+       and not _sk31._rtt                       # the bad sample is DROPPED
+       and sum(1 for s in _said31 if "CLOCK OFFSET" in s) == 1
+       and sum(1 for s in _said31 if "NEGATIVE" in s) == 1
+       and any("--clock-offset-ms" in s for s in _said31)),
+      "the one-way figure is TWO clocks and carries their offset as a bias, "
+      "so it can legitimately go negative and says which flag fixes it. The "
+      "round trip is ONE clock - the server quotes our own stamp back "
+      "verbatim - so a negative one can only be our clock stepping backwards, "
+      "and the sample is dropped rather than clamped so the median stays a "
+      "measurement")
+
+# -- 31.11  --gimbal branches, and the SERIAL path is untouched ------------
+_saw31 = []
+_ser31 = _CN31.build_gimbal_worker(
+    argparse.Namespace(gimbal="/dev/nonexistent-port-for-verify",
+                       clock_offset_ms=0.0), _saw31.append)
+_saw2_31 = []
+_none31 = _CN31.build_gimbal_worker(
+    argparse.Namespace(gimbal="", clock_offset_ms=0.0), _saw2_31.append)
+check("31.11", "--gimbal takes a serial port down the byte-identical old "
+      "path and an endpoint down the new one, and neither is guessed at",
+      (_ser31 is None and any("DID NOT OPEN" in s for s in _saw31)
+       and not any("LINK" in s for s in _saw31)
+       and _none31 is None and not _saw2_31
+       and _GL31.is_network("tcp://pi5-ts:5557")
+       and not _GL31.is_network("/dev/ttyAMA0")
+       # the branch reads the one predicate rather than testing a prefix by
+       # hand, so there is one definition of what an endpoint is
+       and "is_network" in inspect.getsource(_CN31.build_gimbal_worker)),
+      f"a missing serial port still fails loudly at startup: "
+      f"{_saw31[0].strip()[:90] if _saw31 else '(nothing said)'}")
+
+# -- 31.12  the drive log carries the WIRE when the gimbal is across one ---
+# `gim` already carries the measured angle, the commanded angle and their
+# difference (CLAUDE.md 17.3). When the gimbal is on another machine the wire
+# is part of the measurement, and a log that cannot say how late the angle was
+# cannot be read afterwards.
+_wn31 = _CN31.GimbalWorker(_net31)._build_snapshot()
+_ws31 = _CN31.GimbalWorker(_MuteDriver31())._build_snapshot()
+check("31.12", "a NETWORK gimbal adds a small `link` block to the per-step "
+      "log and a LOCAL one adds nothing at all",
+      (isinstance(_wn31.get("link"), dict)
+       and set(_wn31["link"]) == {"up", "rtt", "age", "n", "drop"}
+       and "link" not in _ws31),
+      f"{_wn31['link']}. Five short fields, about 55 bytes a step against "
+      f"the existing block's 130 - these logs already reach 778 MB for one "
+      f"session (CLAUDE.md 26.4), so only the numbers that are a SIGNAL ride "
+      f"per step and the cumulative ones live in the banner and the server's "
+      f"own periodic line")
+
+# ===========================================================================
+# 32  --gimbal learned HAS TO BE DEPLOYABLE AND GRADEABLE (2026-09-08)
+# ===========================================================================
+#
+# `configure_gimbal` sets the observation and action contract: 258 dims and 2
+# actions off, 263 and 4 on. Until today its ONLY production caller was
+# `train_v2.py`, which meant a run could be TRAINED in a contract that
+# nothing else in the tree could enter:
+#
+#   control_node_v3    never called it, so the robot was permanently `off`
+#                      and a 263-dim checkpoint could not be loaded at all
+#   expert_gate        no flag, so the task could not be GATED in the mode
+#                      about to be trained
+#   play_v2_deadband   no flag, so the result could not be GRADED
+#
+# The node INFERS the mode from the checkpoint rather than taking a flag for
+# it. A flag an operator has to set correctly is CLAUDE.md 18.1 in a new
+# costume - a stale value that is still a valid value - and the file already
+# knows its own width. `--gimbal-contract` exists only to correct a
+# checkpoint written before runs recorded their mode, and it is a DIFFERENT
+# flag from `--gimbal`, which says where the BOARD is.
+#
+# WHY TWO OF THESE CHECKS RUN IN A SUBPROCESS, and it is not laziness. This
+# file imports `sim.tank_task` at line 32, so `configure_gimbal` refuses here
+# by design, and `_reload_for_tests` would invalidate every module reference
+# the seven thousand lines above captured. The property under test is an
+# ORDERING - configure, THEN import - and an ordering can only be tested from
+# a process that has not done either yet.
+# ---------------------------------------------------------------------------
+import ast as _ast32
+import contextlib as _ctx32
+import io as _io32
+import json as _json32
+import shutil as _sh32
+import subprocess as _sp32
+import tempfile as _tmp32
+
+import tank_api as _TA32                                          # noqa: E402
+import control_node_v3 as _CN32                                   # noqa: E402
+import gimbal as _GB32                                            # noqa: E402
+import tank_runtime_v3 as _RT32                                   # noqa: E402
+
+head("32  --gimbal learned: deployable on the tank, gradeable in the sim")
+
+# -- 32.1  the three copies of the head width agree -------------------------
+# The node has to know both widths BEFORE it may import the runtime, so it
+# derives them from `sensor_fan` and `gimbal` the way `tank_runtime_v3` and
+# `sim/tank_task.py` derive theirs. That makes OBS_HEAD_DIMS the third copy
+# of `O_RAY = 19` in the tree, so it is compared rather than trusted - the
+# same treatment run_tank.sh's literal CKPT gets in 21.1.
+check("32.1", "the node's derived widths ARE the runtime's, both contracts",
+      (_CN32.OBS_HEAD_DIMS == TT.O_RAY == _RT32.O_RAY
+       and _CN32.OBS_DIM_OFF == _RT32.OBS_DIM == TT.OBS_DIM
+       and _CN32.OBS_DIM_GIMBAL == _CN32.OBS_DIM_OFF + _GB32.GIMBAL_OBS_N
+       and _GB32.GIMBAL_OBS_N > 0),
+      f"head {_CN32.OBS_HEAD_DIMS}, off {_CN32.OBS_DIM_OFF}, gimbal "
+      f"{_CN32.OBS_DIM_GIMBAL} = off + {_GB32.GIMBAL_OBS_N}. This process is "
+      f"in {S.gimbal_mode()!r}, which is why the runtime reads "
+      f"{_RT32.OBS_DIM}")
+
+# -- 32.2  the REAL deployed checkpoint infers to `off` ---------------------
+_ck32 = _TA32.deployed_ckpt_path()
+_m32, _why32 = _CN32.checkpoint_gimbal_mode(_ck32)
+check("32.2", "the deployed checkpoint infers `off` from its own width, and "
+      "says which width it read",
+      _m32 == "off" and str(_CN32.OBS_DIM_OFF) in _why32,
+      f"{_TA32.DEPLOYED_CKPT} -> {_m32!r}: {_why32}")
+
+# -- 32.3  a 263-dim checkpoint infers to a GIMBAL mode ---------------------
+# No 263 checkpoint exists in this tree yet - the four under checkpoints/ are
+# all 258 - so this is a synthetic state dict of the right SHAPE. Shape is
+# the whole of what the inference reads, and building one here means the
+# check does not have to wait for a training run to exist.
+_dir32 = _tmp32.mkdtemp(prefix="verify32_")
+
+
+def _fake32(name, obs, recorded=None, n_act=4):
+    """A checkpoint with an actor of the given input width, and optionally a
+    run that recorded its own mode. Layer shapes copy build_actor()."""
+    sd = {}
+    for i, (o, n) in zip((0, 2, 4, 6),
+                         [(128, obs), (128, 128), (64, 128), (n_act, 64)]):
+        sd[f"actor.{i}.weight"] = torch.zeros(o, n)
+        sd[f"actor.{i}.bias"] = torch.zeros(o)
+    ck = {"model_state_dict": sd, "iter": 7}
+    if recorded is not None:
+        ck["infos"] = {_TA32.CKPT_META_KEY: {"gimbal": recorded,
+                                             "obs_dim": obs, "n_act": n_act}}
+    path = os.path.join(_dir32, name)
+    torch.save(ck, path)
+    return path
+
+
+_p_bare32 = _fake32("bare263.pt", _CN32.OBS_DIM_GIMBAL)
+_p_scr32 = _fake32("scripted263.pt", _CN32.OBS_DIM_GIMBAL, "scripted")
+_p_lrn32 = _fake32("learned263.pt", _CN32.OBS_DIM_GIMBAL, "learned")
+_p_off32 = _fake32("off263.pt", _CN32.OBS_DIM_GIMBAL, "off")
+_p_258m32 = _fake32("bare258.pt", _CN32.OBS_DIM_OFF, n_act=2)
+
+check("32.3", "263 inputs with NO recorded mode default to `learned`, and "
+      "the reason says it was assumed",
+      (_CN32.checkpoint_gimbal_mode(_p_bare32)[0] == "learned"
+       and "assumed" in _CN32.checkpoint_gimbal_mode(_p_bare32)[1]),
+      f"{_CN32.checkpoint_gimbal_mode(_p_bare32)}. The two 263 modes are the "
+      f"same shape and differ only in WHO AIMS, so no weight in the file can "
+      f"separate them - and of the two possible mistakes only the wrong one "
+      f"is invisible: a learned policy run as scripted has its aim outputs "
+      f"silently discarded, while a scripted policy run as learned moves the "
+      f"camera badly and steers nothing")
+check("32.3", "a run that RECORDED its mode is believed, both ways round",
+      (_CN32.checkpoint_gimbal_mode(_p_scr32)[0] == "scripted"
+       and _CN32.checkpoint_gimbal_mode(_p_lrn32)[0] == "learned"
+       and "RECORDED" in _CN32.checkpoint_gimbal_mode(_p_scr32)[1]),
+      "the recorded mode is the ONLY source that can tell scripted from "
+      "learned, which is why train_v2 now writes it into the .pt itself "
+      "rather than only into the event file that stays behind in the run "
+      "folder")
+check("32.3", "a 263 file claiming `off` is refused that claim, not obeyed",
+      _CN32.checkpoint_gimbal_mode(_p_off32)[0] != "off",
+      f"{_CN32.checkpoint_gimbal_mode(_p_off32)[0]!r}. A 263-dim actor "
+      f"cannot be an `off` policy whatever its metadata says, and obeying "
+      f"the label would build a 258-dim runtime that then refuses the file")
+
+# -- 32.4  every failure returns `off` and NONE of them raises --------------
+# This runs at startup, before the console exists. A raise here takes MANUAL
+# driving and the map down with it, and those are exactly what an operator
+# needs in order to find out why the policy would not load.
+_junk32 = os.path.join(_dir32, "junk.pt")
+open(_junk32, "wb").write(b"not a checkpoint at all")
+_odd32 = _fake32("odd.pt", 144)
+_fails32 = [_CN32.checkpoint_gimbal_mode(""),
+            _CN32.checkpoint_gimbal_mode(os.path.join(_dir32, "nope.pt")),
+            _CN32.checkpoint_gimbal_mode(_junk32),
+            _CN32.checkpoint_gimbal_mode(_odd32)]
+check("32.4", "no checkpoint, a missing one, a corrupt one and a 144-dim one "
+      "all fall back to `off` and each says why",
+      (all(m == "off" and w for m, w in _fails32)
+       and str(_CN32.OBS_DIM_OFF) in _fails32[3][1]),
+      "; ".join(w for _, w in _fails32))
+
+# -- 32.5  the override, and it cannot be spelled wrong ---------------------
+_ov32 = _CN32.checkpoint_gimbal_mode(_ck32, "learned")
+_raised32 = False
+try:
+    _CN32.checkpoint_gimbal_mode(_ck32, "lerned")
+except ValueError:
+    _raised32 = True
+check("32.5", "--gimbal-contract overrides the file, SAYS it did, and a "
+      "misspelling raises instead of silently meaning `off`",
+      (_ov32[0] == "learned" and "--gimbal-contract" in _ov32[1]
+       and _raised32
+       and _CN32.GIMBAL_CONTRACTS[0] == _CN32.GIMBAL_CONTRACT_AUTO
+       and tuple(_CN32.GIMBAL_CONTRACTS[1:]) == tuple(S.GIMBAL_MODES)),
+      f"{_ov32}. The override exists for checkpoints written before runs "
+      f"recorded their mode; `auto` is the default and is what every "
+      f"launcher passes")
+
+# -- 32.6  the WRITER and the READER agree, without rsl_rl ------------------
+# `train_v2.install_run_metadata` is what puts the mode in the file. It
+# cannot be imported here - train_v2 imports rsl_rl, and this file needs no
+# GPU, no Isaac and no rsl_rl - so the function is lifted out of the source
+# by ast and run against a fake runner. That is the writer's real code, and
+# what it produces is then handed to the reader above.
+_tv32 = _ast32.parse(open(os.path.join(HERE, "train_v2.py")).read())
+_fn32 = [n for n in _tv32.body
+         if isinstance(n, _ast32.FunctionDef)
+         and n.name == "install_run_metadata"]
+_ns32 = {"CKPT_META_KEY": _TA32.CKPT_META_KEY, "OnPolicyRunner": object,
+         "print": lambda *a, **k: None}
+exec(compile(_ast32.Module(body=_fn32, type_ignores=[]), "train_v2.py",
+             "exec"), _ns32)
+
+
+class _FakeRunner32:
+    def __init__(self):
+        self.saved = []
+
+    def save(self, path, infos=None):
+        self.saved.append((path, infos))
+
+
+_r32 = _FakeRunner32()
+_ns32["install_run_metadata"](_r32, {"gimbal": "scripted",
+                                     "obs_dim": _CN32.OBS_DIM_GIMBAL})
+_r32.save("model_100.pt")                      # how rsl_rl's learn() calls it
+_r32.save("model_200.pt", {"someone_elses": 1})   # a caller with its own
+_wrote32 = _r32.saved[0][1]
+_p_rt32 = os.path.join(_dir32, "roundtrip.pt")
+torch.save({"model_state_dict":
+            torch.load(_p_bare32, map_location="cpu",
+                       weights_only=False)["model_state_dict"],
+            "iter": 7, "infos": _wrote32}, _p_rt32)
+check("32.6", "what train_v2 WRITES into a checkpoint is what the node "
+      "READS out of it, and a caller's own infos are left alone",
+      (list(_wrote32) == [_TA32.CKPT_META_KEY]
+       and _wrote32[_TA32.CKPT_META_KEY]["gimbal"] == "scripted"
+       and _r32.saved[1][1] == {"someone_elses": 1}
+       and _CN32.checkpoint_gimbal_mode(_p_rt32)[0] == "scripted"),
+      f"the writer's own code, lifted from train_v2.py by ast, produced "
+      f"{_wrote32} and the node read {_CN32.checkpoint_gimbal_mode(_p_rt32)[0]!r} "
+      f"back out of it. Namespaced under {_TA32.CKPT_META_KEY!r} because "
+      f"`infos` is rsl_rl's generic slot, not ours")
+
+# -- 32.7  THE ORDERING, end to end, in a process of its own ----------------
+# This is the check the whole section exists for. It proves that the node
+# reads the width, configures the flags and only THEN imports the runtime -
+# because a 263-dim observation is the one thing that cannot happen in any
+# other order. It also proves the two sim scripts defer their task import,
+# by asserting `sim.tank_task` is absent from sys.modules after importing
+# them, which is the property that makes their own --gimbal flag mean
+# anything.
+_SUB_LEARNED32 = r"""
+import json, sys, os
+sys.path.insert(0, %(here)r)
+import control_node_v3 as CN
+out = {}
+# The two scripts must not drag the task in at IMPORT, or their --gimbal is
+# already too late by the time main() reads it.
+import expert_gate, play_v2_deadband
+out["task_imported_by_scripts"] = "sim.tank_task" in sys.modules
+out["runtime_imported_early"] = "tank_runtime_v3" in sys.modules
+mode, why = CN.checkpoint_gimbal_mode(%(ckpt)r)
+out["mode"], out["why"] = mode, why
+from sim import tank_spec_sim as S
+S.configure_gimbal(mode)
+CN.bind_runtime()
+import tank_runtime_v3 as RT
+out["obs_dim"], out["n_act"] = RT.OBS_DIM, RT.N_ACT
+out["policy_aims"] = bool(S.GIMBAL_POLICY_AIMS)
+pol = CN.TankPolicyV3(%(ckpt)r)
+o = pol.build_obs((0.0, 0.0, 0.0), [(1.0, 0.0), (2.0, 0.0)], (2.0, 0.0),
+                  0.0, 0.0)
+out["built_obs"] = int(o.shape[0])
+out["prev_action"] = int(pol.prev_action.shape[0])
+# and the sim side lands on the SAME width from the same flags
+expert_gate.bind_task()
+play_v2_deadband.bind_task()
+import sim.tank_task as TT
+out["task_obs"], out["task_act"] = TT.OBS_DIM, TT.N_ACT
+out["expert_act"] = int(expert_gate.N_ACT)
+print("JSON32" + json.dumps(out))
+"""
+
+
+def _sub32(src):
+    r = _sp32.run([sys.executable, "-c", src], capture_output=True, text=True)
+    for line in r.stdout.splitlines():
+        if line.startswith("JSON32"):
+            return _json32.loads(line[len("JSON32"):])
+    return {"stdout": r.stdout[-400:], "stderr": r.stderr[-400:]}
+
+
+_L32 = _sub32(_SUB_LEARNED32 % {"here": HERE, "ckpt": _p_bare32})
+check("32.7", "a 263-dim checkpoint really does build a 263-dim observation "
+      "on the node: inferred, configured, and only THEN imported",
+      (_L32.get("mode") == "learned"
+       and _L32.get("obs_dim") == _CN32.OBS_DIM_GIMBAL
+       and _L32.get("n_act") == 4 and _L32.get("built_obs") ==
+       _CN32.OBS_DIM_GIMBAL
+       and _L32.get("prev_action") == 4
+       and _L32.get("policy_aims") is True
+       and _L32.get("runtime_imported_early") is False),
+      f"{_L32}. `runtime_imported_early` False is the load-bearing one: the "
+      f"runtime derives OBS_DIM at import, so importing it in the module "
+      f"header would have frozen the node at {_CN32.OBS_DIM_OFF} before "
+      f"anything had looked at the checkpoint")
+check("32.7", "the two sim scripts do NOT import sim.tank_task at module "
+      "load, and land on the same width the node did",
+      (_L32.get("task_imported_by_scripts") is False
+       and _L32.get("task_obs") == _CN32.OBS_DIM_GIMBAL
+       and _L32.get("task_act") == 4 and _L32.get("expert_act") == 4),
+      f"task obs {_L32.get('task_obs')}, {_L32.get('task_act')} actions, "
+      f"expert stacking {_L32.get('expert_act')} columns. A module-level "
+      f"task import would make --gimbal a flag that is read after the thing "
+      f"it configures has already been decided")
+
+# -- 32.8  and the `off` path is byte-identical -----------------------------
+# Every existing caller - sim_server, the tests, a launcher that never
+# mentions the gimbal - must land exactly where it landed before the contract
+# could vary. `off` is the default state of the flags, so a process that
+# configures nothing binds the same four objects at the same two widths.
+_SUB_OFF32 = r"""
+import json, sys
+sys.path.insert(0, %(here)r)
+import control_node_v3 as CN
+out = {}
+mode, why = CN.checkpoint_gimbal_mode(%(ckpt)r)
+out["mode"] = mode
+CN.bind_runtime()                       # nothing configured, as before
+import tank_runtime_v3 as RT
+from sim import tank_spec_sim as S
+out["obs_dim"], out["n_act"] = RT.OBS_DIM, RT.N_ACT
+out["enabled"] = bool(S.GIMBAL_ENABLED)
+out["aims"] = bool(S.GIMBAL_POLICY_AIMS)
+out["same_objects"] = (CN.TankPolicyV3 is RT.TankPolicyV3
+                       and CN.cmd_to_wheels is RT.cmd_to_wheels
+                       and CN.N_ALL == RT.N_ALL
+                       and CN.LOOKAHEADS_M == RT.LOOKAHEADS_M)
+out["spec_is_one_object"] = (sys.modules["tank_spec_sim"]
+                             is sys.modules["sim.tank_spec_sim"])
+print("JSON32" + json.dumps(out))
+"""
+_O32 = _sub32(_SUB_OFF32 % {"here": HERE, "ckpt": _ck32})
+check("32.8", "the `off` path is unchanged: 258 dims, 2 actions, both flags "
+      "False, and the same four objects the module used to import",
+      (_O32.get("mode") == "off"
+       and _O32.get("obs_dim") == _CN32.OBS_DIM_OFF
+       and _O32.get("n_act") == 2
+       and _O32.get("enabled") is False and _O32.get("aims") is False
+       and _O32.get("same_objects") is True),
+      f"{_O32}. The deferred import has to be invisible to every caller that "
+      f"never mentions a gimbal, or this fix costs more than the fault it "
+      f"repairs")
+check("32.8", "and the node and the runtime share ONE tank_spec_sim object, "
+      "so a flag set on one is the flag the other derives from",
+      _O32.get("spec_is_one_object") is True,
+      "the node used to import the spec BARE while the runtime imports it as "
+      "a package submodule - two module objects, two sets of flags. Harmless "
+      "while every constant in there was a literal; GIMBAL_ENABLED is not")
+
+# -- 32.9  the drive log says which contract it drove under -----------------
+# CLAUDE.md 17.3 and 22.7: the low channel behaved one way in training and
+# another on the tank for two weeks because no log could say which contract a
+# drive ran under. The kwargs of the real `logger.event("config", ...)` call
+# are read out of the source tree here because that call cannot be reached
+# without a running node, a board and a LiDAR.
+_cn_src32 = _ast32.parse(open(os.path.join(HERE, "control_node_v3.py")).read())
+_cfg_kw32 = set()
+for _n32 in _ast32.walk(_cn_src32):
+    if (isinstance(_n32, _ast32.Call)
+            and isinstance(_n32.func, _ast32.Attribute)
+            and _n32.func.attr == "event"
+            and _n32.args and isinstance(_n32.args[0], _ast32.Constant)
+            and _n32.args[0].value == "config"):
+        _cfg_kw32 |= {k.arg for k in _n32.keywords if k.arg}
+check("32.9", "the `config` event carries the contract beside the checkpoint",
+      {"checkpoint", "gimbal_contract", "gimbal_contract_why", "obs_dim",
+       "n_act"} <= _cfg_kw32,
+      f"a drive log that names the .pt but not the contract cannot be read "
+      f"afterwards: two checkpoints of the same width can be trained under "
+      f"different modes, and the drives look identical. Present: "
+      f"{sorted(_cfg_kw32 & {'checkpoint', 'gimbal_contract', 'gimbal_contract_why', 'obs_dim', 'n_act', 'low_channel', 'vel_source'})}")
+
+# -- 32.10  --gimbal-contract is not --gimbal -------------------------------
+_node_flags32 = {}
+for _n32 in _ast32.walk(_cn_src32):
+    if (isinstance(_n32, _ast32.Call)
+            and isinstance(_n32.func, _ast32.Attribute)
+            and _n32.func.attr == "add_argument"
+            and _n32.args and isinstance(_n32.args[0], _ast32.Constant)):
+        _node_flags32[_n32.args[0].value] = {
+            k.arg: _ast32.unparse(k.value) for k in _n32.keywords if k.arg}
+check("32.10", "the node has BOTH flags and they mean different things: "
+      "--gimbal is the transport, --gimbal-contract is the width",
+      ("--gimbal" in _node_flags32 and "--gimbal-contract" in _node_flags32
+       and _node_flags32["--gimbal"].get("default") == "''"
+       and "choices" not in _node_flags32["--gimbal"]
+       and _node_flags32["--gimbal-contract"].get("default")
+       == "GIMBAL_CONTRACT_AUTO"
+       and _node_flags32["--gimbal-contract"].get("choices")
+       == "list(GIMBAL_CONTRACTS)"),
+      f"--gimbal takes a serial port or a tcp:// endpoint and still defaults "
+      f"to empty, which is what keeps run_tank.sh working unchanged; "
+      f"--gimbal-contract takes {_node_flags32.get('--gimbal-contract', {}).get('choices')} "
+      f"and defaults to auto, which is what keeps an operator from having to "
+      f"know")
+
+# -- 32.11  the two sim scripts take train_v2's flag, exactly ---------------
+# Introspected by RUNNING the parsers, not by grepping for the flag: a grep
+# tests the prose (14.10). Each parser must accept all three spellings,
+# refuse a fourth, and default to the same place train_v2 defaults to.
+import expert_gate as _EG32                                       # noqa: E402
+import play_v2_deadband as _PG32                                  # noqa: E402
+
+
+def _flag32(mod, extra=()):
+    """(what each spelling parses to, does a fourth get refused, the default).
+
+    A parser with no --gimbal at all exits rather than raising, so the good
+    spellings are caught too and come back as None. That turns a missing flag
+    into a NAMED failure below instead of a traceback out of the verifier.
+    """
+    p = mod.build_parser()
+    got, bad = {}, False
+    for m in S.GIMBAL_MODES:
+        try:
+            with _ctx32.redirect_stderr(_io32.StringIO()):
+                got[m] = getattr(p.parse_args(list(extra) + ["--gimbal", m]),
+                                 "gimbal", None)
+        except SystemExit:
+            got[m] = None
+    try:
+        with _ctx32.redirect_stderr(_io32.StringIO()):
+            p.parse_args(list(extra) + ["--gimbal", "sideways"])
+    except SystemExit:
+        bad = True
+    return got, bad, getattr(p.parse_args(list(extra)), "gimbal", None)
+
+
+_eg32 = _flag32(_EG32)
+_pg32 = _flag32(_PG32)
+check("32.11", "expert_gate and play_v2_deadband each take --gimbal with "
+      "train_v2's three spellings, refuse a fourth, and default the same way",
+      (_eg32[0] == {m: m for m in S.GIMBAL_MODES}
+       and _pg32[0] == {m: m for m in S.GIMBAL_MODES}
+       and _eg32[1] and _pg32[1]
+       and _eg32[2] == _pg32[2] == S.gimbal_mode()),
+      f"both default to {_eg32[2]!r}, which is S.gimbal_mode() - the same "
+      f"expression train_v2 uses, so the three scripts cannot drift apart "
+      f"by one of them typing the strings out")
+
+# -- 32.12  and none of the three RETYPES the three mode names --------------
+# The choices and the default are the same EXPRESSION in all three files, so
+# `GIMBAL_MODES` stays the one spelling it says it is. Compared as parsed
+# syntax rather than as text.
+def _gimbal_arg32(fname):
+    tree = _ast32.parse(open(os.path.join(HERE, fname)).read())
+    for n in _ast32.walk(tree):
+        if (isinstance(n, _ast32.Call)
+                and isinstance(n.func, _ast32.Attribute)
+                and n.func.attr == "add_argument"
+                and n.args and isinstance(n.args[0], _ast32.Constant)
+                and n.args[0].value == "--gimbal"):
+            kw = {k.arg: _ast32.unparse(k.value) for k in n.keywords if k.arg}
+            if "choices" in kw:
+                return kw
+    return {}
+
+
+_srcs32 = {f: _gimbal_arg32(f) for f in ("train_v2.py", "expert_gate.py",
+                                         "play_v2_deadband.py")}
+check("32.12", "all three --gimbal flags read GIMBAL_MODES and gimbal_mode() "
+      "rather than typing the three names out",
+      all(k.get("choices") == "list(S.GIMBAL_MODES)"
+          and k.get("default") == "S.gimbal_mode()"
+          for k in _srcs32.values()),
+      f"{ {f: (k.get('choices'), k.get('default')) for f, k in _srcs32.items()} }")
+
+# -- 32.13  the module __getattr__ hooks do not swallow typos ---------------
+# `control_node_v3.TankPolicyV3` is still readable from outside, which is what
+# keeps the 21.1 identity check above honest, and it binds the runtime on the
+# way past. A hook that answered for ANY name would turn every misspelling
+# into an import of the runtime and an AttributeError from somewhere else.
+_typo32 = False
+try:
+    _CN32.TankPolicyV33
+except AttributeError:
+    _typo32 = True
+check("32.13", "the deferred-import hook answers for the four runtime names "
+      "and raises AttributeError for anything else",
+      (_typo32 and _CN32.TankPolicyV3 is _RT32.TankPolicyV3
+       and set(_CN32._RUNTIME_NAMES) ==
+       {"LOOKAHEADS_M", "N_ALL", "TankPolicyV3", "cmd_to_wheels"}),
+      "PEP 562 covers attribute access from outside the module; it does NOT "
+      "cover this file's own function bodies, which is why bind_runtime() is "
+      "also called from TankController.__init__ and from main()")
+
+_sh32.rmtree(_dir32, ignore_errors=True)
+
 
 if FAILED:
     print(f"FAILED: {len(FAILED)} of {N} checks")

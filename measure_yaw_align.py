@@ -171,18 +171,70 @@ def main():
             print("    no drift, which is a LiDAR YAW MOUNTING OFFSET. Every ray")
             print("    and the robot's 'forward' are rotated by this much.")
 
+    # THE KEY THE LOADER ACTUALLY READS, and it was missing.
+    #
+    # `sensor_geom.load_yaw_offset` does `float(cal["yaw_offset_rad"])`. This
+    # script used to write only the three diagnostic keys below, so running it
+    # OVERWROTE the calibration with a file the loader could not read and the
+    # next launch died on a bare KeyError - after the old value had already
+    # been destroyed. The one tool that fixes the calibration was the one tool
+    # that broke it.
+    #
+    # The line fit is the value carried forward: it uses every pose rather
+    # than two, so a single bad endpoint cannot move it.
+    #
+    # ONE RUN IS ONE DRAW. Previous runs are carried forward in `runs_deg` and
+    # the offset is the MEAN over all of them, which is how the 2026-08-20
+    # file with its six runs was built by hand. Re-run this three or four
+    # times and watch `spread_deg`; if it is wider than about 1 deg the tank
+    # was not driving straight and the runs are contaminated.
+    prev, runs = {}, []
+    try:
+        with open(OUT, "r", encoding="utf-8") as f:
+            prev = json.load(f)
+        runs = [float(v) for v in prev.get("runs_deg", [])]
+    except (FileNotFoundError, ValueError, TypeError):
+        pass
+    if prev:
+        bak = OUT + ".bak"
+        with open(bak, "w", encoding="utf-8") as f:
+            json.dump(prev, f, indent=2)
+            f.write("\n")
+        print(f"\n  previous calibration backed up to {bak}")
+        if runs:
+            print(f"  carrying forward {len(runs)} earlier run(s): "
+                  + ", ".join(f"{v:+.2f}" for v in runs))
+            print("  DELETE tank_yaw_align.json first if the mount has been")
+            print("  disturbed since those runs - they are then stale, and")
+            print("  averaging them in hides the change you are looking for.")
+    runs.append(round(off_fit, 3))
+    mean_deg = sum(runs) / len(runs)
+    spread = (max(runs) - min(runs)) if len(runs) > 1 else 0.0
+
     out = {
+        "yaw_offset_deg": round(mean_deg, 3),
+        "yaw_offset_rad": round(math.radians(mean_deg), 6),
+        "runs_deg": runs,
+        "spread_deg": round(spread, 3),
         "course_minus_yaw_deg_endpoints": round(off_ends, 3),
         "course_minus_yaw_deg_linefit": round(off_fit, 3),
         "yaw_drift_deg": round(yaw_drift, 3),
         "distance_m": round(dist, 4),
         "samples": int(len(S)),
         "drive_cmd": DRIVE_CMD,
+        "note": ("course-over-ground minus reported yaw, open-loop straight "
+                 "runs. ADD yaw_offset_rad to the reported yaw to get the "
+                 "chassis heading. Written by measure_yaw_align.py."),
     }
     with open(OUT, "w", encoding="utf-8") as f:
         json.dump(out, f, indent=2)
         f.write("\n")
     print(f"\n  WROTE {OUT}")
+    print(f"  yaw_offset_deg {mean_deg:+.2f} over {len(runs)} run(s), "
+          f"spread {spread:.2f} deg")
+    if len(runs) > 1 and spread > 1.5:
+        print("  SPREAD IS WIDE. Treat this as one draw, not a measurement,")
+        print("  and re-run until it settles.")
     return 0
 
 

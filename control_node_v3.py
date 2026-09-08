@@ -41,7 +41,8 @@ import os
 import re
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import (TYPE_CHECKING, Any, Callable, Dict, List, Optional,
+                    Tuple)
 
 import numpy as np
 
@@ -82,23 +83,230 @@ from ray_extractor_v2 import (BAND_Z_MAX, BAND_Z_MIN, N_RAYS, RAY_MAX,
 from safety import STATE_OK, SafetyConfig, SafetyLayer
 from startup_scan import PivotScan
 from step_logger import StepLogger
-from tank_api import (MODE_AUTO, MODE_ESTOP, MODE_EXPLORE, MODE_IDLE,
-                      MODE_MANUAL, Ack, CommandQueue, Geofence, ModeArbiter,
-                      RuntimeConfig, SnapshotBuffer, build_snapshot,
-                      deployed_ckpt_path)
-from tank_runtime_v3 import (LOOKAHEADS_M, N_ALL, TankPolicyV3,
-                             cmd_to_wheels)
+from tank_api import (CKPT_META_KEY, MODE_AUTO, MODE_ESTOP, MODE_EXPLORE,
+                      MODE_IDLE, MODE_MANUAL, Ack, CommandQueue, Geofence,
+                      ModeArbiter, RuntimeConfig, SnapshotBuffer,
+                      build_snapshot, deployed_ckpt_path)
 from world_map import WorldMap, read_cloud, rle_encode
 
 import sys                                                        # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "sim"))
-import tank_spec_sim as S                                         # noqa: E402
+# ONE SPEC MODULE OBJECT, NOT TWO - the same reasoning `tank_runtime_v3`
+# writes out at length, and this file is the other half of that pair. The
+# package import is tried FIRST and the bare name is then pointed at the same
+# object, so `import tank_spec_sim` anywhere later joins it rather than making
+# a second. It used to be the bare import alone, which was harmless only
+# while every constant in there was an immutable literal: `GIMBAL_ENABLED` is
+# not, and `configure_gimbal` below would have set the flag on one object
+# while the runtime derived its widths from the other.
+try:
+    from sim import tank_spec_sim as S                            # noqa: E402
+except ImportError:                                               # pragma: no cover
+    import tank_spec_sim as S                                     # noqa: E402
+sys.modules.setdefault("tank_spec_sim", S)
+
+# THE POLICY RUNTIME IS IMPORTED LATE, AND THE LATENESS IS THE POINT.
+#
+# `tank_runtime_v3` DERIVES OBS_DIM and N_ACT from `tank_spec_sim`'s two
+# gimbal flags AT IMPORT, because they are the observation and action
+# contract. So importing it up here would freeze this node at 258 dims and 2
+# actions before anything has looked at the checkpoint, and a 263-dim policy
+# - one trained with `train_v2.py --gimbal learned` - could never be loaded
+# on the tank at all. `sim/tank_spec_sim.configure_gimbal` has to run FIRST,
+# and it can only run first if this import happens after it.
+#
+# `main()` does exactly that: read the contract out of the checkpoint file,
+# configure, then `bind_runtime()`. `train_v2.py` has carried the identical
+# ordering, with the identical comment, since the gimbal landed.
+#
+# Everything else that uses this module keeps working unchanged, because
+# `bind_runtime()` is idempotent and is called from three places: `main()`
+# after it has chosen a mode, `TankController.__init__` (which covers
+# `sim_server.py` and every test that builds a controller), and the module
+# `__getattr__` below (which covers `control_node_v3.TankPolicyV3` read as an
+# attribute). Whoever gets there first binds the mode the process is in, and
+# a process that never configures anything binds `off`, which is what it
+# imported before this change.
+_RUNTIME_NAMES = ("LOOKAHEADS_M", "N_ALL", "TankPolicyV3", "cmd_to_wheels")
+
+if TYPE_CHECKING:            # for type checkers only; never imported at run time
+    from tank_runtime_v3 import TankPolicyV3
+
+
+def bind_runtime() -> None:
+    """Import `tank_runtime_v3` and publish the four names this file uses.
+
+    Idempotent, and deliberately silent about the mode: by the time this runs
+    the flags are whatever the process set them to, and re-binding cannot
+    change a width that was already derived. Call `configure_gimbal` BEFORE
+    the first call, never after it - `sim/tank_spec_sim.configure_gimbal`
+    refuses outright once `sim.tank_task` is imported, but nothing in the
+    language can refuse on behalf of an already-imported runtime, so the
+    ordering here is a discipline the tests pin rather than one python
+    enforces.
+    """
+    global LOOKAHEADS_M, N_ALL, TankPolicyV3, cmd_to_wheels
+    if "TankPolicyV3" in globals():
+        return
+    from tank_runtime_v3 import (LOOKAHEADS_M as _lk,             # noqa: PLC0415
+                                 N_ALL as _na, TankPolicyV3 as _tp,
+                                 cmd_to_wheels as _cw)
+    LOOKAHEADS_M, N_ALL, TankPolicyV3, cmd_to_wheels = _lk, _na, _tp, _cw
+
+
+def __getattr__(name: str):
+    """Bind the runtime on first ATTRIBUTE access (PEP 562).
+
+    `control_node_v3.TankPolicyV3` has been readable from outside since the
+    node was written, and `verify_fixlists` asserts it is the very same class
+    object `tank_runtime_v3` exports. This keeps that true without importing
+    the runtime at module load. It does NOT cover references from inside this
+    file - a bare `N_ALL` in a function body is a global lookup and never
+    reaches here - which is why `bind_runtime()` is called explicitly on the
+    paths that use them.
+    """
+    if name in _RUNTIME_NAMES:
+        bind_runtime()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # The deployed policy, named in ONE place. Do not retype the path here: this
 # default was the CLAUDE.md 18.1 silent killer, still loading model_1300
 # after run_tank.sh had been bumped, and every 258-dim checkpoint loads
 # cleanly whether or not it is the right one. See tank_api.DEPLOYED_CKPT.
+# How old the policy's aim may be before the gimbal falls back to sweeping.
+# Three policy periods (S.POLICY_DT 0.08), so a couple of missed decisions
+# ride through and a policy that has genuinely stopped - IDLE, MANUAL, no
+# route, a watchdog - hands the camera back to the scripted sweep within a
+# quarter second rather than freezing it wherever it last looked.
+AIM_STALE_S = 3.0 * 0.08
+
 DEFAULT_CKPT = deployed_ckpt_path()
+
+# ---------------------------------------------------------------------------
+# WHICH OBSERVATION CONTRACT A CHECKPOINT WANTS - inferred, never asked for
+# ---------------------------------------------------------------------------
+#
+# The gimbal splits the policy into two contracts: 258 observation dims and 2
+# actions with it off, 263 and 4 with it on. Both load `strict=True` against
+# their own runtime and neither loads against the other - loudly, which is
+# right - but the RUNTIME'S width is fixed at import from `tank_spec_sim`'s
+# flags, so the node has to know which contract it is in BEFORE it imports
+# anything (see `bind_runtime`).
+#
+# THIS IS INFERRED FROM THE CHECKPOINT AND NOT PUT ON A FLAG, deliberately. A
+# flag an operator has to set correctly is CLAUDE.md 18.1 wearing a new
+# costume: `--gimbal-contract learned` typed against a 258-dim file, or
+# forgotten in front of a 263-dim one, is a stale default that is still a
+# valid one. The file already knows how wide it is; asking a human to repeat
+# it is asking them to be the one place it can go wrong.
+#
+# THE TWO WIDTHS ARE DERIVED, from the same two modules `tank_runtime_v3`
+# and `sim/tank_task.py` derive theirs from, because the runtime is the one
+# import this cannot make yet. `OBS_HEAD_DIMS` is the third copy of the head
+# width in this tree - `O_RAY = 19` is typed in both of the others - so
+# `verify_fixlists` section 32 asserts all three agree rather than trusting
+# them to. That is the same treatment `run_tank.sh`'s literal CKPT gets: one
+# copy is allowed where a human reads it, and then it is compared.
+OBS_HEAD_DIMS = 19
+OBS_DIM_OFF = OBS_HEAD_DIMS + 4 * FAN.N_FAN + 3 * FAN.N_REAR      # 258
+OBS_DIM_GIMBAL = OBS_DIM_OFF + GB.GIMBAL_OBS_N                    # 263
+
+# The override, for the one case inference genuinely cannot settle. `auto` is
+# the default and is what every launcher uses; see `--gimbal-contract`.
+GIMBAL_CONTRACT_AUTO = "auto"
+GIMBAL_CONTRACTS = (GIMBAL_CONTRACT_AUTO,) + tuple(S.GIMBAL_MODES)
+
+
+def read_checkpoint_contract(path: str):
+    """(obs_dim, meta) straight out of a checkpoint file, or (None, {}).
+
+    `obs_dim` is the number of inputs the saved actor's first layer takes,
+    which is the same thing `verify_fixlists` and `test_runtime_v3` read and
+    the one property of a checkpoint that cannot be faked by a stale name.
+    `meta` is whatever `train_v2.install_run_metadata` wrote under
+    `tank_api.CKPT_META_KEY`; the four checkpoints in this tree predate it
+    and give {}.
+
+    Never raises. A file that will not load is not this function's failure to
+    report - `main()` loads the policy properly a few lines later and prints
+    the real error - and dying here would take the console down with it, when
+    MANUAL driving and the map are exactly what an operator needs in order to
+    find out why.
+
+    It costs one extra torch.load of a ~1 MB file at startup, once.
+    """
+    import torch                                                  # noqa: PLC0415
+    try:
+        ck = torch.load(path, map_location="cpu", weights_only=False)
+        sd = ck["model_state_dict"]
+        obs = int(tuple(sd["actor.0.weight"].shape)[1])
+    except Exception:                                             # noqa: BLE001
+        return None, {}
+    meta = ck.get("infos") or {}
+    meta = meta.get(CKPT_META_KEY, {}) if isinstance(meta, dict) else {}
+    return obs, (meta if isinstance(meta, dict) else {})
+
+
+def checkpoint_gimbal_mode(path: str,
+                           override: str = GIMBAL_CONTRACT_AUTO):
+    """(mode, why) - the gimbal mode this checkpoint has to be loaded under.
+
+    `mode` is one of `tank_spec_sim.GIMBAL_MODES` and is what to hand
+    `configure_gimbal`. `why` is one sentence for the banner and the drive
+    log, because a contract that cannot say where it came from is the fault
+    this whole function exists to avoid (CLAUDE.md 17.3, 22.7).
+
+    The rules, in order:
+
+      an explicit --gimbal-contract   obeyed, and SAID so
+      no checkpoint / unreadable      off, and the console comes up MANUAL
+      OBS_DIM_OFF inputs (258)        off. The width settles it outright.
+      OBS_DIM_GIMBAL inputs (263)     a gimbal mode, and then:
+          the run recorded one        that one. It is the only source that
+                                      can tell scripted from learned.
+          it did not                  LEARNED, and said out loud.
+      anything else                   off, and the runtime will refuse the
+                                      file by size a moment later, which is
+                                      the loud failure and the right one.
+
+    WHY 263 DEFAULTS TO LEARNED. The two 263 modes are identical in shape and
+    differ only in who aims the camera, so no weight in the file can separate
+    them and the default decides which way a wrong guess fails. Guessing
+    `scripted` on a learned policy DISCARDS its two aim outputs and sweeps
+    instead: the tank drives, the camera moves plausibly, and nothing
+    anywhere says the policy's aim is being thrown away. Guessing `learned`
+    on a scripted policy aims with two columns that were never trained, which
+    points the camera badly and steers nothing at all - `set_aim` reaches the
+    gimbal thread and no other part of the loop. Both are wrong; only the
+    second is VISIBLE, and a visible fault is the one to prefer when the
+    evidence cannot settle it (CLAUDE.md 19.3). Learned is also what the
+    training is being done in, so it is the likelier of the two. Checkpoints
+    written from 2026-09-08 onward carry the answer and never reach this
+    branch.
+    """
+    if override != GIMBAL_CONTRACT_AUTO:
+        if override not in S.GIMBAL_MODES:
+            raise ValueError(f"--gimbal-contract must be one of "
+                             f"{GIMBAL_CONTRACTS}, got {override!r}")
+        return override, f"--gimbal-contract {override}, overriding the file"
+    if not path or not os.path.isfile(path):
+        return "off", "no checkpoint to read; MANUAL driving is 2-action"
+    obs, meta = read_checkpoint_contract(path)
+    if obs is None:
+        return "off", "the checkpoint would not open; it is reported below"
+    if obs == OBS_DIM_OFF:
+        return "off", f"{obs} inputs, the pre-gimbal contract"
+    if obs == OBS_DIM_GIMBAL:
+        recorded = meta.get("gimbal")
+        if recorded in S.GIMBAL_MODES and recorded != "off":
+            return recorded, (f"{obs} inputs, and the run RECORDED "
+                              f"{recorded!r} in the checkpoint")
+        return "learned", (f"{obs} inputs but the run recorded no mode, so "
+                           f"LEARNED is assumed - pass --gimbal-contract "
+                           f"scripted if that is wrong")
+    return "off", (f"{obs} inputs, which is neither {OBS_DIM_OFF} nor "
+                   f"{OBS_DIM_GIMBAL}; the runtime will refuse it by size")
 
 # THE POSE THE POLICY STEERS ON IS LATE, AND THAT IS THE OVERSHOOT.
 #
@@ -297,7 +505,7 @@ class TankController:
                velocity-from-wheels possible.
     """
 
-    def __init__(self, source, actuator, policy: Optional[TankPolicyV3], *,
+    def __init__(self, source, actuator, policy: Optional["TankPolicyV3"], *,
                  config: Optional[RuntimeConfig] = None,
                  world: Optional[WorldMap] = None,
                  logger: Optional[StepLogger] = None,
@@ -311,6 +519,15 @@ class TankController:
                  camera: Optional[Any] = None,
                  gimbal: Optional[Any] = None,
                  log: Optional[Callable[[str], None]] = None):
+        # The four names from `tank_runtime_v3` this class uses - N_ALL,
+        # LOOKAHEADS_M, cmd_to_wheels and the policy type - are bound here
+        # rather than at module import, so that `main()` gets to choose the
+        # gimbal contract first. Any other caller (sim_server, the tests)
+        # binds whatever mode its process is already in, which for a process
+        # that never configured one is `off` - byte-identical to what this
+        # module imported before the contract could vary. Idempotent, and it
+        # is a dict lookup after the first call.
+        bind_runtime()
         self.src = source
         self.act = actuator
         self.policy = policy
@@ -733,6 +950,13 @@ class TankController:
                     # nothing is known to be close and CRUISE is correct.
                     self.gimbal.set_tight(self.policy is not None
                                           and self.policy.tight())
+                    # AND WHERE THE POLICY WANTS TO LOOK, when it is the
+                    # thing aiming. Under scripted aiming this is never
+                    # called and the worker sweeps exactly as before.
+                    if (S.GIMBAL_POLICY_AIMS and self.policy is not None
+                            and phase in POLICY_PHASES):
+                        gp, gt = self.policy.gimbal_target()
+                        self.gimbal.set_aim(gp, gt)
 
                 stale_cmd = (st.state != STATE_OK
                              or phase not in POLICY_PHASES)
@@ -2091,6 +2315,8 @@ class GimbalWorker:
         # one tick late, which is 50 ms at the placeholder feedback rate.
         self._stalled = False
         self._tight = False
+        self._aim = None
+        self._aim_t = 0.0
         # The commanded pose, as a gimbal.GimbalState. None until the first
         # measurement seeds it - see `_tick`.
         self._state = None
@@ -2104,6 +2330,7 @@ class GimbalWorker:
         self.no_read = 0          # ticks with nothing fresh to push
         self.errors = 0           # exceptions caught in a tick
         self.regime = int(GB.SweepRegime.CRUISE)
+        self.aimed_ticks = 0
         self.seeded_from = ""     # "read" or "park", for the log
         self.parked: Optional[bool] = None
         self._snap: Dict[str, Any] = self._build_snapshot()
@@ -2165,6 +2392,32 @@ class GimbalWorker:
         never has to know what the fan looks like.
         """
         self._tight = bool(tight)
+
+    def set_aim(self, pan_deg: float, tilt_deg: float,
+                t_s: Optional[float] = None) -> None:
+        """WHERE THE POLICY WANTS TO LOOK. The learned-aiming path.
+
+        Same shape as the two above - a plain store from the 50 Hz thread,
+        no lock, nowhere near the port.
+
+        THIS METHOD DID NOT EXIST UNTIL 2026-09-08 AND ITS ABSENCE WAS A
+        SILENT HOLE. The runtime has computed and exposed an aim since the
+        gimbal landed, and NOTHING IN THE REPO READ IT - `_tick` computed
+        `sweep_angles` unconditionally. So a model trained to aim would have
+        aimed in simulation and been ignored by the robot, with every suite
+        green: the sim would train an eye and the tank would run a
+        metronome. That is CLAUDE.md section 22's shape once more, and it
+        would have cost a full training run to discover.
+
+        THE TIMESTAMP IS NOT DECORATION. An aim goes stale the moment the
+        policy stops deciding - no route, IDLE, MANUAL, a watchdog - and a
+        stale aim would FREEZE the camera pointing wherever it last looked,
+        which is worse than sweeping. `_tick` falls back to the scripted
+        sweep when the aim ages past `AIM_STALE_S`, so the failure mode is
+        "the camera keeps looking around" rather than "the camera stares".
+        """
+        self._aim = (float(pan_deg), float(tilt_deg))
+        self._aim_t = float(t_s if t_s is not None else self._clock())
 
     def snapshot(self) -> Dict[str, Any]:
         """The last published block. ONE ATTRIBUTE READ, no lock, no port.
@@ -2254,7 +2507,19 @@ class GimbalWorker:
         #    approach rather than the phase jumping as well.
         reg = GB.regime_for(bool(self._stalled), bool(self._tight))
         self.regime = int(reg)
-        tgt_pan, tgt_tilt = GB.sweep_angles(now - self._t0, reg)
+        # THE POLICY'S AIM WINS WHEN IT IS FRESH. With scripted aiming, or a
+        # policy that has stopped deciding, `_aim` is None or stale and this
+        # is byte-identical to what it always did. The phase clock keeps
+        # running either way, so falling back mid-drive resumes the sweep at
+        # the phase it would have been at rather than restarting it.
+        aim = self._aim
+        aimed = (aim is not None
+                 and (now - self._aim_t) <= AIM_STALE_S)
+        if aimed:
+            tgt_pan, tgt_tilt = aim
+        else:
+            tgt_pan, tgt_tilt = GB.sweep_angles(now - self._t0, reg)
+        self.aimed_ticks += int(aimed)
         self._state = GB.step_towards(self._state, tgt_pan, tgt_tilt, dt)
         d.set_target(self._state.pan_deg, self._state.tilt_deg, confirm=False)
         self.ticks += 1
@@ -2314,7 +2579,7 @@ class GimbalWorker:
         if cmd is not None and self._pan is not None:
             track = round(max(abs(self._pan - cmd.pan_deg),
                               abs(self._tilt - cmd.tilt_deg)), 2)
-        return {
+        out = {
             # MEASURED, or None. Never zero for "no measurement".
             "pan": None if self._pan is None else round(self._pan, 2),
             "tilt": None if self._tilt is None else round(self._tilt, 2),
@@ -2330,6 +2595,19 @@ class GimbalWorker:
             "stale": c.get("stale", 0),
             "ok": bool(c.get("pos_ok", False)),
         }
+        # WHEN THE GIMBAL IS ON ANOTHER MACHINE, THE WIRE IS PART OF THE
+        # MEASUREMENT AND THE LOG HAS TO SAY SO. `gimbal_link.NetworkGimbal`
+        # puts a small `link` block in its counters carrying the round trip
+        # and the angle's age; `SerialGimbal` has no such key, so the serial
+        # path's log is byte-identical to what it was. It is five short
+        # fields because this rides per step at 50 Hz and these logs already
+        # reach 778 MB for one session (CLAUDE.md 26.4) - the cumulative
+        # counters live in the banner and the server's own periodic line,
+        # where they cost nothing per step.
+        link = c.get("link")
+        if link:
+            out["link"] = link
+        return out
 
     def banner(self) -> List[str]:
         """Startup lines. Says what has NOT been measured, loudly.
@@ -2395,16 +2673,55 @@ def build_gimbal_worker(a, log):
     except Exception as e:                                    # noqa: BLE001
         log(f"GIMBAL    : gimbal_driver will not import ({e}). Gimbal OFF.")
         return None
+    # IMPORTED HERE FOR THE SAME ORDERING REASON, not merely alongside.
+    # `gimbal_link` imports `gimbal_driver`, so an import at the top of this
+    # file would reach it BEFORE `GB.load_calibration()` above and leave the
+    # driver's copies of the limits on the placeholders while the sweep used
+    # the measured ones. Neither module opens a port at import - pyzmq and
+    # pyserial are both lazy - so this costs nothing on a machine with
+    # neither.
     try:
-        drv = GD.SerialGimbal(a.gimbal, GD.BAUD)
+        import gimbal_link as GL                              # noqa: PLC0415
     except Exception as e:                                    # noqa: BLE001
-        log(f"GIMBAL    : REQUESTED ON {a.gimbal} AND IT DID NOT OPEN: "
-            f"{type(e).__name__}: {e}")
-        log("            Running with NO GIMBAL. The camera's angles ride as "
-            "NULL, so this drive is recorded as having had")
-        log("            no gimbal - it is NOT recorded as a gimbal at zero. "
-            "Nothing else is affected; the tank drives.")
+        log(f"GIMBAL    : gimbal_link will not import ({e}). Gimbal OFF.")
         return None
+    # A NETWORK ENDPOINT OR A LOCAL PORT, AND NOTHING BELOW THIS BRANCH KNOWS
+    # WHICH. The board is wired to the Pi's GPIO UART and this machine has no
+    # serial link to it, so `--gimbal tcp://pi5-ts:5557` reaches it through
+    # `gimbal_server.py` instead. `NetworkGimbal` wears `SerialGimbal`'s
+    # surface exactly - `tests/test_gimbal_link.py` group 7 introspects both
+    # and compares rather than trusting a written list - so `GimbalWorker`
+    # needs no change and the SERIAL PATH BELOW IS UNTOUCHED.
+    if GL.is_network(a.gimbal):
+        try:
+            drv = GL.NetworkGimbal(
+                a.gimbal, log=log,
+                # THE ONE CROSS-MACHINE TERM, and it is the SAME value the
+                # camera applies in the same direction (local = pi + offset).
+                # A second offset for the gimbal would be a second chance to
+                # get the sign wrong, and CLAUDE.md 27.6d is what one wrong
+                # cross-machine subtraction cost: every frame dropped while
+                # both machines worked perfectly.
+                clock_offset_ns=int(round(a.clock_offset_ms * 1e6)))
+        except Exception as e:                                # noqa: BLE001
+            log(f"GIMBAL    : REQUESTED ON {a.gimbal} AND THE LINK WOULD NOT "
+                f"OPEN: {type(e).__name__}: {e}")
+            log("            Running with NO GIMBAL. The camera's angles ride "
+                "as NULL, so this drive is recorded as having had")
+            log("            no gimbal - it is NOT recorded as a gimbal at "
+                "zero. Nothing else is affected; the tank drives.")
+            return None
+    else:
+        try:
+            drv = GD.SerialGimbal(a.gimbal, GD.BAUD)
+        except Exception as e:                                # noqa: BLE001
+            log(f"GIMBAL    : REQUESTED ON {a.gimbal} AND IT DID NOT OPEN: "
+                f"{type(e).__name__}: {e}")
+            log("            Running with NO GIMBAL. The camera's angles ride "
+                "as NULL, so this drive is recorded as having had")
+            log("            no gimbal - it is NOT recorded as a gimbal at "
+                "zero. Nothing else is affected; the tank drives.")
+            return None
     w = GimbalWorker(drv, log=log)
     try:
         w.start()
@@ -3078,15 +3395,33 @@ def main() -> int:
                          f"{CAMERA_FUSE_HZ}). The wire cost is per COLOURED "
                          "VOXEL, not per frame, and a room does not change 30 "
                          "times a second.")
-    ap.add_argument("--gimbal", default="", metavar="PORT",
-                    help="serial port of the Waveshare pan-tilt board, e.g. "
-                         "/dev/ttyUSB0. Empty (the default) means no gimbal "
-                         "and changes nothing. With one, the camera SWEEPS "
-                         "gimbal.sweep_angles on its own thread - never on "
-                         "the control thread - and every frame is coloured "
-                         "with the angle READ BACK nearest its own shutter, "
-                         "never the angle last commanded. It points the "
-                         "camera and steers nothing.")
+    ap.add_argument("--gimbal", default="", metavar="PORT_OR_ENDPOINT",
+                    help="the Waveshare pan-tilt board, as a LOCAL SERIAL "
+                         "PORT (/dev/ttyUSB0) or as a NETWORK ENDPOINT "
+                         "(tcp://pi5-ts:5557) served by gimbal_server.py on "
+                         "the machine the board is actually wired to. Empty "
+                         "(the default) means no gimbal and changes nothing. "
+                         "With one, the camera SWEEPS gimbal.sweep_angles on "
+                         "its own thread - never on the control thread - and "
+                         "every frame is coloured with the angle READ BACK "
+                         "nearest its own shutter, never the angle last "
+                         "commanded. It points the camera and steers "
+                         "nothing.")
+    ap.add_argument("--gimbal-contract", default=GIMBAL_CONTRACT_AUTO,
+                    choices=list(GIMBAL_CONTRACTS),
+                    help="the OBSERVATION CONTRACT, which is a different "
+                         "thing from --gimbal above: --gimbal says where the "
+                         "BOARD is, this says how wide the POLICY is. "
+                         "'auto', the default and what every launcher uses, "
+                         "reads it out of the checkpoint - 258 inputs is "
+                         "'off' and 263 is a gimbal contract, and a run "
+                         "trained since 2026-09-08 records which of the two "
+                         "263 modes it was. Name one only to correct a "
+                         "checkpoint that predates that recording: the two "
+                         "263 modes are the same shape and differ only in "
+                         "whether the POLICY aims the camera or a scripted "
+                         "sweep does, so an unrecorded 263 file is assumed "
+                         "'learned'.")
     ap.add_argument("--clock-offset-ms", type=float, default=0.0,
                     help="Jetson realtime minus Pi realtime, MEASURED. The "
                          "budget is about 4 ms (rotation at 5 m at W_MAX, "
@@ -3102,6 +3437,24 @@ def main() -> int:
         print(f"  {msg}", flush=True)
 
     print("\ncontrol_node_v3 - live console\n")
+
+    # THE CONTRACT COMES FIRST, BEFORE ANY POLICY CODE IS IMPORTED.
+    #
+    # `tank_runtime_v3` derives OBS_DIM and N_ACT from the gimbal flags at
+    # import, so this is the last moment at which a 263-dim checkpoint can
+    # still be made loadable. Read the file, set the flags, then bind - the
+    # identical ordering `train_v2.py` uses, and the reason both of them keep
+    # their policy imports out of the module header.
+    #
+    # `configure_gimbal` refuses if `sim.tank_task` is already imported. It
+    # is not, in this process: the node imports the deployment runtime, never
+    # the simulator's task. If that ever changes, this raises rather than
+    # driving on a contract it only thinks it configured.
+    gimbal_contract, contract_why = checkpoint_gimbal_mode(
+        a.checkpoint, a.gimbal_contract)
+    S.configure_gimbal(gimbal_contract)
+    bind_runtime()
+
     cfg = RuntimeConfig(speed_scale=a.speed, max_wheel_radps=a.max_wheel)
 
     # A checkpoint that will not load must NOT stop the console from coming
@@ -3122,7 +3475,21 @@ def main() -> int:
                           "is 144-dim (CLAUDE.md 12.5) - it needs the retrain "
                           "output")
             log(f"NO POLICY : {a.checkpoint} would not load: {detail}")
+            log(f"            this runtime was built for the "
+                f"{gimbal_contract!r} contract ({contract_why})")
             log("            MANUAL driving only")
+
+    # WHICH OBSERVATION AND ACTION CONTRACT THIS PROCESS IS IN. Printed even
+    # when no policy loaded, because a size mismatch above is read against
+    # this line and against nothing else.
+    import tank_runtime_v3 as _RT3                                # noqa: PLC0415
+    log(f"CONTRACT  : gimbal {gimbal_contract} - {_RT3.OBS_DIM}-dim "
+        f"observation, {_RT3.N_ACT} actions"
+        + (". The POLICY aims the camera." if S.GIMBAL_POLICY_AIMS else
+           (". A scripted sweep aims the camera; the policy does not."
+            if S.GIMBAL_ENABLED else
+            ". No gimbal dims and no aim outputs.")))
+    log(f"            {contract_why}")
 
     world = WorldMap()
     if a.map:
@@ -3287,17 +3654,57 @@ def main() -> int:
                 "nothing is reading. Harmless, and probably not what")
             log("            you meant: add --camera local.")
         elif a.camera != CAMERA_LOCAL:
-            log("            The camera is on ANOTHER MACHINE and the gimbal "
-                "is on this one. Frames that already carry an angle")
-            log("            keep it; the rest are matched across "
-                "--clock-offset-ms, which is the one cross-machine term.")
+            log("            The camera is on ANOTHER MACHINE. Frames that "
+                "already carry an angle keep it; the rest are matched")
+            log("            across --clock-offset-ms, which is the one "
+                "cross-machine term and is applied identically to both.")
+        # ONE definition of "is this an endpoint", the same one
+        # `build_gimbal_worker` branched on. Imported here rather than at the
+        # top for the ordering reason given there; by this line the module is
+        # already loaded, so it is a dict lookup.
+        import gimbal_link as _GL                                # noqa: PLC0415
+        if _GL.is_network(a.gimbal):
+            # THE ANGLES NOW CROSS A WIRE, so the drive log has to be read
+            # with that in mind: `gim.link` carries the round trip and the
+            # angle's age, and a null angle can mean the BOARD went quiet or
+            # the LINK did. `gimbal_link` keeps those two apart on purpose.
+            log("            The GIMBAL is on another machine too, served by "
+                "gimbal_server.py. Its angles cross the same wire, so")
+            log("            `gim.link` in the drive log carries the round "
+                "trip and the angle's age. The server PARKS the servo after")
+            log("            a couple of seconds of silence, because the "
+                "board holds its last target forever with no timeout.")
     elif a.gimbal:
         log("GIMBAL    : REQUESTED AND NOT RUNNING - see the error above. "
             "The camera stays wherever it was parked.")
     else:
         log("GIMBAL    : OFF. The camera looks wherever it is bolted, and "
             "the frame's angles ride as NULL rather than as zero.")
+        if S.GIMBAL_POLICY_AIMS:
+            # Not a comment on the contract - a statement about this
+            # machine. The policy still emits its two aim columns and the
+            # runtime still integrates them into a target; with no board
+            # under it, `set_aim` is never called and the target goes
+            # nowhere. The gimbal tail of the observation then reports a
+            # camera that never moves, which is a real drive and a
+            # perfectly readable one, so long as the log says so - and it
+            # does, in `gimbal_contract` beside `gimbal_live`.
+            log("            This checkpoint AIMS it, so its two aim "
+                "outputs have nowhere to go and the gimbal dims will")
+            log("            report a camera that never moves. Pass "
+                "--gimbal PORT_OR_ENDPOINT to give them a board.")
     logger.event("config", node="v3", checkpoint=a.checkpoint,
+                 # WHICH OBSERVATION AND ACTION CONTRACT THIS DRIVE RAN
+                 # UNDER, and where that was decided. Two checkpoints of the
+                 # same width can be trained under different modes, and a
+                 # drive taken under the wrong one looks exactly like a drive
+                 # taken under the right one - which is the shape of every
+                 # fault in CLAUDE.md 17.3 and 22.7, where a channel behaved
+                 # one way in training and another on the tank and no log
+                 # could say so.
+                 gimbal_contract=gimbal_contract,
+                 gimbal_contract_why=contract_why,
+                 obs_dim=int(_RT3.OBS_DIM), n_act=int(_RT3.N_ACT),
                  cloud_voxel_m=(ctl.cloud.res if ctl.cloud else None),
                  dry_run=bool(a.dry_run), floor_z=("tracked" if a.floor_z is None
                                                    else float(a.floor_z)),

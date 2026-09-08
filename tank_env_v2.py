@@ -177,6 +177,17 @@ class TankVecEnv:
         # tensorboard takes scalars and not strings.
         log["Curriculum / gimbal_mode"] = float(
             S.GIMBAL_MODES.index(S.gimbal_mode()))
+        # WHICH GIMBAL DID THIS RUN TRAIN AGAINST. 1.0 means the bench file
+        # was loaded, 0.0 means placeholders - and until 2026-09-08 it was
+        # always 0.0, because only the control node ever called
+        # `load_calibration`. The sweep period differs by 1.55x between the
+        # two, so a run that cannot say which it used cannot be compared with
+        # one that used the other. CLAUDE.md 17.3's `vsrc` lesson: a log that
+        # cannot name its own contract is how a fault survives for months.
+        import gimbal as _GBL
+        log["Curriculum / gimbal_limits_measured"] = float(
+            bool(_GBL.LIMITS_MEASURED))
+        log["Curriculum / gimbal_pan_rate_dps"] = float(_GBL.MAX_PAN_RATE_DPS)
 
         done_idx = torch.nonzero(done, as_tuple=False).squeeze(-1)
         if done_idx.numel():

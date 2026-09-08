@@ -150,6 +150,16 @@ FB_TILT_KEY = "tilt"
 # never reach and report a dead servo. `set_target` clamps to this window
 # itself and counts it, so the failure is named instead of guessed at.
 FW_PAN_MIN_DEG, FW_PAN_MAX_DEG = -180.0, 180.0
+# TILT IS MEASURED, 2026-09-08, not merely sourced. `find_tilt_stop.py` opened
+# BOTH our clamps to 60 degrees down and commanded 35: the board accepted 30
+# (reached 29.89, a 0.11 shortfall which is ordinary backlash) and refused 35,
+# reporting 29.89 with our own `clamped` counter at ZERO - so the refusal came
+# from the board and not from us. Waveshare's own UI agrees from a third
+# direction: `ugv_rpi/cv_ctrl.py:467` clamps its up-positive tilt at -30.
+#
+# So 30 degrees down is a FIRMWARE limit on this board, and the only way past
+# it is a reflash. Whether the mount could physically go further is still
+# unknown and cannot be found out through this firmware.
 FW_TILT_UP_MIN_DEG, FW_TILT_UP_MAX_DEG = -30.0, 90.0
 
 # gimbal_module.h maps degrees to servo ticks with map(v, 0, 360, 0, 4095) and

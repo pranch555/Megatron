@@ -36,7 +36,35 @@ and the source JSON sits on disk next to this file.
 | Effective rolling radius | **0.02743 m** | sprocket + 4.1 mm belt |
 | Ground clearance | **0.0330 m** (1.3 in) | tape; sim `SPAWN_Z` 0.05 is 51% high |
 | Mass, bare chassis | **1.4 kg** | scales |
-| Mass, as it drives | **2.8 kg** | scales (1.4 bare + 1.4 additions) |
+| Mass, as it drove until 2026-09-07 | **2.8 kg** | scales (1.4 bare + 1.4 additions) |
+| Mass, as it drives TODAY | **3.6 kg** | **METHOD NOT RECORDED - see below** |
+
+> **THE 3.6 kg HAS NO METHOD BESIDE IT AND THAT IS A PROBLEM.** Payload was
+> added on the second layer on 2026-09-07, shifted forward toward the LiDAR,
+> and `sim/tank_spec_sim.MASS_KG` was set to 3.6 with the note "bare chassis
+> 1.4 kg, additions now 2.2 kg". Nothing records whether the 2.2 kg was
+> weighed on these same scales or added up from component labels. The 2.8 kg
+> above can be checked; the 3.6 cannot. Two minutes on the scales closes it,
+> and CLAUDE.md 13.6b is the rule: write the method next to the number.
+>
+> **WHAT IT DOES AND DOES NOT INVALIDATE.** Every dynamics constant in this
+> file was fitted on the 2.8 kg robot, so a 1.286x heavier tank makes them
+> suspect - but only within a bracket. A first-order coast has tau = m/b, and
+> the braking force is somewhere between fully mass-proportional (coast
+> unchanged) and fully mass-independent (coast x1.286). Measured in the real
+> `TankDynamics`, the worst case is a 0.1226 m coast against a randomised
+> span of 0.0766 to 0.1630 m, so it is contained. `RAND_TAU_SCALE` was
+> already widened (0.7, 1.4) -> (0.7, 1.8) for exactly this reason. CLAUDE.md
+> 16.3's argument applies: the unresolved question is smaller than the
+> randomisation already applied.
+>
+> **THE ONE THING NOT COVERED is the PRESSURE CENTRE.** The load went on
+> FORWARD, and `S.BODY_OFFSET_X_M` -0.0325 is where the tank rotates, which
+> follows the centre of mass. Nothing randomises it. A 2 cm forward shift
+> grows `SWEPT_RADIUS_M` about 8.6% and forces `SENSOR_FORWARD_OFFSET_M`
+> 0.0575 -> 0.0375, which the DEPLOYED node uses to undo FAST-LIO's pivot
+> swing. Settle it with the 360 degree pivot-marker test in CLAUDE.md 14.9
+> before trusting any of the three.
 
 ### Drivetrain
 

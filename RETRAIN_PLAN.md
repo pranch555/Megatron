@@ -775,7 +775,7 @@ directly.** They enter through the lag constants and the yaw gain, which were
 measured on the real 2.8 kg robot, so the sim now sits on the true operating
 point by construction rather than 40% below it. Randomise those instead:
 
-- **Actuator time constants** x U(0.7, 1.4) around 0.061 / 0.261 s, keeping the
+- **Actuator time constants** x U(0.7, **1.8**) around 0.061 / 0.261 s, keeping the
   rise/fall ASYMMETRY. This is the channel through which load, battery state and
   drivetrain wear all act, so it replaces the old mass randomisation and covers
   a wider range of real variation than a payload figure ever did.

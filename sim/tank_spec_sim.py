@@ -187,9 +187,18 @@ RISE_TAU_KNOTS = (
 # 2026-09-07: Pranav added payload on the second layer, shifted forward toward
 # the LiDAR. Bare chassis 1.4 kg, additions now 2.2 kg (TANK_SPEC.md records
 # 1.4 + 1.4 = 2.8 for the old configuration).
-MASS_KG = 3.6                   # the robot as it drives TODAY
+MASS_KG = 3.0                   # the robot as it drives TODAY
+MASS_RANGE_KG = (2.5, 3.3)      # and how much it is expected to vary
 MASS_MEASURED_KG = 2.8          # what every constant below was measured at
-MASS_RATIO = MASS_KG / MASS_MEASURED_KG          # 1.286
+MASS_RATIO = MASS_KG / MASS_MEASURED_KG          # 1.071
+
+# THE RANGE IS THE POINT, not the nominal. Set 2026-09-08 on instruction: the
+# tank is about 3 kg and carries between 2.5 and 3.3 depending on what is
+# bolted to it. Since mass is not a parameter here, the way to "train against
+# 2.5 to 3.3 kg" is to make the RANDOMISATION cover that span - which is what
+# `RAND_TAU_SCALE` below now derives, rather than being typed.
+MASS_SCALE_RANGE = (MASS_RANGE_KG[0] / MASS_MEASURED_KG,
+                    MASS_RANGE_KG[1] / MASS_MEASURED_KG)     # 0.893 to 1.179
 #
 # WHAT IS AND IS NOT ADJUSTED FOR IT, because guessing here is worse than
 # saying so. Only the COAST has a physical model clean enough to extrapolate,
@@ -562,8 +571,38 @@ GIMBAL_POLICY_AIMS = False
 # against a machine that does not exist - CLAUDE.md 17.1, where
 # RAND_STICTION_FRAC did exactly that and had to be widened to contain
 # reality.
-GIMBAL_CMD_LAG_STEPS_RANGE = (3, 9)          # body steps at 50 Hz, 60-180 ms
-GIMBAL_CMD_LAG_STEPS_NOMINAL = 6             # 120 ms, mid-range
+# AND THERE IS A NETWORK HOP NOW, MEASURED 2026-09-08. The gimbal board is on
+# the Pi's UART and the control node runs on the Jetson, so a command crosses
+# a link that did not exist when the range above was derived from the servo
+# alone. `rtt_probe.py` over real Wi-Fi, 307 samples after the connection
+# settled:
+#
+#     round trip   p50 20.9 ms   p95 41.3 ms   max 41.5 ms
+#     one way      p50 10.5 ms   p95 20.7 ms      (half of the above)
+#
+# The command path pays the one-way figure, so the true span becomes
+# [64 + 10, 180 + 21] = [74, 201] ms, which is 3.7 to 10.1 body steps.
+#
+# TOP 9 -> 11, BOTTOM UNCHANGED AT 3. The top is rounded OUT past 10.1 so the
+# band contains the slowest real command; the bottom stays at 3 (60 ms)
+# deliberately even though nothing real is that fast, because a band must
+# CONTAIN reality and shrinking it toward the measurement would risk
+# excluding a quieter link. CLAUDE.md 16.3.
+#
+# WHAT THIS COSTS IF IT IS WRONG, and it is the reason the number was chased
+# rather than estimated: `action_to_target` turns a policy action into a
+# camera slew, so a policy trained on a range that excludes the real delay
+# learns an eye that answers faster than the one it gets. That is section 22
+# with a new device, and it is exactly what the operator flagged when he
+# asked to account for the server latency.
+#
+# THE FIGURE ITSELF NEARLY WENT IN WRONG. The first two attempts to read it
+# disagreed by 7x - 21.4 ms against 142.6 - because one sampled every twelfth
+# step and the other included a single opening sample of 94,062 ms, a stale
+# stamp rather than a slow network. `gimbal_link.RTT_ABSURD_MS` now drops
+# that class. Two measurements that disagree are not a measurement.
+GIMBAL_CMD_LAG_STEPS_RANGE = (3, 11)         # body steps at 50 Hz, 60-220 ms
+GIMBAL_CMD_LAG_STEPS_NOMINAL = 7             # 140 ms, mid-range
 GIMBAL_CMD_LAG_DEPTH = GIMBAL_CMD_LAG_STEPS_RANGE[1] + 1
 
 # OBSERVATION LAG. The angle the policy reads is the last frame the DRIVER
@@ -846,7 +885,23 @@ LOOKAHEAD_2_M = 1.2
 # the 0.0372 m reaction over a 120 ms stale ray and the 0.062 m from the
 # sensor to the bumper gives a floor of 0.268 m against the 0.30 m in force,
 # so 0.30 still clears - by 32 mm now rather than 69 mm.
-RAND_TAU_SCALE = (0.7, 1.8)     # both rise and fall, keeps the asymmetry
+# DERIVED FROM THE MASS RANGE, not typed. (0.7, 1.4) is the spread the COAST
+# ITSELF has at a fixed mass - surface, wear, battery, and the unresolved
+# scale-versus-skid question - measured on the 2.8 kg robot. Mass multiplies
+# it, because a first-order coast has tau = m/b and the braking force sits
+# somewhere between fully mass-proportional (coast unchanged) and fully
+# mass-independent (coast scales with mass). Taking the worst end of that
+# bracket at each end of the mass range:
+#
+#     bottom  0.7 x (2.5 / 2.8) = 0.625     the lightest it gets
+#     top     1.4 x (3.3 / 2.8) = 1.650     the heaviest it gets
+#
+# It read a typed (0.7, 1.8) before 2026-09-08, which was 1.4 x a 3.6 kg
+# nominal. Deriving it means the next mass change moves the band by itself,
+# and `verify_fixlists` 30A.9 asserts the band still covers the range so a
+# mass edit that outgrows it fails loudly. CLAUDE.md 16.3's rule is the
+# standard being met: the randomisation must CONTAIN reality, not start at it.
+RAND_TAU_SCALE = (0.7 * MASS_SCALE_RANGE[0], 1.4 * MASS_SCALE_RANGE[1])     # both rise and fall, keeps the asymmetry
 RAND_TRACK_WIDTH = (0.95, 1.05)
 RAND_YAW_GAIN = (0.8, 1.25)     # carpet versus hard floor
 RAND_BATTERY = (0.85, 1.0)      # scales the wheel speed ceiling

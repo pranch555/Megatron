@@ -123,7 +123,22 @@ def load_yaw_offset(path: str = YAW_ALIGN_PATH) -> float:
     except FileNotFoundError:
         print(f"[yaw] no {path}, assuming the LiDAR is square to the tank.")
         return 0.0
-    off = float(cal["yaw_offset_rad"])
+    # NAME THE FIX RATHER THAN RAISING A BARE KeyError. Older versions of
+    # measure_yaw_align.py wrote only `course_minus_yaw_deg_linefit`, so a
+    # file written by one of those loads here and dies with a one-word
+    # exception that says nothing about which file or what to do.
+    if "yaw_offset_rad" in cal:
+        off = float(cal["yaw_offset_rad"])
+    elif "course_minus_yaw_deg_linefit" in cal:
+        off = math.radians(float(cal["course_minus_yaw_deg_linefit"]))
+        print(f"[yaw] {path} predates the yaw_offset_rad key; reading "
+              "course_minus_yaw_deg_linefit instead. Re-run "
+              "measure_yaw_align.py to rewrite it.")
+    else:
+        raise KeyError(
+            f"{path} has no 'yaw_offset_rad'. Keys present: "
+            f"{sorted(cal)}. Re-run measure_yaw_align.py, or delete the file "
+            "to assume the LiDAR is square to the tank.")
     print(f"[yaw] LiDAR yaw mounting offset: {math.degrees(off):+.2f} deg")
     return off
 

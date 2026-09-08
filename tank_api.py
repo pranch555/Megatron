@@ -124,6 +124,30 @@ def deployed_ckpt_path(repo_root: str = "") -> str:
     return os.path.join(root, DEPLOYED_CKPT)
 
 
+# WHERE A CHECKPOINT RECORDS WHAT IT IS, and there is one spelling of it.
+#
+# rsl_rl's `OnPolicyRunner.save(path, infos=None)` stores whatever it is
+# handed under the top-level key "infos" and never looks at it again, so it
+# is the slot a run can use to write down its own contract.
+# `train_v2.install_run_metadata` fills it and `control_node_v3
+# .checkpoint_gimbal_mode` reads it, on two machines that never run the same
+# file - the writer needs rsl_rl and the reader needs a Jetson, so neither
+# can import the other. This constant is in `tank_api` because it is the one
+# module both of them already import and it pulls in nothing heavier than
+# the standard library.
+#
+# WHY IT IS NAMESPACED. "infos" is rsl_rl's generic slot, not ours: a future
+# caller passing its own infos through would otherwise collide with these
+# keys, and the collision would look like a checkpoint that trained under a
+# contract it did not. One key, one dict, nothing else touched.
+#
+# The contract this exists for is the gimbal: an `off` checkpoint is 258 dims
+# wide and a gimbal one is 263, so the WIDTH already separates those two - but
+# `scripted` and `learned` are BOTH 263, they differ only in WHO AIMS, and no
+# weight in the file can tell them apart. Without this the node has to guess.
+CKPT_META_KEY = "tank"
+
+
 # ---------------------------------------------------------------------------
 # modes
 # ---------------------------------------------------------------------------

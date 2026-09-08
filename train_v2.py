@@ -77,6 +77,11 @@ from rsl_rl.runners import OnPolicyRunner
 from sim import tank_spec_sim as S
 from sim import world_gen
 from sim.world_gen import N_LEVELS
+# The one spelling of the key a checkpoint records its own contract under.
+# `tank_api` is standard library only, so this costs the training machine
+# nothing, and it is the module `control_node_v3` - the READER, which cannot
+# import this file because it has no rsl_rl - already imports.
+from tank_api import CKPT_META_KEY
 
 # `from tank_env_v2 import TankVecEnv` USED TO LIVE HERE AND CANNOT ANY MORE.
 # `sim/tank_task.py` DERIVES OBS_DIM, N_ACT and PRICED_ACT from the gimbal
@@ -184,6 +189,43 @@ def install_iteration_hook(runner: OnPolicyRunner, env: "TankVecEnv") -> None:
     env.task.set_iteration(state["n"])
     print(f"[tank_v2] bootstrap forward bonus active from iteration {state['n']}, "
           f"decays to 0 at {__import__('sim.tank_task', fromlist=['BOOT_ITERS']).BOOT_ITERS}")
+
+
+def install_run_metadata(runner: OnPolicyRunner, meta: dict) -> None:
+    """Write this run's CONTRACT into every checkpoint the runner saves.
+
+    THE PROBLEM IT SOLVES, and it is CLAUDE.md 18.1 pointed at a contract
+    instead of a path. `--gimbal scripted` and `--gimbal learned` produce
+    checkpoints of IDENTICAL shape - 263 observation dims and 4 actions,
+    deliberately, so phase B warm-starts from phase A with a plain
+    --resume_ckpt - and they differ only in WHO AIMS THE CAMERA. No weight in
+    the file can tell those two apart, so a deployment that has to pick one
+    is guessing unless the run says which it was. It says so here.
+
+    `Curriculum / gimbal_mode` already goes to TensorBoard, and that is the
+    wrong place for this: the event file stays in the run folder while the
+    .pt travels alone to the robot, which is exactly how `model_1300` and
+    `model_1999` became indistinguishable at the point of loading (15.1).
+
+    HOW. rsl_rl's `save(path, infos=None)` stores `infos` verbatim and never
+    reads it, and `learn()` calls `self.save(path)` with no infos at all - so
+    the slot is free and this fills it. Wrapping the bound method rather than
+    subclassing keeps every rsl_rl code path unchanged: an explicit `infos`
+    from some future caller still wins, because overwriting it would be this
+    function doing to somebody else what it exists to prevent.
+
+    Nothing downstream is required to read it. `control_node_v3` treats a
+    checkpoint with no metadata exactly as it treats today's four, which all
+    predate this - it falls back to the OBSERVATION WIDTH and says so.
+    """
+    orig_save = runner.save
+
+    def save_with_meta(path: str, infos=None):
+        return orig_save(path, infos if infos is not None
+                         else {CKPT_META_KEY: dict(meta)})
+
+    runner.save = save_with_meta
+    print(f"[tank_v2] checkpoints will carry their own contract: {meta}")
 
 
 def make_train_cfg(max_iterations: int) -> dict:
@@ -304,6 +346,31 @@ def main():
 
     # BEFORE the task import below, and it raises if it is not.
     S.configure_gimbal(args.gimbal)
+
+    # AND LOAD THE MEASURED GIMBAL LIMITS, or training runs a different
+    # gimbal from the one the robot has. Found 2026-09-08: only
+    # `control_node_v3` called this, so the sim was using the PLACEHOLDER
+    # rates while the robot used the bench file:
+    #
+    #     pan rate     180.00 deg/s placeholder   279.55 measured   1.553x
+    #     tilt rate    180.00 deg/s placeholder   164.17 measured   0.912x
+    #     CRUISE sweep  12.06 s                     7.77 s          0.644x
+    #
+    # Both phases care. Scripted aiming fills the 63 low dims from a sweep
+    # that completes 1.55x sooner on the robot; learned aiming reads
+    # `MAX_PAN_RATE_DPS` straight out of `action_to_target`, so the policy
+    # would learn a servo gain that is half again too small. That is
+    # CLAUDE.md section 22 with a new device - a channel that behaves one way
+    # in training and another on the tank.
+    #
+    # It is called AFTER configure_gimbal only because the print below reads
+    # both; the two are independent.
+    import gimbal as _GB                                      # noqa: E402
+    _GB.load_calibration()
+    if not _GB.LIMITS_MEASURED and args.gimbal != "off":
+        print("[tank_v2] WARNING: gimbal limits are PLACEHOLDERS "
+              f"({_GB.limits_source()}). The sweep and the policy's own aim "
+              "rate will not match the robot. Run measure_gimbal.py.")
     from tank_env_v2 import TankVecEnv                       # noqa: E402
     from sim.tank_task import N_ACT, OBS_DIM                 # noqa: E402
     from sim.camera_sim import CAM_FOLD_HZ                   # noqa: E402
@@ -312,6 +379,11 @@ def main():
              f", camera folding at {CAM_FOLD_HZ:g} Hz into the LOW channel"))
     print(f"[tank_v2] rooms {args.room_min:.2f} to {args.room_max:.2f} m "
           f"per side")
+    if args.gimbal != "off":
+        print(f"[tank_v2] gimbal limits {_GB.limits_source()}: pan "
+              f"{_GB.MAX_PAN_RATE_DPS:.0f} deg/s, tilt "
+              f"{_GB.MAX_TILT_RATE_DPS:.0f} deg/s, CRUISE sweep "
+              f"{_GB.sweep_period_s(_GB.SweepRegime.CRUISE):.2f} s")
 
     torch.manual_seed(args.seed)
 
@@ -345,6 +417,20 @@ def main():
     # stores the commit hash and the full uncommitted diff next to the
     # checkpoints, which is the only way to know what a model was trained on.
     runner.add_git_repo_to_log(os.path.abspath(__file__))
+    # AND THE CONTRACT, IN THE CHECKPOINT ITSELF. The git diff beside the run
+    # says what the code was; this says what this run configured it to be, and
+    # it is the half that travels with the .pt to the robot. `gimbal` is the
+    # one the deployment cannot infer for itself - scripted and learned are
+    # both OBS_DIM wide - and the other four are here so a checkpoint can be
+    # read at all without its run folder.
+    install_run_metadata(runner, {
+        "gimbal": S.gimbal_mode(),
+        "obs_dim": int(OBS_DIM),
+        "n_act": int(N_ACT),
+        "max_level": int(args.max_level),
+        "room_min_m": float(args.room_min),
+        "room_max_m": float(args.room_max),
+    })
     if args.resume_ckpt:
         runner.load(args.resume_ckpt.replace("\\", "/"), load_optimizer=True)
         print(f"[tank_v2] resumed policy + optimizer from: {args.resume_ckpt}")

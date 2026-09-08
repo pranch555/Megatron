@@ -124,6 +124,19 @@ while [ $# -gt 0 ]; do
             echo "  Prove the link with 'pi_camera_node.py --fake' on the Pi first."
             echo "  The extrinsics are TAPE MEASUREMENTS until a board is solved"
             echo "  for, so the room will colour slightly wrong until then."
+            echo
+            echo "GIMBAL:  --gimbal /dev/ttyUSB0   a board wired to THIS machine"
+            echo "         --gimbal tcp://pi5-ts:5557   one wired to the Pi"
+            echo "  The pan-tilt board is on the Pi's GPIO UART (/dev/ttyAMA0)"
+            echo "  and this machine has no serial link to it, so the network"
+            echo "  form goes through 'python3 gimbal_server.py --port"
+            echo "  /dev/ttyAMA0 --bind tcp://*:5557' running on the Pi."
+            echo "  Commands ride the next port up, derived by both ends."
+            echo "  The server PARKS the servo after a couple of seconds of"
+            echo "  command silence: the board holds its last target forever"
+            echo "  with no timeout of its own. Prove the UART first with"
+            echo "  'gimbal_server.py --port /dev/ttyAMA0 --probe', which binds"
+            echo "  no socket at all."
             exit 0 ;;
         *)             PASSTHRU+=("$1"); shift ;;
     esac
