@@ -3,6 +3,17 @@
 Autonomous tracked tank: LiDAR navigation via hierarchical RL trained in Isaac Lab,
 deploying to a Jetson Orin Nano.
 
+> **READ `HANDOFF_GIMBAL.md` FIRST (2026-09-07).** It is newer than every
+> section of this file and it supersedes them on the gimbal, the camera in the
+> driving loop, the self mask, the box mission and the hand signals. It also
+> records a SIMULATOR BUG that every training run since 2026-08-24 was affected
+> by, `model_3000` and `model_4000` included: `SimOccupancyGrid.clear_footprint`
+> indexed the grid transposed, so the sim's body eraser cleared the mirror image
+> of the footprint while the robot's cleared the right cells. Fixed, and
+> measured at +14.3 points of success and 14.9% -> 0.0% timeouts at level 4.
+> Its section 0 names four test gaps that must be closed BEFORE the next
+> retrain.
+>
 > **START A NEW SESSION BY READING SECTION 27 OF THIS FILE**, then 26, then
 > 25, then 23. Section 27 (2026-09-04) is the newest state; section 23
 > (2026-08-24 night) is the last state that was actually DRIVEN, and it is
