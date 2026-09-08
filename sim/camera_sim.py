@@ -226,19 +226,34 @@ LENS_HEIGHT_M = float(_MOUNT.base_z_m)
 LENS_BASE_X_M = float(_MOUNT.base_x_m)
 LENS_BASE_Y_M = float(_MOUNT.base_y_m)
 
-# D455 depth field of view. THESE ARE SPEC FIGURES, NOT MEASUREMENTS.
-# HFOV 87 deg is the number `pi_camera_node.FakeSource` builds its intrinsics
-# from ("D455-ish HFOV"), and `verify_fixlists` 30 pins this against the fx
-# that source actually reports rather than against the literal.
-# VFOV 58.5 deg is the 1280x720 / 848x480 figure recorded in
-# `camera_client.py` and `pi_camera_node.py` ("63.9 deg VFOV against 58.5" -
-# 1280x800 is the taller native frame and 720 is a vertical crop of it).
+# D455 DEPTH field of view. MEASURED 2026-09-07 off the device itself, serial
+# 313522303117, firmware 5.17.3.10, over USB 3.2, by reading the depth
+# stream's own intrinsics and taking 2*atan(w/2fx):
 #
-# ERRED: the 58.5 crop figure is used, not the 63.9 native one, and the
-# randomisation below only ever NARROWS both. A sim camera with a wider field
-# than the robot's is section 22 with the sign flipped.
-HFOV_DEG = 87.0
-VFOV_DEG = 58.5
+#     848x480    fx 431.717  fy 431.717   HFOV 88.97   VFOV 58.14
+#     1280x720   fx 651.649  fy 651.649   HFOV 88.97   VFOV 57.84
+#     640x480    fx 390.989  fy 390.989   HFOV 78.60   VFOV 63.09
+#
+# 848x480 is the resolution the robot runs, so that row is the one used.
+#
+# WHAT THIS REPLACED, AND WHY IT MATTERED. These were the SPEC figures 87.0
+# and 58.5, and the randomisation below only ever narrows, so
+# `RAND_CAM_HFOV_DEG` ran (78.3, 87.0) - which EXCLUDES the real camera's
+# 88.97 entirely. Every episode trained on a camera narrower than the one
+# bolted to the tank. That is CLAUDE.md 17.1's failure exactly, where
+# `RAND_STICTION_FRAC` (0.15, 0.70) excluded a measured 0.84 and had to be
+# widened to contain reality: "a randomisation that excludes reality trains
+# the policy against a machine that does not exist".
+#
+# NOTE 640x480 IS A DIFFERENT CROP, not a rescale - it is narrower and
+# TALLER. So the resolution the robot runs at is itself a training
+# assumption, and changing it changes this constant.
+#
+# The randomisation still only ever NARROWS from here, which is now the
+# conservative direction rather than a systematic error: a sim camera with a
+# wider field than the robot's is section 22 with the sign flipped.
+HFOV_DEG = 88.97
+VFOV_DEG = 58.14
 
 # D455 minimum depth: under this the two lenses see views too different to
 # match. SPEC, not a measurement - `colour_fusion.MIN_RANGE_M` says so in its

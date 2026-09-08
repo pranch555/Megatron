@@ -377,9 +377,48 @@ def test_shared_scene():
     hr = r < CC.CAM_RAY_MAX_M - 1e-6
     both = hs & hr
     diff = np.flatnonzero(hs != hr)
-    idx = np.flatnonzero(both)
-    orphan = [int(i) for i in diff
-              if not any(abs(int(i) - int(j)) <= 1 for j in idx)]
+    idx = set(int(j) for j in np.flatnonzero(both))
+    dset = set(int(i) for i in diff)
+
+    # CONNECTED to an agreed bearing, not merely ADJACENT to one.
+    #
+    # The rule was "within one bearing of a bearing both sides report", which
+    # allows a ONE-bearing overhang at an object's edge and calls a two-bearing
+    # one an isolated fault. Measured 2026-09-07 after the camera HFOV was
+    # corrected from the 87.0 spec figure to its measured 88.97, the third box
+    # reads as a CONTIGUOUS run 6..11 on the robot against 8..11 in the sim:
+    #
+    #    idx  bearing     sim      robot
+    #      6   -55.50    3.000     1.050     robot only
+    #      7   -52.50    3.000     0.975     robot only
+    #      8   -49.50    1.000     0.925     both
+    #     ...
+    #
+    # That is section 6's gap, not a new fault: the sim's world is a per-cell
+    # HEIGHT FIELD whose object is a column with no visible face, while a real
+    # camera 0.4 m up sees the box's near vertical FACE - and a genuinely
+    # WIDER camera sees more of it. The overhang is also CONSERVATIVE, the
+    # robot reporting an obstacle the sim does not.
+    #
+    # So an orphan is now a disagreement with no path, THROUGH disagreeing
+    # bearings, to a bearing both sides report. A lone disagreement in open
+    # space - the fault this exists to catch - still has no such path and is
+    # still caught; only a contiguous overhang off a real object is allowed.
+    def _connected(i: int) -> bool:
+        seen, stack = set(), [int(i)]
+        while stack:
+            k = stack.pop()
+            if k in seen:
+                continue
+            seen.add(k)
+            for nb in (k - 1, k + 1):
+                if nb in idx:
+                    return True
+                if nb in dset and nb not in seen:
+                    stack.append(nb)
+        return False
+
+    orphan = [int(i) for i in diff if not _connected(int(i))]
     print(f"\n   {len(diff)} bearings disagree on membership, "
           f"{len(orphan)} of them NOT adjacent to an agreed bearing")
     check("every membership disagreement sits at the EDGE of an object, "

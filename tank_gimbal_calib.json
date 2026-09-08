@@ -1,0 +1,19 @@
+{
+  "backlash_deg": 0.9817,
+  "date": "2026-09-07",
+  "driver": {
+    "feedback_hz": 17.97,
+    "latency_s": 0.1696,
+    "latency_tilt_s": 0.1204,
+    "pan_sign": -1.0,
+    "read_noise_deg": 0.0879,
+    "settle_band_deg": 1.9634,
+    "tilt_sign": -1.0
+  },
+  "max_pan_rate_dps": 279.55,
+  "max_tilt_rate_dps": 164.17,
+  "measured": true,
+  "method": "measure_gimbal.py - commanded vs READ-BACK at N positions per axis approached from BOTH directions, plus feedback rate, command-to-motion latency and settle. REALSENSE_PLAN 14 step 1.",
+  "notes": "feedback steady at 18.0 Hz; pan backlash, tilt backlash; colour: park_to_colour; tilt travel: covers_11_1",
+  "settle_s": 0.1
+}

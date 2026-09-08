@@ -632,6 +632,41 @@ class TankTask:
         self.gimbal_pan_rate = z()
         self.gimbal_tilt_rate = z()
 
+        # GIMBAL LATENCY (2026-09-07), and NEITHER HALF was modelled before.
+        # The target took effect on the body step it was issued, and the
+        # observation carried the exact angle that step produced, so the
+        # policy trained against a camera that points where it is told,
+        # instantly, and always knows where it is looking. Measured on the
+        # real gimbal: 0.168-0.180 s command to motion, and a feedback frame
+        # every 0.0557 s. See S.GIMBAL_CMD_LAG_STEPS_RANGE for the bench.
+        #
+        # Two rings because the two halves are different failures - a late
+        # COMMAND (17.2's shape) and a late MEASUREMENT (17.3's shape).
+        dc = S.GIMBAL_CMD_LAG_DEPTH
+        self.gcmd_ring_p = torch.zeros((self.n, dc), dtype=torch.float32,
+                                       device=self.device)
+        self.gcmd_ring_t = torch.zeros_like(self.gcmd_ring_p)
+        self.gimbal_cmd_lag = torch.full((self.n,),
+                                         S.GIMBAL_CMD_LAG_STEPS_NOMINAL,
+                                         dtype=torch.long, device=self.device)
+        self._gcmd_head = 0
+
+        do = S.GIMBAL_OBS_LAG_DEPTH
+        self.gobs_ring_p = torch.zeros((self.n, do), dtype=torch.float32,
+                                       device=self.device)
+        self.gobs_ring_t = torch.zeros_like(self.gobs_ring_p)
+        self.gobs_ring_pr = torch.zeros_like(self.gobs_ring_p)
+        self.gobs_ring_tr = torch.zeros_like(self.gobs_ring_p)
+        self.gimbal_obs_lag = torch.full((self.n,),
+                                         S.GIMBAL_OBS_LAG_STEPS_NOMINAL,
+                                         dtype=torch.long, device=self.device)
+        self._gobs_head = 0
+        # Tests and exact-geometry checks switch this off, the same way
+        # `_pose_lag_enabled` does, and for the same reason: a lag that is
+        # not asserted to be LATE is not tested, so the delay lives in its
+        # own group and every geometry test pins it off.
+        self._gimbal_lag_enabled = True
+
         # THE SWEEP CLOCK IS AN INTEGER TICK, NOT A FLOAT ACCUMULATOR, and
         # that is measured rather than fastidious. Summing +CONTROL_DT in
         # float32 for one 3000-step episode lands on 60.001183 s: 1.183 ms of
@@ -1324,6 +1359,21 @@ class TankTask:
             self.gimbal_tilt[idx] = tilt0.to(torch.float32)
             self.gimbal_pan_rate[idx] = 0.0
             self.gimbal_tilt_rate[idx] = 0.0
+            # Per episode, like every other lag in this file. Primed AFTER
+            # the angles are set, or the ring carries the previous episode.
+            if self._gimbal_lag_enabled:
+                lo, hi = S.GIMBAL_CMD_LAG_STEPS_RANGE
+                self.gimbal_cmd_lag[idx] = torch.randint(
+                    int(lo), int(hi) + 1, (idx.numel(),),
+                    device=self.device, dtype=torch.long)
+                lo, hi = S.GIMBAL_OBS_LAG_STEPS_RANGE
+                self.gimbal_obs_lag[idx] = torch.randint(
+                    int(lo), int(hi) + 1, (idx.numel(),),
+                    device=self.device, dtype=torch.long)
+            else:
+                self.gimbal_cmd_lag[idx] = 0
+                self.gimbal_obs_lag[idx] = 0
+            self.prime_gimbal_rings(idx)
 
         # latency and pose drift, rolled per episode (plan D 3.4, K 4.1, M)
         ms = (torch.rand(idx.numel(), device=self.device)
@@ -1512,6 +1562,43 @@ class TankTask:
         self.pose_ring_s[idx] = torch.sin(self.dyn.yaw[idx]).unsqueeze(1)
         self.pose_ring_c[idx] = torch.cos(self.dyn.yaw[idx]).unsqueeze(1)
 
+    def prime_gimbal_rings(self, idx: Optional[torch.Tensor] = None) -> None:
+        """Flood both gimbal rings with the CURRENT angles and zero rates.
+
+        Same reasoning as `prime_pose_ring`: a reset env must not spend its
+        first few steps acting on the previous episode's camera target or
+        reporting the previous episode's camera angle. That is not a lag, it
+        is a different scene, and no robot has it.
+        """
+        if idx is None:
+            idx = torch.arange(self.n, device=self.device)
+        if idx.numel() == 0:
+            return
+        self.gcmd_ring_p[idx] = self.gimbal_pan[idx].unsqueeze(1)
+        self.gcmd_ring_t[idx] = self.gimbal_tilt[idx].unsqueeze(1)
+        self.gobs_ring_p[idx] = self.gimbal_pan[idx].unsqueeze(1)
+        self.gobs_ring_t[idx] = self.gimbal_tilt[idx].unsqueeze(1)
+        self.gobs_ring_pr[idx] = 0.0
+        self.gobs_ring_tr[idx] = 0.0
+
+    def believed_gimbal(self):
+        """Where the policy THINKS the camera is pointing, for the obs tail.
+
+        Late by `gimbal_obs_lag` body steps, because on the robot this is the
+        last frame the driver received and the board reports every 0.0557 s.
+        `tank_runtime_v3.push_gimbal` is explicit that this path "must be a
+        measurement" - CLAUDE.md 17.3 is what happens when it is a model of
+        the command instead. The REWARD and the camera's own ray casting use
+        the true angles; only the observation is late.
+        """
+        if not self._gimbal_lag_enabled:
+            return (self.gimbal_pan, self.gimbal_tilt,
+                    self.gimbal_pan_rate, self.gimbal_tilt_rate)
+        b = torch.arange(self.n, device=self.device)
+        i = (self._gobs_head - self.gimbal_obs_lag) % S.GIMBAL_OBS_LAG_DEPTH
+        return (self.gobs_ring_p[b, i], self.gobs_ring_t[b, i],
+                self.gobs_ring_pr[b, i], self.gobs_ring_tr[b, i])
+
     def set_nominal(self) -> None:
         """Pin the TASK-level randomisation to its measured centre, and the
         dynamics with it. For deterministic grading (`play_v2 --nominal`).
@@ -1525,6 +1612,11 @@ class TankTask:
         """
         self.pose_lag[:] = S.POSE_LAG_STEPS_NOMINAL
         self.vel_lag[:] = S.VEL_LAG_STEPS_NOMINAL
+        # The gimbal delays are real properties of the servo and the serial
+        # link, not noise, so nominal grading PINS them rather than removing
+        # them - same rule as the two above.
+        self.gimbal_cmd_lag[:] = S.GIMBAL_CMD_LAG_STEPS_NOMINAL
+        self.gimbal_obs_lag[:] = S.GIMBAL_OBS_LAG_STEPS_NOMINAL
         self.vel_obs_gain[:] = 1.0
         self.dyn.set_nominal()
 
@@ -1542,6 +1634,21 @@ class TankTask:
         # of zero until its next reset, which is a state that reads as the
         # model being off while every check says it is on.
         self.pose_lag[:] = (S.POSE_LAG_STEPS_NOMINAL if enabled else 0)
+
+    def set_gimbal_lag(self, enabled: bool) -> None:
+        """Turn BOTH gimbal transport delays on or off, every environment.
+
+        Off means the servo acts on the target computed this step and the
+        observation carries the angle that step produced - the pre-2026-09-07
+        behaviour, which every exact-geometry test needs and which no robot
+        has. Same shape as `set_pose_lag`, including restoring the NOMINAL
+        lag on re-enable rather than leaving the zeros the disable wrote.
+        """
+        self._gimbal_lag_enabled = bool(enabled)
+        self.gimbal_cmd_lag[:] = (S.GIMBAL_CMD_LAG_STEPS_NOMINAL
+                                  if enabled else 0)
+        self.gimbal_obs_lag[:] = (S.GIMBAL_OBS_LAG_STEPS_NOMINAL
+                                  if enabled else 0)
 
     def _push_pose(self) -> None:
         """Record the current TRUE pose into the lag ring. Called once per
@@ -1663,10 +1770,35 @@ class TankTask:
             sp, st = GS.sweep_angles(self._gimbal_time(),
                                      self._gimbal_regime())
             tgt_p, tgt_t = sp.to(pan.dtype), st.to(tilt.dtype)
+        # ACTUATION LAG. The servo acts on the target issued
+        # `gimbal_cmd_lag` body steps ago, not the one computed this step.
+        # Measured 0.168-0.180 s to first motion on the real gimbal, against
+        # a simulator that moved on the same step for ever.
+        self._gcmd_head = (self._gcmd_head + 1) % S.GIMBAL_CMD_LAG_DEPTH
+        self.gcmd_ring_p[:, self._gcmd_head] = tgt_p
+        self.gcmd_ring_t[:, self._gcmd_head] = tgt_t
+        if self._gimbal_lag_enabled:
+            _b = torch.arange(self.n, device=self.device)
+            _i = ((self._gcmd_head - self.gimbal_cmd_lag)
+                  % S.GIMBAL_CMD_LAG_DEPTH)
+            tgt_p = self.gcmd_ring_p[_b, _i]
+            tgt_t = self.gcmd_ring_t[_b, _i]
+
         (self.gimbal_pan, self.gimbal_tilt,
          self.gimbal_pan_rate, self.gimbal_tilt_rate) = GS.step_towards(
             pan, tilt, tgt_p, tgt_t, S.CONTROL_DT)
         self.gimbal_tick += 1
+
+        # OBSERVATION LAG. Record what the servo ACTUALLY did this step; the
+        # observation reads it back `gimbal_obs_lag` steps later. Pushed here
+        # rather than in `observations` so the ring advances once per BODY
+        # step - that is the unit the feedback period was measured in, and it
+        # is the same rule the camera pose ring follows below.
+        self._gobs_head = (self._gobs_head + 1) % S.GIMBAL_OBS_LAG_DEPTH
+        self.gobs_ring_p[:, self._gobs_head] = self.gimbal_pan
+        self.gobs_ring_t[:, self._gobs_head] = self.gimbal_tilt
+        self.gobs_ring_pr[:, self._gobs_head] = self.gimbal_pan_rate
+        self.gobs_ring_tr[:, self._gobs_head] = self.gimbal_tilt_rate
 
         # The camera records where it is pointing EVERY body step, whatever
         # the fold cadence, because its lag ring is indexed in body steps -
@@ -1896,9 +2028,8 @@ class TankTask:
         o[:, O_REAR_VALID:O_REAR_LOW] = self.valid[:, N_FAN:]
         o[:, O_REAR_LOW:O_GIMBAL] = self.low[:, N_FAN:]
         if S.GIMBAL_ENABLED:
-            o[:, O_GIMBAL:OBS_DIM] = GS.obs_block(
-                self.gimbal_pan, self.gimbal_tilt,
-                self.gimbal_pan_rate, self.gimbal_tilt_rate)
+            # THE LATE ANGLES, never the true ones. See believed_gimbal().
+            o[:, O_GIMBAL:OBS_DIM] = GS.obs_block(*self.believed_gimbal())
         return o
 
     # ---------------------------------------------------------------- step

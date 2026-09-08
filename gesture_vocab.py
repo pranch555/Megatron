@@ -218,10 +218,14 @@ RAY_AMBIGUITY_DEG = 0.5 * (180.0 - POINT_MIN_ELBOW_DEG)
 # Nominal horizontal field of view, used ONLY when a caller does not pass the
 # camera's own `fx`. MIRRORS `sim/camera_sim.HFOV_DEG` and the value
 # `pi_camera_node.FakeSource` builds its intrinsics from; `verify_fixlists`
-# 30H pins the pair. It is a spec figure and not a measurement, which is why
-# passing the real `fx` from the frame header is strictly better and is what
-# the docstring of `classify` asks for.
-NOMINAL_HFOV_DEG = 87.0
+# 30H pins the trio.
+#
+# MEASURED 2026-09-07, no longer a spec figure: 88.97 deg is this D455's own
+# depth HFOV at 848x480 (fx 431.717, serial 313522303117). The old 87.0 was
+# the spec sheet. Passing the real `fx` from the frame header is still
+# strictly better and is what `classify`'s docstring asks for - this is the
+# fallback for callers that have no header.
+NOMINAL_HFOV_DEG = 88.97
 
 # The smallest shoulder separation, in pixels, at which the RAISE_FRAC
 # threshold is still a decision. DERIVED: the margin in pixels is

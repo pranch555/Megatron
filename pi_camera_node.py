@@ -1046,7 +1046,14 @@ class FakeSource:
     def __init__(self, width: int, height: int, fps: int):
         self.w, self.h, self.fps = width, height, fps
         self.depth_scale = 0.001
-        f = 0.5 * width / math.tan(math.radians(0.5 * 87.0))   # D455-ish HFOV
+        # MEASURED, not "D455-ish": 88.97 deg is this unit's own depth
+        # HFOV at 848x480 (fx 431.717, serial 313522303117, measured
+        # 2026-09-07). MIRRORED from sim/camera_sim.HFOV_DEG rather
+        # than imported, because this file has to run on the Pi with no
+        # sim package - the same rule as ray_extractor_v2's
+        # LOW_ENABLED_DEFAULT - and verify_fixlists 30 pins the pair
+        # equal behaviourally rather than by grepping the literal.
+        f = 0.5 * width / math.tan(math.radians(0.5 * 88.97))
         self.intrinsics = {"width": width, "height": height,
                            "fx": f, "fy": f,
                            "ppx": (width - 1) / 2.0,

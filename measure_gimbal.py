@@ -373,7 +373,9 @@ def latency_verdict(latency_s: Optional[float], settle_s: Optional[float],
     return out
 
 
-def limit_verdict(reached: Dict[str, float]) -> Dict[str, Any]:
+def limit_verdict(reached: Dict[str, float],
+                  clamp_limited: Optional[Dict[str, bool]] = None
+                  ) -> Dict[str, Any]:
     """Phase S. The measured travel against REALSENSE_PLAN 11.1's table.
 
     11.1: "A tilt range of about -25 to +65 degrees covers floor to 1.5 m at
@@ -393,12 +395,28 @@ def limit_verdict(reached: Dict[str, float]) -> Dict[str, Any]:
     if lo is None or hi is None:
         return {"verdict": "no_verdict",
                 "why": "phase S did not reach both tilt stops"}
-    ok = (lo <= need_lo + 1e-6) and (hi >= need_hi - 1e-6)
+    # THE TOLERANCE IS THE SERVO'S OWN RESOLUTION, not zero.
+    #
+    # A servo commanded to the clamp stops one or two quantisation steps
+    # short of it, because 0.0879 deg is the smallest angle the board can
+    # express at all. Against a 1e-6 tolerance that reads as a shortfall:
+    # this bench reached -64.879 against -65.0 and reported "Heights in
+    # 11.1's table are NOT reachable and the tour must not plan for them"
+    # over 0.12 deg, which is 1.4 counts. A verdict that alarms on the
+    # hardware working is CLAUDE.md 16.12's false alarm - people learn to
+    # ignore it - so the band is 4 counts, the same one `set_target` calls
+    # arrived, and an end that merely sat against the CLAMP is not short at
+    # all: nothing was found there to be short of.
+    cl = clamp_limited or {}
+    tol = 4.0 * GD.POS_QUANT_DEG
+    lo_short = (lo > need_lo + tol) and not cl.get("tilt_min_deg", False)
+    hi_short = (hi < need_hi - tol) and not cl.get("tilt_max_deg", False)
+    ok = not (lo_short or hi_short)
     short = []
-    if lo > need_lo + 1e-6:
+    if lo_short:
         short.append(f"looking UP: reached {-lo:.1f} deg, 11.1 wants "
                      f"{-need_lo:.1f}")
-    if hi < need_hi - 1e-6:
+    if hi_short:
         short.append(f"looking DOWN: reached {hi:.1f} deg, 11.1 wants "
                      f"{need_hi:.1f}")
     return {"verdict": "covers_11_1" if ok else "short_of_11_1",
@@ -592,9 +610,18 @@ def phase_c_latency(gim, axis: str, a_deg: float, b_deg: float,
     _go(b_deg, confirm=False)
     _wait(gim, abs(b_deg - a_deg) / 30.0 + 2.0 * settle_s + 1.0, samples)
 
-    idx = 0 if axis == "pan" else 1
-    series = [(t - t0, s[1 + idx]) for t, *s in
-              [(x[0], x[1], x[2]) for x in samples] if s[1 + idx] is not None]
+    # ONE ENTRY PER SAMPLE, ON THE AXIS BEING MOVED.
+    #
+    # This read `s[1 + idx]` over `s = [pan, tilt]`, so it took TILT while
+    # slewing pan and ran off the end while slewing tilt. Measuring pan
+    # latency against the stationary tilt channel is what produced the
+    # `latency_s 0.0064` in the first real calibration file: not a fast
+    # gimbal, a stopped axis whose hold-dither crossed the noise band on the
+    # first sample. Written out longhand now, because the bug was invisible
+    # inside a nested comprehension and an off-by-one in an axis index cannot
+    # be seen by any test that only checks the number is a number.
+    series = [(t - t0, pan if axis == "pan" else tilt)
+              for (t, pan, tilt, _ns) in samples]
     series = [(t, v) for t, v in series if v is not None]
     if len(series) < 5:
         print("    NO VERDICT: too few samples during the slew")
@@ -605,9 +632,26 @@ def phase_c_latency(gim, axis: str, a_deg: float, b_deg: float,
     # Using the noise band rather than "any change" is the point - a single
     # quantisation step is not motion, and calling it motion would report a
     # latency of one feedback period on every board.
+    # It must move TOWARD THE TARGET, by more than the noise band, and still
+    # be beyond it on the NEXT sample. The first version tested `abs(v -
+    # start)` against a single sample and got none of that right: a servo
+    # holding position dithers, dither has no preferred direction, and one
+    # stray reading is not a departure. On this gimbal that version reported
+    # 0.0064 s against a measured 0.146 s, a factor of 23.
+    #
+    # AND THE ANSWER IS QUANTISED BY THE FEEDBACK PERIOD. The board reports
+    # every `feedback_period_s`, so the true command-to-motion time lies in
+    # `[latency - feedback_period_s, latency]`. `latency_verdict` is handed
+    # the rate so it can say so, because a latency quoted finer than its own
+    # sampling period is CLAUDE.md 13.6b's "number that reads as measured and
+    # was not quite measured".
+    sgn = 1.0 if b_deg > a_deg else -1.0
+    thresh = max(3.0 * noise_deg, 4.0 * GD.POS_QUANT_DEG)
     latency = None
-    for t, v in series:
-        if abs(v - start) > max(noise_deg, 2.0 * GD.POS_QUANT_DEG):
+    for i in range(len(series) - 1):
+        t, v = series[i]
+        if (sgn * (v - start) > thresh
+                and sgn * (series[i + 1][1] - start) > thresh):
             latency = t
             break
 
@@ -620,21 +664,65 @@ def phase_c_latency(gim, axis: str, a_deg: float, b_deg: float,
         dt = series[i][0] - series[i - 1][0]
         if dt > 0:
             rates.append(abs(series[i][1] - series[i - 1][1]) / dt)
+    # p90 of the per-gap rates, NOT the median. The median answers "how fast
+    # was it typically going", which over a trapezoidal profile is dominated
+    # by the acceleration and deceleration ramps and understates the cruise
+    # rate. The maximum is not usable either: one short gap divides a
+    # quantisation step by nearly nothing and reports an enormous rate, which
+    # is CLAUDE.md 15.8's arithmetic exactly. p90 sits on the plateau and no
+    # single bad gap can set it.
+    #
+    # IT ALSO NEEDS A LONG ENOUGH MOVE, and that is not a detail. Measured on
+    # this hardware 2026-09-07: a 50 deg tilt step reports 105.6 deg/s while
+    # its full 88 deg travel reports 171.8, and a 90 deg pan step reports 189
+    # while a 358 deg one reports 275.8. A servo that never reaches cruise
+    # cannot tell you its cruise rate, so the caller passes the widest move
+    # the axis has.
     moving = sorted(r for r in rates if r > 1.0)
-    slew = moving[len(moving) // 2] if moving else None
+    slew = moving[int(0.9 * (len(moving) - 1))] if moving else None
 
     # SETTLE: from the command, the first time it is inside the band and STAYS
     # there for the rest of the record. "Stays" matters: an overshoot passes
     # through the band on its way past.
-    band = max(noise_deg, 2.0 * GD.POS_QUANT_DEG)
+    # THE ARRIVAL BAND MUST BE THE ONE THE DRIVER USES, not a tighter one.
+    #
+    # This was `max(noise_deg, 2 * POS_QUANT_DEG)` = 0.176 deg while phase B
+    # computes the real arrival band from the read scatter AND the backlash
+    # and gets 2.02 deg. So a servo that had genuinely stopped, 0.24 deg from
+    # its commanded angle because of ~1.0 deg of backlash, never counted as
+    # settled and phase C reported "settle not seen" on every run - leaving
+    # `settle_s` at the 0.15 placeholder the handoff calls "the loosest of
+    # these numbers". Two definitions of "arrived" in one tool is how a
+    # measurement quietly never gets made.
+    band = max(getattr(gim, "pos_tol_deg", 0.0),
+               3.0 * noise_deg, 4.0 * GD.POS_QUANT_DEG)
+    fb_hz = (gim.calib.get("feedback_hz")
+             or (1.0 / gim.feedback_period_s))
+    # SETTLE IS RINGING, NOT TRAVEL. Measured from the moment the angle FIRST
+    # touches the arrival band to the moment it stays there, so a 356 deg slew
+    # does not report its own flight time as settling. Timed from the command
+    # it read 1.957 s on this gimbal, which would have gone into the contract
+    # as `settle_s` and made every confirmed move wait two seconds - and would
+    # have told the simulator the camera is unusable for 2 s after each sweep
+    # leg. `gimbal.GimbalLimits.settle_s` is explicit that it means the wait
+    # "after a large slew, before a frame's angles can be trusted".
+    #
+    # FLOORED AT ONE FEEDBACK PERIOD. This gimbal does not overshoot - the
+    # traces rise monotonically into the band and stop - so the honest answer
+    # is "no ringing resolvable", and the smallest interval the instrument can
+    # resolve is its own sampling period. Reporting less would be a number
+    # finer than the instrument, which is CLAUDE.md 13.6b.
     settle = None
+    first_in = None
     for i, (t, v) in enumerate(series):
+        if first_in is None and abs(v - b_deg) <= band:
+            first_in = t
         if all(abs(w - b_deg) <= band for _, w in series[i:]):
-            settle = t
+            settle = max(t - (first_in if first_in is not None else t),
+                         1.0 / max(fb_hz, 1e-6))
             break
 
-    out = latency_verdict(latency, settle, gim.calib.get("feedback_hz")
-                          or (1.0 / gim.feedback_period_s), slew)
+    out = latency_verdict(latency, settle, fb_hz, slew)
     print(f"    latency {('%.3f s' % latency) if latency else 'not seen'}   "
           f"slew {('%.0f deg/s' % slew) if slew else 'n/a'}   "
           f"settle {('%.3f s' % settle) if settle else 'not seen'}")
@@ -642,29 +730,99 @@ def phase_c_latency(gim, axis: str, a_deg: float, b_deg: float,
     return out
 
 
-def phase_s_limits(gim, settle_s: float) -> Dict[str, Any]:
-    """Where does the read-back stop tracking? Compared to 11.1's table.
+def _wait_until_still(gim, axis: str, timeout_s: float = 12.0,
+                      quiet_s: float = 0.8,
+                      move_eps_deg: float = 0.15) -> Optional[float]:
+    """Poll until the angle has not changed for `quiet_s`. Returns it.
 
-    SAFE BY CONSTRUCTION, which is why it can be run at all: the FIRMWARE
-    clamps X to +-180 and Y to -30..+90 before it ever reaches a servo
-    (gimbal_module.h), so commanding past the software window cannot drive
-    into a mechanical stop. What this finds is a MECHANICAL stop sitting
-    INSIDE the firmware window, which is the case the tour has to know about.
+    THIS EXISTS BECAUSE A FIXED SLEEP IS NOT AN ARRIVAL. The first version of
+    phase S waited `settle_s * 3` = 0.45 s and then read the angle, on a
+    gimbal whose full tilt travel takes about 2 s. So it read the servo IN
+    FLIGHT and wrote that down as a mechanical stop, producing
+    `tilt_min_deg -26.7, tilt_max_deg -63.1` - a range whose max is below its
+    min. `gimbal._apply_limits` then refused to load the file, which is the
+    only reason this was caught at all rather than training against it.
+
+    The rule is the same one CLAUDE.md 16.12 draws for `MotorBridge.stop()`:
+    a deadline must be measured against the real motion it is waiting for, and
+    a check that fires on the honest case is worse than no check.
+    """
+    t0 = time.monotonic()
+    last: Optional[float] = None
+    last_change = t0
+    while time.monotonic() - t0 < timeout_s:
+        pan, tilt, _ = gim.read()
+        v = pan if axis == "pan" else tilt
+        if v is not None:
+            if last is None or abs(v - last) > move_eps_deg:
+                last, last_change = v, time.monotonic()
+            elif time.monotonic() - last_change > quiet_s:
+                return v
+        time.sleep(0.01)
+    return last
+
+
+def phase_s_limits(gim, settle_s: float) -> Dict[str, Any]:
+    """Is the CONTRACT tilt range actually reachable? Against 11.1's table.
+
+    WHAT THIS CAN AND CANNOT SEE, stated plainly because the first version's
+    docstring claimed the wrong one. It said the firmware clamp made it safe
+    to probe the whole -90..+30 window and that it therefore finds "a
+    MECHANICAL stop sitting INSIDE the firmware window". It cannot.
+    `gim.set_target` applies `gimbal.clamp` BEFORE the command goes out, so
+    every probe is clamped to the CONTRACT window (-65..+25 at the
+    placeholders) and the firmware window is never approached. Phase S can
+    only ever confirm the contract, never exceed it.
+
+    That is the conservative direction and it is left that way ON PURPOSE.
+    Driving a servo into a mechanical stop to find out where it is costs
+    stall current on a servo carrying the only camera this robot has, and the
+    answer buys nothing: the sweep never commands past the contract window, so
+    a stop beyond it cannot be hit in service.
+
+    So the question it really answers is the useful one: CAN THE HARDWARE
+    REACH WHAT WE INTEND TO COMMAND? A reached angle at the clamp means yes
+    and gives a lower bound on the true travel. A reached angle short of the
+    clamp means a real mechanical stop inside the range we drive, which is
+    the case that must never be silent.
     """
     print("\n  PHASE S - TILT TRAVEL vs REALSENSE_PLAN 11.1")
     lo_fw, hi_fw = GD.firmware_window_down_deg(gim.tilt_sign)
     got: Dict[str, float] = {}
+    clamp_limited: Dict[str, bool] = {}
     for name, want in (("tilt_min_deg", lo_fw), ("tilt_max_deg", hi_fw)):
         gim.set_target(0.0, want, confirm=False)
-        time.sleep(settle_s * 3.0)
-        _, tilt, _ = gim.read()
+        # WAIT FOR THE MOTION TO STOP, never for a fixed time. See
+        # `_wait_until_still` for the inverted range a fixed sleep produced.
+        tilt = _wait_until_still(gim, "tilt", timeout_s=12.0,
+                                 quiet_s=max(0.8, 4.0 * settle_s))
+        asked, _ = GB_clamp_tilt(want)
         if tilt is not None:
             got[name] = tilt
-            print(f"    commanded {want:+7.1f}  reached {tilt:+7.1f}")
-    out = limit_verdict(got)
+            # AT THE CLAMP MEANS "AT LEAST THIS FAR", NOT "THIS FAR".
+            #
+            # `set_target` clamps to the contract window, so a servo that
+            # obeys stops exactly there, short only by its own quantisation
+            # (0.0879 deg). Writing that back as the measured limit makes the
+            # NEXT run clamp to the smaller number and stop a little shorter
+            # again - a ratchet that silently eats the gimbal's travel one
+            # calibration at a time. The tolerance is 4 quantisation steps,
+            # the same band `set_target` calls arrived.
+            at_clamp = abs(tilt - asked) <= 4.0 * GD.POS_QUANT_DEG
+            clamp_limited[name] = at_clamp
+            print(f"    commanded {want:+7.1f}  clamped to {asked:+7.1f}  "
+                  f"reached {tilt:+7.1f}  "
+                  f"{'at the clamp (>= this, no stop found)' if at_clamp else 'SHORT - a real stop'}")
+    out = limit_verdict(got, clamp_limited)
+    out["clamp_limited"] = clamp_limited
     print(f"    {out['verdict'].upper()}: {out['why']}")
     gim.park()
     return out
+
+
+def GB_clamp_tilt(tilt_down_deg: float) -> Tuple[float, float]:
+    """What `set_target` will actually command, after the contract clamp."""
+    return GD.clamp(0.0, tilt_down_deg)[1], 0.0
 
 
 # ===========================================================================
@@ -893,20 +1051,57 @@ def main() -> int:
                                                   4.0 * GD.POS_QUANT_DEG), 4)
             notes.append(f"pan {pan['verdict']}, tilt {tilt['verdict']}")
         if "c" in phases:
-            lat = phase_c_latency(gim, "pan", GD.PAN_MIN_DEG / 2.0,
-                                  GD.PAN_MAX_DEG / 2.0, settle, noise)
-            if lat.get("latency_s"):
-                driver["latency_s"] = lat["latency_s"]
-            if lat.get("settle_s"):
-                limits["settle_s"] = lat["settle_s"]
-            if lat.get("measured_slew_dps"):
-                limits["max_pan_rate_dps"] = lat["measured_slew_dps"]
-            notes.append(f"colour: {lat['verdict']}")
+            # BOTH AXES, AND EACH OVER ITS WIDEST TRAVEL.
+            #
+            # Two faults here, both measured on the real gimbal 2026-09-07.
+            # This ran PAN ONLY and wrote `max_pan_rate_dps`, leaving
+            # `max_tilt_rate_dps` at its placeholder - and the two axes are
+            # not alike: 275.8 deg/s pan against 171.8 tilt, a 60% gap, where
+            # the placeholder assumed one number for both. And it slewed half
+            # the pan range, which is not far enough for the servo to reach
+            # cruise: the same axis reports 189 deg/s over 90 deg and 275.8
+            # over 358. A rate measured on a move the servo never finishes
+            # accelerating through is a rate for a machine that does not
+            # exist, which is CLAUDE.md 17.1's failure in a new place.
+            #
+            # 0.99 of the span keeps the endpoints off the clamp, so the
+            # confirm at the start pose cannot sit forever against a stop.
+            settles = []
+            for _ax, _lo, _hi, _key in (
+                    ("pan", GD.PAN_MIN_DEG, GD.PAN_MAX_DEG,
+                     "max_pan_rate_dps"),
+                    ("tilt", GD.TILT_MIN_DEG, GD.TILT_MAX_DEG,
+                     "max_tilt_rate_dps")):
+                _mid = 0.5 * (_lo + _hi)
+                _a = _mid + 0.99 * (_lo - _mid)
+                _b = _mid + 0.99 * (_hi - _mid)
+                lat = phase_c_latency(gim, _ax, _a, _b, settle, noise)
+                if lat.get("measured_slew_dps"):
+                    limits[_key] = lat["measured_slew_dps"]
+                if lat.get("settle_s"):
+                    settles.append(lat["settle_s"])
+                if _ax == "pan":
+                    if lat.get("latency_s"):
+                        driver["latency_s"] = lat["latency_s"]
+                    notes.append(f"colour: {lat['verdict']}")
+                elif lat.get("latency_s"):
+                    driver["latency_tilt_s"] = lat["latency_s"]
+            # The SLOWER axis sets the settle, because a frame is only safe to
+            # colour once BOTH axes have stopped.
+            if settles:
+                limits["settle_s"] = max(settles)
         if "s" in phases:
             lim = phase_s_limits(gim, settle)
+            # ONLY A REAL STOP BECOMES A LIMIT. An end that merely reached the
+            # contract clamp proves the travel is AT LEAST that, which is not
+            # a measurement of where the travel ends, and writing it back
+            # ratchets the range inward on every future run. See
+            # `phase_s_limits` for the arithmetic.
             if lim["verdict"] != "no_verdict":
-                limits["tilt_min_deg"] = lim["tilt_min_deg"]
-                limits["tilt_max_deg"] = lim["tilt_max_deg"]
+                cl = lim.get("clamp_limited", {})
+                for _k in ("tilt_min_deg", "tilt_max_deg"):
+                    if _k in lim and not cl.get(_k, False):
+                        limits[_k] = lim[_k]
             notes.append(f"tilt travel: {lim['verdict']}")
     finally:
         gim.park()

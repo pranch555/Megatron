@@ -483,6 +483,62 @@ GIMBAL_ENABLED = False
 GIMBAL_POLICY_AIMS = False
 
 
+# ---------------------------------------------------------------------------
+# GIMBAL LATENCY - measured 2026-09-07, and it was not modelled at all
+# ---------------------------------------------------------------------------
+# `sim/gimbal_sim.step_towards` moves the gimbal toward its target at the rate
+# limit with ZERO dead time, and `obs_block` then hands the policy the exact
+# angle it just computed. The policy therefore trained against a camera that
+# points where it is told, instantly, and always knows exactly where it is
+# looking. The robot does neither.
+#
+# MEASURED on the real ST3215 pan-tilt over the Pi's GPIO UART, 2026-09-07,
+# `measure_gimbal.py --phase afbcs` (see tank_gimbal_calib.json):
+#
+#     command to first REPORTED motion   0.120 to 0.180 s over 4 bench runs
+#                                        and 2 independent traces, both axes
+#     feedback frame period              0.0557 s  (17.97 Hz, steady)
+#     Pi to Jetson hop                   3.2 to 14.0 ms round trip, direct
+#
+# TWO RANGES, NOT ONE, because the two halves fail differently and modelling
+# only one leaves the other as the gap. This is CLAUDE.md 17.2 and 17.3
+# arriving together on a new device: 17.2 is a late POSE, where the command
+# acts on stale state, and 17.3 is a fictional PROPRIOCEPTION, where the
+# policy cannot see what actually happened. Both cost weeks.
+#
+# ACTUATION LAG. The measured "first reported motion" already contains up to
+# one feedback period of reporting delay, so the true command-to-motion time
+# is `T - [0, 0.0557]`. With T in [0.120, 0.180] that is [0.064, 0.180] s,
+# which at the 20 ms body step is 3.2 to 9.0 steps. The threshold crossing
+# itself costs 0.35 deg at 280 deg/s = 1.3 ms and is ignored. Rounded OUT at
+# both ends, because a randomisation that excludes the measurement trains
+# against a machine that does not exist - CLAUDE.md 17.1, where
+# RAND_STICTION_FRAC did exactly that and had to be widened to contain
+# reality.
+GIMBAL_CMD_LAG_STEPS_RANGE = (3, 9)          # body steps at 50 Hz, 60-180 ms
+GIMBAL_CMD_LAG_STEPS_NOMINAL = 6             # 120 ms, mid-range
+GIMBAL_CMD_LAG_DEPTH = GIMBAL_CMD_LAG_STEPS_RANGE[1] + 1
+
+# OBSERVATION LAG. The angle the policy reads is the last frame the DRIVER
+# received (`tank_runtime_v3.push_gimbal`, "the gimbal path the policy
+# actually reads - and it must be a measurement"). Its age is uniform over the
+# feedback period plus one transit, so [0.005, 0.061] s = 0.25 to 3.05 body
+# steps. Zero is included because a sample can land immediately before the
+# read; it is not the typical case and the range is not centred on it.
+GIMBAL_OBS_LAG_STEPS_RANGE = (0, 3)          # body steps at 50 Hz, 0-60 ms
+GIMBAL_OBS_LAG_STEPS_NOMINAL = 2             # 40 ms, near the mean age
+GIMBAL_OBS_LAG_DEPTH = GIMBAL_OBS_LAG_STEPS_RANGE[1] + 1
+
+# WHAT THIS DOES NOT MODEL, named so it is not mistaken for covered. The
+# backlash measured at 1.011 deg (same sign at 6 of 6 positions, against
+# 0.088 deg of repeat scatter, so it is real and not noise) is a
+# direction-dependent position error, not a delay, and it is left out: at
+# CAM_ANGULAR_BUDGET scale it displaces a 6 m point by 10 cm, which matters
+# for COLOUR and not for the low channel the policy reads. Model it here only
+# with a measurement that shows it changes driving.
+GIMBAL_BACKLASH_DEG = 0.982                  # measured, not modelled below
+
+
 # THE LOOKING REWARD, and it is potential-based because nothing else is safe.
 #
 #     F = W_LOOK * (Phi_after - Phi_before)

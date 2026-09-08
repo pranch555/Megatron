@@ -2241,6 +2241,95 @@ def test_priced_action_dims():
 
 # --------------------------------------------------------------------------
 
+def test_gimbal_lag():
+    print("\n18. the gimbal is LATE on both halves - the command and the "
+          "angle the policy reads")
+
+    # CLAUDE.md 14.1's rule again, and it is the reason this group exists
+    # separately from the parity group: a check that the observation merely
+    # DIFFERS from the truth would pass on noise, on a scale error, on a sign
+    # flip. Every check here is about being LATE, and one of them names the
+    # exact past sample the policy is reading.
+    #
+    # Both numbers are measured, not chosen. See
+    # S.GIMBAL_CMD_LAG_STEPS_RANGE for the bench: 0.120-0.180 s command to
+    # first reported motion, and a feedback frame every 0.0557 s.
+
+    TT, t, _ = _fresh("scripted")
+
+    # ---- the OBSERVATION half -------------------------------------------
+    t.set_gimbal_lag(True)
+    t.gimbal_obs_lag[:] = 3
+    t.gimbal_cmd_lag[:] = 0
+    t.prime_gimbal_rings()
+    # SAMPLED PER BODY STEP, not per policy step. `t.step()` advances
+    # POLICY_DECIM = 4 body steps, and the lag is measured in BODY steps
+    # because that is the unit the 0.0557 s feedback period was measured in -
+    # so a 3-step lag is smaller than one policy step and would never line up
+    # in a policy-rate history. The first version of this test did exactly
+    # that and failed, which is the test doing its job on itself.
+    seen_hist, true_hist = [], []
+    for _ in range(14):
+        t._gimbal_step(torch.zeros(t.n, TT.N_ACT))
+        true_hist.append(float(t.gimbal_pan[0]))
+        seen_hist.append(float(t.believed_gimbal()[0][0]))
+
+    check("the angle the policy reads is not the angle the servo is at",
+          abs(true_hist[-1] - seen_hist[-1]) > 1e-6,
+          f"true {true_hist[-1]:.4f} vs seen {seen_hist[-1]:.4f}")
+
+    # THE ONE THAT MATTERS: it is not merely different, it is a PAST value,
+    # and specifically the one from `gimbal_obs_lag` steps ago.
+    lagged_ok = all(close(seen_hist[i], true_hist[i - 3], 1e-5)
+                    for i in range(4, 14))
+    check("and it is exactly the true angle from gimbal_obs_lag steps ago",
+          lagged_ok,
+          f"seen[-1] {seen_hist[-1]:.4f} vs true[-4] {true_hist[-4]:.4f}")
+
+    # ---- the ACTUATION half ---------------------------------------------
+    # A pure dead time: with a command lag of k the servo does nothing at all
+    # for k body steps, because the ring is primed with the parked target.
+    TTa, ta, _ = _fresh("scripted")
+    ta.set_gimbal_lag(True)
+    ta.gimbal_cmd_lag[:] = 5
+    ta.gimbal_obs_lag[:] = 0
+    ta.gimbal_tilt[:] = 0.0
+    ta.prime_gimbal_rings()
+    start = ta.gimbal_tilt.clone()
+    moved_at = None
+    for i in range(14):
+        ta._gimbal_step(torch.zeros(ta.n, TTa.N_ACT))
+        if moved_at is None and abs(float(ta.gimbal_tilt[0] - start[0])) > 1e-4:
+            moved_at = i
+    check("with a 5-step command lag the servo does not move for 5 steps",
+          moved_at is not None and moved_at >= 5,
+          f"first motion at body step {moved_at}")
+
+    # ---- and the switch really switches ----------------------------------
+    TTb, tb, _ = _fresh("scripted")
+    tb.set_gimbal_lag(False)
+    for _ in range(8):
+        tb.step(torch.zeros(tb.n, TTb.N_ACT))
+    check("set_gimbal_lag(False) restores the exact-angle behaviour",
+          close(float(tb.believed_gimbal()[0][0]), float(tb.gimbal_pan[0]),
+                1e-9),
+          f"seen {float(tb.believed_gimbal()[0][0]):.6f} vs "
+          f"true {float(tb.gimbal_pan[0]):.6f}")
+
+    # ---- a reset must not leave the previous episode in the ring ---------
+    TTc, tc, lv = _fresh("scripted")
+    tc.set_gimbal_lag(True)
+    tc.gimbal_obs_lag[:] = 3
+    for _ in range(10):
+        tc.step(torch.zeros(tc.n, TTc.N_ACT))
+    tc.reset_idx(torch.arange(tc.n), level=lv)
+    seen0 = tc.believed_gimbal()[0]
+    check("after a reset the ring holds THIS episode's angle, not the last "
+          "one - a teleport is not a lag",
+          bool(torch.allclose(seen0, tc.gimbal_pan, atol=1e-6)),
+          f"seen {float(seen0[0]):.4f} vs true {float(tc.gimbal_pan[0]):.4f}")
+
+
 def main():
     print("=" * 74)
     print("tank_task.py - the observation contract and the twelve reward terms")
@@ -2264,6 +2353,7 @@ def main():
     test_gimbal_phases()
     test_look_potential()
     test_priced_action_dims()
+    test_gimbal_lag()
     print("\n" + "=" * 74)
     if FAILED:
         print(f"FAILED: {len(FAILED)} check(s)")
