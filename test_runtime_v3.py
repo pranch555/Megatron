@@ -96,13 +96,30 @@ class _FakeNet:
         return torch.tensor([[0.37, -0.21]], dtype=torch.float32)
 
 
-def test_obs_parity():
-    print(f"\n2. the runtime's {RT.OBS_DIM} dims match the simulator's, "
-          f"element by element")
+def _parity_once(mode: str) -> None:
+    """Build ONE scene and compare the two implementations, in `mode`.
+
+    PARAMETERISED BY MODE, 2026-09-07. This ran only with the gimbal OFF, so
+    the 263-dim contract phase A trains had NEVER been compared between the
+    two sides - HANDOFF_GIMBAL section 0 called that "THE ONE THING THAT MUST
+    HAPPEN BEFORE THE RETRAIN". It got sharper the day the simulator's gimbal
+    observation grew a transport delay: if the runtime builds those five dims
+    differently the deployed policy reads garbage there and nothing catches
+    it, which is CLAUDE.md section 22 on the exact contract about to be
+    trained.
+
+    `_reload_for_tests` reloads the spec, the task AND the runtime twin in
+    import order, because each derives its width at import.
+    """
+    TTmod = S._reload_for_tests(mode)
+    RTm = sys.modules["tank_runtime_v3"]
+    tag = "2" if mode == "off" else "2b"
+    print(f"\n{tag}. gimbal {mode}: the runtime's {RTm.OBS_DIM} dims match "
+          f"the simulator's, element by element")
     torch.manual_seed(5)
     nc = 100
     res = 0.05
-    t = TankTask(1, n_cells=nc, res=res, seed=3)
+    t = TTmod.TankTask(1, n_cells=nc, res=res, seed=3)
 
     occ = torch.ones((nc, nc), dtype=torch.bool)
     occ[10:90, 10:90] = False
@@ -136,11 +153,25 @@ def test_obs_parity():
     t.grid.prefill(t.world.truth.transpose(-2, -1), t.dyn.x, t.dyn.y,
                    t.dyn.yaw, scans=6,
                    env_mask=torch.ones(1, dtype=torch.bool))
+    if S.GIMBAL_ENABLED:
+        # DRIVE THE SWEEP, so the true angle and the believed one DIFFER.
+        # With a parked gimbal they are equal, and this group would then pass
+        # while the runtime read the TRUE angle instead of the late one.
+        # Mutation-tested: that is exactly what happened on the first
+        # version, and a parity check that cannot see the delay is not
+        # checking the contract that is about to be trained.
+        t.set_gimbal_lag(True)
+        t.gimbal_obs_lag[:] = 3
+        t.gimbal_cmd_lag[:] = 0
+        t.prime_gimbal_rings()
+        for _ in range(10):
+            t._gimbal_step(torch.zeros(1, TTmod.N_ACT))
+
     t._sense()
     sim_obs = t.observations()[0].numpy()
 
     # Hand the runtime the SAME sensor frames, in metres, and the same pose
-    rt = RT.TankPolicyV3.__new__(RT.TankPolicyV3)
+    rt = RTm.TankPolicyV3.__new__(RTm.TankPolicyV3)
     rt.device = "cpu"
     rt.net = _FakeNet()
     rt.reset()
@@ -164,6 +195,16 @@ def test_obs_parity():
     # pose would be comparing it against something the robot never sees.
     bx, by, byaw = t.believed_pose()
     bv, bw = t.believed_vel()
+    if S.GIMBAL_ENABLED:
+        # THE LATE ANGLES, for the same reason the pose and velocity are late.
+        # On the robot `push_gimbal` is handed the last frame the driver
+        # received and the board reports every 55.7 ms (measured 2026-09-07),
+        # so the runtime applies no delay of its own and the simulator has to
+        # manufacture it. Comparing against the sim's TRUE gimbal angle would
+        # be comparing the runtime against something the robot never sees.
+        gp, gt, gpr, gtr = t.believed_gimbal()
+        rt.push_gimbal(float(gp[0]), float(gt[0]),
+                       float(gpr[0]), float(gtr[0]))
     pose = (float(bx[0]), float(by[0]), float(byaw[0]))
     wps = [(float(t.wp[0, 0, 0]), float(t.wp[0, 0, 1])),
            (float(t.wp[0, 1, 0]), float(t.wp[0, 1, 1]))]
@@ -174,7 +215,8 @@ def test_obs_parity():
 
     diff = np.abs(rt_obs - sim_obs)
     worst = int(diff.argmax())
-    check(f"every one of the {RT.OBS_DIM} dims agrees to 1e-6",
+    check(f"gimbal {mode}: every one of the {RTm.OBS_DIM} dims agrees "
+          f"to 1e-6",
           float(diff.max()) < 1e-6,
           f"worst dim {worst} by {float(diff.max()):.2e} "
           f"(runtime {rt_obs[worst]:.6f}, sim {sim_obs[worst]:.6f})")
@@ -182,10 +224,10 @@ def test_obs_parity():
     # and the scene is not degenerate - a vector of zeros would "agree" too
     check("the scene actually exercises the vector",
           float(np.abs(sim_obs).max()) > 0.5
-          and float(sim_obs[RT.O_RAY:RT.O_VALID].min()) < 0.9
-          and float(sim_obs[RT.O_VALID:RT.O_PREV].sum()) > 0,
-          f"min fan ray {float(sim_obs[RT.O_RAY:RT.O_VALID].min()):.3f}, "
-          f"valid {float(sim_obs[RT.O_VALID:RT.O_PREV].mean()):.2f}")
+          and float(sim_obs[RTm.O_RAY:RTm.O_VALID].min()) < 0.9
+          and float(sim_obs[RTm.O_VALID:RTm.O_PREV].sum()) > 0,
+          f"min fan ray {float(sim_obs[RTm.O_RAY:RTm.O_VALID].min()):.3f}, "
+          f"valid {float(sim_obs[RTm.O_VALID:RTm.O_PREV].mean()):.2f}")
 
     # goal block, checked by hand against the geometry
     gb = math.atan2(goal[1] - pose[1], goal[0] - pose[0]) - pose[2]
@@ -195,6 +237,16 @@ def test_obs_parity():
                                / S.RAY_MAX_M, 1.0)) < 1e-6
           and abs(rt_obs[11] - math.sin(gb)) < 1e-6
           and abs(rt_obs[12] - math.cos(gb)) < 1e-6)
+
+
+
+def test_obs_parity():
+    """Both contracts: the 258-dim one that model_4000 loads and the 263-dim
+    one phase A trains. Ends back in `off`, which is what the rest of this
+    file was imported under."""
+    for mode in ("off", "scripted"):
+        _parity_once(mode)
+    S._reload_for_tests("off")
 
 
 # --------------------------------------------------------------------------
