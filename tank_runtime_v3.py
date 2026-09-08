@@ -49,9 +49,46 @@ from torch import nn
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "sim"))
 sys.path.insert(0, HERE)
-import tank_spec_sim as S                                   # noqa: E402
+# ONE SPEC MODULE OBJECT, NOT TWO. `sim/tank_task.py` imports the spec as
+# the package submodule `sim.tank_spec_sim`, while every deployment entry
+# point here puts `sim/` on sys.path and imports it BARE. Python treats those
+# as two distinct modules with two sets of module state, and this file and
+# `tank_task` are the pair whose OBSERVATION AND ACTION WIDTHS must agree -
+# so they have to read the same object. That was harmless while every
+# constant was an immutable literal; `GIMBAL_ENABLED` is not, and a runtime
+# building a 258-dim vector for a task emitting 263 is CLAUDE.md section 22
+# with the two halves in one process.
+#
+# The package import is tried first and the bare name is then pointed at the
+# SAME object, so a later `import tank_spec_sim` anywhere joins it rather
+# than making a third. `sim/__init__.py` is empty, so this costs the Jetson
+# nothing. The fallback is for a tree where `sim/` is on the path but is not
+# importable as a package.
+try:
+    from sim import tank_spec_sim as S                      # noqa: E402
+except ImportError:                                         # pragma: no cover
+    import tank_spec_sim as S                               # noqa: E402
+_bare = sys.modules.setdefault("tank_spec_sim", S)
+if _bare is not S and (_bare.GIMBAL_ENABLED, _bare.GIMBAL_POLICY_AIMS) != \
+        (S.GIMBAL_ENABLED, S.GIMBAL_POLICY_AIMS):
+    # Two copies already existed AND they disagree about the contract. There
+    # is nothing to reconcile at this point - one of them has been configured
+    # and the other has not - so say which, loudly, rather than building an
+    # observation of the wrong width.
+    raise RuntimeError(
+        "two tank_spec_sim module objects are loaded and their gimbal flags "
+        f"disagree: bare={_bare.gimbal_mode()!r} vs "
+        f"package={S.gimbal_mode()!r}. Call "
+        "sim.tank_spec_sim.configure_gimbal() before importing either.")
 import sensor_fan as FAN                                    # noqa: E402
 from tank_runtime_v2 import cmd_to_wheels                   # noqa: E402
+# THE SAME `gimbal` MODULE THE SIMULATOR'S PORT READS. sim/gimbal_sim.py is a
+# batched torch mirror of these functions for 4096 environments, and
+# sim/tests/test_tank_task.py group 15 pins the two numerically. On the
+# Jetson there is one environment, so the scalar original is used directly
+# and there is nothing to mirror.
+import gimbal as GIM                                        # noqa: E402
+from gimbal import GimbalState, GIMBAL_OBS_N                # noqa: E402
 
 N_FAN = FAN.N_FAN
 N_REAR = FAN.N_REAR
@@ -65,19 +102,46 @@ O_LOW = O_PREV + N_FAN
 O_REAR = O_LOW + N_FAN
 O_REAR_VALID = O_REAR + N_REAR
 O_REAR_LOW = O_REAR_VALID + N_REAR
-OBS_DIM = O_REAR_LOW + N_REAR                # 258 at 50 fan + 13 rear
+
+# THE GIMBAL TAIL BLOCK, appended after the rear low channel and never
+# inserted into the head - `O_RAY = 19` is typed here AND in
+# sim/tank_task.py, so moving it breaks both implementations at once while
+# appending leaves dims 0..257 meaning exactly what they meant to
+# `checkpoints/2026-08-30_15-40-11/model_4000.pt`. Both flags come from the
+# same `tank_spec_sim` the simulator reads, so the two sides cannot disagree
+# about the width.
+O_GIMBAL = O_REAR_LOW + N_REAR
+N_GIMBAL_OBS = GIMBAL_OBS_N if S.GIMBAL_ENABLED else 0
+OBS_DIM = O_GIMBAL + N_GIMBAL_OBS            # 258 off, 263 on
+
+# See sim/tank_task.py's ACTION LAYOUT block. Derived here from the same two
+# flags rather than typed, because a runtime that builds a 2-wide actor for a
+# 4-action checkpoint would fail `strict=True` - loudly, which is right - and
+# one that built 4 for a 2-action checkpoint would too.
+N_DRIVE_ACT = 2
+N_GIMBAL_ACT = 2 if S.GIMBAL_ENABLED else 0
+N_ACT = N_DRIVE_ACT + N_GIMBAL_ACT
 
 RAY_ANGLES = np.asarray(FAN.all_angles_rad(), dtype=np.float32)
 LOOKAHEADS_M = (0.5, 1.2)                    # sim/tank_task.py LOOKAHEADS_M
 
 
 def build_actor() -> nn.Sequential:
-    """OBS_DIM-128-128-64-2, ELU. Matches the actor v3 checkpoints hold."""
+    """OBS_DIM-128-128-64-N_ACT, ELU. Matches the actor v3 checkpoints hold.
+
+    Both widths are DERIVED from `tank_spec_sim`'s gimbal flags, so a
+    checkpoint trained with the gimbal on cannot be loaded by a runtime
+    configured with it off: `load_actor`'s `strict=True` rejects the shape
+    mismatch on both the first layer and the last. That is the loud failure
+    CLAUDE.md 18.1 asks for - there, two stale default strings loaded a
+    superseded 258-dim checkpoint with no error at all, because "a stale name
+    is still a valid name".
+    """
     return nn.Sequential(
         nn.Linear(OBS_DIM, 128), nn.ELU(),
         nn.Linear(128, 128), nn.ELU(),
         nn.Linear(128, 64), nn.ELU(),
-        nn.Linear(64, 2),
+        nn.Linear(64, N_ACT),
     )
 
 
@@ -127,7 +191,19 @@ class TankPolicyV3:
         self._held_s = 0.0
         self.cmd_v = 0.0
         self.cmd_w = 0.0
-        self.prev_action = np.zeros(2, dtype=np.float32)
+        # N_ACT wide. The OBSERVATION still carries only the DRIVE columns
+        # at 17:19; see build_obs for why the gimbal's prev-action is
+        # deliberately absent.
+        self.prev_action = np.zeros(N_ACT, dtype=np.float32)
+        # WHERE THE GIMBAL ACTUALLY IS, reported by the driver through
+        # push_gimbal(). Never a model of the last command: CLAUDE.md 17.3
+        # is four months lost to obs 13/14 being "a 0.986x echo of its own
+        # command, by construction", and a gimbal that reports its commanded
+        # rate while jammed against a stop is the identical lie. It boots
+        # centred and level with zero rates, which is where a driver parks it.
+        self.gimbal = GimbalState(0.0, 0.0, 0.0, 0.0)
+        self._gimbal_target = (0.0, 0.0)
+        self._gimbal_t0 = None
         # Sim boots both frames at 1.0, i.e. normalised RAY_MAX, with nothing
         # yet observed. Matching that matters: the real grid needs 5.54 s to
         # fill, so the first seconds of a drive genuinely are this state.
@@ -161,6 +237,53 @@ class TankPolicyV3:
             self.low_n = np.clip(lo / S.LOW_RAY_MAX_M, 0.0,
                                  1.0).astype(np.float32)
         self.n_scans += 1
+
+    def push_gimbal(self, pan_deg: float, tilt_deg: float,
+                    pan_rate_dps: float = 0.0,
+                    tilt_rate_dps: float = 0.0) -> None:
+        """Record the gimbal's MEASURED position and ACHIEVED rates.
+
+        Call it whenever the driver reports feedback. The angles go straight
+        into the observation tail block, so this is the one input on the
+        gimbal path the policy actually reads - and it must be a measurement.
+        A caller with no rate feedback should pass zeros rather than the
+        commanded rate: zero is honestly "unknown/parked" and reads as a
+        jammed axis, which is the conservative direction, while the command
+        is a confident wrong answer.
+        """
+        self.gimbal = GimbalState(float(pan_deg), float(tilt_deg),
+                                  float(pan_rate_dps), float(tilt_rate_dps))
+
+    def gimbal_target(self) -> Tuple[float, float]:
+        """(pan_deg, tilt_deg) the gimbal should be driven to, from the last
+        decision. In the scripted phase this is `gimbal.sweep_angles`; in the
+        learned phase it is `gimbal.action_to_target` on actions 2 and 3.
+        Either way it is the SAME function the simulator called."""
+        return self._gimbal_target
+
+    def _update_gimbal_target(self, a: np.ndarray, t_s: Optional[float],
+                              stalled: bool) -> None:
+        """One decision's worth of gimbal command. Mirrors
+        `sim/tank_task._gimbal_step`'s target half exactly."""
+        if not S.GIMBAL_ENABLED:
+            return
+        if S.GIMBAL_POLICY_AIMS:
+            self._gimbal_target = GIM.action_to_target(
+                self.gimbal, float(a[N_DRIVE_ACT]), float(a[N_DRIVE_ACT + 1]))
+            return
+        # SCRIPTED. The sweep is a pure function of elapsed time, so the
+        # clock is measured from the FIRST decision rather than taken from
+        # `time.monotonic()` directly: an absolute epoch would put every boot
+        # at a different, unreproducible phase, and CLAUDE.md 15.4 and 20.23
+        # are two separate bugs from comparing timestamps that came off
+        # different clocks. A caller passing no `t_s` gets the decision
+        # count, which is the same 12.5 Hz grid the simulator counts on.
+        if t_s is None:
+            t_s = self._held_s
+        if self._gimbal_t0 is None:
+            self._gimbal_t0 = float(t_s)
+        self._gimbal_target = GIM.sweep_angles(float(t_s) - self._gimbal_t0,
+                                               GIM.regime_for(bool(stalled)))
 
     # -- observation --------------------------------------------------------
 
@@ -214,7 +337,20 @@ class TankPolicyV3:
         o[14] = w / S.W_MAX
         o[15] = self.cmd_v / S.V_MAX
         o[16] = self.cmd_w / S.W_MAX
-        o[17:19] = self.prev_action
+        # THE DRIVE COLUMNS ONLY. Explicit slice, not a bare
+        # `self.prev_action`: with the gimbal on that array is N_ACT wide
+        # and numpy would raise here while torch raises on the sim side -
+        # but an earlier version of each SILENTLY TRUNCATED, and a contract
+        # that breaks differently in two implementations is the worst of
+        # both. Naming the slice makes both sides say the same thing.
+        #
+        # THE GIMBAL'S PREV-ACTION IS NOT IN THE VECTOR, which is why the
+        # tail is exactly GIMBAL_OBS_N wide. It is a RATE COMMAND, and the
+        # tail already carries the ACHIEVED pan and tilt rates: where they
+        # agree the command is redundant, and where they differ - saturated
+        # against a stop, or rate-limited - the achieved rate is the honest
+        # one. CLAUDE.md 17.3 is the cost of preferring the command.
+        o[17:19] = self.prev_action[:N_DRIVE_ACT]
 
         o[O_RAY:O_VALID] = self.rays_n[:N_FAN]
         o[O_VALID:O_PREV] = self.valid[:N_FAN]
@@ -222,7 +358,10 @@ class TankPolicyV3:
         o[O_LOW:O_REAR] = self.low_n[:N_FAN]
         o[O_REAR:O_REAR_VALID] = self.rays_n[N_FAN:]
         o[O_REAR_VALID:O_REAR_LOW] = self.valid[N_FAN:]
-        o[O_REAR_LOW:OBS_DIM] = self.low_n[N_FAN:]
+        o[O_REAR_LOW:O_GIMBAL] = self.low_n[N_FAN:]
+        if S.GIMBAL_ENABLED:
+            # gimbal.obs_block, the SAME function sim/gimbal_sim.py ports.
+            o[O_GIMBAL:OBS_DIM] = GIM.obs_block(self.gimbal)
         return o
 
     # -- step ---------------------------------------------------------------
@@ -237,16 +376,30 @@ class TankPolicyV3:
     def decide(self, pose, waypoints, goal, v: float, w: float,
                is_final: bool = False,
                require_heading: bool = True,
-               dt: Optional[float] = None) -> Tuple[float, float]:
+               dt: Optional[float] = None,
+               stalled: bool = False,
+               gimbal_t: Optional[float] = None) -> Tuple[float, float]:
         """A POLICY decision (12.5 Hz): run the network, then one EMA tick.
-        Returns the filtered (v_cmd, w_cmd)."""
+        Returns the filtered (v_cmd, w_cmd); read `gimbal_target()` for the
+        gimbal half.
+
+        `stalled` is `stall_watch`'s own verdict and it feeds
+        `gimbal.regime_for` - the SAME mapping the simulator calls, on the
+        same condition, which is the whole reason that function exists. A
+        robot that switched to the SCAN sweep on a stall while the simulator
+        never did would be CLAUDE.md section 22 with a new sensor attached.
+        It is ignored when the policy aims."""
         obs = self.build_obs(pose, waypoints, goal, v, w, is_final,
                              require_heading)
         a = self.act(obs)
-        # v is asymmetric on purpose: reverse exists for extraction, not travel
+        # a[0], a[1] are the DRIVE columns and mean exactly what they always
+        # did; a[2], a[3] steer the gimbal, or are ignored in the scripted
+        # phase. v is asymmetric on purpose: reverse exists for extraction,
+        # not travel.
         self._v_target = float(a[0] * S.V_MAX if a[0] >= 0
                                else a[0] * abs(S.V_MIN))
         self._w_target = float(a[1] * S.W_MAX)
+        self._update_gimbal_target(a, gimbal_t, stalled)
         self.prev_action = a
         self._held = 0
         self._held_s = 0.0
@@ -289,7 +442,9 @@ class TankPolicyV3:
     def step(self, pose, waypoints, goal, v: float, w: float,
              is_final: bool = False,
              require_heading: bool = True,
-             dt: Optional[float] = None) -> Tuple[float, float]:
+             dt: Optional[float] = None,
+             stalled: bool = False,
+             gimbal_t: Optional[float] = None) -> Tuple[float, float]:
         """Call every body step and let the runtime decimate itself.
 
         WITHOUT `dt` this decimates by CALL COUNT, which is what it did
@@ -311,12 +466,12 @@ class TankPolicyV3:
         """
         if not hasattr(self, "_v_target"):
             return self.decide(pose, waypoints, goal, v, w, is_final,
-                               require_heading, dt)
+                               require_heading, dt, stalled, gimbal_t)
         due = (self._held_s >= S.POLICY_DT - 1e-9 if dt is not None
                else self._held >= S.POLICY_DECIM)
         if due:
             return self.decide(pose, waypoints, goal, v, w, is_final,
-                               require_heading, dt)
+                               require_heading, dt, stalled, gimbal_t)
         return self.tick(dt)
 
     def set_command(self, v: float, w: float) -> None:

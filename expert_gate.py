@@ -41,8 +41,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from sim import tank_spec_sim as S                    # noqa: E402
 from sim.tank_task import (CENTER_LEFT, CENTER_RIGHT,  # noqa: E402
-                           FWD_SECTORS, O_LOW, O_RAY, O_REAR, O_VALID,
-                           TankTask)
+                           FWD_SECTORS, N_ACT, N_DRIVE_ACT, O_LOW, O_RAY,
+                           O_REAR, O_VALID, TankTask)
 from sim.world_gen import N_LEVELS                    # noqa: E402
 
 
@@ -118,7 +118,40 @@ class PurePursuitExpert:
         settle = final & (d1 < self.STOP_D)
         v = torch.where(settle, torch.zeros_like(v), v)
         a_w = torch.where(settle, torch.zeros_like(a_w), a_w)
-        return torch.stack([v, a_w], dim=1)
+        # THE FULL ACTION WIDTH, N_ACT, not a two-element list.
+        #
+        # THIS SITE WAS INVISIBLE TO A GREP and that is worth recording: the
+        # other eight places that carry the action width write the number
+        # somewhere findable - `num_actions = 2`, `nn.Linear(64, 2)`,
+        # `torch.rand(n, 2)`, the slice `17:19` - while this one encoded it
+        # as the LENGTH OF A LIST and never wrote the number at all. Same
+        # class of invisibility as CLAUDE.md 27.6b, where a percent sign
+        # that looked like prose was actually a format spec and took
+        # `--help` down for a month.
+        #
+        # THE GIMBAL COLUMNS ARE ZERO, IN BOTH PHASES, AND THAT IS A
+        # DECISION. In the scripted phase the task ignores them, so zero is
+        # simply correct. In the LEARNED phase zero means HOLD and not
+        # "recentre" - `gimbal.action_to_target` integrates a RATE, so a = 0
+        # leaves the target where the gimbal already is - and the expert
+        # holds whatever bearing its episode started at.
+        #
+        # It could not do better without breaking the property this gate
+        # exists for. THE EXPERT READS ONLY THE OBSERVATION (CLAUDE.md 13.6,
+        # and the class docstring above), and the scripted sweep is a pure
+        # function of ELAPSED TIME, which is not in the observation and
+        # deliberately is not - the tail block carries where the camera IS,
+        # never what phase a clock is at. An expert that followed the sweep
+        # would have to be handed task state, and then a passing gate would
+        # no longer prove the observation is sufficient to drive on.
+        #
+        # SO THE GATE MEASURES DRIVING AND DELIBERATELY DOES NOT MEASURE
+        # AIMING. Its load-bearing number is the PATH RATIO - 0.86 to 0.94
+        # at every level across the last five tables - and that is a
+        # property of the waypoint stream, which the gimbal does not touch.
+        zero = torch.zeros_like(v)
+        cols = [v, a_w] + [zero] * (N_ACT - N_DRIVE_ACT)
+        return torch.stack(cols, dim=1)
 
 
 # ---------------------------------------------------------------------------

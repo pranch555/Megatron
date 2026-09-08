@@ -38,7 +38,7 @@ from tensordict import TensorDict
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from sim import tank_spec_sim as S               # noqa: E402
-from sim.tank_task import OBS_DIM, TankTask      # noqa: E402
+from sim.tank_task import N_ACT, OBS_DIM, TankTask  # noqa: E402
 from sim import world_gen                        # noqa: E402
 from sim.world_gen import N_LEVELS               # noqa: E402
 
@@ -57,7 +57,11 @@ class TankVecEnv:
                  freeze_curriculum: bool = False):
         self.device = torch.device(device)
         self.num_envs = int(num_envs)
-        self.num_actions = 2
+        # DERIVED. 2 with the gimbal off, 4 with it on, and rsl_rl sizes
+        # the actor's output layer and the action-noise vector from this, so
+        # a stale literal here would build a 2-output network for a 4-action
+        # task without a word.
+        self.num_actions = N_ACT
         self.max_episode_length = int(episode_steps)
         self.cfg = {
             "obs_dim": OBS_DIM,
@@ -164,6 +168,15 @@ class TankVecEnv:
         # train_v2 flags.
         log["Curriculum / room_min_m"] = float(world_gen.ROOM_MIN_M)
         log["Curriculum / room_max_m"] = float(world_gen.ROOM_MAX_M)
+        # THE GIMBAL MODE, for the identical reason max_level and the room
+        # size are here (CLAUDE.md 25.5): a run trained with the gimbal
+        # scripted and one trained with it learned produce checkpoints that
+        # are IDENTICAL FROM THE OUTSIDE - same OBS_DIM, same action width,
+        # same file name - and nothing else in the run folder would say
+        # which was which. Logged as the index into S.GIMBAL_MODES, because
+        # tensorboard takes scalars and not strings.
+        log["Curriculum / gimbal_mode"] = float(
+            S.GIMBAL_MODES.index(S.gimbal_mode()))
 
         done_idx = torch.nonzero(done, as_tuple=False).squeeze(-1)
         if done_idx.numel():

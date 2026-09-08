@@ -5,3 +5,14 @@
 # item 5 validates a retrained policy by replaying them through the sim.
 logs/*.jsonl filter=lfs diff=lfs merge=lfs -text
 logs/*.log   filter=lfs diff=lfs merge=lfs -text
+
+# The trained box detector, through LFS. 91 MB in two files: the .pt is the
+# irreplaceable artefact (re-exporting the .onnx is free, re-training the .pt
+# is 120 epochs over 29 merged datasets) and the .onnx is what the robot
+# actually loads.
+#
+# SCOPED TO THIS DIRECTORY ON PURPOSE, not a bare *.pt. There are 124
+# checkpoint .pt files already tracked as ordinary blobs under checkpoints/,
+# and a repo-wide pattern would try to convert every one of them.
+box_detector_out/*.onnx filter=lfs diff=lfs merge=lfs -text
+box_detector_out/*.pt   filter=lfs diff=lfs merge=lfs -text

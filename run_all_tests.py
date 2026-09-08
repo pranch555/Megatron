@@ -61,6 +61,9 @@ TESTS = [
     ("test_cloud_map.py",
      "the LiDAR cloud layer: voxels, the append-only wire, and that none of "
      "it can reach the policy", []),
+    ("test_self_mask.py",
+     "the self mask: the tank telling its own body from the room, and the "
+     "fifth fuse outcome", []),
     ("test_colour_fusion.py",
      "the colour point cloud: the frame chain, the OCCLUSION test, the "
      "Pi-to-Jetson wire and the DGX recording", []),
@@ -70,8 +73,44 @@ TESTS = [
     ("test_box_inspect.py",
      "box faces, the reachability predicate and the inspection tour - every "
      "REJECTION REASON pinned by name", []),
+    ("test_camera_channel.py",
+     "the CAMERA low channel must not report the floor - an EMPTY room "
+     "must give an EMPTY channel", []),
+    ("test_camera_parity.py",
+     "the sim's camera channel and the robot's, on one scene: exact where "
+     "it is one formula twice, bracketed where it is two sensors", []),
     ("test_box_dataset_merge.py",
      "Colab box-dataset merge: class filter, polygons, dedup, splits", []),
+    ("test_box_goal.py",
+     "a detection in PIXELS becomes a box in the ROOM: the letterbox round "
+     "trip, the depth MEDIAN, and the two-surface refusal", []),
+    ("test_box_mission.py",
+     "the mission loop end to end - a rendered room to a goto at the "
+     "STANDOFF, and the operator outranking it", []),
+    ("test_gimbal_driver.py",
+     "the gimbal DRIVER: the Waveshare serial protocol, and a write that is "
+     "checked against the servo's own reported position", []),
+    ("test_gimbal.py",
+     "the gimbal: one definition, two sweep regimes, and a servo that "
+     "reports what it DID rather than what it was told", []),
+    ("test_gimbal_node.py",
+     "the gimbal in the NODE: its own thread, so a wedged port cannot stall "
+     "the loop, and the angle matched to the SHUTTER", []),
+    ("test_camera_planner.py",
+     "camera evidence into the PLANNER's map: a PHANTOM gap opens and a "
+     "REAL wall does not", []),
+    ("test_gesture_vocab.py",
+     "hand signals: the geometric vocabulary, every NEAR MISS that must be "
+     "NONE, and the dwell that stops a one-frame flicker firing", []),
+    ("test_point_to_go.py",
+     "a pointed arm into a floor goal: the known answer, the elbow "
+     "cross-check, and every refusal by name", []),
+    ("test_gesture_mission.py",
+     "FOLLOW, SCAN_AND_STORE and POINT_TO_GO as GOAL SOURCES - the standoff "
+     "the tank never closes inside, and STOP from any state", []),
+    ("test_box_range_study.py",
+     "detection range OFFLINE on a recording: the two near limits, the "
+     "standoff, and the right to say NO VERDICT", []),
 ]
 
 

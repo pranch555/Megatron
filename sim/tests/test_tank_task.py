@@ -1904,6 +1904,342 @@ def test_vel_lag():
 
 
 # --------------------------------------------------------------------------
+# 15. the batched torch gimbal IS gimbal.py, to the last decimal
+# --------------------------------------------------------------------------
+
+def test_gimbal_parity():
+    print("\n15. sim/gimbal_sim.py's torch port agrees with gimbal.py exactly")
+    import numpy as _np
+    import gimbal as G
+    from sim import gimbal_sim as GS
+
+    # WHY THIS GROUP IS THE MOST IMPORTANT ONE IN THE FILE FOR THE GIMBAL.
+    # `gimbal.py` is scalar numpy and is what the Jetson runs; `gimbal_sim`
+    # is a torch port so 4096 environments do not pay 4096 python calls a
+    # body step. Two implementations of one quantity, one in training and
+    # one on the robot, is CLAUDE.md section 22 exactly - fifty observation
+    # dims that were a constant in training and a hazard field on the robot,
+    # two weeks lost. A shared docstring does not stop that. A numeric parity
+    # check does.
+    rng = _np.random.default_rng(7)
+    B = 400
+    reg = torch.tensor(rng.integers(0, 2, B), dtype=torch.long)
+
+    # -- FLOAT64: the FORMULAE. Any difference here is a ported line that
+    #    does not say the same thing, not round-off.
+    pan64 = torch.tensor(rng.uniform(-200, 200, B), dtype=torch.float64)
+    tilt64 = torch.tensor(rng.uniform(-90, 45, B), dtype=torch.float64)
+    tp64 = torch.tensor(rng.uniform(-200, 200, B), dtype=torch.float64)
+    tt64 = torch.tensor(rng.uniform(-90, 45, B), dtype=torch.float64)
+    ts64 = torch.tensor(rng.uniform(0, 60, B), dtype=torch.float64)
+    ap64 = torch.tensor(rng.uniform(-1.5, 1.5, B), dtype=torch.float64)
+    at64 = torch.tensor(rng.uniform(-1.5, 1.5, B), dtype=torch.float64)
+
+    sp, st = GS.sweep_angles(ts64, reg)
+    ref = _np.array([G.sweep_angles(float(ts64[i]), G.SweepRegime(int(reg[i])))
+                     for i in range(B)])
+    e_sweep = max(float(_np.abs(sp.numpy() - ref[:, 0]).max()),
+                  float(_np.abs(st.numpy() - ref[:, 1]).max()))
+    check("sweep_angles agrees in float64, BOTH regimes, over a full period",
+          e_sweep < 1e-9 and int((reg == 1).sum()) > 50,
+          f"worst {e_sweep:.3e} deg over {B} draws, "
+          f"{int((reg == 1).sum())} of them SCAN")
+
+    pn, tn, pr, tr = GS.step_towards(pan64, tilt64, tp64, tt64, 0.02)
+    r2 = [G.step_towards(G.GimbalState(float(pan64[i]), float(tilt64[i]), 0, 0),
+                         float(tp64[i]), float(tt64[i]), 0.02)
+          for i in range(B)]
+    e_step = max(
+        max(abs(float(pn[i]) - r2[i].pan_deg) for i in range(B)),
+        max(abs(float(tn[i]) - r2[i].tilt_deg) for i in range(B)),
+        max(abs(float(pr[i]) - r2[i].pan_rate_dps) for i in range(B)),
+        max(abs(float(tr[i]) - r2[i].tilt_rate_dps) for i in range(B)))
+    # The targets deliberately reach past both stops and past the rate limit,
+    # so the clamp and the rate limit are both exercised rather than skipped.
+    saturated = sum(1 for i in range(B)
+                    if abs(r2[i].pan_rate_dps) >= G.MAX_PAN_RATE_DPS - 1e-9)
+    check("step_towards agrees in float64, INCLUDING the achieved rates",
+          e_step < 1e-9 and saturated > B // 4,
+          f"worst {e_step:.3e}, {saturated}/{B} draws rate-limited")
+
+    gp, gt = GS.action_to_target(pan64, tilt64, ap64, at64)
+    r3 = [G.action_to_target(
+              G.GimbalState(float(pan64[i]), float(tilt64[i]), 0, 0),
+              float(ap64[i]), float(at64[i])) for i in range(B)]
+    e_act = max(max(abs(float(gp[i]) - r3[i][0]) for i in range(B)),
+                max(abs(float(gt[i]) - r3[i][1]) for i in range(B)))
+    check("action_to_target agrees in float64",
+          e_act < 1e-9, f"worst {e_act:.3e} deg")
+
+    ob = GS.obs_block(pan64.clamp(G.PAN_MIN_DEG, G.PAN_MAX_DEG),
+                      tilt64.clamp(G.TILT_MIN_DEG, G.TILT_MAX_DEG), pr, tr)
+    r4 = _np.array([G.obs_block(G.GimbalState(
+        float(pan64[i].clamp(G.PAN_MIN_DEG, G.PAN_MAX_DEG)),
+        float(tilt64[i].clamp(G.TILT_MIN_DEG, G.TILT_MAX_DEG)),
+        float(pr[i]), float(tr[i]))) for i in range(B)])
+    check(f"obs_block agrees in float64 on all {GS.GIMBAL_OBS_N} entries",
+          float(_np.abs(ob.numpy() - r4).max()) < 1e-9
+          and ob.shape[-1] == GS.GIMBAL_OBS_N,
+          f"worst {float(_np.abs(ob.numpy() - r4).max()):.3e}")
+
+    # -- FLOAT32: what the SIMULATOR actually carries. A different question
+    #    from the one above, and it needs its own number: the observation is
+    #    float32, so this is the error the policy really sees.
+    pan32 = torch.tensor(rng.uniform(G.PAN_MIN_DEG, G.PAN_MAX_DEG, B),
+                         dtype=torch.float32)
+    tilt32 = torch.tensor(rng.uniform(G.TILT_MIN_DEG, G.TILT_MAX_DEG, B),
+                          dtype=torch.float32)
+    tp32 = torch.tensor(rng.uniform(G.PAN_MIN_DEG, G.PAN_MAX_DEG, B),
+                        dtype=torch.float32)
+    tt32 = torch.tensor(rng.uniform(G.TILT_MIN_DEG, G.TILT_MAX_DEG, B),
+                        dtype=torch.float32)
+    pn, tn, _pr, _tr = GS.step_towards(pan32, tilt32, tp32, tt32, S.CONTROL_DT)
+    r5 = [G.step_towards(G.GimbalState(float(pan32[i]), float(tilt32[i]), 0, 0),
+                         float(tp32[i]), float(tt32[i]), S.CONTROL_DT)
+          for i in range(B)]
+    e32 = max(max(abs(float(pn[i]) - r5[i].pan_deg) for i in range(B)),
+              max(abs(float(tn[i]) - r5[i].tilt_deg) for i in range(B)))
+    # DERIVATION OF THE BOUND, so it can be CHECKED and not merely trusted
+    # (CLAUDE.md 13.6b). One float32 ulp at 180 deg is 180 * 2^-23 =
+    # 2.1e-5 deg; a clamp plus an add plus a clamp is a handful of those.
+    # Measured here: 6.1e-6 deg, i.e. sub-ulp. 1e-4 is that with room.
+    check("step_towards agrees in the float32 the simulator carries",
+          e32 < 1e-4,
+          f"worst {e32:.3e} deg, against one float32 ulp at 180 deg = "
+          f"{180 * 2 ** -23:.2e} deg")
+
+    # -- AND THE CLOCK MUST NOT BE FLOAT32. This is why gimbal_tick is an
+    #    integer: measured, not asserted from theory.
+    acc = _np.float32(0.0)
+    for _ in range(3000):
+        acc = _np.float32(acc + _np.float32(S.CONTROL_DT))
+    drift_deg = abs(float(acc) - 60.0) * G.MAX_PAN_RATE_DPS
+    check("a float32 sweep clock would drift a VISIBLE amount, so the task "
+          "counts integer ticks instead",
+          drift_deg > 0.1 and isinstance(TankTask(1, n_cells=NC).gimbal_tick,
+                                         torch.Tensor),
+          f"3000 x CONTROL_DT in float32 = {float(acc):.6f} s, "
+          f"{drift_deg:.3f} deg of sweep by the end of one episode")
+
+
+# --------------------------------------------------------------------------
+# 16-18. the two gimbal phases. These RELOAD the task module, so they run
+#        last and put it back the way they found it.
+# --------------------------------------------------------------------------
+
+def _fresh(mode, envs=4, seed=3, level=2, cells=NC):
+    """A task in `mode`, reset and ready. Returns (module, task, level)."""
+    TT = S._reload_for_tests(mode)
+    torch.manual_seed(seed)
+    t = TT.TankTask(envs, n_cells=cells, seed=seed)
+    lv = torch.full((envs,), level, dtype=torch.long)
+    t.reset_idx(torch.arange(envs), level=lv)
+    return TT, t, lv
+
+
+def _roll(TT, t, gimbal_val, steps=12, seed=11):
+    """Drive a FIXED pseudo-random drive action and a CONSTANT gimbal action,
+    and return the trajectory plus the gimbal angles."""
+    g = torch.Generator().manual_seed(seed)
+    xs = []
+    for _ in range(steps):
+        a = torch.zeros(t.n, TT.N_ACT)
+        a[:, :TT.N_DRIVE_ACT] = torch.rand(t.n, TT.N_DRIVE_ACT,
+                                           generator=g) * 2 - 1
+        if TT.N_ACT > TT.N_DRIVE_ACT:
+            a[:, TT.N_DRIVE_ACT:] = gimbal_val
+        t.step(a)
+        xs.append((t.dyn.x.clone(), t.dyn.y.clone(), t.dyn.yaw.clone()))
+    return xs, t.gimbal_pan.clone(), t.gimbal_tilt.clone()
+
+
+def test_gimbal_phases():
+    print("\n16. the mode switch actually switches: phase A IGNORES the "
+          "gimbal actions, phase B does not")
+
+    TT, t, _ = _fresh("off")
+    check("GIMBAL off: OBS_DIM is 258 and there are 2 actions",
+          TT.OBS_DIM == 258 and TT.N_ACT == 2
+          and t.observations().shape[1] == 258,
+          f"OBS_DIM {TT.OBS_DIM}, N_ACT {TT.N_ACT}")
+    check("and the LOW block is still exactly ones - the camera writes "
+          "nothing and neither does the LiDAR",
+          bool((t.low == 1.0).all()) and t._lidar_low() is None
+          if S.GIMBAL_ENABLED else bool((t.low == 1.0).all()),
+          f"low min {float(t.low.min()):.4f}")
+
+    TT, t, _ = _fresh("scripted")
+    check("GIMBAL scripted: OBS_DIM is 258 + GIMBAL_OBS_N and there are 4 "
+          "actions",
+          TT.OBS_DIM == 258 + TT.GS.GIMBAL_OBS_N and TT.N_ACT == 4
+          and t.observations().shape[1] == TT.OBS_DIM,
+          f"OBS_DIM {TT.OBS_DIM}, N_ACT {TT.N_ACT}")
+
+    # THE TEST THAT PROVES THE SWITCH SWITCHES. Same seed, same drive
+    # actions, two DIFFERENT gimbal action values. In phase A the task must
+    # not read them at all, so the trajectory AND the gimbal angles must be
+    # byte-identical; a task that quietly used them would differ here.
+    TT, t1, _ = _fresh("scripted")
+    xs1, p1, t1a = _roll(TT, t1, +1.0)
+    TT, t2, _ = _fresh("scripted")
+    xs2, p2, t2a = _roll(TT, t2, -1.0)
+    same_traj = all(bool(torch.equal(a, b))
+                    for u, v in zip(xs1, xs2) for a, b in zip(u, v))
+    check("phase A: gimbal actions +1 and -1 give a BYTE-IDENTICAL "
+          "trajectory and identical gimbal angles",
+          same_traj and torch.equal(p1, p2) and torch.equal(t1a, t2a),
+          f"pan spread {float((p1 - p2).abs().max()):.3e} deg")
+    check("and the scripted sweep really did MOVE the gimbal, so the "
+          "identity above is not two frozen cameras",
+          float(p1.abs().max()) > 1.0 or float((p1 - p1[0]).abs().max()) > 1.0,
+          f"pan {[round(float(v), 1) for v in p1.tolist()]}")
+
+    TT, t3, _ = _fresh("learned")
+    xs3, p3, t3a = _roll(TT, t3, +1.0)
+    TT, t4, _ = _fresh("learned")
+    xs4, p4, t4a = _roll(TT, t4, -1.0)
+    check("phase B: the SAME two values now give DIFFERENT gimbal angles",
+          float((p3 - p4).abs().max()) > 1.0,
+          f"pan differs by up to {float((p3 - p4).abs().max()):.1f} deg, "
+          f"tilt by {float((t3a - t4a).abs().max()):.1f} deg")
+    # and +1 must drive pan the LEFT-POSITIVE way gimbal.py names, not merely
+    # somewhere different - CLAUDE.md 14.1, a frame is not tested by a
+    # difference.
+    check("and +1 pans LEFT (positive) while -1 pans RIGHT, the sense "
+          "gimbal.py's docstring names",
+          bool((p3 > p4).all()),
+          f"a=+1 -> {float(p3.mean()):.1f} deg, a=-1 -> {float(p4.mean()):.1f}")
+
+
+def test_look_potential():
+    print("\n17. the LOOKING term is potential-based, and Phi is ZERO at "
+          "terminal states")
+
+    TT, t, lv = _fresh("scripted", envs=4)
+    a = torch.zeros(4, TT.N_ACT)
+    _o, _r, _d, info = t.step(a)
+    check("phase A: the term is PRESENT and reads exactly 0.0 - the policy "
+          "cannot influence a scripted sweep, so paying for it would be "
+          "variance in the advantage estimate and no signal",
+          "look" in info["terms"]
+          and float(info["terms"]["look"].abs().max()) == 0.0)
+
+    TT, t, lv = _fresh("learned", envs=8, seed=5)
+    got = []
+    for _ in range(20):
+        _o, _r, _d, info = t.step(torch.rand(8, TT.N_ACT) * 2 - 1)
+        got.append(float(info["terms"]["look"].abs().max()))
+    check("phase B: the term is LIVE",
+          max(got) > 0.0, f"largest |look| over 20 steps {max(got):.4f}")
+
+    # PHI MUST BE ZERO AT TERMINAL STATES. It is the one condition Ng,
+    # Harada and Russell (1999) actually requires, and the easiest to lose.
+    # Force a termination and check the payout is exactly -Phi(s), i.e.
+    # +prev_unseen * W_LOOK, rather than the running difference.
+    TT, t, lv = _fresh("learned", envs=4, seed=9)
+    t.steps[:] = t.episode_steps          # every env times out on this step
+    prev = t.prev_unseen.clone()
+    _o, _r, done, info = t.step(torch.zeros(4, TT.N_ACT))
+    want = S.W_LOOK * prev
+    check("Phi(terminal) = 0: the terminal step pays exactly -Phi(s), so an "
+          "episode's total shaping is the constant -Phi(s_0)",
+          bool(done.all())
+          and float((info["terms"]["look"] - want).abs().max()) < 1e-3,
+          f"paid {float(info['terms']['look'][0]):.4f}, "
+          f"-Phi(s) = {float(want[0]):.4f}")
+
+    # AND IT CANNOT BE FARMED. `cam_observed` is cumulative and never falls,
+    # so looking away and back pays nothing the second time - which is the
+    # property CLAUDE.md 16.13's rejected asymmetric-progress term did not
+    # have (+10/m out and -5/m back nets +5 per cycle, forever).
+    TT, t, lv = _fresh("learned", envs=4, seed=13)
+    t.dyn.v[:] = 0.0
+    t.dyn.w[:] = 0.0
+    first, second = 0.0, 0.0
+    for k in range(40):
+        # pan hard one way, then hard back: a closed loop in gimbal space
+        val = 1.0 if (k // 10) % 2 == 0 else -1.0
+        a = torch.zeros(4, TT.N_ACT)
+        a[:, TT.N_DRIVE_ACT] = val
+        _o, _r, _d, info = t.step(a)
+        m = float(info["terms"]["look"].mean())
+        if k < 20:
+            first += m
+        else:
+            second += m
+    check("a closed loop in gimbal space pays LESS the second time round - "
+          "the potential is cumulative, so re-looking is not re-paid",
+          second < first * 0.6,
+          f"first sweep out-and-back {first:.4f}, second {second:.4f}")
+
+
+def test_priced_action_dims():
+    print("\n18. action_rate and action_oob are charged over the RIGHT "
+          "action columns in each phase")
+
+    for mode, want in (("scripted", 2), ("learned", 4)):
+        TT, t, _ = _fresh(mode, envs=4, seed=21)
+        check(f"{mode}: PRICED_ACT covers {want} of {TT.N_ACT} columns",
+              TT.PRICED_ACT == slice(0, want),
+              f"{TT.PRICED_ACT}")
+
+        # BEHAVIOURAL, not a slice comparison: hold the drive columns fixed,
+        # move ONLY the gimbal columns, and see whether the two terms move.
+        base = torch.zeros(4, TT.N_ACT)
+        t.prev_action[:] = 0.0
+        _o, _r, _d, i0 = t.step(base)
+        t2 = _fresh(mode, envs=4, seed=21)[1]
+        t2.prev_action[:] = 0.0
+        big = torch.zeros(4, TT.N_ACT)
+        big[:, TT.N_DRIVE_ACT:] = 3.0        # jittery AND far out of the box
+        _o, _r, _d, i1 = t2.step(big)
+        d_rate = float((i1["terms"]["action_rate"]
+                        - i0["terms"]["action_rate"]).abs().max())
+        d_oob = float((i1["terms"]["action_oob"]
+                       - i0["terms"]["action_oob"]).abs().max())
+        if mode == "scripted":
+            check("phase A: moving the gimbal columns changes NEITHER term - "
+                  "the task ignores them, so pricing them would charge for "
+                  "garbage the policy is not using",
+                  d_rate < 1e-9 and d_oob < 1e-9,
+                  f"action_rate moved {d_rate:.2e}, action_oob {d_oob:.2e}")
+        else:
+            check("phase B: moving them changes BOTH - they drive a real "
+                  "servo now",
+                  d_rate > 1e-6 and d_oob > 1e-6,
+                  f"action_rate moved {d_rate:.4f}, action_oob {d_oob:.4f}")
+
+    # THE TILT BOUNDARY. gimbal.TILT_MIN_DEG is -65 while camera_sim's
+    # tangent-form FOV test is undefined past |tilt| + vfov_half = 90 deg, so
+    # tank_task masks those envs out of the fold. That is only safe if the
+    # camera sees nothing low there anyway - otherwise the mask would be a
+    # step in the observation. Measured rather than argued.
+    TT, t, _ = _fresh("learned", envs=8, seed=31)
+    lo_by_tilt = []
+    for tilt in (-64.0, -58.0, -50.0, -40.0, 0.0, 20.0):
+        t.gimbal_tilt[:] = tilt
+        t.gimbal_pan[:] = 0.0
+        t.cam.prime_pose_ring(torch.arange(8), t.dyn.x, t.dyn.y, t.dyn.yaw,
+                              t.gimbal_pan, t.gimbal_tilt)
+        t.grid.low_grid[:] = 0.0
+        for _ in range(6):
+            t.cam.fold(t.grid, TT.to_sensor(t.world.height), t.world.band_lo,
+                       env_mask=t._camera_modelled())
+        lo_by_tilt.append(float((t.grid.low_grid > 0).float().sum()))
+    modelled = lo_by_tilt[2:]      # -50 and shallower are inside the model
+    check("the camera sees nothing LOW while tilted steeply UP, on BOTH "
+          "sides of the modelled boundary - so masking the unmodelled "
+          "envs out is not a step in the observation",
+          lo_by_tilt[0] == 0.0 and lo_by_tilt[1] == 0.0
+          and lo_by_tilt[2] == 0.0 and max(modelled) > 0.0,
+          f"low cells by tilt {lo_by_tilt} for "
+          f"(-64, -58, -50, -40, 0, +20) deg; the first two are OUTSIDE the "
+          f"model and masked, the third is INSIDE it and still sees nothing")
+
+    S._reload_for_tests("off")      # leave the module as we found it
+
+
+# --------------------------------------------------------------------------
 
 def main():
     print("=" * 74)
@@ -1924,6 +2260,10 @@ def main():
     test_stiction()
     test_yaw_smoothness()
     test_vel_lag()
+    test_gimbal_parity()
+    test_gimbal_phases()
+    test_look_potential()
+    test_priced_action_dims()
     print("\n" + "=" * 74)
     if FAILED:
         print(f"FAILED: {len(FAILED)} check(s)")

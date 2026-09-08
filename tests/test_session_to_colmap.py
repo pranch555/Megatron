@@ -1501,6 +1501,249 @@ def test_scale_check():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def test_pose_lead():
+    """The pose belonging to a frame is the one at `shutter + FAST-LIO lag`.
+
+    HANDOFF_ROOMS.md 2 item 1, +0.69 dB. The live colour path deliberately
+    uses the RAW pose and is right to (CLAUDE.md 27.3): it colours geometry
+    registered at the same stale pose, so the two errors cancel. A
+    reconstruction has the opposite requirement - the images must agree with
+    EACH OTHER - and there the error does not cancel, because it scales with
+    the speed at that instant.
+    """
+    print("\n15. THE POSE LEAD")
+    V, LEAD, HZ = 0.30, 0.25, 40.0
+    root = tempfile.mkdtemp(prefix="lead-")
+    try:
+        with open(os.path.join(root, "poses.jsonl"), "w") as f:
+            for k in range(200):
+                t = k / HZ
+                f.write(json.dumps({"t": round(t, 6),
+                                    "p": [V * t, 0.0, 0.0],
+                                    "q": [0.0, 0.0, 0.0, 1.0]}) + "\n")
+        tr = S2C.load_pose_track(root)
+        check("a session with `poses.jsonl` loads a track",
+              tr is not None and len(tr) == 200, f"{len(tr)} samples")
+
+        a = tr.at(2.0, 0.25)
+        b = tr.at(2.0 + LEAD, 0.25)
+        moved = b[0] - a[0]
+        check("and the pose at shutter + lead is displaced by exactly "
+              "v * lead - the correction is a LOOKUP, not an extrapolation",
+              abs(moved - V * LEAD) < 1e-9,
+              f"{moved:.6f} m against v*lead = {V * LEAD:.6f}")
+
+        check("past either end of the track it returns None rather than "
+              "extrapolating, which is CLAUDE.md 20.4's boundary rule",
+              tr.at(tr.span[1] + 0.01, 0.25) is None
+              and tr.at(tr.span[0] - 0.01, 0.25) is None)
+
+        # a hole wider than the gate
+        with open(os.path.join(root, "poses.jsonl"), "w") as f:
+            for t in (0.0, 0.025, 0.050, 0.700, 0.725):
+                f.write(json.dumps({"t": t, "p": [V * t, 0.0, 0.0],
+                                    "q": [0.0, 0.0, 0.0, 1.0]}) + "\n")
+        tr2 = S2C.load_pose_track(root)
+        check("a hole wider than the gate refuses rather than interpolating "
+              "across it", tr2.at(0.375, 0.25) is None)
+        check("and a good stretch of the same track still resolves",
+              tr2.at(0.030, 0.25) is not None)
+
+        # THE SIGN FLIP. q and -q are the same rotation; lerping across one
+        # takes the short way round the WRONG side of the sphere.
+        qa = np.array([0.0, 0.0, math.sin(0.05), math.cos(0.05)])
+        tr3 = S2C.PoseTrack(np.array([0.0, 0.025]), np.zeros((2, 3)),
+                          np.stack([qa, -qa]))
+        got = tr3.at(0.0125, 0.25)
+        ang = 2 * math.degrees(math.acos(
+            min(1.0, abs(float(np.dot(got[3:], qa))))))
+        check("two neighbours straddling a quaternion sign flip interpolate "
+              "to the SAME rotation, not to the long way round",
+              ang < 1e-9, f"{ang:.2e} deg off; unaligned would be ~5.7")
+
+        check("a session with no `poses.jsonl` loads no track, which is not "
+              "an error - it is every session recorded before "
+              "SESSION_VERSION 2",
+              S2C.load_pose_track(tempfile.mkdtemp(prefix="notrack-")) is None)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+    # -- through the REAL converter -----------------------------------------
+    # The lead must be applied AFTER the pose_xy_yaw agreement check, or it
+    # fires on every frame: a led pose is a DIFFERENT instant and legitimately
+    # disagrees with the shutter pose by the motion over the lead.
+    root = tempfile.mkdtemp(prefix="leadconv-")
+    try:
+        sess = os.path.join(root, "s")
+        build_session(sess)
+        rows = [json.loads(x) for x in
+                open(os.path.join(sess, "frames.jsonl"))]
+        # a track that simply repeats each frame's own pose at 40 Hz, so the
+        # lead resolves and the placement is unchanged - which isolates the
+        # PLUMBING from the correction
+        with open(os.path.join(sess, "poses.jsonl"), "w") as f:
+            for r in rows:
+                t0 = float(r["t_node_s"])
+                for k in range(-20, 21):
+                    f.write(json.dumps(
+                        {"t": round(t0 + k * 0.025, 6),
+                         "p": list(r["pose6_levelled"][:3]),
+                         "q": list(r["pose6_levelled"][3:])}) + "\n")
+        rep = S2C.convert(sess, os.path.join(root, "out"), images="none",
+                        self_check=False, quiet=True)
+        check("a conversion with a track and a lead does not trip the "
+              "pose_xy_yaw agreement check - the lead is applied AFTER it",
+              rep["refused"].get("pose_disagree", 0) == 0
+              and rep["images"] == len(rows),
+              f"placed {rep['images']} of {len(rows)}, refused "
+              f"{rep['refused']}")
+        check("and it reports how many frames actually got the correction "
+              "rather than leaving it to be assumed (CLAUDE.md 17.3)",
+              rep["agree"].get("pose_lead_used", 0) == len(rows),
+              f"led {rep['agree'].get('pose_lead_used')} of {len(rows)}")
+
+        rep0 = S2C.convert(sess, os.path.join(root, "out0"), images="none",
+                         self_check=False, quiet=True, pose_lead_s=0.0)
+        check("--pose-lead 0 disables it entirely, so the old behaviour is "
+              "one flag away", rep0["agree"].get("pose_lead_used", 0) == 0)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_distortion():
+    """Lens distortion, decided from the SESSION'S OWN coefficients.
+
+    Two files in this tree asserted opposite facts about whether the D455
+    colour stream is rectified. `distortion_of` reads what the camera
+    reported instead, which is on every frame.
+    """
+    print("\n16. LENS DISTORTION")
+    C = [-0.0554, 0.0653, 0.00042, -0.00095, -0.0206]   # D455 magnitudes
+    I = Intrinsics(width=848, height=480, fx=424.0, fy=424.0,
+                   ppx=423.5, ppy=239.5)
+
+    check("all-zero coefficients are NOT distortion, so a genuinely "
+          "rectified stream is left alone", not S2C.has_distortion([0.0] * 5))
+    check("and real ones are", S2C.has_distortion(C))
+    check("a stray 1e-12 is not, because librealsense reports exact 0.0 for "
+          "a rectified stream and the real values are 1e-2",
+          not S2C.has_distortion([1e-12] * 5))
+
+    u = S2C.Undistorter(I, C)
+    check("the focal scale is SOLVED and GROWS, cropping the field - "
+          "shrinking it is the wrong direction and was the first version's "
+          "bug", u.fscale > 1.0, f"fscale {u.fscale:.5f}")
+
+    inside = ((u.map_x >= 0) & (u.map_x <= I.width - 1) &
+              (u.map_y >= 0) & (u.map_y <= I.height - 1))
+    check("every output pixel has a real source inside the sensor, which is "
+          "what the scale is solved for", bool(inside.all()),
+          f"{100 * inside.mean():.4f}%")
+
+    sx, sy, _r, _a, _b = S2C.undistort_map(I.width, I.height, I.fx, I.fy,
+                                         I.ppx, I.ppy, C, 1.0)
+    bad = float(((sx < 0) | (sx > I.width - 1) |
+                 (sy < 0) | (sy > I.height - 1)).mean())
+    check("and at no crop at all some pixels have NO source, so the solve is "
+          "doing work rather than confirming 1.0", bad > 0.0,
+          f"{100 * bad:.3f}% unsourced at fscale 1.000")
+
+    # THE INDEPENDENT CHECK, from the stored maps only - not from the
+    # iteration that built them. INVERSE_BROWN_CONRADY takes a DISTORTED
+    # normalised pixel to the UNDISTORTED ray, so every output pixel must
+    # source a pixel whose ray is that output pixel's ray.
+    def to_ray(x, y, c):
+        r2 = x * x + y * y
+        f = 1 + c[0] * r2 + c[1] * r2 ** 2 + c[4] * r2 ** 3
+        return (x * f + 2 * c[2] * x * y + c[3] * (r2 + 2 * x * x),
+                y * f + 2 * c[3] * x * y + c[2] * (r2 + 2 * y * y))
+
+    vv, uu = np.meshgrid(np.arange(I.height, dtype=np.float64),
+                         np.arange(I.width, dtype=np.float64), indexing="ij")
+    gx, gy = to_ray((u.map_x - I.ppx) / I.fx, (u.map_y - I.ppy) / I.fy, C)
+    err = float(np.hypot(gx - (uu - u.intr.ppx) / u.intr.fx,
+                         gy - (vv - u.intr.ppy) / u.intr.fy).max() * u.intr.fx)
+    # 1e-3 px, not 1e-6: the maps are stored float32 for cv2.remap and one
+    # ULP at a pixel value of 848 is 6.1e-5 px. Asserting tighter than the
+    # storage would be a test that fails on arithmetic, not on a defect.
+    check("every output pixel sources the ray it should, checked against the "
+          "distortion model from the STORED MAPS rather than from the "
+          "iteration that built them", err < 1e-3, f"worst {err:.2e} px")
+
+    # THE PORT, AGAINST THE MEASUREMENT IT CAME FROM. These are the REAL
+    # device-reported intrinsics and coefficients from the 2026-09-05 session
+    # (capture_study/frames.jsonl, 277 frames, 1280x800), and
+    # capture_study/undistort.py measured the pinhole error on them at mean
+    # 4.63 px, max 9.64 px, 49% of the frame beyond 5 px - the figure the
+    # +0.35 dB was earned against. Reproducing it is what says this port is
+    # the same computation and not merely a plausible one.
+    _RI = Intrinsics(width=1280, height=800, fx=643.3673095703125,
+                     fy=641.6324462890625, ppx=646.8616943359375,
+                     ppy=406.3028259277344)
+    _RC = [-0.053404632955789566, 0.06208789348602295,
+           -0.0009977505542337894, 0.0007692160434089601,
+           -0.019927959889173508]
+    _ru = S2C.Undistorter(_RI, _RC)
+    _rmean, _rmax = _ru.displacement_px()
+    check("on the REAL session's own intrinsics it reproduces "
+          "capture_study's measured pinhole error, which is what says this "
+          "is the same computation and not just a plausible one",
+          abs(_rmean - 4.63) < 0.15 and abs(_rmax - 9.64) < 0.35,
+          f"mine mean {_rmean:.2f} max {_rmax:.2f} px, "
+          f"capture_study 4.63 / 9.64")
+
+    # AND THE TWO DISPLACEMENTS ARE NOT THE SAME NUMBER. CLAUDE.md 25.6: two
+    # figures are not comparable because they share a name. The defect is
+    # measured at no crop; the remap moves pixels less, because the focal
+    # crop pulls outward and cancels part of the barrel pull. Reporting the
+    # second against a documented 4.63 would read as a broken port.
+    _smean, _smax = _ru.remap_shift_px()
+    check("and the DEFECT and the REMAP SHIFT are reported separately, "
+          "because the focal crop makes them differ by about 2x",
+          _smean < 0.65 * _rmean,
+          f"defect {_rmean:.2f} px mean, remap shift {_smean:.2f} px")
+
+    mean_px, max_px = u.displacement_px()
+    check("the displacement it removes is REPORTED, because that is the "
+          "error being corrected", mean_px > 0.5 and max_px > 3.0,
+          f"mean {mean_px:.2f} px, max {max_px:.2f} px")
+    check("the undistorted camera keeps its size and principal point and "
+          "only the focal moves",
+          (u.intr.width, u.intr.height) == (I.width, I.height)
+          and u.intr.ppx == I.ppx and u.intr.fx > I.fx,
+          f"fx {I.fx:.2f} -> {u.intr.fx:.2f}")
+
+    z = S2C.Undistorter(I, [0.0] * 5)
+    check("a zero-coefficient camera is an EXACT identity, so a pinhole "
+          "stream is never silently resampled",
+          z.displacement_px()[1] < 1e-9, f"{z.displacement_px()[1]:.2e} px")
+
+    rng = np.random.default_rng(3)
+    z16 = rng.integers(0, 4000, (I.height, I.width)).astype(np.uint16)
+    zo = u.apply_depth(z16)
+    check("depth remaps NEAREST, so nothing is invented across a silhouette "
+          "and invalid zeros stay zero",
+          zo.dtype == np.uint16
+          and set(np.unique(zo)).issubset(set(np.unique(z16))))
+
+    # a session that changes intrinsics mid-way is refused, not averaged
+    rows = [{"intrinsics": {"model": "d", "coeffs": C}},
+            {"intrinsics": {"model": "d", "coeffs": C}}]
+    m, c = S2C.distortion_of({}, rows)
+    check("the coefficients are read off the SESSION rather than asserted "
+          "about the camera model", c == C and m == "d")
+    rows[1]["intrinsics"]["coeffs"] = [0.0] * 5
+    try:
+        S2C.distortion_of({}, rows)
+        refused = ""
+    except S2C.SessionError as e:
+        refused = str(e)
+    check("and a session whose intrinsics CHANGE mid-way is refused rather "
+          "than converted on the first frame's values - the intrinsics ride "
+          "every frame precisely so this is visible",
+          "change mid-session" in refused, refused[:70] or "NOT refused")
+
+
 def main():
     print("=" * 74)
     print("SESSION -> COLMAP: the pose chain and the world-to-camera "
@@ -1519,6 +1762,8 @@ def main():
     test_trainer_contract()
     test_roll()
     test_scale_check()
+    test_pose_lead()
+    test_distortion()
     print("\n" + "=" * 74)
     bad = results.count(False)
     print(f"{len(results)} checks, {bad} failed"

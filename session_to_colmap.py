@@ -264,6 +264,140 @@ def load_session(root: str) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     return meta, rows
 
 
+# FAST-LIO's own INTERNAL lag - how stale its published pose is - and the
+# reason a reconstruction must not use the pose the live path used.
+#
+# A pose stamped T describes where the robot was at T - lag. The live colour
+# path wants exactly that, because it colours geometry registered at the same
+# stale pose and the two errors cancel (CLAUDE.md 27.3). A reconstruction has
+# the opposite requirement: the images must agree with EACH OTHER, and the
+# error does not cancel because it scales with the speed at that instant. So
+# the pose belonging to a frame shuttered at `t` is the one published at
+# `t + lag`, and that is a lookup FORWARD, which is why it needs the pose
+# track rather than the sample the recorder resolved.
+#
+# 0.25 s is the value HANDOFF_ROOMS.md 2 measured at, +0.69 dB on a real
+# reconstruction (`capture_study/results_table.txt`, cs_base 20.33 ->
+# cs_lead25 21.02). It agrees with `control_node_v3.POSE_LEAD_S` = 0.24,
+# which is the same quantity read off the driving stack, and `verify_fixlists`
+# pins the two together rather than letting them drift.
+#
+# THE OTHER MEASUREMENTS OF THIS QUANTITY DISAGREE, and the spread is honest
+# rather than hidden: 126 ms (CLAUDE.md 23.4, six segments), 160 ms
+# (driftwatch, interior minimum), 204 ms (capture_study pose refinement),
+# 254 ms (CLAUDE.md 21.3). Getting it wrong costs some of the gain and cannot
+# invert it - the correction is monotone in the lag over this range - so this
+# is a knob with a measured setting, not a constant that has to be exact.
+# Re-derive it with `capture_study/eval_lead.py`, which sweeps -0.10 to 0.40.
+DEFAULT_POSE_LEAD_S = 0.25
+
+
+class PoseTrack:
+    """The 6 DOF pose stream from `poses.jsonl`, interpolable at any instant.
+
+    WHY THIS RATHER THAN THE PER-FRAME SAMPLE. `frames.jsonl` carries the pose
+    the recorder RESOLVED for each frame, at the shutter. That is the right
+    record of what the live path did and it is the wrong input for a
+    reconstruction, which needs the pose at `shutter + lag` - an instant the
+    per-frame samples only bracket by accident. HANDOFF_ROOMS.md 2 records the
+    +0.69 dB as a LOWER BOUND for exactly this reason: the measurement had to
+    interpolate across 0.85 s gaps between frames. At the 40 Hz this reads,
+    the gaps are 25 ms.
+
+    Interpolation follows `camera_client.Pose6Buffer.at` deliberately, so the
+    offline pass and the live path cannot disagree about what a pose BETWEEN
+    two samples is: position lerps, orientation lerps as a quaternion with the
+    neighbours' SIGNS ALIGNED FIRST, and a gap wider than the limit refuses
+    rather than returning a nearest neighbour. q and -q are the same rotation,
+    so two consecutive FAST-LIO samples can straddle a sign flip and lerping
+    across one takes the short way round the wrong side of the sphere.
+    """
+
+    def __init__(self, t: np.ndarray, p: np.ndarray, q: np.ndarray):
+        self.t = np.asarray(t, dtype=np.float64)
+        self.p = np.asarray(p, dtype=np.float64)
+        self.q = np.asarray(q, dtype=np.float64)
+        if self.t.size and np.any(np.diff(self.t) < 0.0):
+            order = np.argsort(self.t, kind="stable")
+            self.t, self.p, self.q = self.t[order], self.p[order], self.q[order]
+
+    def __len__(self) -> int:
+        return int(self.t.size)
+
+    @property
+    def span(self) -> Tuple[float, float]:
+        if not len(self):
+            return (0.0, 0.0)
+        return (float(self.t[0]), float(self.t[-1]))
+
+    def at(self, t: float, max_gap_s: float) -> Optional[List[float]]:
+        """(x, y, z, qx, qy, qz, qw) at `t`, or None."""
+        n = len(self)
+        if n < 2 or t < self.t[0] or t > self.t[-1]:
+            return None
+        j = int(np.searchsorted(self.t, t))
+        if j == 0:
+            j = 1
+        i0, i1 = j - 1, j
+        t0, t1 = float(self.t[i0]), float(self.t[i1])
+        if (t1 - t0) > max_gap_s:
+            return None
+        a = 0.0 if t1 <= t0 else (t - t0) / (t1 - t0)
+        pos = self.p[i0] + (self.p[i1] - self.p[i0]) * a
+        q0, q1 = self.q[i0], self.q[i1]
+        if float(np.dot(q0, q1)) < 0.0:
+            q1 = -q1
+        q = q0 + (q1 - q0) * a
+        nq = float(np.linalg.norm(q))
+        if nq <= 0.0:
+            return None
+        q = q / nq
+        return [float(pos[0]), float(pos[1]), float(pos[2]),
+                float(q[0]), float(q[1]), float(q[2]), float(q[3])]
+
+
+def load_pose_track(root: str) -> Optional[PoseTrack]:
+    """`poses.jsonl` if the session has one, else None.
+
+    None is a session recorded before `SESSION_VERSION` 2 and is not an
+    error - it is why `pose_frames` falls back to the per-frame sample and
+    says so, rather than refusing a session that converted fine yesterday.
+    """
+    path = os.path.join(root, "poses.jsonl")
+    if not os.path.isfile(path):
+        return None
+    ts: List[float] = []
+    ps: List[List[float]] = []
+    qs: List[List[float]] = []
+    with open(path, "r", encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    for n, line in enumerate(lines, 1):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as e:
+            # Same rule as frames.jsonl: a truncated LAST line is a crash and
+            # everything before it is good; anywhere else the file cannot be
+            # trusted. `write_poses` buffers rather than flushing per row, so
+            # a partial tail here is the ordinary shape of a hard kill.
+            if n == len(lines):
+                print(f"[session] poses.jsonl line {n} is truncated. Using "
+                      f"the {len(ts)} complete rows before it.")
+                break
+            raise SessionError(f"poses.jsonl line {n}: {e}") from None
+        try:
+            ts.append(float(row["t"]))
+            ps.append([float(v) for v in row["p"]])
+            qs.append([float(v) for v in row["q"]])
+        except (KeyError, TypeError, ValueError) as e:
+            raise SessionError(f"poses.jsonl line {n}: {e}") from None
+    if len(ts) < 2:
+        return None
+    return PoseTrack(np.array(ts), np.array(ps), np.array(qs))
+
+
 class Geometry:
     """The robot geometry a session was RECORDED with, and where each number
     came from.
@@ -551,7 +685,7 @@ class PosedFrame:
     """One converted row: everything `images.txt` needs and the pixels' path."""
 
     __slots__ = ("index", "name", "colour_path", "depth_path", "intr",
-                 "depth_scale", "r_wc", "t_wc", "row")
+                 "depth_scale", "r_wc", "t_wc", "row", "undist")
 
     def __init__(self, index, name, colour_path, depth_path, intr,
                  depth_scale, r_wc, t_wc, row):
@@ -564,6 +698,34 @@ class PosedFrame:
         self.r_wc = r_wc
         self.t_wc = t_wc
         self.row = row
+        # Set by `convert` when the session's own coefficients say the stream
+        # is not a pinhole. EVERY reader of these pixels goes through
+        # `read_colour`/`read_depth`, so `intr` and the pixels can never
+        # disagree about which camera they describe - which they would the
+        # moment one consumer read the file directly.
+        self.undist = None
+
+    def read_colour(self) -> np.ndarray:
+        """The colour image as BGR, undistorted if this frame is."""
+        with open(self.colour_path, "rb") as f:
+            bgr = CL.decode_colour(f.read())
+        return bgr if self.undist is None else self.undist.apply(bgr)
+
+    def read_depth(self) -> Optional[np.ndarray]:
+        """The uint16 depth image, undistorted if this frame is, or None.
+
+        NEAREST, not bilinear. Interpolating depth across a silhouette
+        invents a surface at the average of the near and far side, which is a
+        floater in the reconstruction - the same reason `colour_fusion`
+        refuses a voxel at a depth EDGE rather than sampling across it. It
+        also keeps invalid zeros exactly zero instead of smearing them into
+        plausible short ranges.
+        """
+        if self.depth_path is None:
+            return None
+        with open(self.depth_path, "rb") as f:
+            z16 = CL.decode_depth(f.read(), self.intr.height, self.intr.width)
+        return z16 if self.undist is None else self.undist.apply_depth(z16)
 
 
 class Refusals:
@@ -626,6 +788,8 @@ def pose_frames(root: str,
                 allow_3dof: bool = False,
                 strict_agree: bool = True,
                 roll_deg: float = 0.0,
+                track: Optional[PoseTrack] = None,
+                pose_lead_s: float = 0.0,
                 ) -> Tuple[List[PosedFrame], Refusals, Dict[str, float]]:
     """Every row that can be placed, as a `PosedFrame`, plus why the rest could not.
 
@@ -646,6 +810,13 @@ def pose_frames(root: str,
     worst_xy = 0.0
     worst_yaw = 0.0
     used_planes = 0
+    led = 0                     # rows placed from the track at shutter + lead
+    lead_gap = 0.0              # how far a track lookup may interpolate
+    if track is not None and pose_lead_s != 0.0:
+        # The recorder's own gate, because this reads the recorder's own
+        # stream. Importing it keeps one definition rather than two numbers
+        # that agree today.
+        from camera_client import MAX_RECORD_POSE_GAP_S as lead_gap
     for r in rows:
         p6 = r.get("pose6_levelled")
         if p6 is None:
@@ -691,6 +862,39 @@ def pose_frames(root: str,
             if strict_agree and (d_xy > POSE_AGREE_M or d_yaw > POSE_AGREE_RAD):
                 ref.pose_disagree += 1
                 continue
+
+        # THE LEAD, AND IT IS APPLIED HERE - AFTER the cross-check above and
+        # before the composition below. See DEFAULT_POSE_LEAD_S: the pose
+        # belonging to a frame shuttered at `t` is the one published at
+        # `t + lag`, so this is a LOOKUP, not an extrapolation, and it needs
+        # the track rather than the sample the recorder resolved.
+        #
+        # THE ORDER IS LOAD BEARING. `pose_xy_yaw` and `pose6_levelled` come
+        # from ONE odom sample at the SHUTTER and agree to 1e-6 by
+        # construction, which is what the check above tests. A led pose is a
+        # DIFFERENT instant and legitimately disagrees with `pose_xy_yaw` by
+        # the motion over the lead - up to V_MAX * 0.25 = 7.7 cm and
+        # W_MAX * 0.25 = 0.5 rad. Leading first would fire `pose_disagree` on
+        # every frame and refuse the whole session, and it would look exactly
+        # like a recorder that had lost its calibration.
+        #
+        # A row the track cannot serve KEEPS ITS OWN SAMPLE rather than being
+        # refused: the fallback is the uncorrected pose, which is what every
+        # conversion before this used, so the worst case per frame is the old
+        # behaviour and never a lost frame. `pose_lead_used` says how many
+        # actually got the correction rather than leaving it to be assumed.
+        if track is not None and pose_lead_s != 0.0:
+            t_node = r.get("t_node_s")
+            if t_node is not None:
+                got = track.at(float(t_node) + pose_lead_s, lead_gap)
+                if got is not None:
+                    try:
+                        r_chassis, p_chassis = chassis_from_pose6(got, geo)
+                        led += 1
+                    except SessionError:
+                        # Keep the shutter pose. A track sample that will not
+                        # compose is a bad sample, not a bad frame.
+                        pass
 
         if z_mode == "floor":
             p_chassis = np.array([p_chassis[0], p_chassis[1], 0.0])
@@ -741,7 +945,8 @@ def pose_frames(root: str,
             depth_scale=float(r.get("depth_scale", CL.DEFAULT_DEPTH_SCALE)),
             r_wc=r_wc, t_wc=t_wc, row=r))
     agree = {"worst_xy_m": worst_xy, "worst_yaw_rad": worst_yaw,
-             "floor_planes_used": used_planes}
+             "floor_planes_used": used_planes, "pose_lead_used": led,
+             "pose_lead_s": pose_lead_s if track is not None else 0.0}
     return out, ref, agree
 
 
@@ -815,10 +1020,10 @@ def points_from_depth(frames: Sequence[PosedFrame], max_points: int,
     for fr in frames:
         if fr.depth_path is None:
             continue
-        with open(fr.depth_path, "rb") as f:
-            z16 = CL.decode_depth(f.read(), fr.intr.height, fr.intr.width)
-        with open(fr.colour_path, "rb") as f:
-            bgr = CL.decode_colour(f.read())
+        z16 = fr.read_depth()
+        bgr = fr.read_colour()
+        if z16 is None:
+            continue
         d = z16[::stride, ::stride].astype(np.float64) * fr.depth_scale
         col = bgr[::stride, ::stride]
         vs, us = np.nonzero((d > CF.MIN_RANGE_M) & (d < CF.MAX_RANGE_M))
@@ -870,11 +1075,18 @@ def _camera_key(intr: Intrinsics) -> Tuple:
 def write_cameras(path: str, frames: Sequence[PosedFrame]) -> Dict[Tuple, int]:
     """`cameras.txt`, PINHOLE, one entry per distinct set of intrinsics.
 
-    PINHOLE and not OPENCV: the D455's colour stream is rectified by the SDK
-    and reports zero distortion coefficients, which is the same reason
-    `colour_fusion.Intrinsics` carries no distortion. Declaring OPENCV with
-    four zeros would be equivalent and would invite somebody to fill them in
-    from a spec sheet.
+    ALWAYS PINHOLE, and that is now a statement about the TRAINER rather than
+    about the camera. Every splatting trainer in circulation projects with a
+    pinhole and IGNORES distortion coefficients, warning loudly when it sees
+    them, so declaring OPENCV would move nothing - the PIXELS have to move.
+    `convert` therefore undistorts the images when the session's own
+    intrinsics report real coefficients, and hands this the undistorted
+    camera; see `distortion_of` and `Undistorter`.
+
+    This docstring used to assert that the D455's colour stream "is rectified
+    by the SDK and reports zero distortion coefficients". That may be true of
+    a given stream and it is not something this file should believe: the
+    session records what the camera reported, and `distortion_of` reads it.
     """
     ids: Dict[Tuple, int] = {}
     for fr in frames:
@@ -1013,8 +1225,7 @@ def self_check_colour(frames: Sequence[PosedFrame],
     n_used = 0
     n_samp = 0
     for fr in frames[::step][:n_images]:
-        with open(fr.colour_path, "rb") as f:
-            img = CL.decode_colour(f.read())[:, :, ::-1].astype(np.float64)
+        img = fr.read_colour()[:, :, ::-1].astype(np.float64)
         if img.shape[:2] != (fr.intr.height, fr.intr.width):
             continue
         r_cw = fr.r_wc.T
@@ -1159,11 +1370,12 @@ def check_scale(frames: Sequence[PosedFrame], xyz: np.ndarray
 # the binary model, byte for byte per the trainer's own spec
 # --------------------------------------------------------------------------
 
-# COLMAP model ids. Only the two undistorted models are emitted, because the
-# trainer IGNORES distortion coefficients and warns loudly when it sees them,
-# and a D455 colour stream is legitimately pinhole after the SDK rectifies it.
+# COLMAP model ids. Only the undistorted models are emitted, because the
+# trainer IGNORES distortion coefficients and warns loudly when it sees them.
 # Emitting OPENCV with real coefficients and hoping is the thing that quietly
-# supervises the wrong pixels.
+# supervises the wrong pixels - so where a session reports real coefficients
+# the IMAGES are rewritten instead (see `Undistorter`) and what is declared
+# here is the undistorted camera, which is a true pinhole by construction.
 MODEL_PINHOLE = 1
 
 
@@ -1236,6 +1448,236 @@ def check_images_match(frames: Sequence[PosedFrame]) -> Dict[str, Any]:
     return {"checked": len(frames), "mismatched": bad}
 
 
+# --------------------------------------------------------------------------
+# lens distortion
+# --------------------------------------------------------------------------
+
+# Below this every coefficient is treated as zero and the stream is a true
+# pinhole. It is a FLOAT COMPARISON GUARD, not a tolerance on the physics:
+# librealsense reports exact 0.0 for a rectified stream, and the D455's real
+# coefficients are of order 1e-2 to 1e-1, so anything in between is a number
+# nobody meant. Nothing is undistorted on the strength of a 1e-9.
+DISTORTION_EPS = 1e-9
+
+
+def distortion_of(meta: Dict[str, Any],
+                  rows: Sequence[Dict[str, Any]]) -> Tuple[str, List[float]]:
+    """`(model, coeffs)` as the CAMERA reported them, or `("none", [])`.
+
+    -- WHY THIS IS READ AND NOT ASSERTED ----------------------------------
+
+    Two files in this tree stated OPPOSITE facts about this camera, and both
+    read as settled:
+
+        session_to_colmap.write_cameras   "the D455's colour stream is
+                                           rectified by the SDK and reports
+                                           zero distortion coefficients"
+        capture_study/undistort.py        "the D455 colour stream is
+                                           inverse_brown_conrady with real
+                                           coefficients", 4.63 px mean,
+                                           9.64 px max, +0.35 dB to correct
+
+    Only one can be true, and which it is DEPENDS ON THE STREAM AND THE SDK
+    VERSION rather than on the model of camera - alignment, the profile, and
+    `rs2_deproject` all move it. So neither belief belongs in the code.
+
+    `pi_camera_node` reads `model` and `coeffs` off the device and
+    `camera_link` puts the whole intrinsics dict on EVERY frame, so the
+    session already carries the answer and this reads it. CLAUDE.md 12.2:
+    "any constant the sensing chain depends on that is typed by a human WILL
+    drift or be wrong - measure it from the data if you possibly can."
+
+    -- WHY EVERY ROW IS CHECKED, NOT JUST THE FIRST -----------------------
+
+    The intrinsics ride every frame precisely so a stream that changes
+    profile mid-session is visible. Undistorting a whole session with the
+    first frame's coefficients would be the CLAUDE.md 15.11 failure again - a
+    record of one moment read as the source of truth - so a session that
+    disagrees with itself is refused rather than averaged.
+    """
+    model, coeffs = "none", []
+    seen: Optional[Tuple] = None
+    for r in rows:
+        idict = r.get("intrinsics")
+        if not isinstance(idict, dict):
+            continue
+        c = idict.get("coeffs") or []
+        m = str(idict.get("model", "none"))
+        key = (m, tuple(round(float(v), 12) for v in c))
+        if seen is None:
+            seen, model, coeffs = key, m, [float(v) for v in c]
+        elif key != seen:
+            raise SessionError(
+                f"the intrinsics change mid-session: {seen} then {key}. "
+                f"Every frame carries its own, so this is real and not a "
+                f"rounding artefact. Split the session at the change.")
+    if seen is None:
+        # No per-frame intrinsics at all. Fall back to meta, which is where a
+        # hand-written or synthetic session puts them.
+        idict = meta.get("intrinsics")
+        if isinstance(idict, dict):
+            model = str(idict.get("model", "none"))
+            coeffs = [float(v) for v in (idict.get("coeffs") or [])]
+    return model, coeffs
+
+
+def has_distortion(coeffs: Sequence[float]) -> bool:
+    """Is any coefficient big enough to matter? See DISTORTION_EPS."""
+    return any(abs(float(c)) > DISTORTION_EPS for c in coeffs)
+
+
+def undistort_map(w: int, h: int, fx: float, fy: float, cx: float, cy: float,
+                  coeffs: Sequence[float], fscale: float
+                  ) -> Tuple[np.ndarray, np.ndarray, float, float, float]:
+    """Source pixel for every output pixel, plus the output focals.
+
+    librealsense's INVERSE_BROWN_CONRADY maps a DISTORTED normalised pixel
+    (x, y) to the UNDISTORTED ray (ux, uy):
+
+        ux = x*f + 2 p1 x y + p2 (r2 + 2 x^2)
+        f  = 1 + k1 r2 + k2 r2^2 + k3 r2^3
+
+    so building an undistorted IMAGE needs the INVERSE of that: for each
+    output pixel, find the source. Fixed-point iteration, which converges in
+    a handful of steps at these magnitudes, and the residual is RETURNED so
+    the caller asserts it rather than trusting it.
+
+    Ported from `capture_study/undistort.py`, which is where it was measured,
+    with `cv2.remap` in place of a CUDA `grid_sample` - this runs on the
+    Jetson and cv2 is already a dependency of `camera_link`.
+    """
+    c = [float(v) for v in list(coeffs) + [0.0] * 5][:5]
+    fxo, fyo = fx * fscale, fy * fscale
+    u, v = np.meshgrid(np.arange(w, dtype=np.float64),
+                       np.arange(h, dtype=np.float64))
+    ux, uy = (u - cx) / fxo, (v - cy) / fyo
+    x, y = ux.copy(), uy.copy()
+    for _ in range(20):
+        r2 = x * x + y * y
+        f = 1 + c[0] * r2 + c[1] * r2 ** 2 + c[4] * r2 ** 3
+        dx = 2 * c[2] * x * y + c[3] * (r2 + 2 * x * x)
+        dy = 2 * c[3] * x * y + c[2] * (r2 + 2 * y * y)
+        x, y = (ux - dx) / f, (uy - dy) / f
+    r2 = x * x + y * y
+    f = 1 + c[0] * r2 + c[1] * r2 ** 2 + c[4] * r2 ** 3
+    res = np.hypot(x * f + 2 * c[2] * x * y + c[3] * (r2 + 2 * x * x) - ux,
+                   y * f + 2 * c[3] * x * y + c[2] * (r2 + 2 * y * y) - uy)
+    return (x * fx + cx, y * fy + cy, float(res.max()), fxo, fyo)
+
+
+def solve_focal_scale(w: int, h: int, fx: float, fy: float,
+                      cx: float, cy: float, coeffs: Sequence[float]
+                      ) -> Optional[float]:
+    """The smallest focal scale for which EVERY output pixel has a real
+    source, by bisection, or None if no scale in [1.0, 1.35] does.
+
+    IT GROWS, WHICH CROPS THE FIELD SLIGHTLY. For these coefficients f < 1,
+    so |ux| < |x| and an output pixel needs a source FURTHER out than itself.
+    `capture_study/undistort.py` records shrinking it as the first version's
+    bug: it is the wrong direction and asserts out. Solved rather than
+    guessed, because the right value depends on the coefficients.
+    """
+    lo, hi, ok = 1.0, 1.35, None
+    for _ in range(40):
+        mid = (lo + hi) / 2.0
+        su, sv, _res, _fxo, _fyo = undistort_map(w, h, fx, fy, cx, cy,
+                                                 coeffs, mid)
+        if ((su >= 0) & (su <= w - 1) & (sv >= 0) & (sv <= h - 1)).all():
+            hi, ok = mid, mid
+        else:
+            lo = mid
+    return ok
+
+
+class Undistorter:
+    """Rewrites frames as a true pinhole camera, and says what it cost.
+
+    WHY THE IMAGES AND NOT AN `OPENCV` CAMERA MODEL. Declaring OPENCV with
+    the real coefficients is one line and buys NOTHING: every splatting
+    trainer in circulation projects with a pinhole and IGNORES the
+    coefficients, warning loudly as it does. The pixels have to move.
+    """
+
+    def __init__(self, intr: Intrinsics, coeffs: Sequence[float]):
+        self.src = intr
+        self.coeffs = [float(v) for v in coeffs]
+        w, h = intr.width, intr.height
+        self.fscale = solve_focal_scale(w, h, intr.fx, intr.fy,
+                                        intr.ppx, intr.ppy, self.coeffs)
+        if self.fscale is None:
+            raise SessionError(
+                f"no focal scale in [1.0, 1.35] sources every output pixel "
+                f"for coeffs {self.coeffs}. That is a lens far outside what "
+                f"this was measured on; undistort offline and convert the "
+                f"result, or pass --no-undistort and accept the error.")
+        su, sv, self.residual, fxo, fyo = undistort_map(
+            w, h, intr.fx, intr.fy, intr.ppx, intr.ppy, self.coeffs,
+            self.fscale)
+        self.map_x = su.astype(np.float32)
+        self.map_y = sv.astype(np.float32)
+        # The undistorted camera: same principal point and size, longer
+        # focal. This is what `cameras.txt` must carry, and getting it wrong
+        # is a silent scale error in every reprojection.
+        self.intr = Intrinsics(width=w, height=h, fx=fxo, fy=fyo,
+                               ppx=intr.ppx, ppy=intr.ppy)
+
+    def displacement_px(self) -> Tuple[float, float]:
+        """(mean, max) pixels the PINHOLE ASSUMPTION is wrong by.
+
+        THIS IS MEASURED AT NO CROP, and that is the whole subtlety. There
+        are two different displacements here and they differ by 2x:
+
+            fscale 1.000   mean 4.68 px  max 9.64  49.8% beyond 5 px
+            fscale 1.017   mean 2.32 px  max 9.88   3.6% beyond 5 px
+
+        The first is THE DEFECT - how far a real pixel sits from where a
+        pinhole says it should. The second is how far pixels move in the
+        remap this ships, which is smaller because the focal crop pulls
+        everything radially outward and partly cancels the barrel pull.
+
+        The defect is the number worth reporting: it is what the trainer
+        would have been supervised on, it is what `capture_study` measured
+        (4.63 px mean, 9.64 max, 49% of the frame beyond 5 px on the real
+        2026-09-05 session, worth +0.35 dB to correct), and this
+        implementation reproduces it to 1%. Reporting the remap displacement
+        instead would print 2.32 against a documented 4.63 and read as a
+        broken port.
+
+        CLAUDE.md 25.6: two numbers are not comparable because they share a
+        name - check that they share a DEFINITION. This one differed by a
+        focal rescale, and only the max agreed.
+        """
+        su, sv, _res, _fxo, _fyo = undistort_map(
+            self.src.width, self.src.height, self.src.fx, self.src.fy,
+            self.src.ppx, self.src.ppy, self.coeffs, 1.0)
+        u, v = np.meshgrid(np.arange(self.src.width, dtype=np.float64),
+                           np.arange(self.src.height, dtype=np.float64))
+        d = np.hypot(su - u, sv - v)
+        return float(d.mean()), float(d.max())
+
+    def remap_shift_px(self) -> Tuple[float, float]:
+        """(mean, max) pixels this remap actually MOVES a pixel, crop
+        included. Smaller than `displacement_px` by the focal rescale; kept
+        separate rather than conflated, because they answer different
+        questions and the pair is what makes either readable."""
+        u, v = np.meshgrid(np.arange(self.src.width, dtype=np.float64),
+                           np.arange(self.src.height, dtype=np.float64))
+        d = np.hypot(self.map_x - u, self.map_y - v)
+        return float(d.mean()), float(d.max())
+
+    def apply(self, bgr: np.ndarray) -> np.ndarray:
+        cv2 = CL._cv2()
+        return cv2.remap(bgr, self.map_x, self.map_y, cv2.INTER_LINEAR,
+                         borderMode=cv2.BORDER_REPLICATE)
+
+    def apply_depth(self, z16: np.ndarray) -> np.ndarray:
+        """NEAREST, and see `PosedFrame.read_depth` for why. Zeros stay
+        zeros; nothing is invented across a silhouette."""
+        cv2 = CL._cv2()
+        return cv2.remap(z16, self.map_x, self.map_y, cv2.INTER_NEAREST,
+                         borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+
+
 def stage_images(frames: Sequence[PosedFrame], images_dir: str,
                  how: str = "copy") -> int:
     """Put the JPEGs where a trainer will look for them.
@@ -1253,6 +1695,17 @@ def stage_images(frames: Sequence[PosedFrame], images_dir: str,
         dst = os.path.join(images_dir, fr.name)
         if os.path.exists(dst):
             os.remove(dst)
+        if fr.undist is not None:
+            # RE-ENCODED AT 98, not at the wire's 85. The source is already
+            # lossy and a second pass at the same quality compounds it; 98 is
+            # visually lossless against an input that is not, and it is what
+            # `capture_study/undistort.py` measured the +0.35 dB with.
+            # `link` and `copy` both fall through to here: a hard link to the
+            # DISTORTED original would silently undo the whole correction.
+            with open(dst, "wb") as f:
+                f.write(CL.encode_colour(fr.read_colour(), quality=98))
+            n += 1
+            continue
         if how == "link":
             try:
                 os.link(fr.colour_path, dst)
@@ -1278,7 +1731,9 @@ def convert(root: str, out: str, *,
             fmt: str = "bin",
             roll_deg: Optional[float] = None,
             self_check: bool = True,
+            undistort: bool = True,
             max_points: int = DEFAULT_MAX_POINTS,
+            pose_lead_s: float = DEFAULT_POSE_LEAD_S,
             seed: int = 0,
             quiet: bool = False) -> Dict[str, Any]:
     """The whole conversion. Returns a report dict; prints the same thing."""
@@ -1303,13 +1758,38 @@ def convert(root: str, out: str, *,
     else:
         roll = 0.0
 
+    track = load_pose_track(root)
     frames, ref, agree = pose_frames(
         root, rows, mount, geo, z_mode=z_mode, floor_z=floor_z,
-        allow_3dof=allow_3dof, strict_agree=strict_agree, roll_deg=roll)
+        allow_3dof=allow_3dof, strict_agree=strict_agree, roll_deg=roll,
+        track=track, pose_lead_s=pose_lead_s)
 
     say(f"[session] {root}")
     say(f"[session] {len(rows)} rows, {len(frames)} placed, "
         f"{ref.total()} refused {ref.as_dict()}")
+
+    # WHICH POSE EVERY FRAME BELOW WAS PLACED ON, said out loud. CLAUDE.md
+    # 17.3's `vsrc` lesson: the low channel survived four months because no
+    # log could say which observation contract it ran under, and a session
+    # converted with the lead and one converted without are otherwise
+    # indistinguishable from the outside.
+    led = int(agree.get("pose_lead_used", 0))
+    if track is None:
+        say(f"[pose]    NO `poses.jsonl` - this session predates it "
+            f"(SESSION_VERSION < 2). Frames are placed on the SHUTTER pose, "
+            f"which is FAST-LIO's own output about {DEFAULT_POSE_LEAD_S*1e3:.0f} ms "
+            f"stale. HANDOFF_ROOMS.md 2 measures that as costing 0.69 dB.")
+    elif pose_lead_s == 0.0:
+        say(f"[pose]    {len(track)} track samples, LEAD DISABLED "
+            f"(--pose-lead 0). Frames are placed on the shutter pose.")
+    else:
+        say(f"[pose]    {led} of {len(frames)} frames placed at "
+            f"shutter + {pose_lead_s * 1e3:.0f} ms, from {len(track)} track "
+            f"samples spanning {track.span[1] - track.span[0]:.1f} s")
+        if led < len(frames):
+            say(f"[pose]    the other {len(frames) - led} kept their shutter "
+                f"pose: the track could not bracket them. That is the OLD "
+                f"behaviour for those frames, not a lost frame.")
     if ref.no_pose6:
         say(f"[session] {ref.no_pose6} rows carry `pose6_levelled: null`. "
             f"Those were recorded without a 6 DOF estimate and CANNOT be "
@@ -1374,6 +1854,44 @@ def convert(root: str, out: str, *,
     else:
         xyz, rgb, real, pinfo = points_from_depth(frames, max_points, rng)
         psrc = "deprojected depth (no --cloud given; the LiDAR is better)"
+
+    # -- LENS DISTORTION, decided from the session's own coefficients -------
+    #
+    # Not from a belief about this model of camera. `distortion_of` explains
+    # why at length: two files in this tree asserted opposite facts about
+    # exactly this, and the session already carries the answer.
+    model_name, coeffs = distortion_of(meta, rows)
+    und = None
+    if not frames:
+        pass
+    elif not has_distortion(coeffs):
+        say(f"[lens]    model {model_name!r}, coefficients "
+            f"{'all zero' if coeffs else 'absent'} - the stream IS a "
+            f"pinhole, nothing to undistort.")
+    elif not undistort:
+        say(f"[lens]    model {model_name!r} with REAL coefficients "
+            f"{[round(c, 5) for c in coeffs]}, and --no-undistort was "
+            f"passed. The trainer projects with a pinhole and IGNORES "
+            f"these, so that error goes into the fit uncorrected.")
+    else:
+        und = Undistorter(frames[0].intr, coeffs)
+        mean_px, max_px = und.displacement_px()
+        for fr in frames:
+            fr.undist = und
+            fr.intr = und.intr
+        say(f"[lens]    model {model_name!r} with REAL coefficients "
+            f"{[round(c, 5) for c in coeffs]}")
+        rmean, rmax = und.remap_shift_px()
+        say(f"[lens]    UNDISTORTING: the pinhole assumption is wrong by "
+            f"{mean_px:.2f} px mean, {max_px:.2f} px max - that is the "
+            f"error being removed")
+        say(f"[lens]    the remap moves pixels {rmean:.2f} px mean, "
+            f"{rmax:.2f} px max (smaller: the focal crop x{und.fscale:.5f} "
+            f"cancels part of the barrel pull), inverse residual "
+            f"{und.residual * und.src.fx:.2e} px")
+        say(f"[lens]    the trainer ignores distortion coefficients, so "
+            f"declaring OPENCV would buy nothing - the pixels have to move. "
+            f"HANDOFF_ROOMS.md 2 measures this at +0.35 dB.")
 
     # ONE FORM, NOT BOTH. A directory holding a .txt and a .bin is one where
     # nobody can say which was read and they are free to disagree, so the
@@ -1459,6 +1977,20 @@ def convert(root: str, out: str, *,
     say(f"[out]     {sparse}, {staged} image(s) staged ({images})")
 
     return {"root": root, "out": out, "rows": len(rows),
+            # WHICH CAMERA MODEL THE IMAGES BELOW ARE OF, machine readable.
+            # A converted directory is otherwise silent about whether its
+            # pixels were rewritten, and that is not recoverable by looking
+            # at them.
+            "lens": {"model": model_name, "coeffs": coeffs,
+                     "undistorted": und is not None,
+                     "focal_scale": (und.fscale if und else 1.0),
+                     # The DEFECT, at no crop - the figure comparable with
+                     # capture_study's 4.63/9.64. `remap_shift_px` is the
+                     # other one and is deliberately not conflated with it.
+                     "displacement_px": (list(und.displacement_px())
+                                         if und else [0.0, 0.0]),
+                     "remap_shift_px": (list(und.remap_shift_px())
+                                        if und else [0.0, 0.0])},
             "images": len(frames), "cameras": len(cam_ids),
             "points": int(xyz.shape[0]), "point_source": psrc,
             "point_info": pinfo, "refused": ref.as_dict(),
@@ -1525,6 +2057,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         "compare colours. It is the only check that tests "
                         "the poses and the points TOGETHER; skip it only if "
                         "the images are not staged.")
+    p.add_argument("--no-undistort", action="store_true",
+                   help="do not rewrite the images as a true pinhole even if "
+                        "the session's own intrinsics report real distortion "
+                        "coefficients. The trainer ignores coefficients, so "
+                        "this leaves a systematic geometric error in the fit "
+                        "(measured 4.63 px mean on the D455, worth 0.35 dB).")
+    p.add_argument("--pose-lead", type=float, default=DEFAULT_POSE_LEAD_S,
+                   metavar="SECONDS",
+                   help="look each frame's pose up at shutter + this, from "
+                        "poses.jsonl, to undo FAST-LIO's internal lag. "
+                        "Measured at +0.69 dB (HANDOFF_ROOMS.md 2). 0 "
+                        "disables it and restores the shutter pose exactly. "
+                        "Ignored for sessions with no pose track.")
     p.add_argument("--max-points", type=int, default=DEFAULT_MAX_POINTS)
     p.add_argument("--seed", type=int, default=0,
                    help="thinning seed, so a rerun gives the same model")
@@ -1541,7 +2086,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 strict_agree=not a.no_agree_check,
                 images=a.images, fmt=a.fmt, roll_deg=a.camera_roll_deg,
                 self_check=not a.no_self_check,
-                max_points=a.max_points, seed=a.seed)
+                undistort=not a.no_undistort,
+                max_points=a.max_points, pose_lead_s=a.pose_lead,
+                seed=a.seed)
     except SessionError as e:
         print(f"session_to_colmap: {e}", file=sys.stderr)
         return 1

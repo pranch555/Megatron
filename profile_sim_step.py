@@ -66,7 +66,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from sim import tank_spec_sim as S               # noqa: E402
-from sim.tank_task import OBS_DIM, TankTask      # noqa: E402
+from sim.tank_task import N_ACT, OBS_DIM, TankTask  # noqa: E402
 
 
 # ---------------------------------------------------------------- helpers
@@ -225,7 +225,10 @@ class SmiSampler:
 def actions_for(fleet: Fleet, actor: Optional[torch.nn.Module],
                 gen: torch.Generator) -> torch.Tensor:
     if actor is None:
-        return torch.rand((fleet.n, 2), generator=gen,
+        # N_ACT, not 2. This is one of the two sites that wrote the
+        # action width as a SHAPE ARGUMENT rather than as a named count, so
+        # a grep for `num_actions` could not find it.
+        return torch.rand((fleet.n, N_ACT), generator=gen,
                           device=fleet.device) * 2.0 - 1.0
     with torch.no_grad():
         return actor(fleet.obs)

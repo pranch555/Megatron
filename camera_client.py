@@ -80,6 +80,7 @@ from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 import numpy as np
 
 import camera_link as CL
+import self_mask as SM
 from camera_session import SessionRecorder
 from colour_fusion import (CameraMount, Intrinsics, MAX_RANGE_M, MIN_RANGE_M,
                            camera_to_odom, fuse_frame, load_mount)
@@ -88,10 +89,54 @@ from colour_fusion import (CameraMount, Intrinsics, MAX_RANGE_M, MIN_RANGE_M,
 # over two poses at the measured 39-41 Hz odom rate (CLAUDE.md 23.4), so an
 # ordinary dropped odom message still colours and a real estimator gap does
 # not. Note this is NOT the clock-offset budget (about 4 ms, REALSENSE_PLAN
-# 16.2) - it is how far apart the two poses being interpolated between may be,
-# and interpolation over 60 ms of a 2 rad/s turn is 6.9 degrees of arc across
-# which a straight line is 0.9 mm from the truth at 1 m.
+# 16.2) - it is how far apart the two poses being interpolated between may be.
+#
+# THIS IS THE COLOUR GATE AND IT STAYS AT 60 ms. A wrongly placed colour is
+# PERMANENT: it enters `CloudMap.colour()`'s running mean and no later frame
+# undoes it. Interpolating across 60 ms of a 2 rad/s turn puts the chord
+# 1.8 mm from the arc at 1 m, and that is the error being bought.
 MAX_POSE_GAP_S = 0.060
+
+# THE RECORDER'S OWN GATE, and it is deliberately 4x wider. Two gates rather
+# than one number, per CLAUDE.md 20.3: "this cell is free" and "stop
+# remembering this cell" were not the same claim either, and neither are
+# "place this colour permanently" and "keep this frame for an offline pass".
+#
+# WHAT THE 60 ms GATE WAS COSTING. Measured on the 2026-09-05 session:
+#
+#     odom arrival interval   median 60.8 ms   p90 114.8   p99 185.6
+#     MAX_POSE_GAP_S       =         60.0 ms
+#     `no_pose` discarded 4,196 of 4,687 frames                89.5%
+#
+# The threshold sat ON THE MEDIAN of the real data. Its justification above -
+# "a little over two poses at 39-41 Hz" - is sound for the rate it names and
+# that rate is not the one a CAMERA-LOADED run delivers, which is about
+# 16 Hz. CLAUDE.md 17.6 for the third time: a threshold set from a BELIEVED
+# rate is a bug waiting for a log to be read.
+#
+# WHY 0.25 s IS SAFE HERE, priced rather than assumed. The interpolation
+# error is the sagitta of the chord across the turn, r * (1 - cos(w dt / 2)),
+# and at 1 m it is:
+#
+#      gap     2.0 rad/s (W_MAX)   0.5 rad/s   5 deg/s
+#      60 ms         1.80 mm        0.11 mm    0.00 mm
+#     250 ms        31.09 mm        1.95 mm    0.06 mm
+#
+# 31 mm at W_MAX looks disqualifying and is not, because THE SAME ANGULAR
+# RATE THAT MAKES THE INTERPOLATION BAD HAS ALREADY MADE THE FRAME USELESS.
+# At 33.3 ms exposure and 14.27 px/deg (HANDOFF_ROOMS.md 0.1) a 2 rad/s turn
+# is 54 px of motion blur against a 25 px budget, and frames above 5 deg/s
+# already measure 18.72 dB against 22.23. At the rates a USABLE capture frame
+# is taken the widened gate costs 0.06 mm, which is under the 2 mm FAST-LIO's
+# own position jitters by (driftwatch/thresholds.py).
+#
+# So the gate was rejecting fast-turn frames as a SIDE EFFECT of a threshold
+# aimed at estimator health, and blur is the criterion that should reject
+# them - sharper, better targeted, and applied where the frames are chosen.
+# 0.25 s clears the measured p99 of 185.6 ms with margin and a genuinely dead
+# estimator leaves gaps far longer. `driftwatch/thresholds.py` derived the
+# same 0.25 s independently for its own pairing, from the same stream.
+MAX_RECORD_POSE_GAP_S = 0.25
 
 # How often a frame is allowed to colour. The camera can push 30 and there is
 # nothing to gain from it: `CloudMap.colour()` re-issues every touched voxel to
@@ -437,6 +482,48 @@ class Pose6Buffer:
     def __len__(self) -> int:
         return min(self._w, self._n)
 
+    def since(self, cursor: int) -> Tuple[int, List[Tuple[float, ...]]]:
+        """Every sample written since `cursor`, oldest first, plus the new
+        cursor. For the RECORDER, so a session carries the pose stream at
+        POSE RATE rather than one interpolated sample per frame.
+
+        WHY THIS EXISTS. `at()` answers "where was the robot at this
+        shutter", which is the question the live path has. An offline
+        reconstruction has a different one - "where was the robot at
+        `shutter + FAST-LIO's lag`" - and it cannot be answered from a
+        recording that kept only the first. HANDOFF_ROOMS.md 2 measures the
+        lead correction at +0.69 dB and records it as a LOWER BOUND precisely
+        because the measurement had to interpolate across 0.85 s gaps between
+        per-frame samples. This is what makes it exact.
+
+        DRAINED FROM THE CAMERA THREAD, never written from the control
+        thread. The ring holds 256 samples, which is 6.4 s at the measured
+        39-41 Hz odom rate (CLAUDE.md 23.4), so a drain interval anywhere
+        under that loses nothing; the recorder drains on every frame it
+        writes, at 2 Hz and up. `dropped` in the caller counts the case
+        anyway rather than trusting the arithmetic, because a stalled camera
+        thread is exactly when this would silently lose samples.
+
+        A cursor from BEFORE the ring wrapped returns only what survives, and
+        the count of what it could not return is the caller's to log. Never
+        raises and never blocks: it is a snapshot of a lock-free ring, and a
+        torn read costs at worst one duplicated or one missing sample, which
+        an offline pass sorting by time absorbs.
+        """
+        w = self._w                     # read once; the writer may advance
+        if cursor >= w:
+            return w, []
+        first = max(cursor, w - self._n)     # what still exists in the ring
+        out: List[Tuple[float, ...]] = []
+        for k in range(first, w):
+            i = k % self._n
+            q = self._q[i]
+            out.append((float(self._t[i]),
+                        float(self._p[i][0]), float(self._p[i][1]),
+                        float(self._p[i][2]),
+                        float(q[0]), float(q[1]), float(q[2]), float(q[3])))
+        return w, out
+
     def at(self, t: float, max_gap_s: float = MAX_POSE_GAP_S):
         """(x, y, z, qx, qy, qz, qw) at `t`, or None if `t` cannot be
         bracketed. Never a nearest-neighbour fallback, for `PoseBuffer.at`'s
@@ -548,6 +635,11 @@ class CameraColourWorker:
         self.fused = 0
         self.skipped_rate = 0
         self.no_pose = 0
+        # Frames the COLOUR gate refused and the RECORDER took. Not a
+        # fault: see MAX_RECORD_POSE_GAP_S.
+        self.wide_gap = 0
+        # How far `poses6` has been drained into the recorder.
+        self._pose_cursor = 0
         self.malformed = 0
         self.coloured = 0
         # Frames that arrived "before" they were taken. Nonzero means the two
@@ -624,16 +716,29 @@ class CameraColourWorker:
 
         pose, age_s, t_node = self._pose_for(frame)
         self.last_age_s = age_s
-        if pose is None:
-            # A FRAME THAT CANNOT BE PLACED IS NOT RECORDED EITHER, and that
-            # is a decision rather than a consequence of the ordering. The
-            # DGX pass reconstructs against the LiDAR cloud, which is itself
-            # pose-referenced, so a frame with no pose contributes nothing to
-            # it without a full offline SLAM that is not what this recording
-            # is for. It also bounds the pathological case: CLAUDE.md 21.3
-            # records a drive that was 72% `watchdog_odom`, and an estimator
-            # that dies for an hour would otherwise fill the disk with frames
-            # nothing can ever use.
+
+        # THE TWO CONSUMERS ARE ASKED SEPARATELY, because they are buying
+        # different things at different prices. See `MAX_RECORD_POSE_GAP_S`:
+        # a colour placed across a wide gap is permanent, a frame recorded
+        # across one is revisable offline against the pose track written
+        # beside it - and refusing it throws the frame away for good.
+        #
+        # When nothing is recording this reduces to the old single gate and
+        # the fused path is byte for byte what it was.
+        pose_rec = pose
+        if want_record and pose_rec is None:
+            pose_rec = self.poses.at(t_node, MAX_RECORD_POSE_GAP_S)
+
+        if pose is None and pose_rec is None:
+            # A FRAME THAT CANNOT BE PLACED BY EITHER IS NOT RECORDED, and
+            # that is a decision rather than a consequence of the ordering.
+            # The DGX pass reconstructs against the LiDAR cloud, which is
+            # itself pose-referenced, so a frame with no pose contributes
+            # nothing to it without a full offline SLAM that is not what this
+            # recording is for. It also bounds the pathological case:
+            # CLAUDE.md 21.3 records a drive that was 72% `watchdog_odom`,
+            # and an estimator that dies for an hour would otherwise fill the
+            # disk with frames nothing can ever use.
             #
             # `no_pose` climbing while `frames` climbs is therefore the exact
             # signature of "the estimator is down, or the two machines
@@ -642,11 +747,45 @@ class CameraColourWorker:
             self.no_pose += 1
             return
 
-        if due:
+        if pose is None:
+            # Recorded but not coloured. Counted separately so a session can
+            # say which gate it was living on rather than leaving the
+            # difference between 4,687 frames and 491 as a silence - which
+            # is how the 89.5% went unnoticed for a month.
+            self.wide_gap += 1
+
+        if due and pose is not None:
             self._t_last_fuse = now
             self._fuse(frame, pose)
-        if want_record:
-            self._record(frame, pose, age_s, t_node)
+        if want_record and pose_rec is not None:
+            self._record(frame, pose_rec, age_s, t_node)
+            self._drain_poses()
+
+    def _drain_poses(self) -> None:
+        """Move everything the pose ring has gained into `poses.jsonl`.
+
+        Called after a frame is written rather than on a timer, so it runs on
+        the camera thread and inherits the recorder's own "never raise into
+        the caller" rule. The ring holds 6.4 s at 40 Hz and the record rate is
+        2 Hz and up, so the margin is at least 12x - and the shortfall is
+        COUNTED rather than assumed, because a camera thread that stalls is
+        exactly the case the arithmetic does not cover.
+        """
+        rec, buf = self.recorder, self.poses6
+        if rec is None or buf is None:
+            return
+        try:
+            cursor, rows = buf.since(self._pose_cursor)
+            if not rows and cursor == self._pose_cursor:
+                return
+            # What the ring overwrote before this drain reached it. It is
+            # zero in every ordinary run; a nonzero value means the camera
+            # thread stalled for over 6 s and the session has a hole.
+            dropped = (cursor - self._pose_cursor) - len(rows)
+            self._pose_cursor = cursor
+            rec.write_poses(rows, dropped=max(0, dropped))
+        except Exception as e:                      # pragma: no cover
+            self.log(f"camera: pose drain: {type(e).__name__}: {e}")
 
     def _pose_for(self, frame: CL.Frame
                   ) -> Tuple[Optional[Tuple[float, float, float]], float, float]:
@@ -710,10 +849,20 @@ class CameraColourWorker:
         tilt = 0.0 if frame.tilt_down_deg is None else float(frame.tilt_down_deg)
         r_cam, t_cam = camera_to_odom(pose, self.mount, pan, tilt)
         t0 = time.perf_counter()
+        # THE TANK'S OWN BODY IS IN FRAME, and it must be named rather than
+        # discarded by accident. At 30 deg of tilt 35.6% of the pixels are
+        # tank (self_mask's measured table), and every body surface sits at
+        # 0.18 to 0.46 m, which is INSIDE MIN_RANGE_M 0.52 - so today those
+        # pixels are refused as `no_depth` for a reason that has nothing to
+        # do with the tank being there. That accident also throws away real
+        # floor within 0.33 m, which is the near field the tank needs when it
+        # is boxed in. `self_body` is cached per (mount, pan, tilt), so this
+        # is cheap to call every frame.
         p, rgb, st = fuse_frame(pts, frame.depth_m, frame.colour_bgr, intr,
                                 r_cam, t_cam,
                                 min_range_m=self.min_range_m,
-                                max_range_m=self.max_range_m)
+                                max_range_m=self.max_range_m,
+                                self_body=SM.self_body(self.mount, pan, tilt))
         n = self.cloud.colour(p, rgb) if p.shape[0] else 0
         self.fuse_ms = (time.perf_counter() - t0) * 1e3
         with self._lock:
@@ -774,7 +923,12 @@ class CameraColourWorker:
 
         p6 = None
         if self.poses6 is not None:
-            got6 = self.poses6.at(t_node)
+            # The RECORDER's gate, the same one that let this frame through
+            # above. Leaving this at the colour gate would record the frame
+            # and then write `pose6_levelled: null` into it, which
+            # `session_to_colmap.pose_frames` refuses - so the frame would be
+            # kept on disk and be unusable, the worst of both.
+            got6 = self.poses6.at(t_node, MAX_RECORD_POSE_GAP_S)
             if got6 is not None:
                 p6 = [round(v, 6) for v in got6]
 
@@ -842,6 +996,7 @@ class CameraColourWorker:
             out: Dict[str, Any] = {
                 "frames": self.frames, "fused": self.fused,
                 "coloured": self.coloured, "no_pose": self.no_pose,
+                "wide_gap": self.wide_gap,
                 "malformed": self.malformed,
                 "clock_skew": self.clock_skew,
                 "skipped_rate": self.skipped_rate,
@@ -924,10 +1079,34 @@ def _probe(args) -> int:
             pan = f.pan_left_deg or 0.0
             tilt = f.tilt_down_deg or 0.0
             r, t = camera_to_odom(pose, mount, pan, tilt)
-            _, _, st = fuse_frame(pts, f.depth_m, f.colour_bgr, intr, r, t)
+            _, _, st = fuse_frame(pts, f.depth_m, f.colour_bgr, intr,
+                                 r, t,
+                                 self_body=SM.self_body(mount, pan, tilt))
+            # EVERY REFUSAL BUCKET, and they must still sum to
+            # `considered`. HANDOFF_ROOMS/27.8 makes this table the
+            # diagnosis - "the refusal columns are the diagnosis, all of
+            # them at once is an extrinsic error, `no_depth` in quantity is
+            # a glossy floor" - and a bucket that is FILLED but not PRINTED
+            # breaks that reading twice over: the missing voxels look like
+            # they vanished, and the remaining columns stop adding up, so
+            # the one table built to explain a silent camera becomes the
+            # thing that needs explaining. `self` and `seethru` are here
+            # because they are counted; add a column whenever a bucket is.
             line += (f"  coloured {st.coloured:6d}  occl {st.occluded:6d}  "
                      f"edge {st.depth_edge:6d}  nodepth {st.no_depth:6d}  "
-                     f"off {st.off_image:6d}")
+                     f"off {st.off_image:6d}  self {st.self_body:6d}"
+                     f"  seethru {st.see_through:6d}  "
+                     f"behind {st.behind:6d}")
+            _sum = (st.coloured + st.occluded + st.depth_edge + st.no_depth
+                    + st.off_image + st.self_body + st.see_through
+                    + st.behind)
+            if _sum != st.considered:
+                # Not cosmetic: it means a voxel was dropped by a path with
+                # no bucket, which is exactly how a refusal becomes
+                # invisible. Say so rather than printing a table that
+                # quietly does not balance.
+                line += (f"   [!] buckets {_sum} != considered "
+                         f"{st.considered}")
         print(line)
     sub.close()
     print(f"\n{sub.received} frames, {sub.malformed} malformed")

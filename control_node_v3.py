@@ -69,6 +69,13 @@ from camera_client import (CameraColourWorker, PoseBuffer, Pose6Buffer,
                            LOCAL as CAMERA_LOCAL)
 from camera_link import JPEG_QUALITY as CL_JPEG_QUALITY
 from colour_fusion import load_mount
+# THE SHARED GIMBAL CONTRACT. Kinematics, limits and the two sweep regimes,
+# and nothing that opens a port: `gimbal.py` is numpy and the standard library
+# only, for the same reason `ray_extractor_v2` is (CLAUDE.md 22.6, "it has to
+# load on the Jetson without the sim package"). The DRIVER, which does open a
+# serial port, is imported lazily in `build_gimbal_worker` and the ordering
+# there is load bearing - see the comment on that line.
+import gimbal as GB
 from sensor_geom import load_lidar_offset, load_yaw_offset
 from ray_extractor_v2 import (BAND_Z_MAX, BAND_Z_MIN, N_RAYS, RAY_MAX,
                               OccupancyGridV2, LOW_ENABLED_DEFAULT)
@@ -302,6 +309,7 @@ class TankController:
                  low_channel: bool = LOW_ENABLED_DEFAULT,
                  cloud_map: Optional[CloudMap] = None,
                  camera: Optional[Any] = None,
+                 gimbal: Optional[Any] = None,
                  log: Optional[Callable[[str], None]] = None):
         self.src = source
         self.act = actuator
@@ -355,6 +363,14 @@ class TankController:
         # about a microsecond. Everything else about the camera happens on the
         # other side of a socket, on another machine (REALSENSE_PLAN 16.1).
         self.camera = camera
+        # THE GIMBAL, and this loop's ENTIRE involvement with it is one
+        # attribute store per step (`set_stalled`) and one attribute read
+        # (`snapshot`). It runs on its own daemon thread for the reason
+        # REALSENSE_PLAN section 0 gives and CLAUDE.md 21.4 measured: a serial
+        # write plus a read-back on this thread is the planner block with a
+        # different device on the end of it. It POINTS THE CAMERA and has no
+        # path to the policy, the planner or the wheels.
+        self.gimbal = gimbal
         c = self.cfg.snapshot()
         # THE SAFETY LAYER MUST AGE TIMESTAMPS ON THE SAME CLOCK THAT MADE
         # THEM. On the robot both are wall time and the default is right. In
@@ -694,6 +710,23 @@ class TankController:
                 # the 2026-08-23 logs lasted 8 s - after which the policy
                 # resumed filtering from a command it issued a full spin
                 # earlier.
+                # THE GIMBAL'S REGIME, AND IT IS ONE ATTRIBUTE STORE.
+                # `stall_watch` already owns the detection (CLAUDE.md 20.22,
+                # and 23.3 where it fired on hardware and the escape worked)
+                # and `gimbal.regime_for` is the ONE mapping from wedged to
+                # SCAN, so nothing here decides anything - a second detector
+                # would be a second thing to keep in agreement with the
+                # first. `escape.active` is included because the escape IS
+                # the wedged case still being worked: the reverse and the
+                # 60 deg pivot are exactly when a boxed-in tank wants
+                # coverage completeness over dwell.
+                #
+                # Reading `stall.stalled` costs nothing and the store is a
+                # bool. The gimbal thread turns it into a trajectory.
+                if self.gimbal is not None:
+                    self.gimbal.set_stalled(self.stall.stalled
+                                            or self.escape.active)
+
                 stale_cmd = (st.state != STATE_OK
                              or phase not in POLICY_PHASES)
                 if self.policy is not None and stale_cmd:
@@ -754,6 +787,14 @@ class TankController:
                                      oage=(None if self.src.t_odom is None
                                            else round(now - self.src.t_odom, 4)),
                                      i2c=self._i2c_health(),
+                                     # WHERE THE CAMERA WAS POINTING, and
+                                     # what it was TOLD to point at. See
+                                     # GimbalWorker._build_snapshot for why
+                                     # both, why it rides per step and what
+                                     # it costs. None with no gimbal, which
+                                     # is a different claim from an angle of
+                                     # zero and is recorded as one.
+                                     gim=self._gimbal_health(),
                                      # PER-STAGE MILLISECONDS. CLAUDE.md 17.7
                                      # measured stalls recurring at ~6 Hz,
                                      # lasting ~115 ms and eating 36-45% of
@@ -859,6 +900,17 @@ class TankController:
         """
         c = getattr(self, "camera", None)
         return None if c is None else c.stats()
+
+    def _gimbal_health(self):
+        """The gimbal's per-step block, or None when there is no gimbal.
+
+        ONE ATTRIBUTE READ of a dict the gimbal thread already finished. It
+        must stay that way: anything here that touched the serial port would
+        put a 0.2 s write timeout on the 50 Hz loop, which is CLAUDE.md 21.4
+        with a different device on the end of it.
+        """
+        g = getattr(self, "gimbal", None)
+        return None if g is None else g.snapshot()
 
     def _cloud_health(self):
         """CloudMap counters, or None when the cloud layer is off.
@@ -1285,6 +1337,13 @@ class TankController:
         #   scans static                   the worker or the LiDAR stopped
         snap["cloud"] = self._cloud_health()
         snap["camera"] = self._camera_health()
+        # WHERE THE CAMERA IS LOOKING, for the console. A viewer that draws a
+        # coloured room with no idea which way the lens was pointing cannot
+        # tell a sweep from a stuck servo, and those look identical on a
+        # screen (CLAUDE.md 13.7 item 4, the viewer that drew every ray
+        # pointing somewhere the robot never looked and looked entirely
+        # normal doing it).
+        snap["gimbal"] = self._gimbal_health()
         self.snapshots.publish(snap)
 
     def _publish_boot(self, note: str) -> None:
@@ -1733,9 +1792,714 @@ def robot_caps() -> Dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------------------
+# the gimbal, which POINTS THE CAMERA and steers nothing
+# ---------------------------------------------------------------------------
+#
+# SAFETY, STATED ONCE AND STRUCTURALLY. THE GIMBAL CANNOT STEER THE TANK. It
+# is a sensor pointing device: it moves where the camera looks and it has no
+# path to the policy, to the planner, or to the wheels. REALSENSE_PLAN section
+# 0 and CLAUDE.md 13.4 both draw that line, and here is where it is drawn in
+# code. Everything below writes exactly two things:
+#
+#     GimbalAngleRing   read ONLY by the camera colour path, which colours
+#                       voxels the LiDAR already put there and can never
+#                       create, move or delete one
+#     a snapshot dict   read ONLY by the drive log and the console
+#
+# and it reads exactly one thing back from the control thread: a bool saying
+# whether the tank is wedged. `verify_fixlists` 29 already pins that
+# `colour_fusion` imports nothing that steers; the same spirit binds this.
+#
+# -- AND IT MUST NOT RUN ON THE CONTROL THREAD ------------------------------
+#
+# REALSENSE_PLAN section 0: "None of this runs on the 50 Hz control thread."
+# This project has measured that fault twice and both times it was the worst
+# driving defect in its history. CLAUDE.md 21.4: the planner at a median
+# 99.7 ms per call blocked AUTO for 67% of every autonomous second, 476
+# replans, and took the loop from 50 Hz to 6.8 Hz with the motor board latched
+# on its last command and no deadman to lift it. 22.12 moved it off and 23.1
+# measured the recovery: replan 115.6 ms -> 1.3 ms, loop 30.1 Hz -> 51.2 Hz,
+# board latched 75.7% -> 12.2% of driving time.
+#
+# A SERIAL WRITE PLUS A READ-BACK IS EXACTLY THAT SHAPE.
+# `gimbal_driver.WRITE_TIMEOUT_S` alone is 0.2 s, ten control periods, and
+# `set_target(confirm=True)` polls for whole seconds by design. So the gimbal
+# gets its own daemon thread, the same shape `CameraColourWorker` already
+# uses, and the control thread's entire involvement is:
+#
+#     GimbalWorker.set_stalled(bool)   one attribute store
+#     GimbalWorker.snapshot()          one attribute read, of a finished dict
+#
+# Neither takes a lock the gimbal thread can be holding, and neither touches
+# the port. `tests/test_gimbal_node.py` group 1 measures the loop period with
+# a port that blocks forever and asserts it is unchanged.
+
+# The floor on the gimbal tick: one control period, which is the finest
+# cadence anything on this robot acts at. Same number and same reason as
+# `gimbal_driver.POLL_S`.
+GIMBAL_TICK_MIN_S = 0.02
+
+# Commands per feedback period. TWO, so every commanded step is REPORTED at
+# least once before the next one goes out. Commanding faster than the board
+# reports buys nothing anybody can observe, and commanding at exactly the
+# report rate aliases. The period itself is the DRIVER's
+# `feedback_period_s`, which is 1 / `feedback_hz` from tank_gimbal_calib.json
+# once REALSENSE_PLAN 2.2 phase A has measured it and
+# `gimbal_driver.DEFAULT_FEEDBACK_PERIOD_S` (a deliberately pessimistic
+# placeholder) until then - so this tracks the measurement instead of being a
+# second guess beside it. At the placeholder 0.1 s the tick is 20 Hz, which
+# at about 50 bytes a command is 8.6% of a 115200 baud link.
+GIMBAL_TICKS_PER_FEEDBACK = 2.0
+
+# How far apart two MEASURED angles may sit and still be interpolated between.
+# TWO feedback periods, derived from the same number as the tick above.
+# Between two samples one period apart the servo is holding a constant
+# commanded rate, so a straight line between them is right to the servo's own
+# tracking error. A gap wider than two periods means at least one report was
+# missed, and the span may then contain a direction reversal that the
+# interpolation cannot see and would smear a whole waypoint across. A frame
+# that lands in such a gap is DROPPED, because a colour is permanent.
+GIMBAL_ANGLE_GAP_PERIODS = 2.0
+
+# Samples of measured angle kept for the camera thread to match against. At
+# the placeholder 10 Hz feedback that is 25.6 s of history against a camera
+# that fuses at 5 Hz, so the margin is enormous; it is sized like
+# `camera_client.PoseBuffer` (256) rather than trimmed, because the cost is
+# 6 kB and the failure mode of being too small is a dropped frame nobody can
+# explain.
+GIMBAL_RING = 256
+
+# Added to the park move's own confirm deadline to size the shutdown join.
+# `SerialGimbal.close()` calls `stop()`, whose deadline defaults to 1.5 s,
+# plus STOP_WRITES x STOP_GAP_S = 0.1 s of repeated stop lines. 2.0 s covers
+# both with room. The thread is a DAEMON, so a wedged port cannot hold the
+# process open past this join whatever happens.
+GIMBAL_CLOSE_MARGIN_S = 2.0
+
+# Used only when a driver cannot say how long its own park would take.
+GIMBAL_CLOSE_FALLBACK_S = 6.0
+
+# How long to wait for the FIRST measured angle before seeding the sweep from
+# the parked pose instead. DERIVED from the driver's own staleness window,
+# which is `FEEDBACK_STALE_PERIODS` (3) feedback periods: a board that has not
+# reported inside its own staleness window is not about to.
+GIMBAL_SEED_PERIODS = 3.0
+
+# After an unexpected exception in a tick, wait this long before the next one.
+# The same 0.2 s `CameraColourWorker._run` uses, and for the same reason: a
+# thread that dies leaves a camera pointing wherever it stopped with nothing
+# anywhere saying why, and a thread that spins on a raising port floods the
+# log instead.
+GIMBAL_ERROR_BACKOFF_S = 0.2
+
+
+class GimbalAngleRing:
+    """A short history of MEASURED (t, pan, tilt), one writer, one reader.
+
+    Written by the gimbal thread, read by the camera thread, WITH NO LOCK.
+    Copied from `camera_client.PoseBuffer` deliberately and down to the
+    details, because it is the same problem: publish the write counter LAST so
+    a reader sees a stale count rather than a half-written sample, and return
+    None rather than a nearest neighbour when a query cannot be bracketed.
+
+    THE FAILURE THAT MATTERS IS NOT A DROPPED FRAME. A colour enters a RUNNING
+    MEAN in `CloudMap.colour` and cannot be taken out again, so a frame
+    coloured with an angle from the wrong moment is a permanent wrong colour,
+    while a dropped frame costs one fuse period of one wall. Every choice here
+    is made in that direction.
+
+    ANGLES INTERPOLATE LINEARLY, AND THAT IS THE ONE PLACE THIS DIFFERS FROM
+    PoseBuffer, WHICH STORES sin/cos. Pan CLAMPS rather than wrapping - see
+    `gimbal.clamp` and `GimbalLimits.pan_min_deg`, which reads the product's
+    own "360 degree" claim conservatively as a HARD STOP - so +179 and -179
+    are 358 degrees apart and there is no boundary to smear across. IF THE
+    BENCH EVER SHOWS CONTINUOUS ROTATION, `gimbal.clamp` becomes a wrap and
+    this must become sin/cos on the same day.
+
+    THE CLOCK IS CLOCK_REALTIME, IN SECONDS, and both ends of the match are on
+    it: `gimbal_driver` stamps `t_gimbal_ns` with `time.time_ns()` when the
+    line was parsed, and `camera_link`'s `t_capture_ns` is realtime too.
+    CLAUDE.md 15.4 and 20.23 are the same two-clocks bug twice, and neither is
+    reachable here because there is only one clock in the subtraction. Note
+    what the stamp is NOT: the board sends no time of its own, so the true
+    measurement is older than this by the serial transit plus the board's own
+    sampling delay, which nobody has measured (`measure_gimbal.py` phase A
+    bounds it). That is a bias on every sample equally, not a scatter.
+
+    THE ONE RACE THAT REMAINS FAILS SAFE, exactly as PoseBuffer's does. A
+    reader can be part way through building `ts` when the writer overwrites
+    the oldest slot; `ts` is then no longer sorted, every query falls outside
+    it, and `at()` returns None. A torn read costs one frame and can never
+    return an angle from the wrong moment.
+    """
+
+    def __init__(self, size: int = GIMBAL_RING):
+        self._n = int(size)
+        self._t = np.zeros(self._n, dtype=np.float64)
+        self._p = np.zeros(self._n, dtype=np.float64)
+        self._q = np.zeros(self._n, dtype=np.float64)
+        self._w = 0                     # total writes, monotone
+
+    def push(self, t_s: float, pan_deg: float, tilt_deg: float) -> None:
+        i = self._w % self._n
+        self._t[i] = float(t_s)
+        self._p[i] = float(pan_deg)
+        self._q[i] = float(tilt_deg)
+        self._w += 1                    # published last, on purpose
+
+    def __len__(self) -> int:
+        return min(self._w, self._n)
+
+    def last(self) -> Optional[Tuple[float, float, float]]:
+        """The newest (t_s, pan, tilt), or None. For a banner or a test.
+
+        Not on the colouring path: a frame is matched by `at()`, which
+        brackets. This is the "where is it right now" question, which is a
+        different one and must not be allowed to answer the first.
+        """
+        if self._w == 0:
+            return None
+        i = (self._w - 1) % self._n
+        return float(self._t[i]), float(self._p[i]), float(self._q[i])
+
+    def at(self, t_s: float, max_gap_s: float) -> Optional[Tuple[float, float]]:
+        """(pan_left_deg, tilt_down_deg) at `t_s`, or None.
+
+        None when `t_s` is outside the reported window, and None when the two
+        samples bracketing it are further apart than `max_gap_s`. Never an
+        extrapolation and never a nearest neighbour: CLAUDE.md 20.4's rule
+        that a fit past the end of its own evidence is the window rather than
+        a measurement, applied to an angle instead of to a lag.
+        """
+        n = len(self)
+        if n < 2:
+            return None
+        w = self._w
+        if w <= self._n:
+            ts = self._t[:w]
+            off = 0
+        else:
+            k = w % self._n
+            ts = np.concatenate((self._t[k:], self._t[:k]))
+            off = k
+        if t_s < ts[0] or t_s > ts[-1]:
+            return None
+        j = int(np.searchsorted(ts, t_s))
+        if j == 0:
+            j = 1
+        i0, i1 = j - 1, j
+        t0, t1 = float(ts[i0]), float(ts[i1])
+        if (t1 - t0) > max_gap_s:
+            return None
+        a = 0.0 if t1 <= t0 else (t_s - t0) / (t1 - t0)
+        r0 = (i0 + off) % self._n
+        r1 = (i1 + off) % self._n
+        return (float(self._p[r0] + (self._p[r1] - self._p[r0]) * a),
+                float(self._q[r0] + (self._q[r1] - self._q[r0]) * a))
+
+
+class GimbalWorker:
+    """Runs `gimbal.sweep_angles` against a real pan-tilt, on its OWN thread.
+
+    See the section header above for why the thread is not optional and for
+    the safety boundary. This class is the whole of the node's gimbal: it
+    commands, it reads back, it publishes the measured angles for the camera
+    path to match against, and it parks on the way out.
+
+    -- THE TRAJECTORY -----------------------------------------------------
+
+    `gimbal.sweep_angles(t_s, regime)` is the ONE definition of where the
+    camera points and both the simulator and this import it, which is the
+    whole of REALSENSE_PLAN 18.4: "a policy trained against one gimbal
+    behaviour and deployed against another is section 22 with a new sensor
+    attached". Nothing here invents a trajectory; it samples that one.
+
+    `gimbal.step_towards` sits between the sweep and the servo, and it earns
+    its place at exactly two moments. The first tick starts wherever the
+    gimbal was left, which may be a long way from the sweep's phase, and a
+    REGIME SWITCH steps the target because CRUISE and SCAN are different
+    trajectories (`gimbal.sweep_angles`, "SWITCHING REGIME"). Both would be a
+    teleport without the rate limit, and a teleport is a command the servo
+    cannot execute - which is a sim/robot divergence with extra steps.
+
+    -- THE REGIME IS THE STALL SIGNAL THAT ALREADY EXISTS -----------------
+
+    `gimbal.regime_for(stalled)` is the one mapping and `stall_watch.py` owns
+    the detection (CLAUDE.md 20.22, and 23.3 where it fired on hardware and
+    the escape worked). This class holds a bool and nothing else; it does not
+    contain a second detector, because two things deciding the same question
+    is two things to keep in agreement.
+
+    -- WHY set_target(confirm=False) IS RIGHT HERE ------------------------
+
+    `set_target(confirm=True)` polls the read-back until the servo ARRIVES,
+    which is correct for a discrete move and wrong for a trajectory: the
+    target has moved again before the last one is reached, so every command
+    would be judged a failure and the sweep would advance at the confirm
+    deadline instead of at the tick.
+
+    THE "DID IT LAND" CHECK IS NOT ABANDONED, IT IS MOVED, and the argument
+    is the motor board's own. CLAUDE.md 16.4: "the control node rewrites its
+    command every 20 ms, so a lost write self-heals before anyone notices.
+    Single-shot bench scripts are fully exposed." This IS the rewriting
+    caller - a dropped line costs one tick of lag and the next tick corrects
+    it. What replaces the confirm is the same discriminator run continuously:
+    the read-back is differenced against the commanded angle every tick and
+    published as `track`, so a board that has stopped obeying shows up as a
+    tracking error that does not close, and `park()` on the way out is a
+    discrete move and DOES confirm.
+
+    -- WHAT IS PUBLISHED --------------------------------------------------
+
+    `angles` is the measured ring the camera thread matches frames against.
+    `snapshot()` is a finished dict the worker REPLACES wholesale each tick;
+    the control thread only ever reads the reference, so there is nothing to
+    lock and nothing to tear.
+    """
+
+    def __init__(self, driver, *, angles: Optional[GimbalAngleRing] = None,
+                 clock: Callable[[], float] = time.monotonic,
+                 tick_s: Optional[float] = None,
+                 log: Optional[Callable[[str], None]] = None):
+        self.driver = driver
+        self.angles = angles if angles is not None else GimbalAngleRing()
+        self._clock = clock
+        self.log = log or (lambda s: None)
+
+        # DERIVED FROM THE BOARD'S OWN REPORT RATE, never typed. See
+        # GIMBAL_TICKS_PER_FEEDBACK and GIMBAL_ANGLE_GAP_PERIODS.
+        period = float(getattr(driver, "feedback_period_s", 0.0) or 0.1)
+        self.feedback_period_s = period
+        self.tick_s = (float(tick_s) if tick_s
+                       else max(GIMBAL_TICK_MIN_S,
+                                period / GIMBAL_TICKS_PER_FEEDBACK))
+        self.max_gap_s = GIMBAL_ANGLE_GAP_PERIODS * period
+        self._seed_s = GIMBAL_SEED_PERIODS * period
+
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        # Written by the CONTROL thread, read by the gimbal thread. One bool,
+        # one store, nothing to lock: the worst case is the regime changing
+        # one tick late, which is 50 ms at the placeholder feedback rate.
+        self._stalled = False
+        # The commanded pose, as a gimbal.GimbalState. None until the first
+        # measurement seeds it - see `_tick`.
+        self._state = None
+        self._t0 = 0.0
+        self._last_t_ns: Optional[int] = None
+        self._pan: Optional[float] = None
+        self._tilt: Optional[float] = None
+
+        self.ticks = 0            # sweep steps commanded
+        self.reads = 0            # fresh measurements pushed into the ring
+        self.no_read = 0          # ticks with nothing fresh to push
+        self.errors = 0           # exceptions caught in a tick
+        self.regime = int(GB.SweepRegime.CRUISE)
+        self.seeded_from = ""     # "read" or "park", for the log
+        self.parked: Optional[bool] = None
+        self._snap: Dict[str, Any] = self._build_snapshot()
+
+    # -- lifecycle ----------------------------------------------------------
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._t0 = self._clock()
+        self._thread = threading.Thread(target=self._run, daemon=True,
+                                        name="gimbal-sweep")
+        self._thread.start()
+
+    def close(self, timeout: Optional[float] = None) -> None:
+        """Stop the sweep, PARK, and close the port. Never raises.
+
+        The park and the port close happen on the WORKER thread, in its own
+        `finally`, so nothing here touches a port another thread may be inside
+        (`gimbal_driver` is explicit that it runs no reader thread of its own
+        and is therefore not internally synchronised).
+
+        The join is bounded by the park's own confirm deadline plus
+        GIMBAL_CLOSE_MARGIN_S, and the thread is a daemon, so a wedged USB
+        device delays a shutdown and cannot prevent one.
+        """
+        self._stop.set()
+        th = self._thread
+        if th is None:
+            return
+        th.join(self._close_timeout() if timeout is None else float(timeout))
+        self._thread = None
+
+    def _close_timeout(self) -> float:
+        try:
+            park = float(self.driver.confirm_deadline_s(
+                float(getattr(self.driver, "park_pan_deg", 0.0)),
+                float(getattr(self.driver, "park_tilt_down_deg", 0.0))))
+        except Exception:                            # noqa: BLE001
+            park = GIMBAL_CLOSE_FALLBACK_S
+        return park + GIMBAL_CLOSE_MARGIN_S
+
+    # -- what the control thread touches, and it is only these two ----------
+
+    def set_stalled(self, stalled: bool) -> None:
+        """The regime input. ONE ATTRIBUTE STORE, called from the 50 Hz loop.
+
+        `gimbal.regime_for` turns it into CRUISE or SCAN on the gimbal thread.
+        Nothing is computed here and no lock is taken, because this runs on
+        the thread that must never wait for a serial port.
+        """
+        self._stalled = bool(stalled)
+
+    def snapshot(self) -> Dict[str, Any]:
+        """The last published block. ONE ATTRIBUTE READ, no lock, no port.
+
+        The worker replaces `self._snap` with a NEW dict each tick and never
+        mutates one in place, so a reader either sees the previous complete
+        block or the next complete block and never a half-built one.
+        """
+        return self._snap
+
+    # -- the thread ---------------------------------------------------------
+
+    def _run(self) -> None:
+        t_prev = self._clock()
+        next_t = t_prev
+        try:
+            while not self._stop.is_set():
+                now = self._clock()
+                dt = max(now - t_prev, 0.0)
+                t_prev = now
+                try:
+                    self._tick(now, dt)
+                except Exception as e:               # noqa: BLE001
+                    # A gimbal thread that dies leaves the camera pointing
+                    # wherever it stopped with nothing saying why, which is
+                    # CLAUDE.md 26's failure exactly. Count it, say it once
+                    # per occurrence, back off, carry on.
+                    self.errors += 1
+                    self.log(f"gimbal: {type(e).__name__}: {e}")
+                    self._stop.wait(GIMBAL_ERROR_BACKOFF_S)
+                next_t += self.tick_s
+                sleep = next_t - self._clock()
+                if sleep < -1.0:
+                    next_t = self._clock()      # fell far behind; re-base
+                self._stop.wait(max(0.0, sleep))
+        finally:
+            self._shutdown()
+
+    def _tick(self, now: float, dt: float) -> None:
+        d = self.driver
+
+        # 1. READ FIRST. The measurement is what the camera matches a frame
+        #    against, and it must be taken whether or not the command below
+        #    lands. `read()` returns Nones for "no fresh measurement", which
+        #    is a different claim from an angle of zero (camera_link.py:221)
+        #    and is kept as one all the way to the recorded session.
+        pan, tilt, t_ns = d.read()
+        if pan is None:
+            self.no_read += 1
+        else:
+            self._pan, self._tilt = float(pan), float(tilt)
+            if t_ns is not None and t_ns != self._last_t_ns:
+                # Only a NEW stamp is a new measurement. Between board
+                # reports `read()` returns the same numbers, and pushing
+                # those would fill the ring with duplicates that look like
+                # a stationary gimbal.
+                self._last_t_ns = int(t_ns)
+                self.reads += 1
+                self.angles.push(int(t_ns) * 1e-9, self._pan, self._tilt)
+
+        # 2. SEED FROM THE MEASUREMENT, not from zero. The servo is where it
+        #    is, and commanding a sweep from an assumed pose slews it across
+        #    the room on the first tick. When the board never reports - a
+        #    module type that will not stick, or no servos on ids 1 and 2 -
+        #    fall back to the PARKED pose after the driver's own staleness
+        #    window, because park is the pose the last run left it at and is
+        #    therefore the best available guess rather than an invention.
+        if self._state is None:
+            if pan is not None:
+                self._state = GB.GimbalState(self._pan, self._tilt, 0.0, 0.0)
+                self.seeded_from = "read"
+            elif (now - self._t0) >= self._seed_s:
+                self._state = GB.GimbalState(
+                    float(getattr(d, "park_pan_deg", 0.0)),
+                    float(getattr(d, "park_tilt_down_deg", 0.0)), 0.0, 0.0)
+                self.seeded_from = "park"
+                self.log("GIMBAL    : the board is not reporting a position, "
+                         "so the sweep is running open loop from the parked "
+                         "pose. Frames will not be coloured.")
+            else:
+                self._publish(int(GB.regime_for(bool(self._stalled))))
+                return
+
+        # 3. THE SWEEP. One monotone phase clock across a regime change, so
+        #    switching moves the TARGET and `step_towards` rate limits the
+        #    approach rather than the phase jumping as well.
+        reg = GB.regime_for(bool(self._stalled))
+        self.regime = int(reg)
+        tgt_pan, tgt_tilt = GB.sweep_angles(now - self._t0, reg)
+        self._state = GB.step_towards(self._state, tgt_pan, tgt_tilt, dt)
+        d.set_target(self._state.pan_deg, self._state.tilt_deg, confirm=False)
+        self.ticks += 1
+        self._publish(int(reg))
+
+    def _shutdown(self) -> None:
+        """PARK, then close the port. Runs in the thread's `finally`."""
+        try:
+            self.parked = bool(self.driver.park())
+        except Exception:                            # noqa: BLE001
+            # `SerialGimbal.park` already swallows everything, so this only
+            # catches a different driver. A shutdown path that raises is
+            # worse than one that fails (CLAUDE.md 16.12).
+            self.parked = False
+        try:
+            self.driver.close()
+        except Exception:                            # noqa: BLE001
+            pass
+        self._publish(self.regime)
+
+    # -- reporting ----------------------------------------------------------
+
+    def _publish(self, regime: int) -> None:
+        self._snap = self._build_snapshot(regime)
+
+    def _build_snapshot(self, regime: Optional[int] = None) -> Dict[str, Any]:
+        """The per-step block, shaped like `TankController._i2c_health`.
+
+        MEASURED AND COMMANDED ARE BOTH HERE AND THEY ARE NAMED APART. That
+        is the whole of CLAUDE.md 17.3: `obs[13]` and `obs[14]` on the robot
+        were a first-order lag applied to the last COMMANDED wheel speeds, so
+        the policy's sense of its own rotation was a 0.986x echo of its own
+        command and could not disagree with it about a slipping track, a
+        stalled one or a dropped write. A log that carries only one of these
+        two numbers cannot tell a gimbal that is obeying from one that is
+        jammed, and `track` is the difference that says which.
+
+        `pan`/`tilt` are None when there is no measurement, never 0.0.
+
+        THE COST, because a per-step field at 50 Hz is not free and these logs
+        already reach 778 MB for one session (CLAUDE.md 26.4): eleven rounded
+        numbers is about 130 bytes a step, 23 MB an hour. It rides per step
+        rather than as a 1 Hz event because an ANGLE IS A SIGNAL - at the
+        CRUISE transit rate of SWEEP_FAST_FRAC x MAX_PAN_RATE_DPS = 126 deg/s
+        the camera crosses 2.5 degrees between control steps - and a
+        recording that cannot say where the camera was pointing cannot be
+        read afterwards. The counters ride along because they are the same
+        four `i2c` carries and they cost four more integers.
+        """
+        c = {}
+        try:
+            c = dict(self.driver.counters())
+        except Exception:                            # noqa: BLE001
+            c = {}
+        cmd = self._state
+        track = None
+        if cmd is not None and self._pan is not None:
+            track = round(max(abs(self._pan - cmd.pan_deg),
+                              abs(self._tilt - cmd.tilt_deg)), 2)
+        return {
+            # MEASURED, or None. Never zero for "no measurement".
+            "pan": None if self._pan is None else round(self._pan, 2),
+            "tilt": None if self._tilt is None else round(self._tilt, 2),
+            # COMMANDED, so the two can be compared in the log.
+            "cpan": None if cmd is None else round(cmd.pan_deg, 2),
+            "ctilt": None if cmd is None else round(cmd.tilt_deg, 2),
+            "track": track,
+            "reg": self.regime if regime is None else int(regime),
+            # The driver's own write-verification counters, the same shape and
+            # the same names `i2c` uses where they mean the same thing.
+            "retry": c.get("retries", 0), "fail": c.get("failures", 0),
+            "err": c.get("errors", 0), "rerr": c.get("read_failures", 0),
+            "stale": c.get("stale", 0),
+            "ok": bool(c.get("pos_ok", False)),
+        }
+
+    def banner(self) -> List[str]:
+        """Startup lines. Says what has NOT been measured, loudly.
+
+        `gimbal.LIMITS_MEASURED` is the flag, and it is read from the FILE
+        rather than set true by the act of loading one: a hand-written file of
+        guesses is still guesses. CLAUDE.md 27.3 records `--clock-offset-ms`
+        defaulting to zero for exactly this reason - a value that was checked
+        and a value that was assumed read identically otherwise.
+        """
+        out = [
+            f"GIMBAL    : sweeping {self.driver.port_name} at "
+            f"{1.0 / self.tick_s:.0f} Hz, cruise "
+            f"{GB.sweep_period_s(GB.SweepRegime.CRUISE):.1f} s per cycle "
+            f"({GB.coverage_time_s(GB.SweepRegime.CRUISE):.1f} s to cover "
+            f"every bearing)",
+            f"            SCAN on a stall: "
+            f"{GB.sweep_period_s(GB.SweepRegime.SCAN):.1f} s per cycle, "
+            f"{GB.coverage_time_s(GB.SweepRegime.SCAN):.1f} s to cover. "
+            f"It POINTS THE CAMERA and steers nothing.",
+        ]
+        if not GB.LIMITS_MEASURED:
+            out.append(
+                "            LIMITS AND RATES ARE PLACEHOLDERS, not "
+                "measurements - no gimbal has been on a bench. The sweep is "
+                "the right shape and the")
+            out.append(
+                "            wrong speed until REALSENSE_PLAN 2.2 step 1 has "
+                f"been walked. Source: {GB.limits_source()}")
+        try:
+            out.extend(f"          {line.strip()}"
+                       for line in self.driver.banner())
+        except Exception:                            # noqa: BLE001
+            pass
+        return out
+
+
+def build_gimbal_worker(a, log):
+    """The gimbal worker, or None with a reason printed. Never raises.
+
+    Same contract as `build_camera_worker`, and for the same reason
+    (REALSENSE_PLAN section 0): a tank that refuses to drive because a servo
+    board did not enumerate has the dependency exactly backwards. Every
+    failure returns None after saying so LOUDLY - an operator who typed
+    --gimbal asked for one, so a port that is not there is something they must
+    see. That is `pi_camera_node._open_gimbal`'s rule and CLAUDE.md 26's
+    lesson that silence must not look like working.
+    """
+    if not a.gimbal:
+        return None
+    # THE CONTRACT'S LIMITS FIRST, THEN THE DRIVER, AND THE ORDER IS LOAD
+    # BEARING. `gimbal_driver` binds its own PAN_MIN_DEG, MAX_PAN_RATE_DPS and
+    # the rest FROM gimbal.py AT IMPORT (`_contract_value`), so a calibration
+    # loaded afterwards moves the SWEEP and leaves the DRIVER's copies on the
+    # placeholders - two sets of limits in one process, which is the drift
+    # this project keeps paying for. Loading first and importing second means
+    # there is only ever one set. This is why the import is here and not at
+    # the top of the file, and nothing else in this node's import graph
+    # reaches gimbal_driver first.
+    GB.load_calibration()
+    try:
+        import gimbal_driver as GD                            # noqa: PLC0415
+    except Exception as e:                                    # noqa: BLE001
+        log(f"GIMBAL    : gimbal_driver will not import ({e}). Gimbal OFF.")
+        return None
+    try:
+        drv = GD.SerialGimbal(a.gimbal, GD.BAUD)
+    except Exception as e:                                    # noqa: BLE001
+        log(f"GIMBAL    : REQUESTED ON {a.gimbal} AND IT DID NOT OPEN: "
+            f"{type(e).__name__}: {e}")
+        log("            Running with NO GIMBAL. The camera's angles ride as "
+            "NULL, so this drive is recorded as having had")
+        log("            no gimbal - it is NOT recorded as a gimbal at zero. "
+            "Nothing else is affected; the tank drives.")
+        return None
+    w = GimbalWorker(drv, log=log)
+    try:
+        w.start()
+    except Exception as e:                                    # noqa: BLE001
+        log(f"GIMBAL    : the sweep thread would not start ({e}). Gimbal OFF.")
+        try:
+            drv.close()
+        except Exception:                                     # noqa: BLE001
+            pass
+        return None
+    return w
+
+
+class GimbalCameraWorker(CameraColourWorker):
+    """The colour worker, with the gimbal angle MATCHED TO THE SHUTTER.
+
+    `CameraColourWorker` reads `frame.pan_left_deg` and `frame.tilt_down_deg`
+    and hands them to `colour_fusion.camera_to_odom`, to `camera_channel` and
+    to `self_mask`. On the NETWORK path the Pi fills them in as it encodes. On
+    `--camera local` nothing did, because the gimbal is on THIS machine and
+    the frame never passed it - so the local path read 0.0, which is correct
+    for a camera bolted at zero and a permanent, silent, wrong colour for one
+    that is sweeping.
+
+    THE ANGLE ATTACHED TO A FRAME IS THE ONE READ NEAREST ITS CAPTURE TIME,
+    NEVER THE LAST ONE COMMANDED. REALSENSE_PLAN 2.1 puts it in one line, "a
+    commanded angle is not an angle", and CLAUDE.md 17.3 is the four months
+    this project spent with the policy's own yaw rate being a 0.986x echo of
+    its own command. It is not a small difference here either: at the CRUISE
+    transit rate of SWEEP_FAST_FRAC x MAX_PAN_RATE_DPS = 126 deg/s the servo
+    is whole degrees behind a target that is being rewritten 20 times a
+    second, and one degree at 3 m is 5 cm of wall.
+
+    THE MATCH IS ONE SUBTRACTION AND IT IS LIKE FOR LIKE. Both stamps are
+    CLOCK_REALTIME: `t_capture_ns` from `camera_link`, `t_gimbal_ns` from
+    `gimbal_driver`. The one crossing, on the topology where the camera is on
+    the Pi and the gimbal is not, is `clock_offset_ns` - the SAME named
+    constant `_pose_for` uses, applied the same way, so there is exactly one
+    cross-machine term in the whole node and it has a name. On `--camera
+    local` it is 0 BY CONSTRUCTION (CLAUDE.md 27.6f), which is the topology
+    this was written for.
+
+    OUTSIDE THE REPORTED WINDOW THE FRAME IS DROPPED, NOT EXTRAPOLATED.
+    CLAUDE.md 20.4's boundary rule, and it binds harder here than it does for
+    a lag fit: a colour goes into a RUNNING MEAN in `CloudMap.colour` and
+    cannot be taken back out, so a frame carrying an angle from the wrong
+    moment is worth less than nothing. It is not RECORDED either, and that is
+    deliberate rather than a consequence of the ordering: `camera_session`
+    would write `pan_left_deg: null`, and camera_link.py:221 says null means
+    NO GIMBAL - so keeping it would put a claim in the session that an offline
+    pass has no way to check and every way to believe.
+
+    A FRAME THAT ALREADY CARRIES A MEASUREMENT IS LEFT ALONE. A non-null
+    `t_gimbal_ns` means the CAPTURE side stamped it, and the capture side sits
+    closer to the shutter than this does.
+
+    WHAT `t_gimbal_ns` MEANS AFTER A STAMP, because it changes: it becomes the
+    SHUTTER instant, since the angle was interpolated onto it. That is the
+    honest stamp for an interpolated value and it is the one an offline pass
+    wants; the raw read times stay in the ring and are not written anywhere.
+    """
+
+    def __init__(self, *args, angles: Optional[GimbalAngleRing] = None,
+                 gimbal_gap_s: float = 0.0, **kw):
+        super().__init__(*args, **kw)
+        self.angles = angles
+        self.gimbal_gap_s = float(gimbal_gap_s)
+        # Three counters, three different reasons, exactly as the camera's own
+        # block separates `no_pose` from `malformed` from `wide_gap`. A single
+        # "gimbal frames" number could not tell a sweeping gimbal from a
+        # missing one (CLAUDE.md 26).
+        self.gimbal_stamped = 0       # matched to the shutter here
+        self.gimbal_prestamped = 0    # already carried an angle, left alone
+        self.gimbal_no_angle = 0      # unbracketed: DROPPED, not extrapolated
+
+    def _stamp(self, frame) -> bool:
+        """Fill in the frame's angles from the ring. False means DROP IT."""
+        if self.angles is None:
+            return True
+        if frame.t_gimbal_ns is not None:
+            self.gimbal_prestamped += 1
+            return True
+        t_s = (int(frame.t_capture_ns) + self.clock_offset_ns) * 1e-9
+        got = self.angles.at(t_s, self.gimbal_gap_s)
+        if got is None:
+            self.gimbal_no_angle += 1
+            return False
+        frame.pan_left_deg, frame.tilt_down_deg = got
+        frame.t_gimbal_ns = int(t_s * 1e9)
+        self.gimbal_stamped += 1
+        return True
+
+    def _fuse(self, frame, pose) -> None:
+        if not self._stamp(frame):
+            return
+        super()._fuse(frame, pose)
+
+    def _record(self, frame, pose, age_s: float, t_node: float) -> None:
+        if not self._stamp(frame):
+            return
+        super()._record(frame, pose, age_s, t_node)
+
+    def stats(self) -> Dict[str, Any]:
+        d = super().stats()
+        d["gimbal_stamped"] = self.gimbal_stamped
+        d["gimbal_prestamped"] = self.gimbal_prestamped
+        d["gimbal_no_angle"] = self.gimbal_no_angle
+        return d
+
+
 # -- the camera, which is optional and lives on another machine -------------
 
-def build_camera_worker(a, cloud_map, log, src=None):
+def build_camera_worker(a, cloud_map, log, src=None, gimbal=None):
     """The colour worker, or None with a reason printed. Never raises.
 
     THE NODE MUST STILL DRIVE WITH NO CAMERA. Every failure here - no
@@ -1824,7 +2588,27 @@ def build_camera_worker(a, cloud_map, log, src=None):
                                     "colour_jpeg_quality":
                                         (RECORD_JPEG_QUALITY
                                          if a.camera == CAMERA_LOCAL
-                                         else CL_JPEG_QUALITY)})
+                                         else CL_JPEG_QUALITY),
+                                    # WHETHER A GIMBAL WAS ATTACHED AT ALL,
+                                    # because without it a null angle in a
+                                    # frame row is ambiguous. camera_link.py
+                                    # :221 fixes null to mean NO GIMBAL, and
+                                    # that reading is only safe if the
+                                    # session can also say whether there was
+                                    # one. With a gimbal every recorded frame
+                                    # carries a matched angle by construction
+                                    # (an unmatched frame is not recorded at
+                                    # all), so `gimbal: true` plus a null
+                                    # angle would be a contradiction an
+                                    # offline pass can act on rather than a
+                                    # silence it has to guess about.
+                                    "gimbal": gimbal is not None,
+                                    "gimbal_sweep_deg": (
+                                        None if gimbal is None else
+                                        [GB.PAN_MIN_DEG, GB.PAN_MAX_DEG]),
+                                    "gimbal_limits_measured": (
+                                        None if gimbal is None
+                                        else bool(GB.LIMITS_MEASURED))})
         try:
             rec.open()
         except OSError as e:
@@ -1849,16 +2633,24 @@ def build_camera_worker(a, cloud_map, log, src=None):
             return None
         return (fp.a, fp.b, fp.c)
 
-    w = CameraColourWorker(cloud_map, PoseBuffer(),
-                           endpoint=a.camera, capture=capture,
-                           mount=mount,
-                           clock_offset_ns=int(a.clock_offset_ms * 1e6),
-                           fuse_hz=a.camera_fuse_hz,
-                           # Built ALWAYS, filled only when the source has a
-                           # 6 DOF estimate. An empty buffer records null,
-                           # which is the honest answer under sim_server.
-                           recorder=rec, poses6=Pose6Buffer(),
-                           floor_source=floor_source, log=log)
+    # WITH A GIMBAL, the frames have to be stamped with the angle measured at
+    # their own shutter before anything reads them - see GimbalCameraWorker.
+    # WITHOUT one, this is byte for byte the worker it has always been, and
+    # `frame.pan_left_deg` stays None, which is the honest value for a camera
+    # nobody is pointing.
+    kls = CameraColourWorker if gimbal is None else GimbalCameraWorker
+    extra = ({} if gimbal is None
+             else {"angles": gimbal.angles, "gimbal_gap_s": gimbal.max_gap_s})
+    w = kls(cloud_map, PoseBuffer(),
+            endpoint=a.camera, capture=capture,
+            mount=mount,
+            clock_offset_ns=int(a.clock_offset_ms * 1e6),
+            fuse_hz=a.camera_fuse_hz,
+            # Built ALWAYS, filled only when the source has a
+            # 6 DOF estimate. An empty buffer records null,
+            # which is the honest answer under sim_server.
+            recorder=rec, poses6=Pose6Buffer(),
+            floor_source=floor_source, log=log, **extra)
     try:
         w.start()
     except Exception as e:
@@ -2268,6 +3060,15 @@ def main() -> int:
                          f"{CAMERA_FUSE_HZ}). The wire cost is per COLOURED "
                          "VOXEL, not per frame, and a room does not change 30 "
                          "times a second.")
+    ap.add_argument("--gimbal", default="", metavar="PORT",
+                    help="serial port of the Waveshare pan-tilt board, e.g. "
+                         "/dev/ttyUSB0. Empty (the default) means no gimbal "
+                         "and changes nothing. With one, the camera SWEEPS "
+                         "gimbal.sweep_angles on its own thread - never on "
+                         "the control thread - and every frame is coloured "
+                         "with the angle READ BACK nearest its own shutter, "
+                         "never the angle last commanded. It points the "
+                         "camera and steers nothing.")
     ap.add_argument("--clock-offset-ms", type=float, default=0.0,
                     help="Jetson realtime minus Pi realtime, MEASURED. The "
                          "budget is about 4 ms (rotation at 5 m at W_MAX, "
@@ -2401,10 +3202,15 @@ def main() -> int:
     logger = StepLogger(a.log_dir,
                         name=time.strftime("drive_v3_%Y-%m-%d_%H-%M-%S.jsonl"))
     cloud_map = None if a.no_cloud else CloudMap(res=a.cloud_voxel)
-    camera = build_camera_worker(a, cloud_map, log, src)
+    # THE GIMBAL FIRST, because the camera worker matches frames against its
+    # angle ring and has to be handed it at construction. It also loads
+    # tank_gimbal_calib.json before gimbal_driver is imported, which is the
+    # ordering `build_gimbal_worker` explains.
+    gimbal = build_gimbal_worker(a, log)
+    camera = build_camera_worker(a, cloud_map, log, src, gimbal=gimbal)
     ctl = TankController(src, actuator, policy, config=cfg, world=world,
                          low_channel=a.low_channel, cloud_map=cloud_map,
-                         camera=camera,
+                         camera=camera, gimbal=gimbal,
                          logger=logger, vel_from_wheels=not a.pose_velocity,
                          pose_lead_s=a.pose_lead,
                          scan_on_start=a.scan, log=log)
@@ -2455,6 +3261,24 @@ def main() -> int:
     else:
         log("CAMERA    : OFF. The console's Cloud view stays on the height "
             "ramp; --camera tcp://<pi>:5556 turns colour on.")
+    if ctl.gimbal is not None:
+        for _line in ctl.gimbal.banner():
+            log(_line)
+        if ctl.camera is None:
+            log("            NO CAMERA IS RUNNING, so the sweep moves a lens "
+                "nothing is reading. Harmless, and probably not what")
+            log("            you meant: add --camera local.")
+        elif a.camera != CAMERA_LOCAL:
+            log("            The camera is on ANOTHER MACHINE and the gimbal "
+                "is on this one. Frames that already carry an angle")
+            log("            keep it; the rest are matched across "
+                "--clock-offset-ms, which is the one cross-machine term.")
+    elif a.gimbal:
+        log("GIMBAL    : REQUESTED AND NOT RUNNING - see the error above. "
+            "The camera stays wherever it was parked.")
+    else:
+        log("GIMBAL    : OFF. The camera looks wherever it is bolted, and "
+            "the frame's angles ride as NULL rather than as zero.")
     logger.event("config", node="v3", checkpoint=a.checkpoint,
                  cloud_voxel_m=(ctl.cloud.res if ctl.cloud else None),
                  dry_run=bool(a.dry_run), floor_z=("tracked" if a.floor_z is None
@@ -2479,6 +3303,23 @@ def main() -> int:
                  camera_record=(ctl.camera.recorder.root
                                 if ctl.camera is not None
                                 and ctl.camera.recorder is not None else None),
+                 # WHICH GIMBAL CONTRACT THIS DRIVE RAN UNDER. A sweeping
+                 # camera and a bolted one produce the same log otherwise,
+                 # and the sweep is not recoverable from the cloud
+                 # afterwards - the same reason `vsrc`, `low_channel` and
+                 # `camera_live` are all here (CLAUDE.md 17.3, 22.7).
+                 # `gimbal_measured` is the one that matters most: the limits
+                 # and rates are PLACEHOLDERS until REALSENSE_PLAN 2.2 has
+                 # been walked, so a drive taken under them covered the right
+                 # bearings at the wrong speed.
+                 gimbal=(a.gimbal or None),
+                 gimbal_live=bool(ctl.gimbal is not None),
+                 gimbal_limits=GB.limits_source(),
+                 gimbal_measured=bool(GB.LIMITS_MEASURED),
+                 gimbal_cruise_s=round(GB.sweep_period_s(
+                     GB.SweepRegime.CRUISE), 3),
+                 gimbal_scan_s=round(GB.sweep_period_s(
+                     GB.SweepRegime.SCAN), 3),
                  scan_on_start=a.scan, **cfg.snapshot())
 
     server = TankServer(ctl.snapshots, ctl.commands, map_source=ctl.map_source,
@@ -2516,6 +3357,14 @@ def main() -> int:
         logger.close()
         if ctl.camera is not None:
             ctl.camera.close()
+        # PARK ON THE WAY OUT, and after the camera has stopped reading the
+        # ring. `GimbalWorker.close` parks and closes the port on the worker
+        # thread, bounded by the park's own confirm deadline plus a margin,
+        # and it never raises: a shutdown path that throws is worse than one
+        # that fails (CLAUDE.md 16.12). The thread is a daemon, so a wedged
+        # USB device delays this and cannot prevent it.
+        if ctl.gimbal is not None:
+            ctl.gimbal.close()
         if ctl.cloud is not None:
             ctl.cloud.close()
         src.shutdown()

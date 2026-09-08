@@ -105,6 +105,20 @@ from .tank_dynamics import TankDynamics
 from .world_gen import N_LEVELS, WorldGen, from_planner, to_planner
 from wavefront import wavefront_torch          # noqa: E402
 import sensor_fan as FAN                       # noqa: E402
+from . import camera_sim as CAM                # noqa: E402
+from . import gimbal_sim as GS                 # noqa: E402
+from gimbal import sweep_period_s as _sweep_period_s      # noqa: E402
+# The stall rule is stall_watch's, not a second copy of it. `stall_watch.py`
+# owns the detection on the robot (CLAUDE.md 20.22, and 23.3 where it fired
+# on hardware and the escape worked); importing its two constants is what
+# stops the simulator calling a different thing a stall.
+from stall_watch import STALL_PROGRESS_M, STALL_WINDOW_S   # noqa: E402
+
+# The ONE mapping from "wedged" to "which sweep", called rather than
+# reimplemented. gimbal.regime_for is a single line and this is two calls to
+# it, so a batched `torch.where` cannot disagree with the scalar.
+_REGIME_STALLED = int(GS.regime_for(True))
+_REGIME_DRIVING = int(GS.regime_for(False))
 
 # ---------------------------------------------------------------------------
 # OBSERVATION LAYOUT - every offset DERIVED from sensor_fan, never a literal.
@@ -121,7 +135,65 @@ O_LOW = O_PREV + N_FAN
 O_REAR = O_LOW + N_FAN
 O_REAR_VALID = O_REAR + N_REAR
 O_REAR_LOW = O_REAR_VALID + N_REAR
-OBS_DIM = O_REAR_LOW + N_REAR       # 258 with the current 50 + 13 geometry
+
+# THE GIMBAL BLOCK IS A TAIL BLOCK, APPENDED AFTER THE REAR LOW CHANNEL, and
+# it is never inserted into the head. `O_RAY = 19` is typed in TWO files -
+# here and tank_runtime_v3.py:61 - so moving it silently invalidates every
+# checkpoint and both implementations at once. Appending cannot: dims 0..257
+# keep their meaning byte for byte, which is what lets
+# `checkpoints/2026-08-30_15-40-11/model_4000.pt` keep loading with
+# GIMBAL_ENABLED False.
+O_GIMBAL = O_REAR_LOW + N_REAR
+N_GIMBAL_OBS = GS.GIMBAL_OBS_N if S.GIMBAL_ENABLED else 0
+OBS_DIM = O_GIMBAL + N_GIMBAL_OBS   # 258 off, 263 on, at 50 fan + 13 rear
+
+# ---------------------------------------------------------------------------
+# ACTION LAYOUT - the same rule, derived rather than typed at seven call sites
+# ---------------------------------------------------------------------------
+# N_DRIVE_ACT is 2 because the tank HAS two controls. CLAUDE.md 17.8, when
+# Pranav asked for more outputs: "A two-motor tank has exactly two controls.
+# Left track and right track. Any action space is a re-parameterisation of
+# those two numbers; there is no third to add." The policy emits (v, w) and
+# the arithmetic makes wheels of it - a change of basis, not more authority.
+#
+# THE GIMBAL IS THE FIRST GENUINELY NEW ACTUATOR ON THIS ROBOT, so it is the
+# first thing that has ever justified widening the box. Two more, one per
+# servo, and `gimbal_sim.N_GIMBAL_ACT` is re-derived from
+# `gimbal.action_to_target`'s signature by verify_fixlists rather than
+# trusted.
+#
+# EVERY OTHER SITE IMPORTS N_ACT. Before this there were nine places that
+# wrote the width - `num_actions = 2`, four `nn.Linear(64, 2)`, two
+# `torch.rand(n, 2)`, the slice `17:19`, and one that never wrote the number
+# at all (expert_gate stacked a two-element list). That last one is why this
+# constant exists: a grep for the literal could not see it.
+N_DRIVE_ACT = 2
+N_GIMBAL_ACT = GS.N_GIMBAL_ACT if S.GIMBAL_ENABLED else 0
+N_ACT = N_DRIVE_ACT + N_GIMBAL_ACT
+DRIVE_ACT = slice(0, N_DRIVE_ACT)
+GIMBAL_ACT = slice(N_DRIVE_ACT, N_ACT)
+
+# WHICH ACTION COLUMNS `action_rate` AND `action_oob` ARE CHARGED OVER.
+# In phase A the gimbal columns are IGNORED by the task, so charging the
+# policy for their magnitude and their jitter prices garbage it is not using
+# - a penalty with no behavioural antecedent, which is CLAUDE.md 12.3's
+# R^2 = 0.026 failure arriving from the other end. In phase B they steer a
+# real servo and both terms should see them.
+PRICED_ACT = slice(0, N_ACT if S.GIMBAL_POLICY_AIMS else N_DRIVE_ACT)
+
+if S.GIMBAL_ENABLED and S.LOW_CHANNEL_ENABLED:
+    # Both would write the 63 LOW dims, with two different normalisations
+    # (LOW_RAY_MAX_M 1.5 for the LiDAR, CAM_RAY_MAX_M 3.0 for the camera) and
+    # two different sensors' evidence. sim_grid already refuses the overlap
+    # from its own side - `update()` raises if `low_occ` arrives with
+    # camera_low=True - and this is the same refusal one layer up, where the
+    # message can say what to do about it.
+    raise RuntimeError(
+        "GIMBAL_ENABLED and LOW_CHANNEL_ENABLED are both True. The camera "
+        "and the LiDAR would both write the LOW block, with different "
+        "normalisations. The camera replaces that channel; see "
+        "tank_spec_sim.LOW_CHANNEL_ENABLED for what the LiDAR's own low "
+        "fold needs before it can come back, and turn one of the two off.")
 
 # Reward-term sector groups, angle-derived in sensor_fan. Indices are into
 # the FAN block (0..N_FAN-1); the rear block lives at N_FAN..N_FAN+N_REAR-1
@@ -503,8 +575,15 @@ class TankTask:
         # develops holes, and forward rays come back with validity 0 - the
         # exact signal the flags exist to carry. At 128 the measured 9/16
         # stationary coverage collapses to 2/16.
+        # camera_low hands the LOW layer to the camera and takes it off the
+        # LiDAR. Without it the LiDAR's own low fold erodes camera evidence
+        # at UNCONFIRMED_DECAY 0.80 per scan everywhere outside the 200 deg
+        # live FOV - which is precisely the rear arc the camera exists to
+        # fill. sim_grid refuses `low_occ` while it is set, so `_sense` and
+        # `_refresh` below stop passing one.
         self.grid = SimOccupancyGrid(num_envs, n_cells=n_cells, res=res,
-                                     device=device, ray_chunk=64)
+                                     device=device, ray_chunk=64,
+                                     camera_low=S.GIMBAL_ENABLED)
         self.fp = RectFootprint(res=res, window_m=0.6, device=device)
 
         z = lambda: torch.zeros(self.n, dtype=torch.float32, device=self.device)
@@ -536,8 +615,62 @@ class TankTask:
                                    device=self.device)
 
         self.prev_geo = z()
-        self.prev_action = torch.zeros((self.n, 2), dtype=torch.float32,
+        # N_ACT wide, so the gimbal columns are carried for `action_rate`.
+        # The OBSERVATION still shows only the DRIVE columns at 17:19 - see
+        # observations() for why the gimbal's prev-action is deliberately
+        # absent from the vector.
+        self.prev_action = torch.zeros((self.n, N_ACT), dtype=torch.float32,
                                        device=self.device)
+
+        # ------------------------------------------------------------ gimbal
+        # Angles and ACHIEVED rates, per env, in degrees. Allocated whatever
+        # the flag says so that every reference below is unconditional and
+        # `set_nominal`, `reset_idx` and the tests need no branches; with the
+        # gimbal off nothing ever writes them and they cost 4 floats per env.
+        self.gimbal_pan = z()
+        self.gimbal_tilt = z()
+        self.gimbal_pan_rate = z()
+        self.gimbal_tilt_rate = z()
+
+        # THE SWEEP CLOCK IS AN INTEGER TICK, NOT A FLOAT ACCUMULATOR, and
+        # that is measured rather than fastidious. Summing +CONTROL_DT in
+        # float32 for one 3000-step episode lands on 60.001183 s: 1.183 ms of
+        # drift, which at MAX_PAN_RATE_DPS is 0.213 deg of sweep error by the
+        # end of every episode, growing without bound in a longer one. An
+        # integer tick has none, and the float64 product below is exact for
+        # any episode this project will ever run.
+        self.gimbal_tick = zl()
+        # Per-episode phase offset, float64. The robot boots at whatever
+        # point of the sweep the wall clock is at, so a fleet that all
+        # started at phase 0 would hand the policy a spurious correlation
+        # between episode time and camera bearing that the robot does not
+        # have. Drawn over one CRUISE period on reset.
+        self.gimbal_phase = torch.zeros(self.n, dtype=torch.float64,
+                                        device=self.device)
+
+        # STALL, for gimbal.regime_for. `stall_watch.py` owns the detection
+        # on the robot and this mirrors its rule rather than inventing one:
+        # the geodesic has not fallen by STALL_PROGRESS_M within
+        # STALL_WINDOW_S while the tank wants to move. Both sides then call
+        # the SAME `regime_for`, which is the whole reason that function
+        # exists - a robot that switches to SCAN on a stall while the
+        # simulator never does is CLAUDE.md section 22 with a new sensor
+        # attached.
+        self.stall_best = torch.full((self.n,), float("inf"),
+                                     dtype=torch.float32, device=self.device)
+        self.stall_since = zl()
+        self.gimbal_stalled = torch.zeros(self.n, dtype=torch.bool,
+                                          device=self.device)
+
+        # ------------------------------------------------------------ camera
+        # Built only when the gimbal is on: it owns per-episode draws, a pose
+        # lag ring CAM_LAG_DEPTH deep and a march buffer, and an env that
+        # never folds should not pay for them.
+        self.cam = (CAM.CameraSensor(self.n, device=self.device, seed=seed)
+                    if S.GIMBAL_ENABLED else None)
+        # Cells the camera has not yet looked at, within CAM_POTENTIAL_RADIUS
+        # - the LOOKING potential's previous value. Phi = -this.
+        self.prev_unseen = z()
 
         # The extraction directions: the sensor_fan table, fan then rear,
         # cast by sim_grid from the SENSOR. All ray/valid/low state below is
@@ -1164,6 +1297,34 @@ class TankTask:
         self.prev_w[idx] = 0.0
         self.wp_paid[idx] = False
 
+        # -- the gimbal, and its clock ------------------------------------
+        # The tick restarts and the PHASE is redrawn over one CRUISE period.
+        # A fleet that all started at phase 0 would give the policy a
+        # correlation between episode time and camera bearing that the robot,
+        # which boots at whatever point of the sweep its wall clock is at,
+        # does not have.
+        self.gimbal_tick[idx] = 0
+        self.gimbal_stalled[idx] = False
+        self.stall_best[idx] = float("inf")
+        self.stall_since[idx] = 0
+        if S.GIMBAL_ENABLED:
+            self.gimbal_phase[idx] = (
+                torch.rand(idx.numel(), dtype=torch.float64,
+                           device=self.device) * float(_sweep_period_s(GS.SweepRegime.CRUISE)))
+            # START WHERE THE SWEEP IS, not at (0, 0). Booting every episode
+            # with the camera dead ahead and level would spend the first
+            # second of every episode slewing to the trajectory, which is a
+            # transient the robot does not have and which the policy would
+            # learn to sit through. Both phases start here, so phase B
+            # inherits phase A's initial-state distribution and the warm
+            # start is not asked to cross one.
+            pan0, tilt0 = GS.sweep_angles(self._gimbal_time()[idx],
+                                          self._gimbal_regime()[idx])
+            self.gimbal_pan[idx] = pan0.to(torch.float32)
+            self.gimbal_tilt[idx] = tilt0.to(torch.float32)
+            self.gimbal_pan_rate[idx] = 0.0
+            self.gimbal_tilt_rate[idx] = 0.0
+
         # latency and pose drift, rolled per episode (plan D 3.4, K 4.1, M)
         ms = (torch.rand(idx.numel(), device=self.device)
               * (S.LATENCY_MS_RANGE[1] - S.LATENCY_MS_RANGE[0])
@@ -1232,7 +1393,35 @@ class TankTask:
         # reward and collapse its frame stack on every incremental reset.
         self.prev_geo[idx] = (self._lookup(self.geo, self.dyn.x, self.dyn.y)
                               * self.res)[idx]
+        if self.cam is not None:
+            # Redraw the camera and PRIME its pose ring, for the reason
+            # `prime_pose_ring` gives here and `camera_sim.reset_idx` gives
+            # there: A TELEPORT IS NOT A LAG. Without it a freshly reset env
+            # spends its first `lag_steps` folds painting the new room from
+            # the OLD room's pose, which reads as a catastrophic localisation
+            # failure the robot never has.
+            #
+            # NOT FOLDED HERE, deliberately. The LiDAR gets a 5-scan prefill
+            # because a real boot does sweep before it drives; a camera
+            # switched on has seen nothing, so the low block correctly reads
+            # 1.0 ("nothing low in range") at step 1 and fills in as the
+            # gimbal sweeps. That is also exactly what the channel reads with
+            # the camera off, so the boot state does not move with the flag.
+            # FULL-FLEET tensors, never pre-sliced to idx: camera_sim's
+            # `_take` slices them itself and raises if handed short ones,
+            # because a pre-sliced pose silently primes the ring from the
+            # wrong envs.
+            self.cam.reset_idx(idx, self.dyn.x, self.dyn.y, self.dyn.yaw,
+                               self.gimbal_pan, self.gimbal_tilt)
         self._sense(env_mask=(warm_mask | cold_mask))
+        # Seed the LOOKING potential for the RESET envs only. Without this
+        # the first step of every episode would read Phi_before = 0 against a
+        # Phi_after of minus several thousand cells and pay one enormous
+        # spurious penalty - the potential must start at the value the state
+        # actually has, or the telescoping the whole term rests on is broken
+        # at exactly the step it resets.
+        if self.cam is not None:
+            self.prev_unseen[idx] = self._unseen_count()[idx]
 
     # --------------------------------------------------------------- sensing
 
@@ -1364,6 +1553,136 @@ class TankTask:
         self.pose_ring_s[:, h] = torch.sin(self.dyn.yaw)
         self.pose_ring_c[:, h] = torch.cos(self.dyn.yaw)
 
+    # ----------------------------------------------------------- gimbal
+
+    def _gimbal_time(self) -> torch.Tensor:
+        """Sweep time per env, seconds, FLOAT64 - see gimbal_tick's note."""
+        return (self.gimbal_tick.to(torch.float64) * S.CONTROL_DT
+                + self.gimbal_phase)
+
+    def _gimbal_regime(self) -> torch.Tensor:
+        """CRUISE or SCAN per env, from `gimbal.regime_for`."""
+        return torch.where(self.gimbal_stalled,
+                           torch.full_like(self.gimbal_tick, _REGIME_STALLED),
+                           torch.full_like(self.gimbal_tick, _REGIME_DRIVING))
+
+    def _update_stall(self, geo: torch.Tensor) -> None:
+        """`stall_watch.StallWatch.update`, batched, on the true geodesic.
+
+        Its rule exactly: the best geodesic seen this leg, and a stall when
+        it has not fallen by STALL_PROGRESS_M within STALL_WINDOW_S. The
+        `wants_to_move` gate is implicit here and correctly so - the task
+        always has a current goal it has not reached, and stall_watch's own
+        note says a route that keeps disappearing IS the stall rather than an
+        excuse for one, so gating on commanded motion would blind it to the
+        exact case it exists for.
+
+        Read by the gimbal on the NEXT body step, which is 20 ms of lag
+        against an 8 s window. That ordering is deliberate: the geodesic is
+        already computed here for `progress`, and computing it twice a step
+        to save 20 ms of regime latency would be a real cost for no effect.
+        """
+        better = torch.isfinite(geo) & (geo <= self.stall_best
+                                        - STALL_PROGRESS_M)
+        self.stall_best = torch.where(better, geo, self.stall_best)
+        self.stall_since = torch.where(better,
+                                       torch.zeros_like(self.stall_since),
+                                       self.stall_since + 1)
+        self.gimbal_stalled = (self.stall_since.to(torch.float32)
+                               * S.CONTROL_DT) >= STALL_WINDOW_S
+
+    def _camera_modelled(self) -> torch.Tensor:
+        """Envs whose camera tilt the sensor model is DEFINED over.
+
+        THE TWO MODULES DISAGREE ABOUT RANGE, and this is where they are
+        reconciled rather than in either of them. `gimbal.TILT_MIN_DEG` is
+        -65 (65 deg UP) at the placeholder limits, while
+        `camera_sim.horizon_visible` works in the tangent domain and RAISES
+        at `|tilt| + vfov_half >= 90 deg` - its own comment budgets for
+        "50 + 29.25 = 79.25 deg at the steepest tilt this camera is pointed
+        at". The scripted sweep only ever asks for 5 to 20 deg DOWN, so this
+        cannot fire in phase A; a policy aiming the tilt in phase B can drive
+        it to the up stop, and then 65 + 1 + 29.25 = 95.25 deg exceeds the
+        model.
+
+        THE PREDICATE IS THE CAMERA'S OWN, evaluated on the LAGGED tilt the
+        fold will actually use and on that env's own per-episode `tilt_bias`
+        and `vfov_half` draws, so no new constant is introduced and a
+        randomised wide FOV cannot slip past it.
+
+        MASKING OUT IS THE CONSERVATIVE DIRECTION AND IT COSTS NOTHING
+        MEASURABLE. camera_sim's house rule is "every judgement call is made
+        toward BLINDNESS". A camera tilted steeply UP sees no floor: at 55
+        deg up, inside the modelled band, the FOV test needs
+        slope >= -tan(tilt + phi) = +0.487 while every floor cell has
+        slope = (0 - 0.4064) / t < 0, so the fold already returns zero low
+        hits there. The mask therefore switches between "sees nothing" and
+        "sees nothing" and introduces no discontinuity in the observation -
+        measured in test group 18, which sweeps the tilt across the boundary
+        and asserts the low block does not step.
+        """
+        _x, _y, _yaw, _pan, tilt_r = self.cam.lagged_pose()
+        theta = (tilt_r + self.cam.tilt_bias).abs()
+        return (theta + self.cam.vfov_half) < (0.5 * math.pi - 1e-5)
+
+    def _unseen_count(self) -> torch.Tensor:
+        """Cells within the camera's reach it has NOT yet observed. -Phi."""
+        return self.grid.cam_unobserved_count(
+            self.dyn.x, self.dyn.y,
+            CAM.CAM_POTENTIAL_RADIUS_M, CAM.CAM_POTENTIAL_STRIDE)
+
+    def _gimbal_step(self, a: torch.Tensor) -> None:
+        """Advance the gimbal one body step, then let the camera look.
+
+        The two phases differ in ONE line - where the target comes from -
+        and everything after it is identical, which is what makes phase B a
+        plain `--resume_ckpt` from phase A rather than a new task.
+
+        PHASE A  the target is `gimbal.sweep_angles(t, regime)`, the scripted
+                 sweep both sides import. Actions 2 and 3 are not read at
+                 all, so two different values give a byte-identical
+                 trajectory (test group 16).
+        PHASE B  the target is `gimbal.action_to_target(state, a2, a3)`, a
+                 RATE command integrated over one policy period. Not a
+                 position command: a policy trained to teleport its camera
+                 deploys onto a servo that cannot, which is section 22 with
+                 a new sensor attached.
+
+        `step_towards` then rate-limits and clamps, and returns the ACHIEVED
+        rates - the motion that actually happened, never the rate asked for.
+        CLAUDE.md 17.3 is what that guards against.
+        """
+        if not S.GIMBAL_ENABLED:
+            return
+        pan, tilt = self.gimbal_pan, self.gimbal_tilt
+        if S.GIMBAL_POLICY_AIMS:
+            tgt_p, tgt_t = GS.action_to_target(pan, tilt,
+                                               a[:, N_DRIVE_ACT],
+                                               a[:, N_DRIVE_ACT + 1])
+        else:
+            sp, st = GS.sweep_angles(self._gimbal_time(),
+                                     self._gimbal_regime())
+            tgt_p, tgt_t = sp.to(pan.dtype), st.to(tilt.dtype)
+        (self.gimbal_pan, self.gimbal_tilt,
+         self.gimbal_pan_rate, self.gimbal_tilt_rate) = GS.step_towards(
+            pan, tilt, tgt_p, tgt_t, S.CONTROL_DT)
+        self.gimbal_tick += 1
+
+        # The camera records where it is pointing EVERY body step, whatever
+        # the fold cadence, because its lag ring is indexed in body steps -
+        # that is the unit the 100-400 ms lag was measured in.
+        self.cam.push_pose(self.dyn.x, self.dyn.y, self.dyn.yaw,
+                           self.gimbal_pan, self.gimbal_tilt)
+        if self._tick % CAM.CAM_FOLD_DECIM == 0:
+            # BEFORE `_refresh`, so a fold that lands on the same tick as a
+            # ray refresh reaches `low_rays` this step rather than next.
+            # `to_sensor` because world_gen indexes [ix, iy] and every grid
+            # in sim_grid indexes [iy, ix] - the mismatch world_gen's GRID
+            # CONVENTION block names, which has cost a real bug before.
+            self.cam.fold(self.grid, to_sensor(self.world.height),
+                          self.world.band_lo,
+                          env_mask=self._camera_modelled())
+
     def _scan(self) -> Tuple[torch.Tensor, torch.Tensor]:
         """March the accumulated grid into a fresh (rays, valid) frame, with
         the measured cloud noise on actual returns. All frames are N_ALL
@@ -1376,6 +1695,31 @@ class TankTask:
         # already at max range and simply re-clips.
         rs = self.range_scale.unsqueeze(1)
         r = (r * rs / S.RAY_MAX_M).clamp(0.0, 1.0)
+        if S.GIMBAL_ENABLED:
+            # THE CAMERA OWNS THIS BLOCK NOW, and it brings its own scale.
+            # CAM_RAY_MAX_M is NOT S.LOW_RAY_MAX_M and must not be "fixed"
+            # back to it: 1.5 m is a LiDAR ROSETTE fact (the rings land on
+            # the floor at a spacing growing with the SQUARE of range, so
+            # past ~1.5 m a small object falls between them), and a dense
+            # pixel grid does not undersample that way. camera_sim derives
+            # the camera's own bound from stereo disparity noise. Redefining
+            # the scale is free because these 63 dims are the constant 1.0
+            # on both sides today, so NO trained checkpoint has ever learned
+            # anything from them - model_4000 included.
+            #
+            # NEITHER `rs` NOR `ray_noise_std` IS APPLIED HERE, and both
+            # omissions are deliberate. `rs` is the L2's measured 6.5% long
+            # read and `ray_noise_std` is the L2's cloud noise; the camera is
+            # a different instrument whose noise, floor-reference bias,
+            # residual tilt, FOV and minimum range are all modelled inside
+            # `camera_sim.fold` and drawn per episode there. Stacking the
+            # LiDAR's error model on top would be a second, unmeasured
+            # sensor.
+            lo = self.grid.low_rays(self.dyn.x, self.dyn.y, self.dyn.yaw,
+                                    self._angles,
+                                    max_range=CAM.CAM_RAY_MAX_M)
+            lo = (lo / CAM.CAM_RAY_MAX_M).clamp(0.0, 1.0)
+            return r, v.float(), lo
         if S.LOW_CHANNEL_ENABLED:
             lo = self.grid.low_rays(self.dyn.x, self.dyn.y, self.dyn.yaw,
                                     self._angles)
@@ -1405,6 +1749,15 @@ class TankTask:
         self.valid = self.frames_v[b, d]
         self.prev_rays = self.frames_r[b, d + 1]
         self.low = self.frames_l[b, d]
+
+    def _lidar_low(self) -> Optional[torch.Tensor]:
+        """What the LiDAR contributes to `low_grid` - None once the camera
+        owns it. `sim_grid.update` RAISES on a non-None value while
+        camera_low is set, so this is the one place the ownership is
+        decided rather than a condition repeated at two call sites."""
+        if S.GIMBAL_ENABLED:
+            return None
+        return to_sensor(self.world.low_visible())
 
     def _visible_now(self) -> torch.Tensor:
         """What the sensor puts in its grid THIS scan.
@@ -1439,7 +1792,7 @@ class TankTask:
         # therefore fully collidable and completely absent from every ray.
         self.grid.update(to_sensor(self._visible_now()), self.dyn.x,
                          self.dyn.y, self.dyn.yaw, env_mask=env_mask,
-                         low_occ=to_sensor(self.world.low_visible()))
+                         low_occ=self._lidar_low())
         r, v, lo = self._scan()
         if env_mask is None:
             self.frames_r[:, 0] = r
@@ -1455,7 +1808,7 @@ class TankTask:
         """A real refresh tick: age the frame history and insert the new scan."""
         self.grid.update(to_sensor(self._visible_now()), self.dyn.x,
                          self.dyn.y, self.dyn.yaw,
-                         low_occ=to_sensor(self.world.low_visible()))
+                         low_occ=self._lidar_low())
         r, v, lo = self._scan()
         self.frames_r = torch.roll(self.frames_r, 1, dims=1)
         self.frames_v = torch.roll(self.frames_v, 1, dims=1)
@@ -1513,7 +1866,27 @@ class TankTask:
         o[:, 14] = bw / S.W_MAX
         o[:, 15] = self.dyn.cmd_v / S.V_MAX
         o[:, 16] = self.dyn.cmd_w / S.W_MAX
-        o[:, 17:19] = self.prev_action
+        # THE DRIVE COLUMNS ONLY. `prev_action` is N_ACT wide once the
+        # gimbal is on, and this slice is 2 - an explicit
+        # `[:, DRIVE_ACT]` rather than a bare `self.prev_action`, because
+        # the bare form would throw here and SILENTLY TRUNCATE in numpy on
+        # the runtime side, and a contract that breaks differently in two
+        # implementations is the worst of both.
+        #
+        # THE GIMBAL'S PREV-ACTION IS DELIBERATELY NOT IN THE VECTOR, which
+        # is why the tail is exactly GIMBAL_OBS_N wide. Two reasons, and the
+        # second is the stronger:
+        #   1. keeping 17:19 as the DRIVE prev-action leaves every head index
+        #      meaning exactly what it meant to model_4000.
+        #   2. the gimbal's prev-action is a RATE COMMAND, and the tail block
+        #      already carries the ACHIEVED pan and tilt rates. Where the two
+        #      agree the command is redundant; where they differ - saturated
+        #      against a stop, or rate-limited - the achieved rate is the
+        #      HONEST one and the command is the lie. CLAUDE.md 17.3 is four
+        #      months lost to exactly that substitution on obs 13/14, where
+        #      the policy read "a 0.986x echo of its own command, by
+        #      construction". Adding the command back would reintroduce it.
+        o[:, 17:19] = self.prev_action[:, DRIVE_ACT]
 
         o[:, O_RAY:O_VALID] = self.rays[:, :N_FAN]
         o[:, O_VALID:O_PREV] = self.valid[:, :N_FAN]
@@ -1521,7 +1894,11 @@ class TankTask:
         o[:, O_LOW:O_REAR] = self.low[:, :N_FAN]
         o[:, O_REAR:O_REAR_VALID] = self.rays[:, N_FAN:]
         o[:, O_REAR_VALID:O_REAR_LOW] = self.valid[:, N_FAN:]
-        o[:, O_REAR_LOW:OBS_DIM] = self.low[:, N_FAN:]
+        o[:, O_REAR_LOW:O_GIMBAL] = self.low[:, N_FAN:]
+        if S.GIMBAL_ENABLED:
+            o[:, O_GIMBAL:OBS_DIM] = GS.obs_block(
+                self.gimbal_pan, self.gimbal_tilt,
+                self.gimbal_pan_rate, self.gimbal_tilt_rate)
         return o
 
     # ---------------------------------------------------------------- step
@@ -1571,6 +1948,10 @@ class TankTask:
                  ) -> Tuple[torch.Tensor, torch.Tensor, Dict]:
         """One 50 Hz body step under a held (already clamped) action."""
         # v in [V_MIN, V_MAX], asymmetric on purpose: reverse is for extraction
+        #
+        # a[:, 0] and a[:, 1] are the DRIVE columns and their meaning is
+        # unchanged in both gimbal phases; a[:, 2:] steer the gimbal and are
+        # read in _gimbal_step below, or not at all in phase A.
         v_cmd = torch.where(a[:, 0] >= 0, a[:, 0] * S.V_MAX,
                             a[:, 0] * abs(S.V_MIN))
         w_cmd = a[:, 1] * S.W_MAX
@@ -1679,6 +2060,11 @@ class TankTask:
         # is also 4x cheaper than sensing every step. Collision and clearance
         # stay per-step: they are physics, not sensing. The frame ring plus
         # the per-episode delay is the D 3.4 latency model.
+        # The gimbal moves, then the camera records where it is looking and
+        # folds on its own 5 Hz cadence. Before the ray refresh, so a fold
+        # landing on the same tick reaches the low block this step.
+        self._gimbal_step(a)
+
         if self._tick % S.RAY_HOLD_STEPS == 0:
             self._refresh()
 
@@ -1731,6 +2117,9 @@ class TankTask:
         prog = prog.clamp(-0.5, 0.5)              # a replan must not pay out
         terms["progress"] = W_PROGRESS * prog
         self.prev_geo = torch.where(finite, geo, self.prev_geo)
+        if S.GIMBAL_ENABLED:
+            # Same geodesic, no second lookup. Feeds gimbal.regime_for.
+            self._update_stall(geo)
 
         # -- contact --------------------------------------------------------
         # `hit` is now "entered contact this step", charged once. The pose has
@@ -1785,7 +2174,14 @@ class TankTask:
                              * observable.float())
 
         # -- action rate ----------------------------------------------------
-        da = a - self.prev_action
+        # PRICED_ACT, not every column. In phase A the task ignores the two
+        # gimbal outputs entirely, so charging the policy for their jitter
+        # prices garbage: a penalty with no behavioural antecedent, which is
+        # CLAUDE.md 12.3's R^2 = 0.026 failure arriving from the other end -
+        # there the policy was charged for something it could not SEE, here
+        # it would be charged for something it does not DO. In phase B they
+        # drive a real servo and both terms include them.
+        da = a[:, PRICED_ACT] - self.prev_action[:, PRICED_ACT]
         terms["action_rate"] = W_ACTION_RATE * (da * da).sum(dim=1)
 
         # -- yaw smoothness, the |dw/dt| term CLAUDE.md 13.4 prescribes -----
@@ -1827,7 +2223,7 @@ class TankTask:
 
         # -- raw action outside the box, see the W_ACTION_OOB note ----------
         if a_raw is not None:
-            oob = (a_raw.abs() - 1.0).clamp(min=0.0)
+            oob = (a_raw[:, PRICED_ACT].abs() - 1.0).clamp(min=0.0)
             terms["action_oob"] = W_ACTION_OOB * (oob * oob).sum(dim=1)
 
         # -- time -----------------------------------------------------------
@@ -1932,6 +2328,57 @@ class TankTask:
         stuck = self.contact_steps >= CONTACT_LIMIT_STEPS
         done = stuck | success | timeout
 
+        # -- LOOKING, potential-based, see S.W_LOOK for the measured weight -
+        #
+        #     Phi   = -(cells within CAM_POTENTIAL_RADIUS_M the CAMERA has
+        #              not yet observed)
+        #     F     = W_LOOK * (Phi_after - Phi_before)
+        #           = W_LOOK * (prev_unseen - unseen)
+        #
+        # SAME FORM AS `progress`, which is W_PROGRESS * (prev_geo - geo) and
+        # is itself potential-based shaping with Phi = -geodesic. Ng, Harada
+        # and Russell (1999) proves this shape leaves the optimal policy
+        # unchanged for ANY potential, so unlike the asymmetric-progress term
+        # CLAUDE.md 16.13 rejected it cannot be farmed: the reward around any
+        # closed loop telescopes to zero. Looking away and back pays nothing,
+        # because `cam_observed` is cumulative and never falls.
+        #
+        # PHI MUST BE ZERO AT TERMINAL STATES - it is the one condition the
+        # theorem actually requires, and the easiest to lose. A terminal Phi
+        # of minus several thousand cells would make ENDING an episode worth
+        # a large payout or a large fine depending on the sign, which biases
+        # WHEN episodes end and is a real behaviour change wearing a shaping
+        # term's clothes. `step()` latches at termination so no substep after
+        # the terminal one contributes; this line makes the terminal step
+        # itself pay the full -Phi_before, which is the F(s, terminal) = 0 -
+        # Phi(s) the theorem prescribes. Pinned by test group 17.
+        #
+        # IT IS ZERO IN PHASE A. With the sweep scripted the policy cannot
+        # influence Phi at all, so the term would be an uncontrollable random
+        # variable added to the return: variance in the advantage estimate
+        # and no signal.
+        # COMPUTED HERE, OUT OF ORDER, because Phi needs `done` and the
+        # loop that sums `terms` has already run - so this one term is added
+        # to `rew` explicitly. That is the price of the terminal condition,
+        # and it is cheaper than computing `done` twice.
+        if S.GIMBAL_ENABLED:
+            if S.GIMBAL_POLICY_AIMS:
+                unseen = self._unseen_count()
+                phi_after = torch.where(done, torch.zeros_like(unseen),
+                                        -unseen)
+                # Phi_before is -prev_unseen, so the difference is
+                # phi_after + prev_unseen.
+                terms["look"] = S.W_LOOK * (phi_after + self.prev_unseen)
+                self.prev_unseen = unseen
+            else:
+                # Phase A: emitted, and exactly zero. A key that is PRESENT
+                # and reads 0.0000 is how CLAUDE.md 12.3's rule gets applied
+                # from a training log without a special run; a key that is
+                # simply absent tells the reader nothing.
+                terms["look"] = torch.zeros_like(rew)
+            rew = rew + terms["look"]
+
+
         if bool(advance.any()):
             adv = torch.nonzero(advance, as_tuple=False).squeeze(-1)
             self._draw_heading(adv)          # a fresh requirement per leg
@@ -1957,5 +2404,7 @@ class TankTask:
 
 __all__ = ["TankTask", "OBS_DIM", "N_FAN", "N_REAR",
            "O_RAY", "O_VALID", "O_PREV", "O_LOW",
-           "O_REAR", "O_REAR_VALID", "O_REAR_LOW",
+           "O_REAR", "O_REAR_VALID", "O_REAR_LOW", "O_GIMBAL", "N_GIMBAL_OBS",
+           "N_ACT", "N_DRIVE_ACT", "N_GIMBAL_ACT", "DRIVE_ACT", "GIMBAL_ACT",
+           "PRICED_ACT",
            "FWD_SECTORS", "CENTER_LEFT", "CENTER_RIGHT", "REAR_BLIND"]

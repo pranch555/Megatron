@@ -438,6 +438,185 @@ LOW_RAY_MAX_M = 1.5
 LOW_CHANNEL_ENABLED = False
 
 
+# ---------------------------------------------------------------------------
+# THE GIMBAL AND ITS CAMERA - two flags, and they are independent on purpose
+# ---------------------------------------------------------------------------
+# A pan-tilt depth camera fills the one hole the 258-dim observation cannot:
+# `world_gen` makes 3 to 6 percent of every room's solid cells FULLY
+# COLLIDABLE AND ABSENT FROM EVERY LIDAR RAY (sim/camera_sim.py's docstring
+# tabulates it per level), because `visible` is `height >= band_lo` while
+# `solid` is `height > GROUND_CLEARANCE_M`. The 63 LOW-channel dims are the
+# constant 1.0 on both sides today, so the camera needs no new dims for its
+# ranges - it needs dims for WHERE IT IS POINTING, and that is what the tail
+# block below is.
+#
+# WHY TWO FLAGS AND NOT ONE, and this shape is the whole design:
+#
+#   GIMBAL_ENABLED      False -> OBS_DIM 258 and 2 actions, BYTE-IDENTICAL to
+#                                today. `checkpoints/2026-08-30_15-40-11/
+#                                model_4000.pt` loads and steps unchanged.
+#                       True  -> OBS_DIM 258 + GIMBAL_OBS_N, and 4 actions,
+#                                and the camera folds into the low channel.
+#
+#   GIMBAL_POLICY_AIMS  False -> the gimbal runs `gimbal.sweep_angles`, the
+#                                scripted sweep both sides import (phase A)
+#                       True  -> the gimbal is driven by actions 2 and 3
+#                                (phase B)
+#
+# THE ACTION COUNT AND THE OBSERVATION WIDTH ARE IDENTICAL IN BOTH PHASES.
+# That is not tidiness, it is the warm start: phase B resumes from phase A
+# with a plain `--resume_ckpt` and NO INPUT SURGERY. CLAUDE.md section 5
+# records that cross-task input-surgery warm starts were declined on this
+# project on plasticity grounds - "cheap tasks, plasticity risk" - and this
+# design means the question never has to be reopened. Phase A also stays
+# DEPLOYABLE on its own if phase B does not beat it, which a design that only
+# works once the policy aims does not.
+#
+# The two gimbal action columns are IGNORED in phase A - not merely unused,
+# but excluded from `action_rate` and `action_oob` too, because charging the
+# policy for the jitter and the magnitude of two outputs nothing reads prices
+# garbage. `sim/tests/test_tank_task.py` group 16 pins that two different
+# gimbal action values give a byte-identical trajectory in phase A and
+# different gimbal angles in phase B, which is what proves the switch
+# actually switches.
+GIMBAL_ENABLED = False
+GIMBAL_POLICY_AIMS = False
+
+
+# THE LOOKING REWARD, and it is potential-based because nothing else is safe.
+#
+#     F = W_LOOK * (Phi_after - Phi_before)
+#     Phi = -(cells within CAM_POTENTIAL_RADIUS_M the camera has not observed)
+#
+# WHY THIS SHAPE. Nothing in the reward set pays for LOOKING, so with
+# GIMBAL_POLICY_AIMS the two aiming outputs would be exploration noise on a
+# credit path four links long (aim -> camera sees -> low channel -> avoidance
+# -> fewer collisions -> more progress). Ng, Harada and Russell (1999) proves
+# potential-based shaping leaves the optimal policy unchanged for ANY
+# potential, so this term CANNOT be farmed: the reward around any closed loop
+# in state space telescopes to zero.
+#
+# That guarantee is worth more here than in most repos. CLAUDE.md 16.13
+# records a reward change that broke the policy outright - the free-reverse
+# window, arrivals falling from 145 of 200 iterations to 16 - and the same
+# section records an asymmetric-progress alternative REJECTED as a farming
+# exploit, +10/m out and -5/m back netting +5 per closed cycle forever. It is
+# also house style rather than a new idea: `progress` is already
+# W_PROGRESS * (prev_geo - geo), which IS potential-based shaping with
+# Phi = -geodesic distance, and this term matches its (prev - cur) form.
+#
+# THE WEIGHT IS MEASURED, NOT CHOSEN - CLAUDE.md 17.4's procedure, which is
+# how W_YAW_RATE was set, and 12.3's rule ("before trusting any reward term,
+# measure its actual contribution over a real rollout"). 64 envs over levels
+# 0-4, 200 policy steps, phase B, three drivers:
+#
+#                            per policy step   share of |reward mass|
+#     scripted-sweep aim         +0.01881             4.06%
+#     random aim                 +0.01414             3.11%
+#     parked (no aim, no drive)  +0.00000             0.00%
+#
+# The three things 17.4 requires a weight to show, and these do:
+#   1. NOT INERT. `action_rate` sits at 0.14% and 12.3 calls that class of
+#      term "not behaving, not measuring". 4.06% is 29x it, and the same
+#      order as W_YAW_RATE's measured 1.80%.
+#   2. IT DISCRIMINATES. The scripted sweep - which sweeps the whole 360 and
+#      is the best aiming behaviour available without training - earns 1.33x
+#      what random aiming earns, on identical driving. A term that could not
+#      separate those two would be paying for driving, not for looking.
+#   3. IT DOES NOT RE-RANK GOOD DRIVING. Net reward per step moves +0.4633
+#      to +0.4821 with the term in, `progress` still leads the mass at 31.0%
+#      against this term's 4.06%, and the term is a PURE bonus that a policy
+#      cannot avoid by standing still - it simply stops earning.
+#
+# Raising it was measured and left on the table deliberately: 0.010 reads
+# 7.81% / 5.99%, which starts to rival `arrival` and would make sweeping the
+# camera competitive with reaching the goal.
+#
+# IT IS ZERO IN PHASE A, and that is a decision rather than an omission. With
+# GIMBAL_POLICY_AIMS False the policy cannot influence Phi at all - the sweep
+# is a pure function of time - so the term becomes an uncontrollable random
+# variable added to the return, which is variance in the advantage estimate
+# and no signal. `tank_task` gates it on the flag and `test_tank_task`
+# group 17 asserts the term reads exactly 0.0 in phase A.
+W_LOOK = 0.004
+
+# GIMBAL_MODES is the ONE spelling of the three modes, shared by
+# `train_v2.py --gimbal`, the logged `Curriculum / gimbal_mode`, and the
+# tests. A string typed twice is a string that can be typed wrong once.
+GIMBAL_MODES = ("off", "scripted", "learned")
+
+
+def gimbal_mode() -> str:
+    """Which of GIMBAL_MODES the two flags currently describe."""
+    if not GIMBAL_ENABLED:
+        return "off"
+    return "learned" if GIMBAL_POLICY_AIMS else "scripted"
+
+
+def configure_gimbal(mode: str) -> None:
+    """Set both flags from one mode name, and REFUSE if it is already too late.
+
+    THE REFUSAL IS THE POINT. `sim/tank_task.py` derives OBS_DIM, N_ACT and
+    PRICED_ACT from these two flags AT IMPORT, because they are the
+    observation and action contract and a contract that can change under a
+    running policy is not one. So setting a flag after `sim.tank_task` has
+    been imported silently does nothing to the width the task actually uses,
+    and the run would train a 4-action policy against a 2-action task, or
+    log `learned` for a run that swept.
+
+    That is precisely the shape of CLAUDE.md 18.1 - "a default that names a
+    specific artefact goes stale silently, because a stale name is still a
+    valid name" - and of 15.3 item 4, where `run_tank.sh` pointed at a tree
+    whose SENSOR_DEAD_ZONE_M was 0.15 against the 0.36 the model trained
+    under and nothing raised. Neither failed loudly. This one does:
+
+        import sim.tank_spec_sim as S
+        S.configure_gimbal("learned")      # BEFORE anything imports the task
+        from sim.tank_task import TankTask
+
+    A caller that genuinely wants to re-flip in one process (the test suite
+    does) must reload `sim.tank_task` afterwards, and `_reload_for_tests`
+    below is the supported way to do it.
+    """
+    global GIMBAL_ENABLED, GIMBAL_POLICY_AIMS
+    if mode not in GIMBAL_MODES:
+        raise ValueError(f"--gimbal must be one of {GIMBAL_MODES}, got {mode!r}")
+    want = (mode != "off", mode == "learned")
+    if (GIMBAL_ENABLED, GIMBAL_POLICY_AIMS) == want:
+        return                       # already there; nothing to invalidate
+    import sys as _sys
+    if "sim.tank_task" in _sys.modules:
+        raise RuntimeError(
+            f"configure_gimbal({mode!r}) came too late: sim.tank_task is "
+            "already imported and has DERIVED its OBS_DIM, N_ACT and "
+            "PRICED_ACT from the old flags. Call this before importing the "
+            "task, or use tank_spec_sim._reload_for_tests(mode).")
+    GIMBAL_ENABLED, GIMBAL_POLICY_AIMS = want
+
+
+def _reload_for_tests(mode: str):
+    """Flip the mode and RELOAD every module that derived a width from it.
+
+    For test suites only. Returns the freshly reloaded `sim.tank_task`.
+    Reload order is import order - the task reads the spec, and the runtime
+    twin reads both - so a module reloaded out of order would keep a stale
+    reference to the value it captured at ITS import.
+    """
+    import importlib
+    import sys as _sys
+    global GIMBAL_ENABLED, GIMBAL_POLICY_AIMS
+    if mode not in GIMBAL_MODES:
+        raise ValueError(f"mode must be one of {GIMBAL_MODES}, got {mode!r}")
+    GIMBAL_ENABLED, GIMBAL_POLICY_AIMS = (mode != "off", mode == "learned")
+    out = None
+    for name in ("sim.gimbal_sim", "sim.tank_task", "tank_runtime_v3",
+                 "tank_env_v2"):
+        mod = _sys.modules.get(name)
+        if mod is not None:
+            importlib.reload(mod)
+    return _sys.modules.get("sim.tank_task")
+
+
 # THIN-OBSTACLE DETECTION PROBABILITY, added 2026-08-20.
 #
 # The simulator marches rays against ground truth, so a chair leg in front

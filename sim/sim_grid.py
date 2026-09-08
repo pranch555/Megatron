@@ -173,7 +173,8 @@ class SimOccupancyGrid:
                  n_sensor_rays: int = N_SENSOR_RAYS,
                  fov: float = SENSOR_FOV_RAD,
                  ray_chunk: int = 32,
-                 elem_budget: int = 6_000_000):
+                 elem_budget: int = 6_000_000,
+                 camera_low: bool = False):
         self.n_envs = int(num_envs)
         self.n = int(n_cells)
         self.res = float(res)
@@ -207,6 +208,32 @@ class SimOccupancyGrid:
         # same kind of thing a main reading does.
         self.low_grid = torch.zeros((self.n_envs, self.n, self.n),
                                     dtype=torch.float32, device=self.device)
+        # -- WHO OWNS THE LOW LAYER (sim/camera_sim.py) ---------------------
+        # Default False, and at False every line below this is unreachable and
+        # the whole class behaves exactly as it did before the camera existed.
+        #
+        # At True the LiDAR stops writing AND STOPS DECAYING `low_grid`, and
+        # `mark_camera` becomes its only writer. That is not tidiness. With
+        # `low_occ=None` - which is what LOW_CHANNEL_ENABLED False means - the
+        # fold at the end of update() still runs, and it decays every cell the
+        # LiDAR did not sweep and did not hit at UNCONFIRMED_DECAY 0.80 per
+        # scan. The camera's whole value is the 157.5 deg rear arc the LiDAR
+        # never sweeps, so at 12.5 Hz of LiDAR against 5 Hz of camera the
+        # LiDAR would erase the camera's evidence faster than it could ever
+        # accumulate. Pinned in BOTH directions by test group 10.
+        self.camera_low = bool(camera_low)
+        # Cells the CAMERA has observed, cumulative and distinct from
+        # `observed`. It must be its own mask: `observed` moves on every LiDAR
+        # scan, so a potential built on it would rise from plain driving and
+        # dilute the signal that is meant to teach the policy to AIM. See
+        # camera_sim's LOOKING POTENTIAL block.
+        self.cam_observed = torch.zeros((self.n_envs, self.n, self.n),
+                                        dtype=torch.bool, device=self.device)
+        # Allocated on first camera fold, same sentinel-slot layout as
+        # _obs_flat so the same fixed-size scatter works.
+        self._cam_seen_flat = None
+        self._cam_hit_flat = None
+        self._cam_disc = {}
         self._obs_flat = torch.zeros(self.n_envs * self.n * self.n + 1,
                                      dtype=torch.bool, device=self.device)
         # Cells hit by the CURRENT scan, one vote per cell however many
@@ -317,6 +344,7 @@ class SimOccupancyGrid:
         self.low_grid[idx] = 0.0
         self.plan_occ[idx] = 0.0
         self.observed[idx] = False          # writes through the flat view
+        self.cam_observed[idx] = False      # the LOOKING potential resets too
         # A reset env is somewhere else now. Without this the next
         # clear_swept would erase a straight line between two rooms.
         self._swept_valid[idx] = False
@@ -358,6 +386,12 @@ class SimOccupancyGrid:
         # outside the field of view keeps whatever it had. Cells that leave
         # the rolling window are cleared by recentring, which bounds how long
         # anything can persist.
+        if low_occ is not None and self.camera_low:
+            raise ValueError(
+                "camera_low=True means the CAMERA owns low_grid, so the LiDAR "
+                "must not also be handed low_occ. Two writers on one layer "
+                "with two different evidence cadences is how the low channel "
+                "went wrong the first time (CLAUDE.md 22).")
         self._seen_flat[:] = False
         self._hit_flat[:] = False
         self._lowhit_flat[:] = False
@@ -487,16 +521,20 @@ class SimOccupancyGrid:
         gflat.mul_(factor)
         gflat.add_(hit_m.float() * HIT_INCREMENT)
 
-        lflat = self.low_grid.view(-1)
-        lfac = torch.where(seen_m, self.decay, 1.0)
-        lfac = torch.where(updflat & ~seen_m & ~lowhit_m
-                           & (lflat < OCCUPIED_AT),
-                           UNCONFIRMED_DECAY, lfac)
-        lflat.mul_(lfac)
-        lflat.add_(lowhit_m.float() * HIT_INCREMENT)
+        # The LiDAR's low fold. Skipped entirely when the CAMERA owns this
+        # layer - see the camera_low note in __init__ - because the erosion,
+        # not the writing, is what would destroy the camera's evidence.
+        if not self.camera_low:
+            lflat = self.low_grid.view(-1)
+            lfac = torch.where(seen_m, self.decay, 1.0)
+            lfac = torch.where(updflat & ~seen_m & ~lowhit_m
+                               & (lflat < OCCUPIED_AT),
+                               UNCONFIRMED_DECAY, lfac)
+            lflat.mul_(lfac)
+            lflat.add_(lowhit_m.float() * HIT_INCREMENT)
+            self.low_grid.clamp_(0.0, HIT_MAX)
 
         self.grid.clamp_(0.0, HIT_MAX)
-        self.low_grid.clamp_(0.0, HIT_MAX)
 
         # The planner layer - see the plan_occ note in __init__. Votes are
         # gated by the CUMULATIVE observed mask, so what the sensor cannot
@@ -592,9 +630,21 @@ class SimOccupancyGrid:
         # touches entries that are already out of `inside`, and those are
         # masked out, so no clamped duplicate can race a real write.
         env = torch.arange(b, device=self.device).view(b, 1)
+        # [iy, ix], AND THAT IS NOT A DETAIL. Every other path in this file
+        # builds `iy * self.n + ix` - see rays(), low_rays() and update() -
+        # and the deployed twin does the same: ray_extractor_v2's
+        # clear_footprint does `yy, xx = iy[m], ix[m]` then `grid[yy, xx]`.
+        # This line was `cx * self.n + cy`, so the SIM's body eraser cleared
+        # the MIRROR IMAGE of the footprint about the grid diagonal, which is
+        # wrong in both directions at once: the phantom cells under the tank
+        # were never cleared, and real cells at the mirrored position were.
+        # Found 2026-09-06. It had been wrong since the eraser was written
+        # (CLAUDE.md 25.3), so every training run from model_3000 onward
+        # trained against a simulator that did not model the fix CLAUDE.md
+        # 20.21 built to kill the phantom cage, while the ROBOT did.
         lin = (env * (self.n * self.n)
-               + cx.clamp(0, self.n - 1) * self.n
-               + cy.clamp(0, self.n - 1))
+               + cy.clamp(0, self.n - 1) * self.n
+               + cx.clamp(0, self.n - 1))
         sel = lin[under]
         self.grid.view(-1)[sel] = 0.0
         self.low_grid.view(-1)[sel] = 0.0
@@ -761,6 +811,148 @@ class SimOccupancyGrid:
         dist = torch.where(any_hit, t[first],
                            torch.full_like(t[first], max_range))
         return dist.clamp(0.0, max_range)
+
+    # -------------------------------------------------------- the camera
+
+    def camera_buffers(self):
+        """Two CLEARED (B*n*n + 1,) bool scratch buffers for one camera fold.
+
+        Same sentinel-slot trick as `_obs_flat`: a scatter whose masked-out
+        entries are redirected to the spare last slot is fixed size, so it
+        allocates nothing per call. Boolean-mask indexing here is what
+        fragmented the allocator and OOM'd a 4096-env run at iteration 66 with
+        3.4 GiB live.
+
+        Allocated lazily, so a grid that never sees a camera never pays the
+        two extra bool tensors.
+        """
+        if self._cam_seen_flat is None:
+            nn1 = self.n_envs * self.n * self.n + 1
+            self._cam_seen_flat = torch.zeros(nn1, dtype=torch.bool,
+                                              device=self.device)
+            self._cam_hit_flat = torch.zeros(nn1, dtype=torch.bool,
+                                             device=self.device)
+        else:
+            self._cam_seen_flat[:] = False
+            self._cam_hit_flat[:] = False
+        return self._cam_seen_flat, self._cam_hit_flat
+
+    def mark_camera(self, seen_flat: torch.Tensor, hit_flat: torch.Tensor,
+                    env_mask: Optional[torch.Tensor] = None) -> None:
+        """Fold ONE camera frame into `low_grid`, by this grid's own rules.
+
+        `seen_flat` and `hit_flat` come from `camera_buffers()` and are filled
+        by `sim.camera_sim.CameraSensor.fold`, which is the only caller.
+
+        THE EVIDENCE RULES ARE NOT BYPASSED, and that is deliberate: they are
+        copied from the deployed `ray_extractor.py`, in its order and with its
+        constants, so a camera-sourced low reading confirms and expires the
+        same way a LiDAR-sourced one does.
+
+            seen cells fade by DECAY - being looked at and missed is
+              informative, however established the cell is
+            sub-threshold cells neither hit NOR looked at expire at
+              UNCONFIRMED_DECAY
+            hit cells then gain exactly HIT_INCREMENT - one frame, one vote,
+              whatever number of bearings and samples landed in the cell
+
+        So a camera-only obstacle needs FOUR consecutive folds to cross
+        OCCUPIED_AT, which at `camera_sim.CAM_FOLD_HZ` 5 Hz is 0.8 s of
+        appearance lag. That is the honest number and the policy trains
+        against it.
+
+        WHAT THIS DOES NOT TOUCH, and every omission is on purpose:
+
+          `grid`       the main band is the LiDAR's, and a camera return is
+                       not a LiDAR return
+          `observed`   it gates the main fan's VALIDITY flag and the planner's
+                       votes. Marking a camera look as an observation would
+                       let a ray read "genuinely clear to 3 m" on the strength
+                       of a sensor that never measured that band, and would
+                       feed the plan layer geometry the LiDAR never saw
+          `plan_occ`   follows from the above; it is fed by votes gated on
+                       `observed`, exactly as on the robot
+
+        Only `low_grid` and `cam_observed` move. Pinned by test group 8.
+        """
+        b = self.n_envs
+        seen_m = seen_flat[:-1]
+        hit_m = hit_flat[:-1]
+
+        upd = torch.zeros(b, dtype=torch.bool, device=self.device)
+        if env_mask is None:
+            upd[:] = True
+        else:
+            upd[env_mask] = True
+        updflat = upd.view(b, 1, 1).expand(b, self.n, self.n).reshape(-1)
+
+        lflat = self.low_grid.view(-1)
+        lfac = torch.where(seen_m, self.decay, 1.0)
+        lfac = torch.where(updflat & ~seen_m & ~hit_m
+                           & (lflat < OCCUPIED_AT),
+                           UNCONFIRMED_DECAY, lfac)
+        lflat.mul_(lfac)
+        lflat.add_(hit_m.float() * HIT_INCREMENT)
+        self.low_grid.clamp_(0.0, HIT_MAX)
+
+        # Cumulative and never cleared except by reset_idx: this is the
+        # LOOKING potential's state, and a potential that could fall on its
+        # own would pay the policy twice for the same look.
+        self.cam_observed.view(-1).logical_or_(seen_m)
+
+    def cam_unobserved_count(self, x: torch.Tensor, y: torch.Tensor,
+                             radius_m: float, stride: int = 1
+                             ) -> torch.Tensor:
+        """Cells within `radius_m` of (x, y) the CAMERA has not yet observed.
+
+        Returned as (B,) float. This is the raw material for the potential
+        `Phi = -cam_unobserved_count(...)` that the gimbal-aiming work package
+        needs, and NOTHING HERE IS A REWARD - see camera_sim's LOOKING
+        POTENTIAL block for why potential-based shaping is the one shape of
+        new reward term that is provably safe to add to this repo.
+
+        `radius_m` should be the camera's own max useful range: it cannot
+        observe past that, so counting further cells adds a constant offset
+        and no gradient. `stride` samples every n-th cell on each axis, which
+        costs 1/stride^2 of the work and leaves Phi a function of state, which
+        is all a potential has to be.
+
+        COST, measured on this machine at 160 cells and radius 3.0 m: the disc
+        holds 11 305 cells at stride 1 and 2 821 at stride 2, so the gather is
+        that many int64 lookups per env. See test group 11 for the timing at
+        4096 envs.
+        """
+        key = (round(float(radius_m), 6), int(stride))
+        off = self._cam_disc.get(key)
+        if off is None:
+            k = int(math.floor(radius_m / self.res))
+            a = torch.arange(-k, k + 1, int(stride), dtype=torch.long,
+                             device=self.device)
+            ox = a.view(-1, 1).expand(a.numel(), a.numel()).reshape(-1)
+            oy = a.view(1, -1).expand(a.numel(), a.numel()).reshape(-1)
+            # A DISC, not the square window: the camera's reach is a range,
+            # and the corners of a square sit 1.41x further out than anything
+            # it could ever see.
+            keep = (ox.float() ** 2 + oy.float() ** 2) <= (radius_m / self.res) ** 2
+            off = (ox[keep].view(1, -1), oy[keep].view(1, -1))
+            self._cam_disc[key] = off
+        ox, oy = off
+
+        b = self.n_envs
+        ix = torch.floor((x.reshape(b, 1) - self.origin_x) / self.res).long()
+        iy = torch.floor((y.reshape(b, 1) - self.origin_y) / self.res).long()
+        cx = ix + ox
+        cy = iy + oy
+        inside = (cx >= 0) & (cx < self.n) & (cy >= 0) & (cy < self.n)
+        # [iy, ix], the same convention as every other index in this file.
+        env = torch.arange(b, device=self.device).view(b, 1)
+        lin = (env * (self.n * self.n)
+               + cy.clamp(0, self.n - 1) * self.n
+               + cx.clamp(0, self.n - 1))
+        seen = self.cam_observed.view(-1)[lin.reshape(-1)].view(b, -1)
+        # Cells off the grid are not "unobserved space to go and look at",
+        # they are not space at all, so they never enter the count.
+        return (inside & ~seen).float().sum(dim=-1)
 
     def coverage(self, robot_x, robot_y, yaw, n_rays: int) -> torch.Tensor:
         """Fraction of rays that are valid. The measured steady value on the

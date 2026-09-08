@@ -1120,6 +1120,36 @@ class NoGimbal:
         pass
 
 
+def _open_gimbal(port: Optional[str]):
+    """(gimbal, banner lines). Falls back to NoGimbal, LOUDLY.
+
+    An operator who typed --gimbal asked for one, so a port that is not there
+    has to say so in a way they cannot miss. It does NOT kill the run: the
+    same choice `--camera local` already makes when the board is unplugged
+    (CLAUDE.md 17.10c), and the fallback is honest rather than convenient -
+    NoGimbal reports null, so a session taken with a failed gimbal is
+    recorded as having had no gimbal, never as having had one at zero.
+
+    CLAUDE.md 26 is the failure this is written against: a cloud that had
+    stopped publishing looked byte-identical on the wire to one that was
+    working. Silence must not look like working.
+    """
+    if not port:
+        return NoGimbal(), ["  gimbal: none (angles ride the header as null)"]
+    try:
+        import gimbal_driver                            # noqa: PLC0415
+        gim = gimbal_driver.SerialGimbal(port, gimbal_driver.BAUD)
+        return gim, gim.banner()
+    except Exception as exc:                            # noqa: BLE001
+        return NoGimbal(), [
+            f"  ** GIMBAL REQUESTED ON {port} AND IT DID NOT OPEN: {exc}",
+            "  ** falling back to NO GIMBAL. Angles ride the header as NULL, "
+            "so this run is",
+            "  ** recorded as having had no gimbal - it is not recorded as a "
+            "gimbal at zero.",
+        ]
+
+
 # --------------------------------------------------------------------------
 
 def main() -> int:
@@ -1167,6 +1197,14 @@ def main() -> int:
     ap.add_argument("--fake", action="store_true",
                     help="synthetic room, no camera needed. Proves the "
                          "transport before the camera complicates it.")
+    ap.add_argument("--gimbal", default=None, metavar="PORT",
+                    help="serial port of the Waveshare General Driver board, "
+                         "e.g. /dev/ttyUSB0. With no gimbal the angle fields "
+                         "ride the header as NULL, which is a different claim "
+                         "from an angle of zero and is recorded as one. The "
+                         "angles are READ BACK from the servos, never the "
+                         "commanded value - REALSENSE_PLAN 2.1, 'a commanded "
+                         "angle is not an angle'.")
     ap.add_argument("--frames", type=int, default=0,
                     help="stop after N frames (0 runs until interrupted)")
     ap.add_argument("--quiet", action="store_true")
@@ -1185,15 +1223,16 @@ def main() -> int:
     src = (FakeSource(a.width, a.height, a.fps) if a.fake
            else RealSenseSource(a.width, a.height, a.fps, capture=cap))
     pub = CL.Publisher(a.bind)
-    gim = NoGimbal()
+    gim, gim_lines = _open_gimbal(a.gimbal)
 
     print(f"{'FAKE ' if a.fake else ''}camera {a.width}x{a.height}@{a.fps} "
           f"-> {a.bind}")
     print(f"  depth scale {src.depth_scale:.6f} m/unit   "
           f"fx {src.intrinsics['fx']:.1f} fy {src.intrinsics['fy']:.1f} "
           f"ppx {src.intrinsics['ppx']:.1f} ppy {src.intrinsics['ppy']:.1f}")
-    print(f"  jpeg q{a.jpeg_quality}  zstd -{a.zstd_level}  "
-          f"gimbal: none (angles ride the header as null)")
+    print(f"  jpeg q{a.jpeg_quality}  zstd -{a.zstd_level}")
+    for line in gim_lines:
+        print(line)
     for line in src.banner():
         print(line)
 

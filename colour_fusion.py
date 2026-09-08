@@ -93,6 +93,24 @@ The last two are the conservative direction and they are why a thin object
 the stereo missed stays on the height ramp rather than wearing the colour of
 whatever is behind it.
 
+AND THERE IS A FIFTH OUTCOME, WHICH IS NOT A DEPTH OUTCOME AT ALL.
+
+    the TANK'S OWN BODY is on this    refuse, and count it as `self_body`.
+    line of sight (`self_mask.py`)
+
+The camera is 0.4064 m up and tilts down, so a third of a 30 degree frame is
+robot (`python3 self_mask.py` prints the table). That is geometry - the body
+is bolted to the camera - and it is deliberately NOT folded into `no_depth`
+or `occluded`, because an operator debugging a room that will not colour has
+to be able to tell "the camera is looking at the tank" from "the depth
+stream has failed", and those want completely different responses.
+
+Today the body is refused anyway, by accident: every modelled body slant is
+0.137 to 0.462 m and `MIN_RANGE_M` is 0.52 m, so it comes back invalid. The
+mask replaces that accident with a name, and it is the thing that would make
+lowering the cutoff safe. `MIN_RANGE_M` IS NOT LOWERED HERE - see
+`self_mask.NEAR_FIELD_GATE` for the measurement that would justify it.
+
 AND THE DEPTH IS MIN-FILTERED FIRST. A single pixel is a hole or a spike often
 enough to matter, and near a silhouette the pixel a voxel projects into can
 belong to the foreground while the voxel belongs to the background. Taking
@@ -492,14 +510,34 @@ class FuseStats:
     considered: int = 0
     behind: int = 0            # z <= 0, or outside the range window
     off_image: int = 0         # projected outside the frame or its margin
+    self_body: int = 0         # the TANK ITSELF is on this line of sight
     no_depth: int = 0          # depth invalid at that pixel, test impossible
     occluded: int = 0          # something nearer along the same ray
     see_through: int = 0       # depth further than the voxel: LiDAR-only surface
     depth_edge: int = 0        # the patch straddles a silhouette
     coloured: int = 0
+    # WAS THE SELF MASK EVEN ON. A `self_body` of 0 means "no body in view"
+    # when the mask is running and "nobody asked" when it is not, and those
+    # read identically in a log - CLAUDE.md 26, where a cloud froze for
+    # months and silence looked exactly like working. `as_dict` coerces it to
+    # 0/1 on purpose so it survives the int-typed wire into the drive log,
+    # which is the same lesson as `vsrc` (CLAUDE.md 17.3).
+    self_mask_on: bool = False
 
     def as_dict(self) -> Dict[str, int]:
         return {k: int(getattr(self, k)) for k in self.__dataclass_fields__}
+
+    def accounted(self) -> bool:
+        """Every considered voxel landed in exactly one bucket.
+
+        The counters telescope, so this is a real invariant and not a
+        tautology: a fifth outcome that double-counted with `occluded` would
+        break it, and so would one that quietly consumed voxels.
+        """
+        return self.considered == (self.behind + self.off_image
+                                   + self.self_body + self.no_depth
+                                   + self.occluded + self.see_through
+                                   + self.depth_edge + self.coloured)
 
 
 def _empty():
@@ -525,6 +563,7 @@ def fuse_frame(points: np.ndarray,
                max_range_m: float = MAX_RANGE_M,
                patch_r: int = OCCLUSION_PATCH_R,
                edge_margin_px: int = EDGE_MARGIN_PX,
+               self_body=None,
                ) -> Tuple[np.ndarray, np.ndarray, FuseStats]:
     """One frame against one set of voxel centres.
 
@@ -538,10 +577,22 @@ def fuse_frame(points: np.ndarray,
                   are swapped on the handful of samples that survive instead.
     `r_cam`, `t_cam`  from `camera_to_odom`.
 
+    `self_body`   a `self_mask.SelfBody`, or None to run without one. It is
+                  PASSED IN rather than imported so this file stays a leaf:
+                  `self_mask` has to import THIS module for the frame chain,
+                  because there must be exactly one definition of it, so this
+                  module cannot import it back. Anything with a
+                  `blocks(points_optical) -> bool` will do.
+
+                  With None the arithmetic is unchanged, bit for bit, and
+                  `stats.self_mask_on` says which it was - a counter that
+                  reads 0 because nobody asked and one that reads 0 because
+                  no body was in view are the same number otherwise.
+
     Returns `(points_kept, rgb_uint8, stats)`, ready to hand straight to
     `CloudMap.colour()`.
     """
-    st = FuseStats()
+    st = FuseStats(self_mask_on=self_body is not None)
     p = np.asarray(points, dtype=np.float64)
     if p.ndim != 2 or p.shape[1] != 3 or p.shape[0] == 0:
         return _empty()[0], _empty()[1], st
@@ -581,6 +632,28 @@ def fuse_frame(points: np.ndarray,
     if not on.any():
         return _empty()[0], _empty()[1], st
     idx, z, ui, vi = idx[on], z[on], ui[on], vi[on]
+    p_cam = p_cam[on]
+
+    # -- the FIFTH outcome: is that the tank itself --------------------------
+    # Evaluated BEFORE the depth tests and subtracted from them, so a voxel
+    # hidden by the robot's own nose is counted as `self_body` and not as
+    # `occluded` or `no_depth`. That is the whole point of the counter: those
+    # three have three different fixes, and the body one is not a fault at
+    # all. It rides the same `keep` boolean and the same single pass; a
+    # second pass over the frame would be a second place for the frame chain
+    # to disagree with itself.
+    #
+    # It is geometric and does not read the depth image, so it says the same
+    # thing about a bright room and a lens cap. `self_mask.py` argues why an
+    # under-mask is safe here and an over-mask is not.
+    if self_body is None:
+        selfhit = np.zeros(idx.size, dtype=bool)
+    else:
+        selfhit = np.asarray(self_body.blocks(p_cam), dtype=bool)
+        if selfhit.shape != (idx.size,):
+            raise ValueError("self_body.blocks must return one bool per point")
+    st.self_body = int(selfhit.sum())
+    tested = ~selfhit
 
     # -- the occlusion test --------------------------------------------------
     # Invalid depth becomes +inf BEFORE the filters, so it loses every minimum
@@ -596,7 +669,14 @@ def fuse_frame(points: np.ndarray,
     # separately from an occlusion because "the camera returned no depth here"
     # and "something is in the way" are different faults with different fixes,
     # and a glossy floor or a dark surface produces the first in quantity.
-    blind = ~np.isfinite(near)
+    # `finite` is kept separate from `blind` because the masked subtraction
+    # below must skip every non-finite `near`, INCLUDING the ones that are
+    # not `blind` only because the self mask already claimed them. Folding
+    # the two together brings back the `inf - inf` RuntimeWarning that the
+    # comment beneath exists to prevent, on exactly the frames where the
+    # camera is looking at the tank.
+    finite = np.isfinite(near)
+    blind = tested & ~finite
     st.no_depth = int(blind.sum())
 
     # Straddling a silhouette. `far` is +inf wherever any pixel of the patch
@@ -607,11 +687,11 @@ def fuse_frame(points: np.ndarray,
     # would also emit a RuntimeWarning on every frame, and a stream of warnings
     # that are known to be harmless is how the one that is not gets missed.
     gap = np.zeros_like(near)
-    np.subtract(far, near, out=gap, where=~blind)
-    edge = ~blind & (gap > EDGE_JUMP_SCALE * tol)
+    np.subtract(far, near, out=gap, where=finite)
+    edge = tested & ~blind & (gap > EDGE_JUMP_SCALE * tol)
     st.depth_edge = int(edge.sum())
 
-    ok = ~blind & ~edge
+    ok = tested & ~blind & ~edge
     occluded = ok & (near < z - tol)
     through = ok & (near > z + tol)
     st.occluded = int(occluded.sum())

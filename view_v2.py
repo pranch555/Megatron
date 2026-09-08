@@ -81,7 +81,7 @@ import omni.usd
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from sim import tank_spec_sim as S                 # noqa: E402
-from sim.tank_task import OBS_DIM, TankTask        # noqa: E402
+from sim.tank_task import N_ACT, OBS_DIM, TankTask  # noqa: E402
 from sim.world_gen import MAX_DYNAMIC              # noqa: E402
 
 TANK_USD = "C:/tank_rl/Final_Tank_Tuned.usd"
@@ -106,7 +106,11 @@ def load_actor(path: str) -> torch.nn.Module:
         torch.nn.Linear(OBS_DIM, 128), torch.nn.ELU(),
         torch.nn.Linear(128, 128), torch.nn.ELU(),
         torch.nn.Linear(128, 64), torch.nn.ELU(),
-        torch.nn.Linear(64, 2),
+        # DERIVED: 2 with the gimbal off, 4 with it on. strict=True below
+        # then rejects a checkpoint of the other width LOUDLY, which is the
+        # failure CLAUDE.md 18.1 asked for and did not get when two stale
+        # defaults loaded a superseded 258-dim policy in silence.
+        torch.nn.Linear(64, N_ACT),
     )
     ckpt = torch.load(path, weights_only=False, map_location="cpu")
     sd = {k[len("actor."):]: v for k, v in ckpt["model_state_dict"].items()
@@ -275,7 +279,7 @@ while simulation_app.is_running():
         if policy is not None:
             act = policy(obs.cpu()).clamp(-1.0, 1.0).to(DEVICE)
         else:
-            act = torch.rand(args.num_envs, 2, device=DEVICE) * 2.0 - 1.0
+            act = torch.rand(args.num_envs, N_ACT, device=DEVICE) * 2.0 - 1.0
     obs, rew, done, info = task.step(act)
 
     if bool(done.any()):

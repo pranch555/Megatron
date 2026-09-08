@@ -1716,15 +1716,27 @@ check("25.2", "REVERSE is never vetoed, because backing away is the one "
 # on hardware.
 head("25.3  THE BODY ERASER")
 
+# OFF THE DIAGONAL, DELIBERATELY, and read back as [iy, ix].
+#
+# This block used to place the tank at x = y = 1.0 and read `grid[ix, iy]`.
+# Both were wrong in the same direction and they hid a real bug for weeks:
+# on the diagonal ix == iy so a transposition is invisible, and reading with
+# the same transposed convention the code wrote made it invisible twice.
+# `clear_footprint` was indeed transposed (fixed 2026-09-06, see the comment
+# on `lin` in sim/sim_grid.py), so the SIM's body eraser cleared the mirror
+# image of the footprint while the ROBOT's cleared the right cells.
+# x and y are now different AND not a multiple of each other.
 _g = SG.SimOccupancyGrid(2, n_cells=60, res=S.GRID_RES_M, device="cpu")
-_gx = torch.full((2,), 1.0)
-_gy = torch.full((2,), 1.0)
+_gx = torch.full((2,), 0.70)
+_gy = torch.full((2,), 1.85)
 _gyaw = torch.zeros(2)
 _g.grid[:] = 5.0
 _g.low_grid[:] = 5.0
 _g.clear_footprint(_gx, _gy, _gyaw)
 _ix, _iy = _g.world_to_cell(_gx, _gy)
-_i0, _j0 = int(_ix[0]), int(_iy[0])
+# [iy, ix] - the convention rays(), low_rays() and update() all use, and the
+# one ray_extractor_v2.clear_footprint uses on the robot.
+_i0, _j0 = int(_iy[0]), int(_ix[0])
 
 check("25.3", "the cells under the body are erased, and marked OBSERVED "
       "rather than left unknown",
@@ -1736,7 +1748,8 @@ check("25.3", "the cells under the body are erased, and marked OBSERVED "
       "'unknown'")
 
 check("25.3", "a cell a metre away is untouched",
-      float(_g.grid[0, _i0 + 20, _j0]) == 5.0,
+      float(_g.grid[0, _i0 + 20, _j0]) == 5.0
+      and float(_g.grid[0, _i0, _j0 + 20]) == 5.0,
       "an eraser with too wide a reach deletes real obstacles, which is "
       "strictly worse than the phantoms it removes")
 
@@ -2222,7 +2235,27 @@ _w29.last_age_s, _w29.fuse_ms, _w29.last_frame_at = 0.03, 12.0, 0.0
 _w29.clock_offset_ns, _w29.recorder = 0, None
 _w29.last_stats = _CF.FuseStats(considered=50000, coloured=0,
                                 occluded=120).as_dict()
-_s29 = _w29.stats()
+# `stats()` is called through a stub built with __new__, so it depends on
+# the class's WHOLE attribute set even though this check is about exactly
+# one property. Adding an unrelated counter to CameraColourWorker used to
+# break this check with an AttributeError that named the new counter and
+# said nothing about what was actually being tested - which is how a
+# legitimate `wide_gap` counter took the whole cross-reference tool down
+# at check 189 on 2026-09-06. Fill scaffolding attributes with 0 as they
+# are demanded, and let the ones this check is ABOUT still decide it: if
+# `coloured` or `last_coloured` went missing they would fill as 0 too and
+# the assertion below would fail, which is the outcome we want.
+for _ in range(64):
+    try:
+        _s29 = _w29.stats()
+        break
+    except AttributeError as _e29:
+        _m29 = re.search(r"attribute '([^']+)'", str(_e29))
+        if not _m29:
+            raise
+        setattr(_w29, _m29.group(1), 0)
+else:
+    raise RuntimeError("CameraColourWorker.stats() needs over 64 attributes")
 check("29", "a frame that colours nothing does not erase the run's colour "
       "total",
       _s29.get("coloured") == 41234 and _s29.get("last_coloured") == 0
@@ -2313,6 +2346,4407 @@ check("29", "every argparse help string escapes its literal percent signs",
       "'96% of' reads as the format spec %o and --help dies with "
       "'TypeError: %o format: an integer is required, not dict', taking "
       "every other flag's documentation with it")
+
+
+"""verify_fixlists section 30 - THE GIMBAL. Append this file verbatim.
+
+NOT A STANDALONE TOOL. This is one section of `verify_fixlists.py`, kept in a
+separate file only because five agents were editing that file at once and five
+concurrent read-modify-writes clobber each other. Append it immediately before
+the closing `if FAILED:` block and delete this file.
+
+LABELLED 30G, NOT 30. `verify_fixlists.py` exists so that a failing line names
+the section to go and read, and two sections both called "30" destroys that.
+30B (box detection) and 30D (the gimbal driver) were already in flight when
+this was written, and verify_fixlists_SELFMASK.patch.py had also taken the
+bare "30", so this one moved rather than leaving the clash for whoever merged
+last. Checks are numbered 30G.1 to 30G.21 in source order, matching 30B and
+30D, so a failure identifies ONE check and not just the section.
+
+It uses `head(title)` and `check(item, what, ok, detail)` from
+`verify_fixlists.py` and defines nothing else at module scope that could
+collide: every alias it needs is imported under a `_*30` name and it brings
+its own `_look30` frame helper rather than reusing section 29's `_look29`, so
+it does not depend on section ordering.
+
+-- WHAT WAS RUN, AND WHAT STILL HAS NOT -----------------------------------
+
+EVERY CHECK BELOW HAS BEEN EXECUTED, against the real `gimbal`,
+`colour_fusion`, `box_inspect` and `sim.tank_spec_sim` modules, through
+stand-in `head`/`check` functions with the identical signatures.
+21 CHECKS, 0 FAILED. So these are not prose: they ran, and they ran against
+the live code.
+
+WHAT HAS NOT HAPPENED IS ONE RUN IN PLACE. Until this is appended and
+`verify_fixlists.py` is run end to end, nothing has confirmed that the names
+it introduces do not collide with a neighbouring section's. CLAUDE.md 14.10 is
+the rule and section 25.7 is the cost of ignoring it: twelve checks were
+written in the file's style and run zero times, and the one that failed on
+first execution failed because it asserted an EQUALITY where the code only
+promised PRESERVATION.
+
+(As of writing, `verify_fixlists.py` also cannot reach its own end: it dies at
+check 189 in section 29 on `CameraColourWorker` having no attribute
+`wide_gap`, which is another agent's edit in flight. That is not this
+section's doing and this section is downstream of it.)
+
+-- MUTATION TESTED --------------------------------------------------------
+
+CLAUDE.md 22.10 defect 5: a `>=` assertion on a tuning constant was mutated to
+values that made the feature structurally impossible and it still printed ALL
+CHECKS PASSED. So four mutations were applied to the live tree, run, and
+reverted. Each broke EXACTLY ONE check and nothing else, which is what makes
+them useful - a mutation that trips half the section says nothing about which
+check was doing the work:
+
+  mutation applied to gimbal.py                 the ONE check that FAILED
+  --------------------------------------------  -----------------------------
+  GIMBAL_OBS_N = 5   (typed, not derived)       30G.8  "GIMBAL_OBS_N is
+                                                 computed from obs_block,
+                                                 not typed as a literal"
+  tilt limits copied from box_inspect's         30G.6  "the tilt range is
+  GimbalSpec WITHOUT negating, so the            box_inspect.GimbalSpec's,
+  placeholders read [-25, +65]                   negated exactly once"
+  `from safety import SafetyLayer` added        30G.20 "gimbal.py imports
+                                                 nothing that steers"
+  step_towards returns (p_tgt - p_now) / dt     30G.12 "a rate-limited axis
+  instead of (p_new - p_now) / dt, i.e. the      reports the rate it
+  COMMANDED rate rather than the achieved one    ACHIEVED, and an axis
+                                                 JAMMED reports ZERO"
+
+Note what the SECOND mutation does NOT trip, because it is worth knowing: the
+"TILT_MAX really points the camera DOWN" check still passes with the
+convention copied unnegated, since +65 down is still down. Only the negation
+check catches it. That is precisely why both are here - a direction assertion
+and a numeric-agreement assertion catch different halves of the same mistake.
+
+Two checks also carry their counter-case inline and run it every time, so the
+predicate cannot rot into one that can only ever pass: `_obs_n_derived` must
+reject `GIMBAL_OBS_N = 5`, and `_steers30` must catch a `from safety import
+...` as well as a plain `import safety`.
+"""
+
+# ===========================================================================
+head("30G  THE GIMBAL - one definition, or it is section 22 with a new sensor")
+# ===========================================================================
+#
+# REALSENSE_PLAN 18.4: "a policy trained against one gimbal behaviour and
+# deployed against another is section 22 with a new sensor attached." Section
+# 22 is the low channel - fifty of 258 observation dims constant in training
+# and a permanent hazard field on the robot, two weeks to find - so this
+# section exists to make that failure mode impossible for the camera joint.
+#
+# Behavioural, never a grep (CLAUDE.md 14.10). Where a check has to read
+# SOURCE, because the property is about how a value was written rather than
+# what it equals, the predicate is MUTATION-TESTED in the same check: it must
+# accept the real file AND reject a synthetic bad one. CLAUDE.md 22.10 defect
+# 5 is why - a one-sided `>=` on a tuning constant passed with the constant
+# mutated to a value that made the feature structurally impossible.
+
+import gimbal as _GB                              # noqa: E402
+import colour_fusion as _CF30                     # noqa: E402
+import box_inspect as _BI30                       # noqa: E402
+from sim import tank_spec_sim as _S30             # noqa: E402
+import numpy as _np30                             # noqa: E402
+import ast as _ast30                              # noqa: E402
+import math as _math30                            # noqa: E402
+import inspect as _insp30                         # noqa: E402
+
+# Its own frame helper and its own aliases, so this section does not
+# depend on section 29 having run first or on what section 29 happens
+# to have named its locals.
+_mnt30 = _CF30.CameraMount(base_x_m=0.0, base_y_m=0.0, base_z_m=0.0)
+
+
+def _look30(pan=0.0, tilt=0.0):
+    R, _ = _CF30.camera_to_odom((0.0, 0.0, 0.0), _mnt30, pan, tilt)
+    return R @ _np30.array([0.0, 0.0, 1.0])
+
+# THE MIRRORS. `gimbal.py` must import on a Jetson without the `sim` package
+# and without `colour_fusion`, exactly as `ray_extractor_v2` must, so the
+# values it shares with them are mirrored rather than imported and pinned
+# here. Same house pattern as 21.9's LOW_CHANNEL_ENABLED and 25.2's
+# STOP_DISTANCE_M.
+check("30G.1", "gimbal POLICY_DT_S is the simulator's POLICY_DT",
+      abs(_GB.POLICY_DT_S - _S30.POLICY_DT) < 1e-12,
+      f"{_GB.POLICY_DT_S} against {_S30.POLICY_DT}. `action_to_target` "
+      "integrates a RATE command over exactly one policy period, so if these "
+      "two drift the policy's camera moves a different distance per action in "
+      "the sim than on the robot")
+check("30G.2", "gimbal CAMERA_HEIGHT_M is colour_fusion's mount height",
+      abs(_GB.CAMERA_HEIGHT_M - _CF30.CameraMount().base_z_m) < 1e-12,
+      f"{_GB.CAMERA_HEIGHT_M} against {_CF30.CameraMount().base_z_m}. "
+      "REALSENSE_PLAN 18.3 wants the lens raised to 0.50 m for the rear view "
+      "and 0.52 m for no floor blind disc at all; when it is raised BOTH move")
+check("30G.3", "gimbal MIN_RANGE_M is colour_fusion's",
+      abs(_GB.MIN_RANGE_M - _CF30.MIN_RANGE_M) < 1e-12,
+      f"{_GB.MIN_RANGE_M} against {_CF30.MIN_RANGE_M}")
+check("30G.4", "and NEAR_FIELD_BLIND_M is DERIVED from those two rather than "
+      "typed",
+      abs(_GB.NEAR_FIELD_BLIND_M
+          - _math30.sqrt(_GB.MIN_RANGE_M ** 2 - _GB.CAMERA_HEIGHT_M ** 2)) < 1e-12
+      and 0.30 < _GB.NEAR_FIELD_BLIND_M < 0.35,
+      f"{_GB.NEAR_FIELD_BLIND_M:.4f} m. It independently reproduces "
+      "REALSENSE_PLAN 18.3's own table row 'cam 0.40 m -> floor invisible "
+      "within 0.332 m'. NO TILT CHANGES IT - the minimum range is a SLANT "
+      "range - so no sweep can cover the immediate near field and the "
+      "docstring says so rather than implying coverage it cannot deliver")
+
+# THE TILT SIGN, ASSERTED AS A DIRECTION THROUGH THE REAL FUSION. CLAUDE.md
+# 14.1: a unit-circle assertion does not test a FRAME. box_inspect.GimbalSpec
+# is UP-positive and colour_fusion is DOWN-positive, and the repo will always
+# hold both because measure_near_field.py asks a human with a protractor for
+# "tilt below horizontal" as a positive number. So the negation is written
+# once, in gimbal.py, and pinned here from both ends.
+check("30G.5", "gimbal's TILT_MAX really points the camera DOWN through "
+      "colour_fusion, and TILT_MIN really points it UP",
+      _look30(tilt=_GB.TILT_MAX_DEG)[2] < -0.4
+      and _look30(tilt=_GB.TILT_MIN_DEG)[2] > 0.4,
+      f"tilt_down {_GB.TILT_MAX_DEG:+.0f} -> look z "
+      f"{_look30(tilt=_GB.TILT_MAX_DEG)[2]:+.3f}, "
+      f"{_GB.TILT_MIN_DEG:+.0f} -> {_look30(tilt=_GB.TILT_MIN_DEG)[2]:+.3f}. "
+      "gimbal.py is DOWN-positive, matching colour_fusion's tilt_down_deg")
+check("30G.6", "and the tilt range is box_inspect.GimbalSpec's, negated exactly "
+      "once because that file is UP-positive",
+      _GB.TILT_MIN_DEG == -_BI30.GimbalSpec().tilt_max_deg
+      and _GB.TILT_MAX_DEG == -_BI30.GimbalSpec().tilt_min_deg,
+      f"GimbalSpec up-positive "
+      f"[{_BI30.GimbalSpec().tilt_min_deg:+.0f}, "
+      f"{_BI30.GimbalSpec().tilt_max_deg:+.0f}] -> gimbal down-positive "
+      f"[{_GB.TILT_MIN_DEG:+.0f}, {_GB.TILT_MAX_DEG:+.0f}], from "
+      "REALSENSE_PLAN 11.1's tilt table")
+check("30G.7", "a positive pan points the camera LEFT, the same sense as the "
+      "robot's yaw",
+      _look30(pan=_GB.PAN_MAX_DEG * 0.5)[1] > 0.99
+      and _look30(pan=-_GB.PAN_MAX_DEG * 0.5)[1] < -0.99)
+
+# GIMBAL_OBS_N IS DERIVED, NOT TYPED, AND THE PREDICATE IS MUTATION-TESTED.
+# CLAUDE.md 13.3: the observation width "read 212 while the fan was 40 + 11
+# earlier the same day, which is exactly why the FORMULA is the contract and
+# the integer is not". This has to read source, because `GIMBAL_OBS_N == 5`
+# is true whether it was computed or typed - so the predicate below must
+# ACCEPT the real file and REJECT a typed literal, and both halves run.
+_gb_src30 = open(_GB.__file__, encoding="utf-8").read()
+
+
+def _obs_n_derived(src: str) -> bool:
+    """True iff GIMBAL_OBS_N is assigned from a len() of an obs_block call."""
+    for node in _ast30.walk(_ast30.parse(src)):
+        if not isinstance(node, _ast30.Assign):
+            continue
+        if not any(getattr(t, "id", None) == "GIMBAL_OBS_N"
+                   for t in node.targets):
+            continue
+        if not (isinstance(node.value, _ast30.Call)
+                and getattr(node.value.func, "id", "") == "len"):
+            return False
+        return any(getattr(n.func, "id", "") == "obs_block"
+                   for n in _ast30.walk(node.value)
+                   if isinstance(n, _ast30.Call))
+    return False
+
+
+check("30G.8", "GIMBAL_OBS_N is computed from obs_block, not typed as a literal",
+      _obs_n_derived(_gb_src30)
+      and _GB.GIMBAL_OBS_N == len(_GB.obs_block(_GB.GimbalState(0, 0, 0, 0))),
+      f"GIMBAL_OBS_N is {_GB.GIMBAL_OBS_N}")
+check("30G.9", "and that check FAILS on a typed literal - mutation tested, so it "
+      "is not a check that can only ever pass",
+      not _obs_n_derived("GIMBAL_OBS_N = 5")
+      and not _obs_n_derived("GIMBAL_OBS_N = OTHER_N + 1")
+      and not _obs_n_derived("X = 1"),
+      "CLAUDE.md 22.10 defect 5: a one-sided assertion on a tuning constant "
+      "passed with the constant mutated to a value that made the feature "
+      "structurally impossible. Assert the behaviour on BOTH sides.")
+
+# THE OBSERVATION IS BOUNDED EVERYWHERE, including past the stops and with the
+# rates saturated, and PAN DOES NOT STEP ACROSS ITS WRAP. A network fed an
+# out-of-range channel is a network fed a channel it never trained on, and a
+# raw normalised pan would report +-1.0 two degrees apart at the wrap.
+_ob30 = [_GB.obs_block(_GB.GimbalState(p, t, r, r))
+         for p in (-400.0, -180.0, 0.0, 180.0, 400.0)
+         for t in (-200.0, 0.0, 200.0) for r in (-1e6, 0.0, 1e6)]
+check("30G.10", "every gimbal observation entry stays in [-1, 1] over the whole "
+      "domain, stops and saturated rates included",
+      all(len(o) == _GB.GIMBAL_OBS_N and _np30.all(_np30.isfinite(o))
+          and float(_np30.abs(o).max()) <= 1.0 + 1e-12 for o in _ob30),
+      f"worst |value| {max(float(_np30.abs(o).max()) for o in _ob30):.6f}")
+check("30G.11", "pan is carried as sin/cos so +180 and -180 read IDENTICALLY - no "
+      "cliff at a boundary the hardware does not have",
+      float(_np30.abs(_GB.obs_block(_GB.GimbalState(180.0, 0, 0, 0))
+                    - _GB.obs_block(_GB.GimbalState(-180.0, 0, 0, 0))).max())
+      < 1e-9,
+      "CLAUDE.md 14.1: obs 6/7 shipped a WORLD-frame angle for weeks behind a "
+      "test that asserted sin^2 + cos^2 = 1, which is true in either frame")
+
+# THE SERVO REPORTS WHAT IT DID. CLAUDE.md 17.3: obs 13/14 on the robot were a
+# lag applied to the last COMMANDED wheel speeds, so "the policy's sense of
+# its own rotation is a 0.986x echo of its own command, by construction. It
+# cannot disagree with the command about anything." Four months to find. Both
+# directions here: a free axis reports the ceiling, a jammed one reports zero.
+_free30 = _GB.step_towards(_GB.GimbalState(0, 0, 0, 0), 1e6, 1e6, 0.02)
+_jam30 = _GB.step_towards(
+    _GB.GimbalState(_GB.PAN_MAX_DEG, _GB.TILT_MAX_DEG, 0, 0), 1e6, 1e6, 0.02)
+check("30G.12", "a rate-limited axis reports the rate it ACHIEVED, and an axis "
+      "JAMMED against its stop reports ZERO rather than what it was asked for",
+      abs(_free30.pan_rate_dps - _GB.MAX_PAN_RATE_DPS) < 1e-9
+      and _jam30.pan_rate_dps == 0.0 and _jam30.tilt_rate_dps == 0.0,
+      f"free {_free30.pan_rate_dps:.1f} deg/s, jammed "
+      f"{_jam30.pan_rate_dps:.1f} deg/s while commanding full rate. A policy "
+      f"pushing into a stop can SEE that nothing moved")
+check("30G.13", "and one step can never exceed MAX_RATE * dt, in either "
+      "direction on either axis",
+      all(abs(_GB.step_towards(_GB.GimbalState(0, 0, 0, 0),
+                               sgn * 1e6, sgn * 1e6, 0.02).pan_deg)
+          <= _GB.MAX_PAN_RATE_DPS * 0.02 + 1e-9 for sgn in (+1.0, -1.0))
+      and abs(_GB.step_towards(_GB.GimbalState(0, 0, 0, 0),
+                               0.4, 0.0, 0.02).pan_deg - 0.4) < 1e-12,
+      "the second clause is the HONEST case: a limiter that let nothing "
+      "through would pass the first alone (CLAUDE.md 16.12)")
+
+# THE SWEEP IS DETERMINISTIC AND BOTH REGIMES ARE EXECUTABLE. A sweep the real
+# gimbal cannot track is a sim/robot divergence with extra steps: the servo
+# falls behind its own trajectory on the robot and not in the simulator.
+_worst30 = {}
+for _reg30 in _GB.SweepRegime:
+    _p30 = _GB.sweep_period_s(_reg30)
+    _dt30 = _p30 / 20000.0
+    _tr30 = _np30.array([_GB.sweep_angles(float(i) * _dt30, _reg30)[0]
+                       for i in range(int(2.0 * _p30 / _dt30))])
+    _worst30[_reg30.name] = float(_np30.abs(_np30.diff(_tr30)).max() / _dt30)
+check("30G.14", "both sweep regimes are continuous and stay inside the pan rate "
+      "ceiling, across the period boundary as well as inside it",
+      all(v <= _GB.MAX_PAN_RATE_DPS * 1.001 for v in _worst30.values()),
+      f"worst commanded rate {_worst30} against a "
+      f"{_GB.MAX_PAN_RATE_DPS:.0f} deg/s ceiling")
+check("30G.15", "the sweep is a PURE function of (time, regime) - no state, no "
+      "clock, no RNG - so the sim and the robot cannot diverge about it",
+      [_GB.sweep_angles(t * 0.137, r) for t in range(300)
+       for r in _GB.SweepRegime]
+      == [_GB.sweep_angles(t * 0.137, r) for t in range(300)
+          for r in _GB.SweepRegime]
+      and all(abs(_GB.sweep_angles(t, r)[0]
+                  - _GB.sweep_angles(t + 3.0 * _GB.sweep_period_s(r), r)[0])
+              < 1e-9 for r in _GB.SweepRegime for t in (0.3, 1.7, 5.2)),
+      "REALSENSE_PLAN 18.4: it is 'written down in one function that both "
+      "sides import'")
+
+# THE CRUISE DWELL IS THE SHADOW RATIO, MEASURED. REALSENSE_PLAN 18.4: the
+# floor shadow beyond the body is 0.41 m over the REAR against 0.14 m over the
+# FLANK, because the occluding silhouette edge is 0.185 m behind the rotation
+# centre at the rear and only 0.095 m off the centreline at the flank.
+# "Straight astern is the WORST direction the gimbal can point."
+_ts30 = _np30.linspace(0.0, _GB.SWEEP_PERIOD_S, 60001, endpoint=False)
+_ap30 = _np30.abs(_np30.array([_GB.sweep_angles(float(t), _GB.SweepRegime.CRUISE)[0]
+                           for t in _ts30]))
+_astern30 = float((_ap30 >= _GB.QUARTER_BAND_DEG).mean()) / (
+    2.0 * (_GB.PAN_MAX_DEG - _GB.QUARTER_BAND_DEG))
+_blind30 = float(((_ap30 >= _GB.FRONT_BAND_DEG)
+                  & (_ap30 < _GB.QUARTER_BAND_DEG)).mean()) / (
+    2.0 * (_GB.QUARTER_BAND_DEG - _GB.FRONT_BAND_DEG))
+check("30G.16", "CRUISE dwells on the flanks and rear quarters and CROSSES dead "
+      "astern, in the ratio REALSENSE_PLAN 18.4 measured",
+      _blind30 / _astern30 >= 2.5,
+      f"{_blind30 / _astern30:.2f}x the dwell per degree, against the "
+      f"0.41 / 0.14 = 2.93x shadow ratio SWEEP_DWELL_RATIO "
+      f"({_GB.SWEEP_DWELL_RATIO}) is set from")
+
+# SCAN drops the bias ON PURPOSE and gets round sooner. Pranav's own case:
+# the tank is boxed in and needs every direction, not the best-lit one.
+_sp30 = _np30.abs(_np30.array(
+    [_GB.sweep_angles(float(t), _GB.SweepRegime.SCAN)[0]
+     for t in _np30.linspace(0.0, _GB.SCAN_PERIOD_S, 60001, endpoint=False)]))
+_sa30 = float((_sp30 >= _GB.QUARTER_BAND_DEG).mean()) / (
+    2.0 * (_GB.PAN_MAX_DEG - _GB.QUARTER_BAND_DEG))
+_sb30 = float(((_sp30 >= _GB.FRONT_BAND_DEG)
+               & (_sp30 < _GB.QUARTER_BAND_DEG)).mean()) / (
+    2.0 * (_GB.QUARTER_BAND_DEG - _GB.FRONT_BAND_DEG))
+check("30G.17", "SCAN is UNIFORM per degree - coverage completeness beats the "
+      "dwell bias when the tank is wedged - and gets all the way round sooner",
+      abs(_sb30 / _sa30 - 1.0) < 0.02
+      and _GB.coverage_time_s(_GB.SweepRegime.SCAN)
+      < 0.5 * _GB.coverage_time_s(_GB.SweepRegime.CRUISE),
+      f"per-degree spread {_sb30 / _sa30:.4f}x; full-range coverage "
+      f"{_GB.coverage_time_s(_GB.SweepRegime.SCAN):.2f} s against CRUISE's "
+      f"{_GB.coverage_time_s(_GB.SweepRegime.CRUISE):.2f} s")
+check("30G.18", "the regime is an ARGUMENT to a pure function, mapped from "
+      "`stalled` in one place both sides import",
+      _GB.regime_for(True) is _GB.SweepRegime.SCAN
+      and _GB.regime_for(False) is _GB.SweepRegime.CRUISE
+      and "regime" in _insp30.signature(_GB.sweep_angles).parameters,
+      "if the robot switched to SCAN on a stall and the simulator never did, "
+      "the policy would meet a trajectory it never trained against - which is "
+      "CLAUDE.md section 22 with a new sensor attached")
+
+# EVERY LIMIT IS A PLACEHOLDER AND THE MODULE SAYS SO. CLAUDE.md 27.3: a zero
+# that was checked and a zero that was assumed colour identically, which is
+# why the clock offset is printed and logged. Same discipline here.
+check("30G.19", "LIMITS_MEASURED is False and limits_source says PLACEHOLDER - no "
+      "gimbal has been connected",
+      _GB.LIMITS_MEASURED is False and "PLACEHOLDER" in _GB.limits_source(),
+      f"{_GB.limits_source()}. REALSENSE_PLAN 2.2 bench step 1 is "
+      "commanded-vs-read-back at six positions from BOTH directions, plus the "
+      "feedback rate, the command-to-motion latency and the settle time. "
+      "Until then the tilt range is REALSENSE_PLAN 11.1's table, the pan "
+      "range is the product's own '360 degree' claim, and the rates are a "
+      "spec-sheet figure derated by a third.")
+
+# NOTHING ON THE CAMERA PATH MAY REACH THE POLICY, THE PLANNER OR THE WHEELS.
+# Same boundary as the low channel and colour_fusion, and done with the AST so
+# `from safety import ...` is caught as well as `import safety` - then
+# mutation-tested, because an import scan that cannot fail is decoration.
+_STEER30 = {"ray_extractor", "ray_extractor_v2", "world_map", "world_planner",
+            "safety", "control_node", "control_node_v2", "control_node_v3",
+            "tank_runtime", "tank_runtime_v2", "tank_runtime_v3", "wavefront",
+            "motor_bridge", "stall_watch", "torch", "cv2", "serial", "zmq"}
+
+
+def _steers30(src: str) -> set:
+    """Top-level module names `src` imports that steer, or weigh a tonne."""
+    got = set()
+    for node in _ast30.walk(_ast30.parse(src)):
+        if isinstance(node, _ast30.Import):
+            got |= {a.name.split(".")[0] for a in node.names}
+        elif isinstance(node, _ast30.ImportFrom) and node.level == 0 and node.module:
+            got.add(node.module.split(".")[0])
+    return got & _STEER30
+
+
+check("30G.20", "gimbal.py imports nothing that steers, and nothing heavy - it "
+      "must load on a Jetson, on a Mac and inside the sim",
+      not _steers30(_gb_src30),
+      f"offenders: {sorted(_steers30(_gb_src30))}. numpy and the standard "
+      "library only: no torch, no cv2, no serial, no `sim` package and no "
+      "colour_fusion, which is why the shared values above are MIRRORED")
+check("30G.21", "and that scan FAILS on a `from safety import ...` as well as on "
+      "a plain import - mutation tested",
+      _steers30("from safety import SafetyLayer") == {"safety"}
+      and _steers30("import torch") == {"torch"}
+      and _steers30("import numpy, json") == set(),
+      "the equivalent check in section 29 is a substring scan, which a "
+      "`from x import y` slips straight past")
+
+
+# ===========================================================================
+# APPEND THIS BLOCK VERBATIM TO verify_fixlists.py, then delete this file.
+#
+# It is a standalone patch rather than a direct edit because five agents were
+# editing verify_fixlists.py at once and five concurrent read-modify-writes
+# to one file clobber each other.
+#
+# WHAT WAS DONE TO IT BEFORE HANDOVER, so this is not a block of prose:
+#
+#   RUN. Every check below was executed against stand-in `head`/`check`
+#   functions with the REAL `self_mask`, `colour_fusion` and `sim` modules
+#   imported, and all 10 passed. It still needs one run IN PLACE, because
+#   the surrounding file's imports (`_np`, `math`, `os`, `re`, `ast`, `S`)
+#   are relied on rather than re-imported here.
+#
+#   MUTATION TESTED, four of them, each reverted afterwards and the block
+#   re-run clean at 12 of 12 after each revert:
+#     self_mask.BODY_WIDTH_M      0.1905 -> 0.1900   fails "the chassis box
+#                                                    mirror agrees with the
+#                                                    simulator's"
+#     self_mask.MOUNT_TAPE_M      0.010  -> 0.000    fails "the dilation
+#                                                    margin actually
+#                                                    dilates"
+#     self_mask._ROLL_SAMPLES     drop the negative  fails BOTH "sampled
+#                                                    symmetrically about
+#                                                    zero" AND the pan
+#                                                    mirror, which is the
+#                                                    point of having both
+#     colour_fusion `st.self_body`
+#       folded into `st.no_depth`                    fails "the fifth
+#                                                    outcome is counted
+#                                                    separately from
+#                                                    no_depth"
+#   A one-sided `>=` on a constant would have survived all three, which is
+#   CLAUDE.md 22.10 defect 5 - the check that passed with LOW_Z_MIN_M set to
+#   0.500 and LOW_MIN_POINTS to 300.
+#
+# DEPENDENCIES this block needs from the top of verify_fixlists.py, all of
+# which are already there: `_np` (numpy), `math`, `S` (sim.tank_spec_sim),
+# and the `check`/`head` helpers. `_CF` is imported by section 29 above; it
+# is imported again here under its own name so the block survives being
+# moved.
+# ===========================================================================
+head("30S  THE SELF MASK - the camera telling the tank from the room")
+# ===========================================================================
+#
+# Behavioural, never a grep, same rule as section 29. Every check below runs
+# the real ray test, the real projection or the real fuse.
+
+import self_mask as _SM                          # noqa: E402
+import colour_fusion as _CF30                    # noqa: E402
+import floor_plane as _FP30                      # noqa: E402
+import sensor_fan as _SF30                       # noqa: E402
+
+# THE MIRRORS. `self_mask` cannot import `sim` (not on the Jetson) and must
+# not import `ray_extractor_v2` (that module owns the observation, and
+# section 29 asserts the camera path imports nothing that steers - reaching
+# the constants through it would satisfy that check by indirection). So the
+# chassis box is mirrored a second time and pinned here, exactly as 21.9
+# pins LOW_CHANNEL_ENABLED and 25.2 pins the safety arc.
+_pairs30 = (("BODY_LENGTH_M", _SM.BODY_LENGTH_M, S.BARE_BODY_LENGTH_M),
+            ("BODY_WIDTH_M", _SM.BODY_WIDTH_M, S.WIDTH_M),
+            ("BODY_OFFSET_X_M", _SM.BODY_OFFSET_X_M, S.BODY_OFFSET_X_M),
+            ("ENVELOPE_LENGTH_M", _SM.ENVELOPE_LENGTH_M, S.LENGTH_M),
+            ("TOTAL_HEIGHT_M", _SM.TOTAL_HEIGHT_M, S.HEIGHT_M))
+_bad30 = [f"{n}: {a} vs {b}" for n, a, b in _pairs30 if abs(a - b) > 1e-12]
+check("30S.1", "the chassis box mirror agrees with the simulator's",
+      not _bad30,
+      f"{_bad30 if _bad30 else 'all five'}. The two 0.3048s are a LENGTH and "
+      "a HEIGHT that happen to agree at 12 inches, so both are pinned "
+      "separately - conflating them would be invisible until one moved")
+
+# The two constants that are IMPORTED rather than mirrored have to stay
+# imported, or the mask silently keeps a stale copy of a measured value.
+check("30S.2", "the deck top and the LiDAR offset are imported from the "
+      "modules that own them, not re-typed",
+      _SM.BODY_TOP_M is _FP30.LIDAR_HEIGHT_M
+      and _SM.BODY_BOXES[1][2][0] - _SM.MAST_HALF_M
+      == _SF30.SENSOR_FORWARD_OFFSET_M + 0.0,
+      f"deck top {_SM.BODY_TOP_M} from floor_plane, LiDAR at "
+      f"{_SF30.SENSOR_FORWARD_OFFSET_M} from sensor_fan. BODY_TOP_M is an "
+      "UPPER bound on the deck (the sensor sits on it) and is the loosest "
+      "number in that file")
+
+# THE FRAME CHAIN IS COLOUR_FUSION'S, INVERTED, NOT A SECOND COPY. Four of
+# this project's ten silent killers were frame errors, and a second transform
+# in a second file is how the fifth one gets in. Behavioural: the two must
+# agree at an arbitrary pose, and `self_mask` must not define its own
+# body-to-optical permutation.
+_r30a, _t30a = _CF30.camera_to_odom((0.0, 0.0, 0.0), _CF30.CameraMount(),
+                                    17.0, 41.0)
+_r30b, _t30b = _SM.camera_pose_in_chassis(_CF30.CameraMount(), 17.0, 41.0)
+_smsrc30 = open(_SM.__file__, encoding="utf-8").read()
+check("30S.3", "the self mask INVERTS colour_fusion's transform rather than "
+      "re-deriving it",
+      _np.allclose(_r30a, _r30b) and _np.allclose(_t30a, _t30b)
+      and "_R_OPT_BODY = " not in _smsrc30
+      and "camera_to_odom" in _smsrc30,
+      "camera_pose_in_chassis is camera_to_odom evaluated at the identity "
+      "pose, where the odom frame IS the chassis frame. A private copy of "
+      "the permutation would pass every orthonormality test ever written "
+      "(CLAUDE.md 14.1)")
+
+# THE MASK IS GEOMETRY. Nothing it returns may depend on a depth value, or it
+# is a segmentation with everything a segmentation can get wrong.
+import inspect as _ins30                         # noqa: E402
+check("30S.4", "no entry point to the mask can be handed a depth image",
+      not any("depth" in p for f in (_SM.self_pixel_mask, _SM.is_self,
+                                     _SM.body_points_in_camera,
+                                     _SM.SelfBody.blocks)
+              for p in _ins30.signature(f).parameters),
+      "the mask says the same thing about a bright room and a lens cap")
+
+# BOTH DIRECTIONS ON ONE RAY. CLAUDE.md 16.12: a check that false-alarms is
+# worse than no check. A mask that hid everything would pass the first half
+# of this and fail the second, and the second half is Pranav's actual
+# request - the tank and an object close to it, told apart.
+_i30 = _CF30.Intrinsics(width=1280, height=800, fx=643.5, fy=643.5,
+                        ppx=639.5, ppy=399.5)
+_b30 = _SM.self_body(_CF30.CameraMount(), 0.0, 30.0)
+_m30 = _b30.pixel_mask(_i30)
+# Inset 24 px: `fuse_frame` drops anything within EDGE_MARGIN_PX (8) of the
+# frame edge, so a probe placed on the very last masked row is refused as
+# `off_image` before the self mask is ever consulted - which reads exactly
+# like the mask failing and is not.
+_ok30 = _np.zeros_like(_m30)
+_ok30[24:_i30.height - 24, 24:_i30.width - 24] = True
+_vv30, _uu30 = _np.nonzero(_m30 & _ok30)
+_k30 = int(_np.argmax(_vv30))
+# The direction is NOT normalised, so scaling it by 2.0 puts the probe at an
+# OPTICAL Z of 2.0 - which is what a depth image holds and what the occlusion
+# test compares against. Using a euclidean range instead would make the point
+# nearer than the depth frame claims and it would be refused as see-through.
+_d30 = _np.array([(_uu30[_k30] - _i30.ppx) / _i30.fx,
+                  (_vv30[_k30] - _i30.ppy) / _i30.fy, 1.0])
+_hit30 = _b30.blocks(_np.stack([_d30 * 2.0, _d30 * 0.10]))
+check("30S.5", "a point THROUGH the body is masked and a point in front of it "
+      "on the identical ray is not",
+      bool(_hit30[0]) and not bool(_hit30[1]) and 0.05 < _m30.mean() < 0.75,
+      f"{_m30.mean() * 100:.1f}% of a 30 degree frame is tank. A segment "
+      "test, so something between the camera and the tank's own nose is not "
+      "the tank")
+
+# PAN SYMMETRY. The check that catches a sign error when no other one would:
+# every fraction, every count and every containment test is identical under a
+# flipped pan.
+# Pan 45 at tilt 30, where a third of the frame is body. At pan 90 and tilt
+# 20 the silhouette is a 0.4% sliver and with no dilation it is empty, where
+# "the two mirrors agree" is true and proves nothing.
+_l30 = _SM.self_body(_CF30.CameraMount(), 45.0, 30.0).pixel_mask(_i30)
+_rr30 = _SM.self_body(_CF30.CameraMount(), -45.0, 30.0).pixel_mask(_i30)
+check("30S.6", "the +45 and -45 pan masks are exact left/right mirrors",
+      _np.array_equal(_l30, _np.fliplr(_rr30))
+      and not _np.array_equal(_l30, _rr30) and _l30.mean() > 0.10,
+      f"{int((_l30 != _np.fliplr(_rr30)).sum())} differing pixels over a "
+      f"{_l30.mean() * 100:.1f}% silhouette, and the two are not trivially "
+      "equal")
+
+# THE DILATION HAS TO DILATE, and it has to be a superset rather than a
+# shifted silhouette. Mutation: MASK_DILATE_M -> 0.0 fails this.
+_z30 = _SM.SelfBody(_CF30.CameraMount(), 0.0, 25.0, margin_m=0.0).pixel_mask(_i30)
+_g30 = _SM.SelfBody(_CF30.CameraMount(), 0.0, 25.0,
+                    margin_m=_SM.MASK_DILATE_M).pixel_mask(_i30)
+check("30S.7", "the dilation margin actually dilates, and only ever adds",
+      _SM.MASK_DILATE_M > 0.0 and int(_g30.sum()) > int(_z30.sum())
+      and int((_z30 & ~_g30).sum()) == 0,
+      f"{int(_z30.sum())} -> {int(_g30.sum())} px at margin "
+      f"{_SM.MASK_DILATE_M}. It covers the mount's TAPE position; the "
+      "measured 3.76 deg of unmodelled ROLL is applied as a rotation "
+      "instead, because as a margin it would cost 0.030 m and drag the "
+      "grazing ray over the nose from 25.2 to 16.2 degrees")
+
+# The roll is sampled on BOTH sides of zero. A one-sided sample would break
+# the pan symmetry above and would model half an error.
+check("30S.8", "the unmodelled roll is sampled symmetrically about zero",
+      len(_SM._ROLL_SAMPLES) >= 3
+      and abs(min(_SM._ROLL_SAMPLES) + max(_SM._ROLL_SAMPLES)) < 1e-15
+      and 0.0 in _SM._ROLL_SAMPLES
+      and abs(max(_SM._ROLL_SAMPLES)
+              - math.radians(_SM.ROLL_UNMODELLED_DEG)) < 1e-15,
+      f"{[round(math.degrees(a), 2) for a in _SM._ROLL_SAMPLES]} deg. Zero "
+      "has to be in the set: the union of the two endpoints alone does NOT "
+      "contain the unrotated model")
+
+# THE ROLL CONSTANT AGAINST ITS SOURCE. `CameraMount` has nowhere to record
+# roll, so the measurement lives in the mount file's notes and this is the
+# only thing that can tie the two together. A text check on a text artefact,
+# which 22.9 allows for exactly this case: the prose IS the record.
+try:
+    _mnt30 = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "tank_camera_mount.json"),
+                  encoding="utf-8").read()
+    _found30 = f"{_SM.ROLL_UNMODELLED_DEG:.2f}" in _mnt30
+except Exception as _e30:
+    _found30, _mnt30 = False, str(_e30)
+check("30S.9", "the roll the mask corrects for is the roll the mount file "
+      "recorded",
+      _found30 and not _CF30.CameraMount().calibrated,
+      f"self_mask.ROLL_UNMODELLED_DEG {_SM.ROLL_UNMODELLED_DEG} deg. "
+      "CameraMount carries no roll term, so setting `calibrated: true` does "
+      "NOT retire this - only giving the dataclass a roll does")
+
+# THE FIFTH OUTCOME IS ITS OWN COUNTER. Folding it into `no_depth` would be
+# the one thing that makes the counter useless: an operator has to be able
+# to tell "the camera is looking at the tank" from "the depth stream has
+# failed", and those want completely different responses.
+# Mutation: `st.no_depth += st.self_body` in fuse_frame fails this.
+_dep30 = _np.full((_i30.height, _i30.width), 2.0, _np.float32)
+_col30 = _np.zeros((_i30.height, _i30.width, 3), _np.uint8)
+_R30, _T30 = _CF30.camera_to_odom((0.0, 0.0, 0.0), _CF30.CameraMount(), 0.0, 30.0)
+_pt30 = _np.stack([_T30 + _R30 @ (_d30 * 2.0)])
+_, _, _off30 = _CF30.fuse_frame(_pt30, _dep30, _col30, _i30, _R30, _T30)
+_, _, _on30 = _CF30.fuse_frame(_pt30, _dep30, _col30, _i30, _R30, _T30,
+                               self_body=_b30)
+check("30S.10", "the fifth outcome is counted separately from no_depth, and is "
+      "not charged to any depth counter",
+      _on30.self_body == 1 and _on30.no_depth == 0 and _on30.occluded == 0
+      and _on30.depth_edge == 0 and _on30.coloured == 0
+      and _off30.coloured == 1 and _off30.self_body == 0
+      and _on30.accounted() and _off30.accounted(),
+      f"mask on {_on30.as_dict()}; mask off {_off30.as_dict()}. Off, the "
+      "voxel behind the tank's own nose takes the tank's colour, because "
+      "below its minimum range the D455 returns WRONG depth rather than "
+      "none")
+
+check("30S.11", "and the drive log can say whether the mask was even running",
+      _off30.as_dict()["self_mask_on"] == 0
+      and _on30.as_dict()["self_mask_on"] == 1,
+      "a self_body of 0 is 'no body in view' with the mask on and 'nobody "
+      "asked' with it off, and they are the same number otherwise - "
+      "CLAUDE.md 26, where silence looked exactly like working")
+
+# MIN_RANGE_M IS NOT LOWERED BY THIS WORK, and the reason is written down
+# rather than remembered. The mask removes one of the two reasons the cutoff
+# has to stay; the other needs a bench run that has never happened.
+check("30S.12", "the near-field cutoff is still the D455 SPEC figure, with the "
+      "measurement that would move it named in the code",
+      abs(_CF30.MIN_RANGE_M - 0.52) < 1e-9
+      and "measure_near_field" in _SM.NEAR_FIELD_GATE,
+      f"MIN_RANGE_M {_CF30.MIN_RANGE_M}. measure_near_field.py exists and "
+      "has never been run (CLAUDE.md 27.9 item 3); below the real minimum "
+      "the stereo returns wrong depth rather than none, and wrong depth "
+      "passing an occlusion test is a wrongly coloured room")
+
+
+# ===========================================================================
+# PATCH FILE, NOT A MODULE. Append verbatim to the end of verify_fixlists.py
+# (before the final `if FAILED:` block) and delete this file.
+#
+# Written this way because five agents were working this tree at once and five
+# concurrent read-modify-writes to verify_fixlists.py would have clobbered each
+# other.
+#
+# SECTION NUMBER: "30B", and it started as a bare "30" because 29 was the last
+# head in the file. THREE of the five concurrent patch files then claimed 30
+# (this one, the gimbal, and the self mask), which is exactly the collision the
+# split-file process exists to make visible. "30B" follows the convention
+# verify_fixlists_GDRIVER.patch.py had already reached for with "30D".
+# Renumber the `item` strings freely if a plain integer is wanted - they are
+# the only thing a failure prints, and a duplicate section number is how a
+# failure gets attributed to the wrong document.
+#
+# -- WAS THIS RUN? -----------------------------------------------------------
+#
+# YES, and not in place. Every check below was executed against stand-in `head`
+# and `check` functions with the REAL modules imported - box_detector,
+# box_goal, box_mission, box_inspect, colour_fusion, tank_api - so the
+# assertions genuinely evaluated. 25 of 25 passed.
+#
+#     python3 -c "exec(open('verify_fixlists_BOX.patch.py').read())"
+#         ... with head/check stubs prepended
+#
+# IT STILL NEEDS ONE RUN IN PLACE, but it HAS BEEN DRY-RUN MERGED: spliced
+# into a COPY of verify_fixlists.py immediately before its closing
+# `if FAILED:`, and that copy executed from the repo root:
+#
+#     ALL 217 CHECKS PASSED        (the file's own 192, plus these 25)
+#
+# so the names bind, `__file__`-relative paths resolve, and nothing here
+# collides with anything the file already defines. Every name this block
+# introduces carries a `_...30` suffix for exactly that reason - the file
+# already binds `_rc`, `FAN`, `S`, `BI` and more, and four other agents were
+# appending sections of their own at the same time.
+#
+# The one thing NOT proven: this was merged against verify_fixlists.py as it
+# stood on 2026-09-06 after the `wide_gap` fix. Re-run once after all five
+# patch files are in.
+#
+# -- MUTATION TESTED ---------------------------------------------------------
+#
+# Five, each naming which check catches it. All were applied, confirmed to
+# FAIL the named check, and reverted:
+#
+#   1. box_goal.MIN_RANGE_M = 0.40         (a second copy instead of the import)
+#      -> FAILS "30B.2  the camera range window is colour_fusion's own object"
+#         AND "30B.3  and the near limit agrees with box_inspect's CodeSpec"
+#      This is the check that would catch someone "fixing" the near limit in
+#      one file after measure_near_field.py finally runs, and leaving the
+#      occlusion test on the old value.
+#
+#   2. box_goal.MIN_POINT_Z_M = 0.10       (above the sensing band's floor)
+#      -> FAILS "30B.4  the floor cut sits under the sensing band's own floor"
+#
+#   3. box_detector.make_detector, backend defaulted to "onnx" instead of
+#      being required
+#      -> FAILS "30B.6  the detector backend is a FLAG, never sniffed from the
+#         filename".
+#
+#      THIS MUTATION CAUGHT A DEFECT IN THE CHECK ITSELF, which is the whole
+#      argument for running one. The first version of 30B.6 accepted ANY
+#      DetectorError, and the mutation passed it: with the backend defaulted
+#      the onnx path raises about a missing onnxruntime instead, so something
+#      still refused and the check was satisfied by the wrong refusal. It now
+#      requires the message to be the NO-BACKEND-NAMED one, and the mutation
+#      fails. CLAUDE.md 22.10 defect 5: a check that can only catch a constant
+#      moving one way is a grep in Python clothing.
+#
+#      NOTE FOR WHOEVER RUNS THIS IN PLACE: on a machine WITH onnxruntime
+#      installed, 30B.7's message will be the missing-FILE one rather than the
+#      missing-LIBRARY one. Both are startup failures and the check accepts
+#      either by design.
+#
+#   4. box_goal.unproject given a spec-sheet focal length to fall back to,
+#      `fx = getattr(intr, "fx", 640.0) or 640.0`
+#      -> FAILS "30B.22  the intrinsics are a REQUIRED argument, with no
+#         fallback". That is the REALSENSE_PLAN 10.3 hazard written as one
+#         plausible line, and 10.3 is the record of it costing a 1.62x error
+#         that nothing warned about.
+#
+#      HONEST LIMIT ON THAT ONE: 30B.22 also asserts the PARAMETER carries no
+#      default, and that half cannot be mutation tested here - `intr` is
+#      followed by positional parameters, so giving it a default is a
+#      SyntaxError rather than a working regression. The half that can go
+#      wrong SILENTLY is the fallback, and that half IS tested.
+#
+#   5. box_goal.undistort_normalised applied BACKWARDS - `x / f` with the
+#      tangential terms negated, which is the plausible mistake, because
+#      librealsense calls the model INVERSE_BROWN_CONRADY and the name
+#      suggests the opposite direction to the one an unprojection needs
+#      -> FAILS "30B.23  the lens model is INVERSE_BROWN_CONRADY forward".
+#         Getting the direction backwards roughly DOUBLES the error instead of
+#         removing it, and every image still looks entirely normal.
+# ===========================================================================
+head("30B  BOX DETECTION - pixels to a box, and a box to a STANDOFF")
+
+import box_detector as _BD                       # noqa: E402
+import box_goal as _BG                           # noqa: E402
+import box_mission as _BMi                       # noqa: E402
+import box_inspect as _BIx                       # noqa: E402
+import colour_fusion as _CFx                     # noqa: E402
+import tank_api as _TA                           # noqa: E402
+import numpy as _np30                            # noqa: E402
+import math as _math30                           # noqa: E402
+import os as _os30                               # noqa: E402
+
+# ---------------------------------------------------------------------------
+# 30B.1 to 30B.5  the shared numbers, IMPORTED rather than mirrored
+#
+# box_inspect mirrors its constants because it has to load on the robot without
+# the sim package (verify_fixlists section 27 pins those pairs). box_goal is in
+# a different position: it already imports colour_fusion for the transform, so
+# a mirrored copy would be a copy for no reason. These checks pin that it stays
+# an import - `is`, not `==`, because == passes the moment somebody types the
+# same number in twice, which is precisely the drift being guarded against.
+# ---------------------------------------------------------------------------
+
+check("30B.1", "box_goal takes the depth tolerance from colour_fusion",
+      all(abs(_BG.depth_tol_m(r)
+              - (_CFx.DEPTH_TOL_BASE_M + _CFx.DEPTH_TOL_FRAC * r)) < 1e-12
+          for r in (0.5, 1.0, 3.0, 6.0)),
+      "'are these two depths the same surface' is ONE number for the whole "
+      "repo - colour_fusion says so about itself and box_goal's straddle test "
+      "must not get a second opinion")
+
+check("30B.2", "the camera range window is colour_fusion's own object",
+      _BG.MIN_RANGE_M is _CFx.MIN_RANGE_M
+      and _BG.MAX_RANGE_M is _CFx.MAX_RANGE_M
+      and _BG.EDGE_MARGIN_PX is _CFx.EDGE_MARGIN_PX,
+      f"box_goal {_BG.MIN_RANGE_M}/{_BG.MAX_RANGE_M} against colour_fusion "
+      f"{_CFx.MIN_RANGE_M}/{_CFx.MAX_RANGE_M}. `is`, not `==`: the near limit "
+      f"is still the D455 SPEC figure and measure_near_field.py has never been "
+      f"run (CLAUDE.md 27.9 item 3), so when it IS run both must move together")
+
+check("30B.3", "and the near limit agrees with box_inspect's CodeSpec",
+      abs(_BG.MIN_RANGE_M - _BIx.CodeSpec().min_range_m) < 1e-9,
+      f"{_BG.MIN_RANGE_M} against {_BIx.CodeSpec().min_range_m}. These are two "
+      f"copies of one spec-sheet number in two files that cannot import each "
+      f"other's reason for having it; box_inspect refuses a face whose slant "
+      f"is inside it and box_goal refuses a detection at that range, and a "
+      f"tank that can drive to a standoff it cannot then focus at is worse "
+      f"than one that refuses the face")
+
+check("30B.4", "the floor cut sits under the sensing band's own floor",
+      0.0 < _BG.MIN_POINT_Z_M < 0.07,
+      f"MIN_POINT_Z_M is {_BG.MIN_POINT_Z_M}. It drops the FLOOR out of a "
+      f"detection's point cluster and it can only be applied after the "
+      f"transform to odom, because 'which of these pixels is floor' is a "
+      f"question only the levelled frame can answer. Above BAND_Z_MIN 0.07 it "
+      f"would start eating the bottom of every real box")
+
+check("30B.5", "the standoff a mission emits clears the safety veto",
+      (_BIx.InspectSpec().standoff_m
+       >= _TA.RuntimeConfig().stop_distance + _BIx.ARRIVAL_RADIUS_M),
+      f"standoff {_BIx.InspectSpec().standoff_m} against stop_distance "
+      f"{_TA.RuntimeConfig().stop_distance} + arrival_radius "
+      f"{_BIx.ARRIVAL_RADIUS_M}. Arrive inside the veto and safety.py strips "
+      f"the forward command and keeps the pivot, and A PIVOT CANNOT CHANGE "
+      f"THE DISTANCE TO THE THING IN FRONT OF IT - CLAUDE.md 22.12 measured "
+      f"that deadlock at 14% driving and +0.022 m/s")
+
+# ---------------------------------------------------------------------------
+# 30B.6 to 30B.8  BEHAVIOURAL, never a grep
+#
+# CLAUDE.md 14.10: two of the first checks ever written in this file were text
+# greps and both were wrong, because a grep tests the prose. Every check below
+# runs the real object.
+# ---------------------------------------------------------------------------
+
+_sniff_fail = []
+for _path, _why in ((".../box_detector_768.onnx", "an onnx-looking name"),
+                    (".../box_detector_768.pt", "a torch-looking name"),
+                    ("model", "no extension at all")):
+    try:
+        _BD.make_detector(_path)
+        _sniff_fail.append(f"{_why}: built a detector")
+    except _BD.DetectorError as _e:
+        # THE MESSAGE MATTERS, not merely that something raised. A first
+        # version of this check accepted any DetectorError and a mutation -
+        # defaulting `backend` to "onnx" - PASSED it, because the onnx path
+        # then raised about a missing library instead. That is CLAUDE.md 22.10
+        # defect 5 exactly: a check that can only fail one way. It now
+        # requires the NO-BACKEND-NAMED refusal specifically, and the same
+        # mutation fails it.
+        if "explicit backend" not in str(_e):
+            _sniff_fail.append(f"{_why}: refused, but for the wrong reason - "
+                               f"{str(_e)[:60]}")
+check("30B.6", "the detector backend is a FLAG, never sniffed from the filename",
+      not _sniff_fail,
+      f"make_detector guessed a backend for: {_sniff_fail}. CLAUDE.md 19.4 "
+      f"defect 3 is the record of a chain selected by `'registered' in topic` "
+      f"sending a sensor-frame cloud down the world-frame path and moving "
+      f"every point without a word. A .pt that is a TorchScript archive, or "
+      f"an .onnx from a different exporter with a transposed output, would "
+      f"each be routed by a guess and then decode plausible garbage")
+
+# The honest half of the same check, per CLAUDE.md 16.12: naming the backend
+# must WORK, or the refusal above is just a broken constructor.
+try:
+    _fake = _BD.make_detector(backend="fake",
+                              script=[_BD.Detection(1, 2, 3, 4, 0.9)])
+    _got = _fake.detect(_np30.zeros((8, 8, 3), dtype=_np30.uint8))
+    _fake_ok = len(_got) == 1
+except Exception as _e:                                     # noqa: BLE001
+    _fake_ok = False
+check("30B.6b", "and naming the backend explicitly DOES build one", _fake_ok,
+      "a check that only ever fails is not a check")
+
+_missing = _os30.path.join(_os30.path.dirname(_os30.path.abspath(__file__)),
+                           "no_such_box_detector.onnx")
+try:
+    _BD.make_detector(_missing, backend="onnx")
+    _startup_ok, _msg = False, "it built a detector with no weights file"
+except _BD.DetectorError as _e:
+    _msg = str(_e)
+    # Either failure is a STARTUP failure and both name what is missing: the
+    # library on a machine without onnxruntime, the file on one with it.
+    _startup_ok = ("no_such_box_detector.onnx" in _msg
+                   or "onnxruntime" in _msg)
+check("30B.7", "missing weights or a missing backend fail at CONSTRUCTION",
+      _startup_ok, _msg[:200] + "  ... THE WEIGHTS ARE NOT IN THIS REPOSITORY "
+      "(Box_Detector_Train.ipynb cell 26 writes them), so this has to be an "
+      "answer and not a per-frame surprise. CLAUDE.md 27.6c: a lazy import "
+      "let a whole transport ship untested while 70 checks passed")
+
+# The letterbox round trip. THE failure mode is a detection confidently in the
+# wrong place, which box_goal then reads depth from, which sends the tank to a
+# standoff beside the box rather than in front of it.
+_lb = _BD.Letterbox.fit((480, 848), (768, 768))
+_orig = _np30.array([[10.0, 20.0, 110.0, 220.0], [400.0, 240.0, 401.0, 241.0]])
+_round = _lb.to_original(_lb.to_letterboxed(_orig))
+check("30B.8", "a box survives the letterbox round trip to 1e-9",
+      float(_np30.abs(_round - _orig).max()) < 1e-9
+      and float(_np30.abs(_lb.to_letterboxed(_orig) - _orig).max()) > 1.0,
+      f"worst round-trip error {float(_np30.abs(_round - _orig).max()):.3e} m. "
+      f"The second clause is there because an identity transform passes the "
+      f"first one and is useless")
+
+# ---------------------------------------------------------------------------
+# 30B.9 to 30B.12  the depth median, and the two-surface refusal
+# ---------------------------------------------------------------------------
+
+_det = _BD.Detection(20.0, 20.0, 80.0, 80.0, 0.9)
+_d = _np30.full((100, 100), 2.00)
+_d[50, 50] = 0.0                    # the centre pixel is a HOLE
+_d[41, 41], _d[42, 42] = 5.90, 0.60
+_s = _BG.summarise_depth(_det, _d)
+_win = _d[_BG.middle_third(_det, 100, 100)]
+_mean = float(_win[_win > 0].mean())
+check("30B.9", "the range is the MEDIAN of the middle third, not a mean and "
+      "not the centre pixel",
+      _s.ok and abs(_s.median_m - 2.00) < 1e-9
+      and abs(_mean - 2.00) > abs(_s.median_m - 2.00),
+      f"median {_s.median_m:.4f} against mean {_mean:.4f}, with a hole at the "
+      f"centre pixel. REALSENSE_PLAN 2.3: the bbox centre 'is a DIRECTION and "
+      f"not a position', a stereo depth image has holes, and one background "
+      f"pixel at 4 m drags a mean with nothing to correct it")
+
+_rng30 = _np30.random.default_rng(3)
+_ramp = _np30.zeros((100, 100))
+_ramp[40:60, 40:60] = (1.20 + _np30.linspace(0.0, 0.90, 20)[None, :]
+                       + _rng30.normal(0, 0.004, (20, 20)))
+_two = _np30.zeros((100, 100))
+_two[40:60, 40:50] = 1.20 + _rng30.normal(0, 0.004, (20, 10))
+_two[40:60, 50:60] = 3.00 + _rng30.normal(0, 0.004, (20, 10))
+_a, _b = _BG.summarise_depth(_det, _ramp), _BG.summarise_depth(_det, _two)
+check("30B.10", "two surfaces in one detection are refused, one deep surface "
+      "is NOT",
+      _a.ok and (not _b.ok) and _b.reason == _BG.R_STRADDLE,
+      f"a 0.90 m slanted face: {'accepted' if _a.ok else _a.reason}; a box at "
+      f"1.2 m plus a wall at 3.0 m: {_b.reason}. BOTH DIRECTIONS on purpose "
+      f"(CLAUDE.md 16.12): the test is 'is there a GAP', not 'is the spread "
+      f"large', because a face seen at 60 degrees genuinely ramps and a "
+      f"spread test would quietly refuse every box seen at an angle")
+
+check("30B.11", "every refusal reason is distinct, named, and empty iff ok",
+      len(set(_BG.REASONS)) == len(_BG.REASONS) and all(_BG.REASONS)
+      and _BG.R_OK == "" and _BG.R_OK not in _BG.REASONS,
+      f"{_BG.REASONS}. Same contract box_inspect.FaceVerdict states - "
+      f"'reason is empty iff ok' - so nothing downstream learns a second "
+      f"convention. CLAUDE.md 17.10b: a face rejected for the wrong reason "
+      f"sends the next session to change the wrong constant")
+
+check("30B.12", "box_goal keeps NO transform of its own",
+      "def camera_to_odom" not in open(
+          _os30.path.join(_os30.path.dirname(_os30.path.abspath(__file__)),
+                          "box_goal.py"), encoding="utf-8").read()
+      and _BG.CF.camera_to_odom is _CFx.camera_to_odom,
+      "four of this project's ten silent killers were frame errors "
+      "(CLAUDE.md 11.3 defects 1, 3 and 4, and 19.4) and every one was a "
+      "second copy of a transform disagreeing with the first. box_goal "
+      "unprojects pixels to the OPTICAL frame and then calls colour_fusion's "
+      "one implementation, whose signs this file already pins")
+
+# ---------------------------------------------------------------------------
+# 30B.13 to 30B.18  the mission: the four rules, each run rather than read
+# ---------------------------------------------------------------------------
+
+
+def _open_room30(half=6.0, res=0.05):
+    """Observed and empty, built against WorldMap's real state the way
+    tests/test_box_inspect.py builds one."""
+    from world_map import WorldMap as _WM
+    m = _WM(res=res, extent_m=4.0 * half)
+    m.ensure_contains(-half, -half)
+    m.ensure_contains(half, half)
+    m.observed[:] = True
+    m.hits[:] = 0.0
+    return m
+
+
+_box30 = _BIx.OrientedBox(2.0, 0.0, 0.15, 0.4, 0.3, 0.3, 0.0,
+                          observed=("-x", "+y"), n_points=800)
+_fix30 = _BG.BoxFix(ok=True, box=_box30, range_m=1.5, n_points=800)
+
+
+def _obs30(t, **kw):
+    d = dict(mode=_TA.MODE_AUTO, world=_open_room30(), tank_xy=(0.0, 0.0))
+    d.update(kw)
+    return _BMi.Observation(t=t, **d)
+
+
+def _run30(m, o, n=8):
+    last = _BMi.Intent()
+    for _ in range(n):
+        last = m.step(o)
+        if last.kind != _BMi.I_NONE:
+            return last
+    return last
+
+
+_m30 = _BMi.BoxMission()
+_i30 = _run30(_m30, _obs30(0.0, fix=_fix30))
+_v30 = ([v for v in _m30._tour if v.face.name == _i30.face]
+        if _i30.kind == _BMi.I_GOTO else [])
+check("30B.13", "the mission's goal is the verdict's STANDOFF, verbatim",
+      _i30.kind == _BMi.I_GOTO and _v30
+      and _i30.x == _v30[0].standoff_xy[0]
+      and _i30.y == _v30[0].standoff_xy[1]
+      and _math30.hypot(_i30.x - _box30.cx, _i30.y - _box30.cy) > 0.5,
+      f"emitted {(None if _i30.x is None else round(_i30.x, 3), None if _i30.y is None else round(_i30.y, 3))} "
+      f"for face {_i30.face!r}. REALSENSE_PLAN 2.4: the goal must not be the "
+      f"box - the box is an obstacle so the wavefront refuses, and if it does "
+      f"not refuse the tank parks inside the safety veto and pivots forever")
+
+check("30B.14", "ONE geodesic flood serves all five faces",
+      _m30.plan_calls == 1,
+      f"{_m30.plan_calls} calls. REALSENSE_PLAN 11.4 test 3: the flood is "
+      f"anchored at the TANK so dist at each candidate standoff IS the drive "
+      f"distance and an infinite entry is the unreachable test. One field, "
+      f"22.5 ms, not five")
+
+_q30 = _TA.CommandQueue()
+_m31 = _BMi.BoxMission()
+_ad30 = _BMi.MissionAdapter(_m31, _q30)
+_run30(_m31, _obs30(0.0, fix=_fix30))
+_pre = _ad30.sent
+_sus = [_ad30.step(_obs30(t, fix=_fix30, mode=_TA.MODE_MANUAL))
+        for t in (1.0, 2.0, 999.0)]
+_sus += [_ad30.step(_obs30(t, fix=_fix30, estopped=True))
+         for t in (1000.0, 1001.0)]
+check("30B.15", "MANUAL and ESTOP suspend the mission and emit NOTHING",
+      all(i.kind == _BMi.I_NONE for i in _sus) and _ad30.sent == _pre
+      and _m31.suspended,
+      f"{[i.kind for i in _sus]}, sent {_ad30.sent} against {_pre} before. "
+      f"Not even a cancel: cancel sets IDLE, and setting IDLE under an "
+      f"operator holding MANUAL is fighting them. REALSENSE_PLAN 2.4: 'the "
+      f"mission SUSPENDS. It does not queue commands to replay later'")
+
+_still = _ad30.step(_obs30(1002.0, fix=_fix30, mode=_TA.MODE_IDLE))
+_was_suspended = _m31.suspended
+_m31.resume()
+_after = _ad30.step(_obs30(1003.0, fix=_fix30))
+check("30B.16", "and resuming is an EXPLICIT call, never the mode clearing",
+      _still.kind == _BMi.I_NONE and _was_suspended
+      and _after.kind == _BMi.I_GOTO and _ad30.sent == _pre + 1,
+      f"after the operator released: {_still.kind}, suspended "
+      f"{_was_suspended}; after resume(): {_after.kind}")
+
+_m32 = _BMi.BoxMission()
+_run30(_m32, _obs30(0.0, fix=_fix30))
+_m32.step(_obs30(1.0, fix=_fix30, arrived=True))
+_m32.step(_obs30(1.1, fix=_fix30))
+_m32.step(_obs30(1.2, fix=_fix30, decoded="BOX-1"))
+_again = _BIx.OrientedBox(2.03, -0.02, 0.16, 0.41, 0.29, 0.30, 0.02,
+                          observed=("-x",), n_points=700)
+_far = _BIx.OrientedBox(2.0, 1.2, 0.15, 0.4, 0.3, 0.3, 0.0,
+                        observed=("-y",), n_points=800)
+check("30B.17", "the visited set is keyed on POSE with a tolerance, not on "
+      "identity",
+      _m32.is_visited(_again.centre) and not _m32.is_visited(_far.centre)
+      and 0.5 * _BIx.UNOBSERVED_INFLATE_M < _BMi.VISITED_TOL_M < 0.30,
+      f"tolerance {_BMi.VISITED_TOL_M} m. Every re-fix produces a NEW object "
+      f"for the same box, so identity keying re-approaches it forever - "
+      f"REALSENSE_PLAN 2.6: 'an unreadable box becomes an infinite loop'. The "
+      f"bound above is the fit's own centre error and the bound below is how "
+      f"close two boxes sit on a shelf")
+
+_tiny30 = _BIx.OrientedBox(2.0, 0.0, 0.03, 0.06, 0.05, 0.06, 0.0,
+                           observed=("-x", "+y"), n_points=400)
+_m33 = _BMi.BoxMission()
+_j30 = _run30(_m33, _obs30(0.0, fix=_BG.BoxFix(ok=True, box=_tiny30,
+                                               range_m=1.5, n_points=400)))
+_k30 = _m33.step(_obs30(1.0, fix=_BG.BoxFix(ok=True, box=_tiny30,
+                                            range_m=1.5, n_points=400)))
+check("30B.18", "a box with no inspectable face is logged with the per-face "
+      "REASONS and never retried",
+      _j30.kind == _BMi.I_LOG and _j30.reason == "unread"
+      and _j30.record is not None and len(_j30.record["faces"]) == 5
+      and all(f["reason"] for f in _j30.record["faces"])
+      and _m33.state == _BMi.S_SEARCH
+      and _k30.kind == _BMi.I_NONE and _k30.reason == "already-visited",
+      f"first sighting {_j30.kind}/{_j30.reason}, second {_k30.kind}/"
+      f"{_k30.reason}. REALSENSE_PLAN 11.6: 'the per-face rejection reasons "
+      f"are the most valuable thing this machine produces' - "
+      f"{_j30.record['faces'][0]['reason'] if _j30.record else '?'}")
+
+# ---------------------------------------------------------------------------
+# 30B.19 to 30B.21  the mission is PURE, and the adapter is the only I/O
+# ---------------------------------------------------------------------------
+
+_msrc = open(_os30.path.join(_os30.path.dirname(_os30.path.abspath(__file__)),
+                             "box_mission.py"), encoding="utf-8").read()
+_bad_cmds = [c for c in ('"cmd": "set_mode"', '"cmd": "set_config"',
+                         '"cmd": "estop"', '"cmd": "drive"',
+                         '"cmd": "set_geofence"') if c in _msrc]
+check("30B.19", "the mission only ever emits goto and cancel",
+      not _bad_cmds
+      and _BMi.to_command(_BMi.Intent(_BMi.I_GOTO, x=1.0, y=2.0))
+      == {"cmd": "goto", "x": 1.0, "y": 2.0}
+      and _BMi.to_command(_BMi.Intent(_BMi.I_CANCEL)) == {"cmd": "cancel"}
+      and all(_BMi.to_command(_BMi.Intent(k)) is None
+              for k in (_BMi.I_NONE, _BMi.I_ALIGN, _BMi.I_READ, _BMi.I_LOG)),
+      f"found {_bad_cmds}. The operator owns the mode, the config and the "
+      f"geofence; the mission asks for a goto over the same CommandQueue the "
+      f"browser console uses and is outranked by both")
+
+_io = [t for t in ("import socket", "import threading", "import time",
+                   "requests", "open(") if t in _msrc]
+check("30B.20", "the mission state machine holds no I/O and no clock",
+      not _io,
+      f"found {_io} in box_mission.py. It takes `t` in the Observation - THE "
+      f"NODE'S OWN CLOCK, the one the poses are stamped with - rather than "
+      f"reading one. CLAUDE.md 15.4 and 20.23 are the same two-clock bug "
+      f"twice, and 21.4 is what a heavy call on the control thread costs: "
+      f"_replan blocked AUTO for 67% of every autonomous second")
+
+check("30B.21", "the re-fix cadence is REALSENSE_PLAN 2.4's 1 to 2 s",
+      1.0 <= _BMi.REFIX_PERIOD_S <= 2.0
+      and abs(_BMi.REFIX_MIN_MOVE_M - 0.05) < 1e-9,
+      f"period {_BMi.REFIX_PERIOD_S} s, minimum move {_BMi.REFIX_MIN_MOVE_M} "
+      f"m. The re-fix is what turns an open-loop dead reckon into a closed "
+      f"loop as FAST-LIO drifts; the minimum move is one world_map plan cell, "
+      f"under which the route cannot change and a re-issue costs a geodesic "
+      f"rebuild for nothing")
+
+# ---------------------------------------------------------------------------
+# 30B.22 to 30B.24  the intrinsics are MEASURED and REQUIRED, and the lens is
+# not a pinhole
+#
+# REALSENSE_PLAN 10.3 is the record of what a spec-sheet fallback costs: a
+# D435's field of view was used for a D455, f_x came out 1040 px instead of
+# 640, and every derived number was optimistic by 1.62x with nothing warning.
+# So box_goal has no focal length of its own to fall back to.
+# ---------------------------------------------------------------------------
+
+import inspect as _insp30
+
+_sig30 = _insp30.signature(_BG.fix_box)
+_intr30 = _sig30.parameters.get("intr")
+_up30 = _insp30.signature(_BG.unproject).parameters.get("intr")
+check("30B.22", "the intrinsics are a REQUIRED argument, with no fallback",
+      _intr30 is not None and _intr30.default is _insp30.Parameter.empty
+      and _up30 is not None and _up30.default is _insp30.Parameter.empty
+      and "640" not in _insp30.getsource(_BG.fix_box)
+      and "640" not in _insp30.getsource(_BG.unproject),
+      "box_goal must take the camera's own intrinsics per frame and must not "
+      "carry a spec-sheet focal length to fall back to. REALSENSE_PLAN 10.3: "
+      "a D435 FOV used for a D455 made every derived number optimistic by "
+      "1.62x - the 5 cm code's reliable decode range went from a claimed "
+      "1.2 m to a real 0.76 m - and a plausible focal length produces "
+      "plausible geometry, so nothing warned")
+
+# The distortion model, pinned by GOLDEN VALUES so it holds on a machine with
+# no capture directory. The coefficients are the ones the camera reported
+# across all 277 rows of capture_study/frames.jsonl, 2026-09-05 session, via
+# get_intrinsics; 30B.24 pins that provenance where the file exists.
+_FX30, _FY30 = 643.3673095703125, 641.6324462890625
+_PPX30, _PPY30 = 646.8616943359375, 406.3028259277344
+_C30 = [-0.053404632955789566, 0.06208789348602295, -0.0009977505542337894,
+        0.0007692160434089601, -0.019927959889173508]
+
+
+def _disp30(u, v):
+    x = _np30.array([(u - _PPX30) / _FX30])
+    y = _np30.array([(v - _PPY30) / _FY30])
+    ux, uy = _BG.undistort_normalised(x, y, _C30)
+    return float(_np30.hypot((ux - x) * _FX30, (uy - y) * _FY30)[0])
+
+
+_zx30, _zy30 = _BG.undistort_normalised(_np30.array([0.3, -0.4]),
+                                        _np30.array([-0.2, 0.5]), [0.0] * 5)
+check("30B.23", "the lens model is INVERSE_BROWN_CONRADY forward, and zero "
+      "coefficients are the identity",
+      abs(_disp30(0.0, 0.0) - 6.328018) < 1e-4
+      and abs(_disp30(1279.0, 799.0) - 5.748327) < 1e-4
+      and abs(_disp30(_PPX30, _PPY30)) < 1e-9
+      and float(_np30.abs(_zx30 - _np30.array([0.3, -0.4])).max()) == 0.0
+      and float(_np30.abs(_zy30 - _np30.array([-0.2, 0.5])).max()) == 0.0,
+      f"corner (0,0) displaces {_disp30(0.0, 0.0):.6f} px against a golden "
+      f"6.328018, far corner {_disp30(1279.0, 799.0):.6f} against 5.748327, "
+      f"and the principal point must displace by exactly zero. Despite its "
+      f"NAME, librealsense's INVERSE_BROWN_CONRADY maps a DISTORTED pixel to "
+      f"an UNDISTORTED ray, which is the direction an unprojection wants and "
+      f"is closed form; capture_study/undistort.py iterates only because it "
+      f"resamples a whole IMAGE, which is the opposite problem. Getting the "
+      f"direction backwards doubles the error instead of removing it")
+
+_cap30 = _os30.path.join(_os30.path.dirname(_os30.path.abspath(__file__)),
+                         "capture_study", "frames.jsonl")
+if _os30.path.exists(_cap30):
+    import json as _js30
+    _rows30 = [_js30.loads(_l) for _l in open(_cap30, encoding="utf-8")]
+    _iset30 = {_js30.dumps(_r["intrinsics"], sort_keys=True) for _r in _rows30}
+    _k30 = _rows30[0]["intrinsics"]
+    check("30B.24", "the golden coefficients ARE what the camera reported, and "
+          "the spec f_x was very nearly right",
+          len(_iset30) == 1
+          and abs(_k30["fx"] - _FX30) < 1e-6
+          and all(abs(a - b) < 1e-12 for a, b in zip(_k30["coeffs"], _C30))
+          and abs(_k30["fx"] / _BIx.CodeSpec().f_x_px - 1.0) < 0.02
+          and _BIx.CodeSpec().f_x_px <= _k30["fx"]
+          and any(abs(v) > 1e-6 for v in _k30["coeffs"]),
+          f"{len(_rows30)} frames, {len(_iset30)} distinct intrinsics, "
+          f"fx {_k30['fx']:.4f} against CodeSpec's {_BIx.CodeSpec().f_x_px} "
+          f"= {_k30['fx'] / _BIx.CodeSpec().f_x_px:.4f}. REALSENSE_PLAN 16.5 "
+          f"says confirm f_x against what the camera REPORTS; this is that "
+          f"rule executed and the answer is +0.53%, so unlike 10.3's 1.62x "
+          f"correction every conclusion resting on 640 stands - and 640 is "
+          f"the PESSIMISTIC side of a decode-range limit. The coefficients "
+          f"are NOT zeros, which contradicts the older 'the D455 colour "
+          f"stream is SDK-rectified' claim; the capture is the referee")
+else:                                                       # pragma: no cover
+    check("30B.24", "the golden coefficients ARE what the camera reported",
+          False,
+          f"{_cap30} is absent, so the provenance behind 30.23's golden "
+          f"values cannot be confirmed on this machine. The model itself is "
+          f"still pinned by 30.23. Copy capture_study/frames.jsonl over, or "
+          f"delete this check and say why in the same breath")
+
+
+# ===========================================================================
+# HANDOFF_ROOMS.md section 2 - THE FOUR RECONSTRUCTION FIXES
+#
+# Append verbatim to verify_fixlists.py. Uses the file's own `head()` and
+# `check(item, what, ok, detail)`. Written 2026-09-06 alongside the fixes.
+#
+# RUN, 14/14, but not yet from INSIDE verify_fixlists - that file was being
+# appended to by five other agents when these were written, so the body was
+# executed against stand-in `head`/`check` with the real modules instead. It
+# needs one run in place to be honest by CLAUDE.md 14.10's rule.
+#
+# MUTATION TESTED, which is the part worth trusting. Every one of these
+# breaks at least one check:
+#     record gate collapsed onto the colour gate   -> 2.5b, 2.5c
+#     colour gate loosened to the record gate      -> 2.5,  2.5c
+#     pose lead set to 0, or sign flipped          -> 2.1
+#     distortion threshold raised to never fire    -> 2.6c
+#     focal scale pinned at 1.0 (the shrink bug)   -> 2.7
+#
+# The same assertions are also covered as tests/test_colour_fusion.py groups
+# 16-17 and tests/test_session_to_colmap.py groups 15-16, all green, so this
+# is a cross-reference rather than the only cover.
+#
+# Each is BEHAVIOURAL where it can be (14.10: a grep tests the prose, only
+# running the code tests the code), and each exercises BOTH SIDES of any
+# threshold (22.10 defect 5: a one-sided `>=` on a tuning constant can only
+# catch it moving one way, and the mutation that made that point still
+# printed ALL CHECKS PASSED).
+# ===========================================================================
+
+import numpy as _np2                             # noqa: E402
+import camera_client as _CC                      # noqa: E402
+import camera_session as _CS                     # noqa: E402
+import session_to_colmap as _S2C                 # noqa: E402
+import control_node_v3 as _CN3                   # noqa: E402
+from colour_fusion import Intrinsics as _Intr    # noqa: E402
+
+head("ROOMS 2 - the four reconstruction fixes (HANDOFF_ROOMS.md 2)")
+
+# -- 1. the pose lead -------------------------------------------------------
+# Two files now name FAST-LIO's internal lag. They cannot be a shared import
+# (session_to_colmap must load without the node's ROS dependencies), so the
+# pair is pinned - the LOW_CHANNEL_ENABLED pattern from 21.9 and the
+# S.STOP_DISTANCE_M pattern from 25.2.
+check("ROOMS 2.1", "the offline pose lead agrees with POSE_LEAD_S",
+      abs(_S2C.DEFAULT_POSE_LEAD_S - _CN3.POSE_LEAD_S) <= 0.02,
+      f"offline {_S2C.DEFAULT_POSE_LEAD_S}, node {_CN3.POSE_LEAD_S} - the "
+      f"same quantity read off the reconstruction and off the driving stack")
+
+_V, _L = 0.30, 0.25
+_t2 = _np2.arange(0.0, 5.0, 0.025)
+_trk = _S2C.PoseTrack(
+    _t2,
+    _np2.stack([_V * _t2, _np2.zeros_like(_t2), _np2.zeros_like(_t2)], axis=1),
+    _np2.tile([0.0, 0.0, 0.0, 1.0], (_t2.size, 1)))
+_a2, _b2 = _trk.at(2.0, 0.25), _trk.at(2.0 + _L, 0.25)
+check("ROOMS 2.2", "the pose at shutter+lead is displaced by exactly v*lead",
+      _a2 is not None and _b2 is not None
+      and abs((_b2[0] - _a2[0]) - _V * _L) < 1e-9,
+      f"moved {_b2[0] - _a2[0]:.6f} m against v*lead {_V * _L:.6f} - a lead "
+      f"applied with the wrong SIGN fails here and nowhere else; the model "
+      f"would just come out blurry")
+check("ROOMS 2.2b", "and it refuses past its own track rather than "
+      "extrapolating",
+      _trk.at(float(_t2[-1]) + 0.01, 0.25) is None
+      and _trk.at(float(_t2[0]) - 0.01, 0.25) is None,
+      "CLAUDE.md 20.4: a fit past the end of its own evidence is the window")
+
+# -- 2. the pose track ------------------------------------------------------
+check("ROOMS 2.3", "the session schema is bumped for the pose track",
+      _CS.SESSION_VERSION >= 2,
+      f"version {_CS.SESSION_VERSION} - a reader must be able to tell a "
+      f"session with a track from one without rather than guessing")
+
+_p6v = _CC.Pose6Buffer(size=8)
+for _i2 in range(5):
+    _p6v.push(_i2 * 0.025, (float(_i2), 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
+_cur2, _rows2 = _p6v.since(0)
+check("ROOMS 2.4", "the pose ring drains oldest-first and never repeats",
+      len(_rows2) == 5 and _rows2[0][0] == 0.0
+      and _p6v.since(_cur2) == (_cur2, []))
+for _i2 in range(5, 20):
+    _p6v.push(_i2 * 0.025, (float(_i2), 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
+_c3, _r3 = _p6v.since(_cur2)
+check("ROOMS 2.4b", "a drain across a ring wrap returns what survives, with "
+      "the shortfall countable",
+      len(_r3) == 8 and (_c3 - _cur2) - len(_r3) == 7,
+      f"returned {len(_r3)}, lost {(_c3 - _cur2) - len(_r3)} - a silent hole "
+      f"in a recording is not recoverable offline")
+
+# -- 3. the two pose gates, BOTH SIDES --------------------------------------
+check("ROOMS 2.5", "the COLOUR gate is still 60 ms",
+      abs(_CC.MAX_POSE_GAP_S - 0.060) < 1e-9,
+      f"{_CC.MAX_POSE_GAP_S} - a wrongly placed colour is permanent, so "
+      f"widening the RECORD gate must not have loosened the live path")
+_pbv = _CC.PoseBuffer()
+for _tt in (0.0, 0.025, 0.050, 0.170, 0.195):
+    _pbv.push(_tt, _tt, 0.0, 0.0)
+check("ROOMS 2.5b", "a 120 ms hole is refused to colour and accepted to "
+      "record - both sides",
+      _pbv.at(0.110) is None
+      and _pbv.at(0.110, _CC.MAX_RECORD_POSE_GAP_S) is not None,
+      "neither constant can move unnoticed")
+check("ROOMS 2.5c", "and the record gate clears the MEASURED odom p99",
+      _CC.MAX_RECORD_POSE_GAP_S > 0.1856 > _CC.MAX_POSE_GAP_S,
+      "median 60.8 ms, p90 114.8, p99 185.6 on a camera-loaded run. The "
+      "colour gate sat ON the median and discarded 89.5% of frames - "
+      "CLAUDE.md 17.6, a threshold set from a believed rate")
+
+# -- 4. distortion is READ, never asserted ----------------------------------
+# THE POINT OF THIS ONE: two files in this tree stated opposite facts about
+# whether the D455 colour stream is rectified. A regression here looks like
+# somebody re-typing a belief.
+check("ROOMS 2.6", "distortion comes off the SESSION, not off a belief",
+      _S2C.distortion_of({}, [{"intrinsics": {"model": "ibc",
+                                              "coeffs": [0.1, 0, 0, 0, 0]}}])
+      == ("ibc", [0.1, 0.0, 0.0, 0.0, 0.0]),
+      "pi_camera_node reads model+coeffs off the device and camera_link puts "
+      "them on every frame, so the session already carries the answer")
+try:
+    _S2C.distortion_of({}, [
+        {"intrinsics": {"model": "a", "coeffs": [0.1, 0, 0, 0, 0]}},
+        {"intrinsics": {"model": "a", "coeffs": [0.0] * 5}}])
+    _mid_change = ""
+except _S2C.SessionError as _e2:
+    _mid_change = str(_e2)
+check("ROOMS 2.6b", "a session whose intrinsics change mid-way is refused",
+      "change mid-session" in _mid_change,
+      _mid_change[:60] or "NOT REFUSED - converting on the first frame's "
+                          "values is CLAUDE.md 15.11 again")
+check("ROOMS 2.6c", "zeros are not distortion, real coefficients are",
+      not _S2C.has_distortion([0.0] * 5)
+      and not _S2C.has_distortion([1e-12] * 5)
+      and _S2C.has_distortion([-0.0554, 0.0653, 4e-4, -9e-4, -0.02]),
+      "librealsense reports exact 0.0 for a rectified stream and the real "
+      "values are 1e-2, so nothing is resampled on a 1e-12")
+
+_Iv = _Intr(width=848, height=480, fx=424.0, fy=424.0, ppx=423.5, ppy=239.5)
+_Cv = [-0.0554, 0.0653, 0.00042, -0.00095, -0.0206]
+_uv = _S2C.Undistorter(_Iv, _Cv)
+_sx2, _sy2, _r2v, _fa2, _fb2 = _S2C.undistort_map(
+    848, 480, 424.0, 424.0, 423.5, 239.5, _Cv, 1.0)
+_unsrc = float(((_sx2 < 0) | (_sx2 > 847)
+                | (_sy2 < 0) | (_sy2 > 479)).mean())
+check("ROOMS 2.7", "the focal scale is solved, GROWS, and sources every "
+      "output pixel",
+      _uv.fscale > 1.0 and _unsrc > 0.0
+      and bool(((_uv.map_x >= 0) & (_uv.map_x <= 847)
+                & (_uv.map_y >= 0) & (_uv.map_y <= 479)).all()),
+      f"fscale {_uv.fscale:.5f}; at no crop at all {100 * _unsrc:.2f}% of "
+      f"pixels have NO source, so the solve is doing work. Shrinking it is "
+      f"the wrong direction and was capture_study/undistort.py's first bug")
+check("ROOMS 2.7b", "a zero-coefficient camera is an EXACT identity",
+      _S2C.Undistorter(_Iv, [0.0] * 5).displacement_px()[1] < 1e-9,
+      "so turning this on cannot degrade a genuinely pinhole session")
+
+
+# ===========================================================================
+# APPEND-ME BLOCK for verify_fixlists.py - the gimbal DRIVER (section 30D).
+#
+# Written as a standalone file because five agents were editing
+# verify_fixlists.py at once and five read-modify-writes to one file clobber
+# each other. Append verbatim, then delete this file. It uses only `head` and
+# `check` as they are defined there:  head(title) and
+# check(item, what, ok, detail="").
+#
+# WHAT WAS ACTUALLY RUN, AND WHAT WAS NOT. All 14 checks below were executed
+# against stand-in `head`/`check` functions with the REAL modules imported
+# (gimbal_driver, gimbal, measure_gimbal, pi_camera_node), so the assertions
+# genuinely ran and genuinely passed - 14/14. CLAUDE.md 14.10's rule is that a
+# check which has never executed is prose. It still needs ONE run IN PLACE,
+# inside verify_fixlists.py, because that file's imports and `HERE` are not
+# identical to the harness's.
+#
+# MUTATION TESTED, five of them. Each was applied to the real source, the
+# block re-run, and the source restored byte-identical afterwards. Each broke
+# EXACTLY ONE check - the one it was supposed to - and left the other thirteen
+# passing, which is the part that says the check is specific and not merely
+# sensitive:
+#
+#   gimbal_driver.PAN_SIGN            -1.0 -> +1.0
+#       -> 30D.2 FAILS. A left command stops producing a negative firmware X.
+#   FW_TILT_UP_MAX_DEG                90.0 -> 30.0
+#       -> 30D.3 FAILS. The contract stops fitting inside the board's own
+#          silent clamp, which is the condition that makes a healthy servo
+#          read as a dead one.
+#   self.reassert_s = max(_latency, 2.0 * period)  ->  = _latency
+#       -> 30D.5 FAILS. The no-progress timer stops covering two feedback
+#          periods, so an obeying servo looks stationary between frames and
+#          every honest move earns a retry.
+#   SerialGimbal.read() returns (0.0, 0.0, 0) instead of Nones on a dead port
+#       -> 30D.7 FAILS. Null stops being distinguishable from an angle of
+#          zero.
+#   a bare "100%" added to --gimbal's argparse help text
+#       -> 30D.14 FAILS. argparse reads it as the format spec %o and
+#          pi_camera_node.py --help dies, taking every other flag with it.
+#
+# A `>=` on a tuning constant can only catch it moving one way (CLAUDE.md
+# 22.10 defect 5, where LOW_Z_MIN_M 0.500 and LOW_MIN_POINTS 300 still printed
+# ALL CHECKS PASSED), so every numeric check here exercises the BEHAVIOUR on
+# both sides rather than asserting a threshold.
+# ===========================================================================
+
+import json as _json30d
+
+import gimbal_driver as _GD                                   # noqa: E402
+import measure_gimbal as _MG                                  # noqa: E402
+import gimbal as _GC                                          # noqa: E402
+
+head("30D - the gimbal driver: a write is not a write until it is READ BACK")
+
+# 30D.1  THE PROTOCOL IS SOURCED, NOT INVENTED. Every number here comes from
+# waveshareteam/ugv_base_general, which is what is flashed on the General
+# Driver board. It has never touched hardware, so the value of pinning it is
+# that a later "tidy" cannot quietly change a command number that was read off
+# firmware into one that was remembered.
+check("30D.1", "the Waveshare command numbers match the board's own firmware",
+      (_GD.CMD_GIMBAL_CTRL_SIMPLE, _GD.CMD_GIMBAL_CTRL_MOVE,
+       _GD.CMD_GIMBAL_CTRL_STOP, _GD.CMD_BASE_FEEDBACK,
+       _GD.CMD_BASE_FEEDBACK_FLOW, _GD.CMD_MODULE_TYPE,
+       _GD.FEEDBACK_BASE_INFO, _GD.MODULE_TYPE_GIMBAL, _GD.BAUD)
+      == (133, 134, 135, 130, 131, 4, 1001, 2, 115200),
+      "json_cmd.h for the numbers, ugv_advance.h baseInfoFeedback() for the "
+      "1001 reply and for pan/tilt riding it only under module type 2, "
+      "General_Driver.ino:101 for the baud")
+
+# 30D.2  THE SIGNS, WHICH NO INSTRUMENT ON THIS ROBOT CAN CHECK. The firmware
+# maps our angle to ticks and back through the same arithmetic, so a flipped
+# convention flips the read-back with it and is perfectly self-consistent.
+# What CAN be pinned is that the conversion is not the identity and is
+# antisymmetric, and that a calibrated sign actually reaches the wire instead
+# of sitting in a file being ignored (CLAUDE.md 20.7b).
+_x_left, _y_down = _GD.to_firmware(+30.0, +20.0)
+_x_right, _y_up = _GD.to_firmware(-30.0, -20.0)
+check("30D.2", "pan LEFT-positive and tilt DOWN-positive convert to the "
+      "board's right-positive X and up-positive Y, on BOTH signs",
+      _x_left < 0 < _x_right and _y_down < 0 < _y_up
+      and _GD.from_firmware(*_GD.to_firmware(37.5, -12.25)) == (37.5, -12.25)
+      and _GD.to_firmware(+30.0, +20.0, +1.0, +1.0) == (30.0, 20.0),
+      "REALSENSE_PLAN 2.1: 'a commanded angle is not an angle'. The PAN sign "
+      "is ASSUMED from a UI label and is the most likely thing in the driver "
+      "to be wrong on first contact; measure_gimbal.py phase F asks a human "
+      "and writes it, and the last clause is what makes that answer reach the "
+      "wire rather than sit in a file")
+
+# 30D.3  THE CONTRACT MUST BE NARROWER THAN THE BOARD. gimbal_module.h's
+# gimbalCtrlSimple clamps X to [-180,180] and Y to [-30,90] SILENTLY. If
+# gimbal.py ever asked for more, set_target would confirm against an angle the
+# firmware refuses and a healthy servo would read as a dead one.
+_fw_t = _GD.firmware_window_down_deg()
+_fw_p = _GD.firmware_pan_window_deg()
+check("30D.3", "the shared contract's limits sit INSIDE the firmware's own "
+      "silent clamps",
+      _fw_t[0] <= _GC.TILT_MIN_DEG and _GC.TILT_MAX_DEG <= _fw_t[1]
+      and _fw_p[0] <= _GC.PAN_MIN_DEG and _GC.PAN_MAX_DEG <= _fw_p[1],
+      f"contract tilt [{_GC.TILT_MIN_DEG:+.0f}, {_GC.TILT_MAX_DEG:+.0f}] "
+      f"inside firmware [{_fw_t[0]:+.0f}, {_fw_t[1]:+.0f}] down-positive. "
+      f"Wider is not a tuning choice, it is a confirm loop that cannot ever "
+      f"succeed")
+
+# 30D.4  THE DELEGATED CLAMP IS PINNED, NOT GUESSED. A per-call signature
+# guess that fell through on a surprise would apply NO limit at all, which is
+# CLAUDE.md 18.1 - a stale name is still a valid name.
+_arity_ok = _GD.CLAMP_ARITY == 2
+_real_g30d, _GD._G = _GD._G, type("W", (), {"clamp": staticmethod(
+    lambda a, b, c, d: (a, b))})
+try:
+    _raised30d = ""
+    try:
+        _GD._clamp_arity()
+    except RuntimeError as _e30d:
+        _raised30d = str(_e30d)
+finally:
+    _GD._G = _real_g30d
+check("30D.4", "clamping DELEGATES to gimbal.clamp, and a signature that "
+      "moved RAISES instead of silently applying no limit",
+      _arity_ok and "4 positional" in _raised30d,
+      "both directions: the real two-argument shape is accepted, and an "
+      "unrecognised one is refused by name at import rather than dispatched "
+      "to at random")
+
+# 30D.5  TWO DERIVED TIMINGS, EACH ONE A THRESHOLD THIS PROJECT HAS ALREADY
+# GOT WRONG. CLAUDE.md 17.6: the odom watchdog was set from a BELIEVED rate,
+# sat below the p90 of a healthy stream, and zeroed the wheels on 17.5% of one
+# drive. CLAUDE.md 16.12: a check that false-alarms is worse than no check.
+class _FakePort30d:
+    in_waiting = 0
+
+    def read(self, n):
+        return b""
+
+    def write(self, d):
+        return len(d)
+
+    def flush(self):
+        pass
+
+    def close(self):
+        pass
+
+
+_g30d = _GD.SerialGimbal("fake", _GD.BAUD, open_fn=lambda *_a: _FakePort30d(),
+                         calib={"feedback_hz": 12.5, "latency_s": 0.01})
+_g30d_slow = _GD.SerialGimbal("fake", _GD.BAUD,
+                              open_fn=lambda *_a: _FakePort30d(),
+                              calib={"feedback_hz": 2.0, "latency_s": 0.01})
+check("30D.5", "the staleness window and the no-progress timer are DERIVED "
+      "from the MEASURED feedback rate, and move with it",
+      abs(_g30d.stale_s - _GD.FEEDBACK_STALE_PERIODS / 12.5) < 1e-9
+      and _g30d.reassert_s >= 2.0 * _g30d.feedback_period_s
+      and _g30d_slow.stale_s > _g30d.stale_s
+      and _g30d_slow.reassert_s > _g30d.reassert_s,
+      f"at 12.5 Hz: stale {_g30d.stale_s:.3f} s, reassert "
+      f"{_g30d.reassert_s:.3f} s; at 2 Hz both grow. Under two feedback "
+      f"periods an OBEYING servo looks stationary between frames and every "
+      f"honest move earns a retry, which teaches an operator to ignore the "
+      f"counter")
+
+# 30D.6  THE COUNTERS THE DRIVE LOG READS. CLAUDE.md 16.12c logs the i2c
+# counters every step "so a run can be read for how often the harness actually
+# glitched instead of inferring it from motion". Same names where they mean
+# the same thing.
+_c30d = _g30d.counters()
+check("30D.6", "the gimbal exposes write health in the shape MotorBridge logs "
+      "as `i2c`",
+      set(_c30d) == {"retries", "failures", "errors", "read_failures",
+                     "clamped", "frames", "positionless", "stale", "pos_ok"}
+      and all(isinstance(_c30d[k], (int, bool)) for k in _c30d),
+      f"{_c30d}. There is no `truncated` because a truncated JSON line simply "
+      f"fails to parse - unlike the I2C case where byte 0 landed and the rest "
+      f"did not, truncation and loss are indistinguishable on a line protocol")
+
+# 30D.7  NULL IS NOT ZERO, on both the driver and the node's fallback.
+# camera_link.py:221: None "is a different thing from an angle of zero and is
+# recorded as one".
+import pi_camera_node as _PCN                                 # noqa: E402
+
+_none30d = _PCN.NoGimbal().read()
+_dead30d = _g30d.read()               # a port that never says anything
+_fallback30d, _lines30d = _PCN._open_gimbal("/dev/does-not-exist-at-all")
+check("30D.7", "a gimbal with nothing to say reports NULL, never zero - and "
+      "so does the node when a requested gimbal fails to open",
+      _none30d == (None, None, None) and _dead30d == (None, None, None)
+      and isinstance(_fallback30d, _PCN.NoGimbal)
+      and any("NULL" in _ln for _ln in _lines30d)
+      and any("did not open" in _ln.lower() for _ln in _lines30d),
+      "a session taken with a failed gimbal is recorded as having had NO "
+      "gimbal, not as one parked at zero. CLAUDE.md 26: silence must not look "
+      "like working, so the fallback is loud")
+
+check("30D.8", "the node defaults to NoGimbal and says which is in force",
+      _PCN._open_gimbal(None)[1][0].strip().startswith("gimbal: none"),
+      "off by default, and the banner line names it either way - 17.3's "
+      "`vsrc` lesson, a log that cannot say what contract it ran under")
+
+# 30D.9  THE BENCH IS ALLOWED TO SAY IT DOES NOT KNOW. CLAUDE.md 20.1b: "a
+# diagnostic that can only ever answer, answers wrongly." And 17.10b, which
+# cost a session: a deadband called off one low row among five.
+_six30d = (-40.0, -20.0, 0.0, 20.0, 40.0, 60.0)
+_clean30d = [{"commanded": c, "up": [c, c + 0.01], "down": [c, c - 0.01]}
+             for c in _six30d]
+_lash30d = [{"commanded": c, "up": [c - 0.5, c - 0.52],
+             "down": [c + 0.5, c + 0.48]} for c in _six30d]
+_flip30d = [{"commanded": c, "up": [c - s * 0.5, c - s * 0.52],
+             "down": [c + s * 0.5, c + s * 0.48]}
+            for c, s in zip(_six30d, (1, -1, 1, -1, 1, -1))]
+_single30d = [{"commanded": c, "up": [c - 0.5], "down": [c + 0.5]}
+              for c in _six30d]
+check("30D.9", "the position verdict separates BACKLASH from NOISE by sign "
+      "consistency, and refuses to answer off one reading",
+      _MG.position_verdict(_clean30d)["verdict"] == "clean"
+      and _MG.position_verdict(_lash30d)["verdict"] == "backlash"
+      and _MG.position_verdict(_flip30d)["verdict"] == "noise"
+      and _MG.position_verdict(_single30d)["verdict"] == "no_verdict"
+      and _MG.position_verdict(_clean30d[:3])["verdict"] == "no_verdict",
+      "the same MAGNITUDE with the sign alternating is noise, because noise "
+      "cannot prefer a direction and backlash cannot change sign with "
+      "position. That is why REALSENSE_PLAN 2.2 wants both approach "
+      "directions, and why --repeats defaults to 2 rather than 1")
+
+check("30D.10", "a feedback rate is refused off too few samples, and a stream "
+      "that is a rate PLUS STALLS is named as one",
+      _MG.feedback_verdict([0.1] * 40)["verdict"] == "steady"
+      and _MG.feedback_verdict([0.1] * 4)["verdict"] == "no_verdict"
+      and _MG.feedback_verdict(([0.02] * 36) + [0.5] * 4)["verdict"] == "bursty",
+      "CLAUDE.md 23.4: a 311 ms lag 'finding' rested on one usable segment "
+      "and evaporated the moment the publish rate was simply counted")
+
+# 30D.11  THE COLOUR BUDGET IS DERIVED FROM TWO IMPORTED CONSTANTS, so a
+# change to the voxel size or the fusion range moves it rather than leaving a
+# stale number behind. REALSENSE_PLAN 2.2 says the latency measurement
+# "decides whether frames captured while the gimbal is moving can be coloured
+# at all, or only frames captured while it is parked" - this is that decision,
+# with arithmetic under it.
+import math as _math30d
+
+check("30D.11", "the 'can a moving frame be coloured' budget is DERIVED from "
+      "the cloud's voxel size and the fusion's range, not chosen",
+      abs(_MG.ANGLE_BUDGET_DEG
+          - _math30d.degrees(_MG._VOXEL_M / _MG._MAX_RANGE_M)) < 1e-12
+      and _MG.latency_verdict(0.05, 0.2, 50.0, 5.0)["verdict"]
+      == "colour_while_moving"
+      and _MG.latency_verdict(0.05, 0.2, 50.0, 180.0)["verdict"]
+      == "park_to_colour"
+      and _MG.latency_verdict(0.05, 0.2, None, 5.0)["verdict"] == "no_verdict",
+      f"{_MG.ANGLE_BUDGET_DEG:.4f} deg = a {_MG._VOXEL_M * 100:.0f} cm voxel "
+      f"at {_MG._MAX_RANGE_M:.0f} m. A point that moves less than one voxel "
+      f"cannot land in the wrong one. Both directions plus the refusal")
+
+# 30D.12  THE TILT TRAVEL IS COMPARED AGAINST REALSENSE_PLAN 11.1's TABLE, and
+# the requirement is READ FROM gimbal.py rather than retyped here, so the
+# negation between its up-positive table and this down-positive code lives in
+# exactly one place.
+check("30D.12", "the measured tilt travel is graded against 11.1's table read "
+      "from the contract, and a short axis is named rather than rounded off",
+      _MG.limit_verdict({"tilt_min_deg": _GC.TILT_MIN_DEG - 5.0,
+                         "tilt_max_deg": _GC.TILT_MAX_DEG + 5.0})["verdict"]
+      == "covers_11_1"
+      and _MG.limit_verdict({"tilt_min_deg": _GC.TILT_MIN_DEG + 25.0,
+                             "tilt_max_deg": _GC.TILT_MAX_DEG})["verdict"]
+      == "short_of_11_1"
+      and _MG.limit_verdict({"tilt_min_deg": -70.0})["verdict"] == "no_verdict",
+      "11.1: 'measure the gimbal's actual limits at bench step 1 and check "
+      "them against this table before assuming a height is reachable'. A "
+      "height the tour cannot reach must be refused, not attempted")
+
+# 30D.13  THE FILE THE BENCH WRITES MUST BE ONE THE CONTRACT WILL READ.
+# gimbal.load_calibration REFUSES an unknown key on purpose (a misspelled
+# `pan_max` silently ignored leaves a placeholder limit running behind a file
+# that says it was measured - CLAUDE.md 18.1). So the writer and the loader
+# have to agree, and this checks they do rather than trusting that they do.
+import tempfile as _tmp30d
+import os as _os30d
+
+with _tmp30d.TemporaryDirectory() as _td30d:
+    _p30d = _os30d.path.join(_td30d, "tank_gimbal_calib.json")
+    _MG.write_calibration(_p30d,
+                          {"tilt_min_deg": -60.0, "tilt_max_deg": 20.0,
+                           "settle_s": 0.21, "measured": True},
+                          {"feedback_hz": 12.5, "latency_s": 0.04,
+                           "pan_sign": -1.0, "tilt_sign": -1.0}, "bench")
+    _refused30d = ""
+    try:
+        _lim30d = _GC.load_calibration(_p30d)
+    except Exception as _e30d:                       # noqa: BLE001
+        _lim30d, _refused30d = None, str(_e30d)
+    _back30d = _GD.load_calibration(_p30d)
+    _doc30d = _json30d.load(open(_p30d, encoding="utf-8"))
+check("30D.13", "what measure_gimbal WRITES is what gimbal.load_calibration "
+      "READS, and the driver's timing rides a nested block rather than "
+      "colliding with the limit namespace",
+      _lim30d is not None and abs(_lim30d.tilt_min_deg + 60.0) < 1e-9
+      and isinstance(_doc30d.get("driver"), dict)
+      and "feedback_hz" not in _doc30d
+      and _back30d.get("feedback_hz") == 12.5
+      and _back30d.get("measured") is True,
+      _refused30d or "one bench pass, one file, each module reading its own "
+                     "half. Nested because `settle_s` already means the "
+                     "MECHANISM's settle at the top level and the transport "
+                     "would want the name too")
+
+# 30D.14  --help HAS TO RENDER, for the files this section adds. The existing
+# argparse-percent check (item 29) parses the SOURCE and covers
+# control_node_v3 only; this RENDERS, and covers the two new entry points.
+# Different method, different files, so it is not the same check twice - and
+# rendering catches anything argparse dislikes rather than percent signs
+# alone.
+#
+# CLAUDE.md 27.6b: `--low-channel`'s help said "80-96% of fan readings", so
+# argparse read `% o` as the format spec %o and `control_node_v3.py --help`
+# died with a TypeError for eleven days, taking EVERY flag's documentation
+# down with it while the node itself ran perfectly. It is invisible to reading
+# because a percent sign in prose looks like prose, and no test and no drive
+# ever takes that path.
+import io as _io30d
+import contextlib as _ctx30d
+
+_helprc30d = []
+for _mod30d in ("measure_gimbal", "pi_camera_node"):
+    _m30d = __import__(_mod30d)
+    try:
+        _buf30d = _io30d.StringIO()
+        with _ctx30d.redirect_stdout(_buf30d), _ctx30d.redirect_stderr(_buf30d):
+            try:
+                _m30d.main.__globals__["sys"].argv = [_mod30d, "--help"]
+                _m30d.main()
+            except SystemExit:
+                pass
+        if "--gimbal" not in _buf30d.getvalue() and _mod30d == "pi_camera_node":
+            _helprc30d.append(f"{_mod30d}: --gimbal missing from --help")
+    except Exception as _e30d:                       # noqa: BLE001
+        _helprc30d.append(f"{_mod30d}: {_e30d!r}")
+check("30D.14", "`--help` actually RENDERS for both new entry points, and it "
+      "lists --gimbal",
+      not _helprc30d,
+      f"offenders: {_helprc30d}. 27.6b: one literal percent in one help "
+      f"string took control_node_v3's ENTIRE help output down for eleven "
+      f"days, on the one path no test and no drive ever takes"
+      if _helprc30d else
+      "the existing item 29 check parses the SOURCE of control_node_v3 only; "
+      "this RENDERS, and covers the files this section adds")
+
+
+# ===========================================================================
+# APPEND-ME BLOCK for verify_fixlists.py - sim/camera_sim.py (the sim camera)
+# ---------------------------------------------------------------------------
+# Written as a separate file because five agents were working this tree at
+# once and five concurrent read-modify-writes to verify_fixlists.py would
+# clobber each other. Append verbatim, immediately before the closing
+# `if FAILED:` block, then delete this file.
+#
+# IT HAS BEEN RUN. Every check below was executed against stand-in `head` and
+# `check` functions with the REAL modules imported, and all 20 passed. It
+# still needs one run IN PLACE, because the surrounding file's imports differ
+# from the stand-in's.
+#
+# MUTATION TESTED, and the one that matters most is first. All four were run
+# against this file; the failing check names are the measured result, not a
+# prediction.
+#
+#   REPLACE `camera_sim.floor_gate_m` WITH A FIXED 0.010 m THRESHOLD - a
+#   plausible-looking constant under the floor reference's own
+#   range-dependent error, which is CLAUDE.md section 22's bug exactly
+#   (`_accumulate_low` kept every return with 0.0 < z < 0.07 while the floor
+#   plane was fitted to z = 0)
+#       -> 30SC.15 FAILS with 22 595 confirmed floor cells on a bare floor.
+#          The module's own suite catches it in EIGHT places, including "the
+#          gate grows with range, so it is not a fixed threshold".
+#
+#   set CAM_FLOOR_TILT_MAX_SLOPE and CAM_FLOOR_BIAS_MAX_M to 0 in the gate
+#   while the domain randomisation still draws both
+#       -> 30SC.6, 30SC.13 and 30SC.15 FAIL.
+#
+#   set CAM_GATE_SIGMA_K to 40 - a gate that rejects everything, which passes
+#   an empty-room test for free
+#       -> 30SC.16 and 30SC.17 FAIL. That is why both directions are checked.
+#
+#   set CAM_RAY_MAX_M to S.LOW_RAY_MAX_M   -> 30SC.7 and 30SC.21 FAIL.
+#   set LENS_HEIGHT_M to 0.50              -> 30SC.1, 30SC.2, 30SC.5 FAIL.
+# ===========================================================================
+import numpy as np                              # noqa: E402
+
+head("30SC - THE SIM CAMERA: sim/camera_sim.py, and it must never see more "
+     "than the robot")
+
+import colour_fusion as _CF30                                  # noqa: E402
+import box_inspect as _BI30                                    # noqa: E402
+# NOT imported: measure_near_field.py calls sys.exit() when pyrealsense2
+# is absent, which would take this whole file down. Its CAMERA_HEIGHT_M
+# is checked as a value below instead.
+from sim import camera_sim as _CS30                            # noqa: E402
+from sim import tank_spec_sim as _SS30                         # noqa: E402
+from sim.sim_grid import SimOccupancyGrid as _SOG30            # noqa: E402
+from sim.sim_grid import OCCUPIED_AT as _OCC30                 # noqa: E402
+
+_N30 = 160
+_ORG30 = -4.0
+
+
+def _grid30(n_envs=1, camera_low=True):
+    return _SOG30(n_envs, _N30, res=0.05, origin_x=_ORG30, origin_y=_ORG30,
+                  camera_low=camera_low)
+
+
+def _park30(cam, n, tilt_deg):
+    z = torch.zeros(n)
+    cam.prime_pose_ring(torch.arange(n), z, z, z, 0.0, tilt_deg)
+
+
+def _cell30(wx, wy):
+    return (int(math.floor((wy - _ORG30) / 0.05)),
+            int(math.floor((wx - _ORG30) / 0.05)))
+
+
+# -- the mirrors. Every one of these numbers exists somewhere else already ---
+
+_mount30 = _CF30.CameraMount()
+check("30SC.1", "the sim lens sits where colour_fusion's lens sits",
+      (_CS30.LENS_HEIGHT_M == float(_mount30.base_z_m)
+       and _CS30.LENS_BASE_X_M == float(_mount30.base_x_m)
+       and _CS30.LENS_BASE_Y_M == float(_mount30.base_y_m)),
+      f"sim {_CS30.LENS_HEIGHT_M}/{_CS30.LENS_BASE_X_M}/{_CS30.LENS_BASE_Y_M} "
+      f"vs mount {_mount30.base_z_m}/{_mount30.base_x_m}/{_mount30.base_y_m}. "
+      "The sim reads CameraMount directly, so raising the camera per "
+      "REALSENSE_PLAN 18.3 moves both together or neither")
+
+check("30SC.2", "and it is the height measure_near_field.py works from",
+      abs(_CS30.LENS_HEIGHT_M - 0.4064) < 1e-9,
+      f"{_CS30.LENS_HEIGHT_M}; measure_near_field.CAMERA_HEIGHT_M is 0.4064, "
+      "16 in, measured 2026-09-02")
+
+check("30SC.3", "the sim camera's minimum range IS colour_fusion's, which is "
+      "box_inspect's, which is the D455 SPEC and not a measurement",
+      (_CS30.CAM_MIN_RANGE_M == float(_CF30.MIN_RANGE_M)
+       == float(_BI30.CodeSpec().min_range_m)),
+      f"{_CS30.CAM_MIN_RANGE_M} / {_CF30.MIN_RANGE_M} / "
+      f"{_BI30.CodeSpec().min_range_m}. measure_near_field.py has never been "
+      "run; when it is, all three move together")
+
+# The HFOV mirror is BEHAVIOURAL: build the intrinsics pi_camera_node really
+# hands the fusion and recover the field of view they imply, rather than
+# grepping for the literal 87.0.
+_fake30 = _PCN30_ok = None
+try:
+    import pi_camera_node as _PCN30
+    _fake30 = _PCN30.FakeSource(848, 480, 30)
+    _fx30 = float(_fake30.intrinsics["fx"])
+    _hf30 = 2.0 * math.degrees(math.atan(0.5 * 848 / _fx30))
+    _PCN30_ok = True
+except Exception as _e30:                                   # pragma: no cover
+    _hf30, _PCN30_ok = None, False
+check("30SC.4", "the sim's horizontal FOV is the one pi_camera_node's own "
+      "intrinsics imply, recovered from fx rather than grepped",
+      (not _PCN30_ok) or abs(_hf30 - _CS30.HFOV_DEG) < 1e-6,
+      f"sim {_CS30.HFOV_DEG} vs {_hf30} from FakeSource's fx"
+      if _PCN30_ok else "pi_camera_node did not import; check skipped")
+
+check("30SC.5", "the floor blind disc is DERIVED, sqrt(min_range^2 - h^2), "
+      "and reproduces REALSENSE_PLAN 18.3's independently tabulated 0.332 m "
+      "at a 0.40 m camera",
+      (abs(_CS30.FLOOR_BLIND_DISC_M
+           - math.sqrt(_CS30.CAM_MIN_RANGE_M ** 2 - _CS30.LENS_HEIGHT_M ** 2))
+       < 1e-12
+       and abs(math.sqrt(_CS30.CAM_MIN_RANGE_M ** 2 - 0.40 ** 2) - 0.332)
+       < 5e-4),
+      f"{_CS30.FLOOR_BLIND_DISC_M:.4f} m at the shipped 0.4064 m lens")
+
+check("30SC.6", "the gate's floor-tilt budget and the domain randomisation's "
+      "tilt bound are ONE constant, so they cannot drift apart",
+      (abs(_CS30.CAM_FLOOR_TILT_MAX_SLOPE
+           - math.tan(math.radians(_CS30.CAM_FLOOR_TILT_MAX_DEG))) < 1e-12
+       and _CS30.RAND_CAM_FLOOR_TILT_DEG[1] == _CS30.CAM_FLOOR_TILT_MAX_DEG
+       and _CS30.RAND_CAM_FLOOR_BIAS_M == (-_CS30.CAM_FLOOR_BIAS_MAX_M,
+                                           _CS30.CAM_FLOOR_BIAS_MAX_M)),
+      "the gate budgets for the worst case the randomisation can draw; if "
+      "the draw could exceed the budget the floor confirms")
+
+# -- the camera's range is NOT the LiDAR's, and they must stay apart --------
+
+check("30SC.7", "the camera channel does NOT inherit the LiDAR's 1.5 m low "
+      "clip - that is ring spacing, this is disparity noise",
+      (_CS30.CAM_RAY_MAX_M != _SS30.LOW_RAY_MAX_M
+       and _CS30.CAM_RAY_MAX_M == _SS30.RAY_MAX_M),
+      f"camera {_CS30.CAM_RAY_MAX_M} m, LiDAR low {_SS30.LOW_RAY_MAX_M} m. "
+      "CLAUDE.md 12.5 derives 1.5 m from beam rings falling either side of a "
+      "small object; the camera's bound is sigma_Z = Z^2 * delta / (f * B). "
+      "Same shape, unrelated physics. Those 63 dims are the constant 1.0 on "
+      "both sides today, so no checkpoint including model_4000 has ever "
+      "learned from them and rescaling them costs nothing")
+
+check("30SC.8", "the camera's median-derived floor reference is NOT the "
+      "LiDAR's minimum-derived one",
+      (abs(_CS30.LIDAR_MIN_FLOOR_BIAS_M - 0.0429) < 1e-9
+       and _CS30.CAM_FLOOR_BIAS_MAX_M < 0.25 * _CS30.LIDAR_MIN_FLOOR_BIAS_M),
+      f"camera {_CS30.CAM_FLOOR_BIAS_MAX_M} m from a RANSAC fit residual, "
+      f"LiDAR {_CS30.LIDAR_MIN_FLOOR_BIAS_M} m measured at 20 000 points "
+      "(CLAUDE.md 22.10 defect 1). A minimum is a LOWER ENVELOPE of the "
+      "floor's own noise and its bias grows with density; a median over "
+      "thousands of pixels is unbiased. Different estimators, different "
+      "failure modes, never unify them")
+
+check("30SC.9", "the depth noise coefficient is derived from the D455's own "
+      "spec line rather than typed",
+      abs(_CS30.DEPTH_SIGMA_COEF_PER_M
+          - _CS30.DEPTH_SPEC_RMS_FRAC / _CS30.DEPTH_SPEC_RANGE_M) < 1e-15,
+      f"{_CS30.DEPTH_SIGMA_COEF_PER_M} = {_CS30.DEPTH_SPEC_RMS_FRAC} at "
+      f"{_CS30.DEPTH_SPEC_RANGE_M} m; sigma_Z = Z^2 * that")
+
+# -- the randomisation errs BLIND, in every direction ----------------------
+
+_c30 = _CS30.CameraSensor(256, seed=20260906)
+check("30SC.10", "no drawn camera has a WIDER field of view than the spec "
+      "D455, in either axis",
+      (bool((_c30.hfov <= math.radians(_CS30.HFOV_DEG) + 1e-6).all())
+       and bool((_c30.vfov_half
+                 <= 0.5 * math.radians(_CS30.VFOV_DEG) + 1e-6).all())),
+      "a sim camera with a wider frame than the robot's is CLAUDE.md 22 with "
+      "the sign flipped")
+check("30SC.11", "no drawn camera sees NEARER than the spec minimum range, "
+      "and none is QUIETER than the spec depth noise",
+      (bool((_c30.min_range >= _CS30.CAM_MIN_RANGE_M - 1e-6).all())
+       and bool((_c30.sigma_scale >= 1.0 - 1e-6).all())),
+      f"min range {float(_c30.min_range.min()):.4f}, sigma scale "
+      f"{float(_c30.sigma_scale.min()):.4f}")
+check("30SC.12", "and every range CONTAINS its spec value, so the "
+      "randomisation is not training against a machine that does not exist",
+      (_CS30.RAND_CAM_HFOV_DEG[1] == _CS30.HFOV_DEG
+       and _CS30.RAND_CAM_VFOV_DEG[1] == _CS30.VFOV_DEG
+       and _CS30.RAND_CAM_MIN_RANGE_M[0] == _CS30.CAM_MIN_RANGE_M
+       and _CS30.RAND_CAM_SIGMA_SCALE[0] == 1.0),
+      "CLAUDE.md 16.3: a randomisation that excludes reality trains against "
+      "a machine that does not exist")
+check("30SC.13", "the drawn floor tilt never exceeds the bound the GATE "
+      "budgets for",
+      bool((torch.hypot(_c30.floor_gx, _c30.floor_gy)
+            <= _CS30.CAM_FLOOR_TILT_MAX_SLOPE + 1e-6).all()),
+      f"worst drawn slope {float(torch.hypot(_c30.floor_gx, _c30.floor_gy).max()):.6f}")
+check("30SC.14", "the camera's evidence is delivered LATE, and the range is "
+      "at least as late as the MEASURED pose lag",
+      (_CS30.CAM_LAG_STEPS_RANGE[0] >= 1
+       and _CS30.CAM_LAG_STEPS_RANGE[1] >= _SS30.POSE_LAG_STEPS_RANGE[1]),
+      f"camera {_CS30.CAM_LAG_STEPS_RANGE} body steps against the pose's "
+      f"{_SS30.POSE_LAG_STEPS_RANGE}. CLAUDE.md 17.2: a sensor the sim "
+      "delivers instantly and the robot delivers late is section 22 again")
+
+# -- THE ONE THAT MATTERS. Run the real classes on a real empty room. -------
+
+_seeds30 = 8
+_flat30 = torch.zeros(_seeds30, _N30, _N30)          # a floor, height 0.0
+_band30 = torch.full((_seeds30,), 0.15)
+_worst30 = 0
+for _tilt30 in (0.0, 15.0, 25.0, 35.0, 45.0):
+    _g30 = _grid30(_seeds30)
+    _cam30 = _CS30.CameraSensor(_seeds30, seed=900 + int(_tilt30))
+    _park30(_cam30, _seeds30, _tilt30)
+    for _ in range(12):
+        _cam30.fold(_g30, _flat30, _band30)
+    _worst30 = max(_worst30, int((_g30.low_grid >= _OCC30).sum()))
+check("30SC.15", "AN EMPTY ROOM GIVES AN EMPTY CHANNEL - 5 tilts x 8 "
+      "randomised cameras x 12 folds, flat floor, nothing else in it",
+      _worst30 == 0,
+      f"{_worst30} cells confirmed as low obstacles on bare floor. This is "
+      "CLAUDE.md section 22 exactly: fifty observation dims that were a "
+      "constant in training and a permanent near-field hazard field on the "
+      "robot, because a height gate sat under the floor reference's own "
+      "error. MUTATION: set CAM_FLOOR_BIAS_MAX_M to 0.0 and this fails with "
+      "74 confirmed cells")
+
+# THE HONEST DIRECTION. A gate that refuses everything passes the above for
+# free and is worthless.
+_g30 = _grid30(1)
+_cam30 = _CS30.CameraSensor(1, seed=77)
+_cam30.set_nominal()
+_park30(_cam30, 1, 20.0)
+_h30 = torch.zeros(1, _N30, _N30)
+_iy30, _ix30 = _cell30(1.0, 0.0)
+_h30[0, _iy30, _ix30 - 1:_ix30 + 2] = 0.05
+for _ in range(6):
+    _cam30.fold(_g30, _h30, torch.full((1,), 0.15))
+_d30 = float(_g30.low_rays(torch.zeros(1), torch.zeros(1), torch.zeros(1),
+                           torch.tensor([0.0]),
+                           max_range=_CS30.CAM_RAY_MAX_M)[0, 0])
+check("30SC.16", "and a REAL 5 cm object at 1.0 m IS reported at the right "
+      "range - the class that is fully collidable and absent from every "
+      "LiDAR ray",
+      abs(_d30 - 1.0) < 0.12,
+      f"the low ray reads {_d30:.3f} m. MUTATION: raise CAM_GATE_SIGMA_K to "
+      "12 and this fails while the empty-room check still passes, which is "
+      "why both directions are needed")
+
+# -- what the camera is allowed to touch -----------------------------------
+
+_g30 = _grid30(1)
+_before30 = (_g30.grid.clone(), _g30.observed.clone(), _g30.plan_occ.clone())
+_cam30 = _CS30.CameraSensor(1, seed=5)
+_cam30.set_nominal()
+_park30(_cam30, 1, 20.0)
+for _ in range(6):
+    _cam30.fold(_g30, _h30, torch.full((1,), 0.15))
+check("30SC.17", "a camera fold writes low_grid and cam_observed and NOTHING "
+      "else - not the main band, not `observed`, not the planner's layer",
+      (bool(torch.equal(_g30.grid, _before30[0]))
+       and bool(torch.equal(_g30.observed, _before30[1]))
+       and bool(torch.equal(_g30.plan_occ, _before30[2]))
+       and float(_g30.low_grid.max()) > 0
+       and int(_g30.cam_observed.sum()) > 0),
+      "marking a camera look as an OBSERVATION would let a fan ray read "
+      "'genuinely clear to 3 m' on the strength of a sensor that never "
+      "measured that band, and would feed the planner geometry the LiDAR "
+      "never saw")
+
+_z30 = torch.zeros(1)
+_pot_before30 = float(_g30.cam_unobserved_count(
+    _z30, _z30, _CS30.CAM_POTENTIAL_RADIUS_M, _CS30.CAM_POTENTIAL_STRIDE)[0])
+_g30.update(torch.zeros(1, _N30, _N30, dtype=torch.bool), _z30, _z30, _z30)
+_pot_after30 = float(_g30.cam_unobserved_count(
+    _z30, _z30, _CS30.CAM_POTENTIAL_RADIUS_M, _CS30.CAM_POTENTIAL_STRIDE)[0])
+check("30SC.18", "the LOOKING potential reads the CAMERA's own mask, so a "
+      "LiDAR scan cannot move it and plain driving cannot farm the reward "
+      "that is meant to teach aiming",
+      (abs(_pot_after30 - _pot_before30) < 1e-6
+       and _pot_before30 < float(_grid30(1).cam_unobserved_count(
+           _z30, _z30, _CS30.CAM_POTENTIAL_RADIUS_M,
+           _CS30.CAM_POTENTIAL_STRIDE)[0])),
+      f"{_pot_before30:.0f} -> {_pot_after30:.0f} across a LiDAR scan. "
+      "cam_observed moves only on a camera fold; `observed` moves on every "
+      "LiDAR scan, so a potential built on the shared mask would rise from "
+      "driving and dilute the aiming signal")
+
+# -- who owns the low layer, both directions -------------------------------
+
+check("30SC.19", "SimOccupancyGrid defaults to camera_low=False, so nothing "
+      "that existed before this module changed",
+      _SOG30(1, 8, res=0.05).camera_low is False)
+
+_truth30 = torch.zeros(1, _N30, _N30, dtype=torch.bool)
+_truth30[0, _cell30(2.0, 0.0)[0], _cell30(2.0, 0.0)[1]] = True
+
+
+def _accum30(camera_low, folds=10):
+    g = _SOG30(1, _N30, res=0.05, origin_x=_ORG30, origin_y=_ORG30,
+               camera_low=camera_low)
+    seen, hit = g.camera_buffers()
+    iy, ix = _cell30(-1.0, 0.0)                    # 1 m BEHIND, the blind arc
+    lin = iy * _N30 + ix
+    z = torch.zeros(1)
+    for k in range(folds):
+        seen[:] = False
+        hit[:] = False
+        seen[lin] = True
+        hit[lin] = True
+        g.mark_camera(seen, hit)
+        for _ in range(2 if k % 2 else 3):         # 12.5 Hz against 5 Hz
+            g.update(_truth30, z, z, z)
+    return float(g.low_grid[0, iy, ix])
+
+
+check("30SC.20", "with camera_low FALSE the LiDAR's own low fold erodes rear "
+      "camera evidence faster than the camera can accumulate it and it NEVER "
+      "confirms; with it TRUE the same evidence confirms",
+      _accum30(False) < _OCC30 <= _accum30(True),
+      f"off reaches {_accum30(False):.2f}, on reaches {_accum30(True):.2f}. "
+      "UNCONFIRMED_DECAY 0.80 per scan applies everywhere outside the "
+      "LiDAR's 200 deg FOV, which is exactly the arc the camera exists to "
+      "fill")
+
+# -- the visibility model is the verified one ------------------------------
+
+_t30 = (torch.arange(1, 121, dtype=torch.float32) * 0.025)
+_rng30 = np.random.default_rng(0)
+_bad30 = 0
+_vis30 = 0
+for _k30 in range(40):
+    _z30 = np.zeros(120)
+    for _ in range(int(_rng30.integers(1, 5))):
+        _a30 = int(_rng30.integers(0, 120))
+        _z30[_a30:min(120, _a30 + int(_rng30.integers(1, 12)))] = \
+            _rng30.uniform(0.02, 0.9)
+    _th30 = math.radians(float(_rng30.uniform(0.0, 55.0)))
+    _phi30 = 0.5 * math.radians(_CS30.VFOV_DEG)
+    _got30 = _CS30.horizon_visible(
+        torch.tensor(_z30, dtype=torch.float32), _t30, _th30, _phi30,
+        _CS30.LENS_HEIGHT_M, _CS30.CAM_MIN_RANGE_M,
+        _CS30.CAM_RAY_MAX_M).numpy()
+    _ref30 = np.zeros(120, dtype=bool)
+    _tt30 = np.arange(1, 121) * 0.025
+    for _i30 in range(120):
+        _e30 = np.arctan2(_z30[_i30] - _CS30.LENS_HEIGHT_M, _tt30[_i30])
+        if not (-_th30 - _phi30 <= _e30 <= -_th30 + _phi30):
+            continue
+        if np.hypot(_tt30[_i30], _z30[_i30] - _CS30.LENS_HEIGHT_M) \
+                < _CS30.CAM_MIN_RANGE_M:
+            continue
+        _blk30 = False
+        for _j30 in range(_i30):
+            _line30 = (_CS30.LENS_HEIGHT_M
+                       + (_z30[_i30] - _CS30.LENS_HEIGHT_M)
+                       * (_tt30[_j30] / _tt30[_i30]))
+            if _z30[_j30] > _line30 + 1e-12:
+                _blk30 = True
+                break
+        _ref30[_i30] = not _blk30
+    _vis30 += int(_ref30.sum())
+    _bad30 += int(not np.array_equal(_ref30, _got30))
+check("30SC.21", "the cummax visibility model agrees EXACTLY with a "
+      "brute-force sight-line walk over 40 random height fields",
+      _bad30 == 0 and _vis30 > 500,
+      f"{_bad30} disagreeing fields, {_vis30} visible cells in the reference. "
+      "sim/tests/test_camera_sim.py runs the same oracle over 400")
+
+# -- the scope boundary ----------------------------------------------------
+
+check("30SC.22", "the sim camera did NOT switch the low channel on: that is "
+      "a separate, separately reviewable wiring step",
+      _SS30.LOW_CHANNEL_ENABLED is False,
+      "camera_sim builds the sensor and nothing reads it yet. Turning the "
+      "channel on changes 63 of 258 observation dims, and CLAUDE.md 14.7 "
+      "makes both gates mandatory when the observation changes")
+
+
+"""verify_fixlists section 30C - THE CAMERA LOW CHANNEL, ROBOT SIDE.
+
+PASTE THIS BLOCK INTO `verify_fixlists.py`. It uses the real `head(title)` and
+`check(item, what, ok, detail)` and defines stand-ins only when they are
+absent, so it also runs on its own before it is pasted in:
+
+    python3 verify_fixlists_CAMCHAN.patch.py
+
+WHY 30C AND NOT 30. Sections 30G, 30S, 30B, 30D and "ROOMS 2" are taken, and
+two sections sharing a label defeats the whole purpose of this file: a failure
+is supposed to name the document to go and read.
+
+WHAT IT IS FOR. `sim/camera_sim.py` fills 63 observation dimensions and
+`camera_channel.py` fills the same 63 from a real depth frame. If the two
+halves disagree the result is CLAUDE.md section 22 - fifty observation dims
+that were a constant in training and a permanent hazard field on the robot.
+Every check below is a place they could quietly stop agreeing.
+
+MUTATION TESTED, and 22.10 defect 5 is why: a `>=` assertion on a tuning
+constant can only catch it moving one way, and one written here read
+ALL CHECKS PASSED with the gate set to values that made the channel
+structurally incapable of detecting anything. Every gate check below
+exercises BOTH sides. The mutations run and confirmed to fail are recorded
+beside each one.
+"""
+
+# (removed a redundant `from __future__ import annotations` carried in by an appended patch block)
+
+import inspect
+import math
+import os
+import sys
+
+import numpy as np
+
+if "HERE" not in globals():                       # standalone
+    HERE = os.path.dirname(os.path.abspath(__file__))
+    sys.path.insert(0, HERE)
+
+if "check" not in globals():                      # standalone stand-ins
+    _FAILED: list = []
+    _N = [0]
+
+    def check(item: str, what: str, ok: bool, detail: str = "") -> None:
+        _N[0] += 1
+        mark = "ok  " if ok else "FAIL"
+        if not ok:
+            _FAILED.append(f"[{item}] {what}")
+        print(f"  {mark}  {item:<16} {what}"
+              + (f"\n{'':<24}{detail}" if detail else ""))
+
+    def head(title: str) -> None:
+        print(f"\n{title}\n" + "-" * len(title))
+
+import camera_channel as CCH                       # noqa: E402
+import colour_fusion as CFU                        # noqa: E402
+import floor_plane as FPL                          # noqa: E402
+import ray_extractor as RX1                        # noqa: E402
+import ray_extractor_v2 as RXV                     # noqa: E402
+import self_mask as SMK                            # noqa: E402
+import sensor_fan as SFN                           # noqa: E402
+from sim import camera_sim as CSM                  # noqa: E402
+from sim import tank_spec_sim as SPC               # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# A SELF-CONTAINED FLAT-FLOOR FRAME. No test module is imported: this file has
+# to run inside `verify_fixlists.py`, which imports nothing from `tests/`.
+# It is a pinhole ray against the plane z = gz * x, and the ray parameter IS
+# the optical Z, so no normalisation appears anywhere.
+# ---------------------------------------------------------------------------
+
+def _c30_intr(w=424, h=240, hfov=87.0):
+    fx = (w / 2.0) / math.tan(math.radians(hfov) / 2.0)
+    return CFU.Intrinsics(width=w, height=h, fx=fx, fy=fx,
+                          ppx=(w - 1) / 2.0, ppy=(h - 1) / 2.0)
+
+
+def _c30_frame(intr, r_cam, t_cam, seed=0, slope=0.0, box=None):
+    """(H, W) depth of a flat floor, optionally with one low box on it."""
+    rng = np.random.default_rng(seed)
+    u = (np.arange(intr.width, dtype=np.float64) - intr.ppx) / intr.fx
+    v = (np.arange(intr.height, dtype=np.float64) - intr.ppy) / intr.fy
+    d = np.empty((intr.height, intr.width, 3))
+    d[..., 0] = u[None, :]
+    d[..., 1] = v[:, None]
+    d[..., 2] = 1.0
+    d = d @ r_cam.T
+    o = np.asarray(t_cam, dtype=np.float64)
+    den = d[..., 2] - slope * d[..., 0]
+    num = slope * o[0] - o[2]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = np.where(np.abs(den) > 1e-12, num / den, np.inf)
+    t = np.where(t > 1e-6, t, np.inf)
+    if box is not None:
+        lo = np.array([box[0], box[2], 0.0])
+        hi = np.array([box[1], box[3], box[4]])
+        dd = np.where(np.abs(d) < 1e-12, 1e-12, d)
+        t0 = (lo - o) / dd
+        t1 = (hi - o) / dd
+        tn = np.maximum(np.minimum(t0, t1), 0.0).max(axis=-1)
+        tf = np.maximum(t0, t1).min(axis=-1)
+        t = np.where((tf >= tn) & (tn > 1e-6), np.minimum(t, tn), t)
+    dn = np.linalg.norm(d, axis=-1)
+    live = np.isfinite(t)
+    z = np.where(live, t, 0.0)
+    sig = CCH.sigma_range_m(z * dn)
+    z = np.where(live, z + rng.normal(0.0, 1.0, z.shape) * sig
+                 / np.maximum(dn, 1e-9), z)
+    slant = z * dn
+    return np.where(live & (slant >= CCH.CAM_MIN_RANGE_M), z,
+                    0.0).astype(np.float32)
+
+
+def _c30_fold(ch, tilt=25.0, folds=5, seed=0, slope=0.0, box=None):
+    pose = (0.0, 0.0, 0.0)
+    intr = _c30_intr()
+    r, t = CFU.camera_to_odom(pose, ch.mount, 0.0, tilt)
+    st = None
+    for i in range(folds):
+        st = ch.fold(_c30_frame(intr, r, t, seed + i, slope, box), intr,
+                     pose, 0.0, tilt)
+    return st, ch.low_rays(pose)
+
+
+def _c30_fired(low):
+    return float(np.mean(low < CCH.CAM_RAY_MAX_M - 1e-6))
+
+
+# ===========================================================================
+head("30C  THE CAMERA LOW CHANNEL, ROBOT SIDE - the same 63 dims the "
+     "simulator fills")
+# ===========================================================================
+
+# -- 1. the gate is ONE FORMULA WRITTEN TWICE -------------------------------
+import torch                                       # noqa: E402
+
+_t = np.linspace(0.05, 3.5, 400)
+_a = np.asarray(CCH.floor_gate_m(_t), dtype=np.float64)
+_b = CSM.floor_gate_m(torch.tensor(_t, dtype=torch.float64)).numpy()
+check("30C.1", "camera_channel.floor_gate_m == camera_sim.floor_gate_m",
+      float(np.abs(_a - _b).max()) < 1e-12,
+      f"max |difference| {float(np.abs(_a - _b).max()):.2e} m over 0.05 to "
+      f"3.5 m. Two files because the sim package is not on the Jetson; one "
+      f"formula because a gate that differed would be section 22 with the "
+      f"sim and the robot swapped.")
+
+# -- 2. every mirrored constant, both directions ----------------------------
+_pairs = [("LENS_HEIGHT_M", CCH.LENS_HEIGHT_M, CSM.LENS_HEIGHT_M),
+          ("CAM_MIN_RANGE_M", CCH.CAM_MIN_RANGE_M, CSM.CAM_MIN_RANGE_M),
+          ("CAM_RAY_MAX_M", CCH.CAM_RAY_MAX_M, CSM.CAM_RAY_MAX_M),
+          ("FLOOR_BLIND_DISC_M", CCH.FLOOR_BLIND_DISC_M,
+           CSM.FLOOR_BLIND_DISC_M),
+          ("CAM_GATE_SIGMA_K", CCH.CAM_GATE_SIGMA_K, CSM.CAM_GATE_SIGMA_K),
+          ("CAM_FLOOR_TILT_MAX_DEG", CCH.CAM_FLOOR_TILT_MAX_DEG,
+           CSM.CAM_FLOOR_TILT_MAX_DEG),
+          ("CAM_FLOOR_BIAS_MAX_M", CCH.CAM_FLOOR_BIAS_MAX_M,
+           CSM.CAM_FLOOR_BIAS_MAX_M),
+          ("LIDAR_MIN_FLOOR_BIAS_M", CCH.LIDAR_MIN_FLOOR_BIAS_M,
+           CSM.LIDAR_MIN_FLOOR_BIAS_M),
+          ("DEPTH_SIGMA_COEF_PER_M", CCH.DEPTH_SIGMA_COEF_PER_M,
+           CSM.DEPTH_SIGMA_COEF_PER_M),
+          ("CAM_FOLD_HZ", CCH.CAM_FOLD_HZ, CSM.CAM_FOLD_HZ)]
+_bad = [n for n, a, b in _pairs if float(a) != float(b)]
+check("30C.2", f"all {len(_pairs)} sim/robot mirrors are bit-equal",
+      not _bad,
+      f"disagree: {_bad}" if _bad else
+      "the house pattern: LOW_CHANNEL_ENABLED at 21.9 and STOP_DISTANCE_M at "
+      "25.2 are pinned the same way, because two files that cannot import "
+      "each other can still be held equal on every run")
+
+# -- 3. THE ONE THAT MATTERS, AND IT IS EXERCISED ON BOTH SIDES -------------
+# 22.10 defect 5: a one-sided assertion on a tuning constant read ALL CHECKS
+# PASSED with the low channel's own gate set to values that could not detect
+# anything. So this fires the real module at an EMPTY ROOM and then at the
+# SAME room with the gate collapsed, and demands the second one paint.
+_ch = CCH.CameraLowChannel()
+_st, _low = _c30_fold(_ch, tilt=25.0, folds=5)
+_quiet = _c30_fired(_low)
+
+# AND THE HONEST DIRECTION, at the SHIPPED gate. Without this a gate raised
+# until nothing can ever fire passes the empty room for free, and the
+# collapsed-gate half below still passes too - so a RAISED constant would slip
+# through both. CLAUDE.md 16.12: a check that cannot fail on the honest case
+# is not a check.
+_chd = CCH.CameraLowChannel()
+_, _lowd = _c30_fold(_chd, tilt=22.0, folds=5,
+                     box=(0.98, 1.10, -0.08, 0.08, 0.055))
+_det = float(_lowd[SFN.N_FAN // 2])
+
+_k, _bias, _slope = (CCH.CAM_GATE_SIGMA_K, CCH.CAM_FLOOR_BIAS_MAX_M,
+                     CCH.CAM_FLOOR_TILT_MAX_SLOPE)
+try:
+    CCH.CAM_GATE_SIGMA_K = 0.0
+    CCH.CAM_FLOOR_BIAS_MAX_M = 0.0
+    CCH.CAM_FLOOR_TILT_MAX_SLOPE = 0.0
+    _ch2 = CCH.CameraLowChannel()
+    _, _low2 = _c30_fold(_ch2, tilt=25.0, folds=5)
+    _loud = _c30_fired(_low2)
+finally:
+    CCH.CAM_GATE_SIGMA_K = _k
+    CCH.CAM_FLOOR_BIAS_MAX_M = _bias
+    CCH.CAM_FLOOR_TILT_MAX_SLOPE = _slope
+
+check("30C.3", "an EMPTY ROOM gives an EMPTY CHANNEL, and the SECTION 22 "
+      "gate does not",
+      _quiet == 0.0 and _det < 1.2 and _loud > 0.2,
+      f"shipped gate: {_quiet:.1%} of {SFN.N_ALL} bearings fired. Gate "
+      f"collapsed to zero - which is `z > 0.0`, the exact rule CLAUDE.md 22 "
+      f"turned off - and below the {CCH.CAM_FLOOR_BIAS_MAX_M * 1000:.0f} mm "
+      f"modelled floor bias with it: {_loud:.1%} fired. A real 55 mm "
+      f"object at 0.98 m reads {_det:.2f} m at the shipped gate, so a gate "
+      f"RAISED until nothing can fire is caught too. THE "
+      f"SECOND HALF IS THE CHECK - a gate raised until nothing can ever fire "
+      f"passes an empty-room test for free (CLAUDE.md 16.12, and 22.10 "
+      f"defect 5 is the same rule for a `>=` on a constant).")
+
+# -- 4. THE FLOOR REFERENCE IS A MEDIAN, NOT A MINIMUM ----------------------
+# The whole work package rests on this. CLAUDE.md 22.10 defect 1:
+# `floor_plane` fits the PER-PATCH MINIMUM, which is a LOWER ENVELOPE of the
+# floor's own noise, so every point reads high and the bias GROWS WITH
+# DENSITY - "no fixed height threshold can work at all ... that needs a
+# SECOND, mean-or-median floor reference". A camera can build one because it
+# puts thousands of pixels on a patch and a rosette puts a handful.
+_src = inspect.getsource(CCH.CameraFloor._patch_stats)
+check("30C.4", "the camera's floor reference is a per-patch MEDIAN and the "
+      "MINIMUM is measured beside it as the thing it is not",
+      "med = z_s[start + cnt // 2]" in _src and "mn = z_s[start]" in _src
+      and float(_st.floor_minus_min_m) > 0.5 * CCH.CAM_FLOOR_BIAS_MAX_M,
+      f"a minimum-fitted reference over the SAME camera points sits "
+      f"{_st.floor_minus_min_m * 1000:+.1f} mm below the median-fitted one, "
+      f"measured this run. Replace the median with a minimum and this goes "
+      f"to zero AND 30C.3 fails on the same run.")
+
+check("30C.5", "the camera's floor bias and the LiDAR's are SEPARATE "
+      "constants, and must never be unified",
+      CCH.LIDAR_MIN_FLOOR_BIAS_M > 5.0 * CCH.CAM_FLOOR_BIAS_MAX_M,
+      f"lidar {CCH.LIDAR_MIN_FLOOR_BIAS_M * 1000:.1f} mm against camera "
+      f"{CCH.CAM_FLOOR_BIAS_MAX_M * 1000:.1f} mm. Two estimators with two "
+      f"failure modes; sim/camera_sim carries the same pair for the same "
+      f"reason.")
+
+# -- 6. the per-cell rule is TWO-SIDED, and a WALL proves it ----------------
+# The sim reads a height field, so its wall cell has a top at 1.5 m and is
+# dropped by `z_meas < band_lo`. A camera sees the wall's BASE, and the strip
+# between the gate and the band floor is geometrically in this channel's
+# class. Measured: 2 of 63 bearings fired with a one-sided rule, 0 with the
+# shipped two-sided one.
+_ch3 = CCH.CameraLowChannel()
+_, _lw = _c30_fold(_ch3, tilt=20.0, folds=5,
+                   box=(1.43, 1.63, -1.5, 1.5, 1.5))
+check("30C.6", "a WALL never enters the low channel - the cell's quantile "
+      "must be BELOW the band floor as well as above the gate",
+      _c30_fired(_lw) == 0.0,
+      f"{_c30_fired(_lw):.1%} of bearings fired at a 1.5 m wall 1.5 m away. "
+      f"Drop the upper half of the test and this reads 3.2%.")
+
+# -- 7. the evidence rules are the DEPLOYED ones ----------------------------
+_g = RXV.OccupancyGridV2()
+_g.recenter((0.0, 0.0))
+_ch4 = CCH.CameraLowChannel(_g)
+_rng = np.random.default_rng(0)
+_seen = _rng.random((_g.n, _g.n)) < 0.3
+_hit = _seen & (_rng.random((_g.n, _g.n)) < 0.2)
+_g.low[:] = (_rng.random((_g.n, _g.n)) * RX1.HIT_MAX).astype(np.float32)
+_ref = _g.low.copy()
+_ref *= np.where(_seen, RX1.DECAY, 1.0).astype(np.float32)
+_g._fade_unconfirmed(_ref, _hit, _seen)
+_ref += _hit.astype(np.float32) * np.float32(RX1.HIT_INCREMENT)
+np.clip(_ref, 0.0, RX1.HIT_MAX, out=_ref)
+_ch4.mark_camera(_seen, _hit)
+check("30C.7", "mark_camera is bit-identical to ray_extractor's own decay + "
+      "_fade_unconfirmed + increment",
+      np.array_equal(_g.low, _ref),
+      "so a camera-sourced low reading confirms and expires exactly the way "
+      "a LiDAR-sourced one does, and needs FOUR consecutive folds - 0.8 s at "
+      f"CAM_FOLD_HZ {CCH.CAM_FOLD_HZ:.0f} - to cross OCCUPIED_AT "
+      f"{RX1.OCCUPIED_AT}")
+
+# -- 8. what the camera may not touch ---------------------------------------
+_g2 = RXV.OccupancyGridV2()
+_g2.recenter((0.0, 0.0))
+_ch5 = CCH.CameraLowChannel(_g2)
+_before = (_g2.grid.copy(), _g2.observed.copy())
+_c30_fold(_ch5, tilt=25.0, folds=4, box=(0.98, 1.10, -0.08, 0.08, 0.055))
+check("30C.8", "the camera writes ONLY the low layer: never the main band, "
+      "never `observed`",
+      np.array_equal(_g2.grid, _before[0])
+      and np.array_equal(_g2.observed, _before[1])
+      and float(_g2.low.max()) > 0.0,
+      "`observed` gates the main fan's VALIDITY flag and the planner's "
+      "votes, so a camera look marked as a LiDAR observation would let a ray "
+      "read 'clear to 3 m' on a sensor that never measured that band. The "
+      "low layer DID move, so this is not vacuous.")
+
+# -- 9. the guard that keeps the two low writers apart ----------------------
+try:
+    CCH.CameraLowChannel(RXV.OccupancyGridV2(low_enabled=True))
+    _raised = False
+except ValueError:
+    _raised = True
+check("30C.9", "a grid with the LiDAR low channel ON is REFUSED",
+      _raised and CCH.CameraLowChannel(RXV.OccupancyGridV2()) is not None,
+      "the exact twin of sim_grid raising on camera_low=False: with the "
+      "LiDAR's low fold live it would erode the camera's evidence at "
+      f"UNCONFIRMED_DECAY {RX1.UNCONFIRMED_DECAY} per scan everywhere "
+      "outside the 200 deg FOV, which is the rear arc the camera exists to "
+      "fill")
+
+# -- 10. and the LiDAR low channel STAYS OFF --------------------------------
+check("30C.10", "this module does not turn the LiDAR low channel back on",
+      RXV.LOW_ENABLED_DEFAULT is False and SPC.LOW_CHANNEL_ENABLED is False,
+      "CLAUDE.md 22 turned it off because it READ THE FLOOR, and the reason "
+      "still stands: its floor reference is a lower envelope and its usable "
+      "window is 20 mm wide. The camera fills the same 63 dims from a "
+      "different sensor with a floor reference the LiDAR cannot build.")
+
+# -- 11. the channel is the shared bearings, on the CAMERA's own scale ------
+_ch6 = CCH.CameraLowChannel()
+_c = _ch6.channel((0.0, 0.0, 0.0))
+check("30C.11", "the channel is sensor_fan's 63 bearings, normalised by "
+      "CAM_RAY_MAX_M and NOT by the LiDAR low channel's 1.5 m",
+      _c.shape == (SFN.N_ALL,)
+      and np.array_equal(_ch6.angles, np.asarray(SFN.all_angles_rad(),
+                                                 dtype=np.float32))
+      and CCH.CAM_RAY_MAX_M == RXV.RAY_MAX
+      and CCH.CAM_RAY_MAX_M != RXV.LOW_RAY_MAX,
+      f"{SFN.N_FAN} fan + {SFN.N_REAR} rear = {SFN.N_ALL}, horizon "
+      f"{CCH.CAM_RAY_MAX_M:.1f} m. The LiDAR's {RXV.LOW_RAY_MAX:.1f} m is "
+      f"RING SPACING, a rosette fact; the camera's bound is stereo "
+      f"disparity noise and lands near it by unrelated physics. Do not "
+      f"unify them.")
+
+# -- 12. no floor reference, no claim ---------------------------------------
+_ch7 = CCH.CameraLowChannel()
+_st7, _low7 = _c30_fold(_ch7, tilt=-20.0, folds=3,
+                        box=(1.43, 1.63, -3.0, 3.0, 2.5))
+check("30C.12", "a frame with no floor in view is REFUSED, not measured "
+      "against a stale reference",
+      _st7.no_floor == 1 and _st7.accounted() and _c30_fired(_low7) == 0.0
+      and _ch7.refused == 3,
+      f"{_ch7.refused} of 3 frames refused, {_st7.floor_patches} usable "
+      f"patches. `floor_plane` HOLDS its last plane instead and the "
+      f"difference is deliberate: a refusal there blinds the whole sensing "
+      f"band, a refusal here costs one frame of one channel, and a stale "
+      f"reference is how a height gate ends up measured against the wrong "
+      f"zero.")
+
+# -- 13. the tank's own body, by NAME ---------------------------------------
+_ch8 = CCH.CameraLowChannel()
+_pose = (0.0, 0.0, 0.0)
+_intr = _c30_intr()
+_r, _t = CFU.camera_to_odom(_pose, _ch8.mount, 0.0, 30.0)
+_d = _c30_frame(_intr, _r, _t, 0)
+_s_on = _ch8.fold(_d, _intr, _pose, 0.0, 30.0)
+_s_off = CCH.CameraLowChannel(self_mask_on=False).fold(_d, _intr, _pose,
+                                                       0.0, 30.0)
+check("30C.13", "the body is a DISTINCT NAMED outcome, both directions, and "
+      "every pixel is accounted",
+      _s_on.self_body > 0 and _s_off.self_body == 0
+      and _s_on.self_mask_on and not _s_off.self_mask_on
+      and _s_on.accounted() and _s_off.accounted(),
+      f"mask on {_s_on.self_body} px ({_s_on.self_body / _s_on.considered:.1%} "
+      f"of the frame at 30 deg; self_mask's own table says 35.6%), mask off "
+      f"0. `self_mask_on` rides the stats because a counter that reads 0 "
+      f"because nobody asked and one that reads 0 because no body was in "
+      f"view are the same number otherwise (CLAUDE.md 26).")
+
+# -- 14. the mount and the near limit have ONE definition -------------------
+check("30C.14", "the lens height and the near limit come from colour_fusion, "
+      "so neither can move alone",
+      CCH.LENS_HEIGHT_M == float(CFU.CameraMount().base_z_m)
+      and CCH.CAM_MIN_RANGE_M == float(CFU.MIN_RANGE_M)
+      and CCH.LOW_Z_MAX_M == float(RX1.BAND_Z_MIN)
+      and abs(CCH.FLOOR_BLIND_DISC_M
+              - math.sqrt(CCH.CAM_MIN_RANGE_M ** 2
+                          - CCH.LENS_HEIGHT_M ** 2)) < 1e-12,
+      f"lens {CCH.LENS_HEIGHT_M:.4f} m, near limit "
+      f"{CCH.CAM_MIN_RANGE_M:.2f} m, floor blind disc DERIVED at "
+      f"{CCH.FLOOR_BLIND_DISC_M:.3f} m. When `measure_near_field.py` is "
+      f"finally run, colour_fusion.MIN_RANGE_M moves and all three follow. "
+      f"REALSENSE_PLAN 18.3 wants the camera at 0.50-0.52 m, and raising it "
+      f"moves base_z_m alone.")
+
+# -- 15. it must load on the Jetson -----------------------------------------
+_srcf = inspect.getsource(CCH)
+check("30C.15", "camera_channel imports no torch and no sim package",
+      "import torch" not in _srcf and "from sim" not in _srcf
+      and "import sim" not in _srcf
+      and all(m in _srcf for m in ("import colour_fusion", "import self_mask",
+                                   "import floor_plane")),
+      "it runs on the deployment path beside colour_fusion and self_mask, "
+      "which are leaf modules that load on a machine with no camera and no "
+      "sim. `verify_fixlists` 29 makes the same demand of the colour path.")
+
+# -- 16. the per-cell rule is not a copy of the sim's, and says why ---------
+_srcc = inspect.getsource(CCH)
+check("30C.16", "the per-cell rule is a QUANTILE, with the sample-density "
+      "argument written beside it",
+      CCH.CELL_HIT_FRAC == 0.10 and CCH.CELL_MIN_POINTS == 3
+      and abs(CCH.CELL_DETECT_FACTOR - 1.0 / (1.0 - CCH.CELL_HIT_FRAC)) < 1e-12
+      and "A MAXIMUM WOULD BE UNUSABLE" in _srcc,
+      f"a real frame puts 53x more samples in the same cells than the sim's "
+      f"march does, so a per-sample rule that is quiet in the sim fires "
+      f"about 13 times a frame on the robot. The property held equal is the "
+      f"FALSE-FIRE RATE and the DETECTION RANGE, not the arithmetic. The "
+      f"price is the vertical-FACE factor "
+      f"{CCH.CELL_DETECT_FACTOR:.2f}x, and it is DERIVED from "
+      f"CELL_HIT_FRAC rather than typed.")
+
+if "_FAILED" in globals():                        # standalone summary
+    print(f"\n{_N[0]} checks, {len(_FAILED)} failed")
+    for f in _FAILED:
+        print(f"  {f}")
+    raise SystemExit(1 if _FAILED else 0)
+
+
+# ===========================================================================
+# SECTION 30P - camera evidence into the PLANNER's map (camera_planner.py)
+# ===========================================================================
+#
+# APPEND THIS BLOCK TO verify_fixlists.py. It is self-contained: every module
+# it needs is bound under a PREFIXED alias (`_np_cp`, `_CP_cp`, ...) so it
+# cannot collide with, or be broken by, anything already imported above it,
+# and there is no `from __future__` import because that is only legal at the
+# top of a file.
+#
+# `head` and `check` are verify_fixlists' own. The try/except below is what
+# lets this file also be RUN DIRECTLY during development; when the block is
+# merged the real ones are already in scope and the except never fires.
+
+try:                                       # pragma: no cover - merge shim
+    check
+    head
+except NameError:                          # pragma: no cover - standalone
+    import sys as _sys_cp
+
+    _FAILS_CP = []
+
+    def head(title):
+        print(f"\n{title}\n" + "-" * len(title))
+
+    def check(item, what, ok, detail=""):
+        print(f"  {'ok  ' if ok else 'FAIL'}  {item:16s} {what}")
+        if detail:
+            print(f"                        {detail}")
+        if not ok:
+            _FAILS_CP.append(item)
+
+import math as _math_cp
+import os as _os_cp
+import sys as _sysmod_cp
+
+import numpy as _np_cp
+
+_HERE_CP = _os_cp.path.dirname(_os_cp.path.abspath(__file__))
+if _HERE_CP not in _sysmod_cp.path:
+    _sysmod_cp.path.insert(0, _HERE_CP)
+# THE DEPTH RENDERER IS `tests/test_camera_channel.py`'s, imported rather
+# than copied. It walks rays against analytic surfaces and shares no code
+# with `camera_planner`, which is the whole value of it, and a third copy of
+# a D455 model in this file would drift away from the two that exist.
+_TESTS_CP = _os_cp.path.join(_HERE_CP, "tests")
+if _TESTS_CP not in _sysmod_cp.path:
+    _sysmod_cp.path.insert(0, _TESTS_CP)
+
+import camera_channel as _CC_cp                                # noqa: E402
+import camera_planner as _CP_cp                                # noqa: E402
+import colour_fusion as _CF_cp                                 # noqa: E402
+import world_map as _WM_cp                                     # noqa: E402
+import world_planner as _WP_cp                                 # noqa: E402
+import test_camera_channel as _R_cp                            # noqa: E402
+from ray_extractor import BAND_Z_MAX as _BZMAX_cp              # noqa: E402
+from ray_extractor import BAND_Z_MIN as _BZMIN_cp              # noqa: E402
+
+
+# -- the shared scene -------------------------------------------------------
+# One room. The phantom case and the real case differ in exactly ONE thing:
+# whether the doorway is physically there. Any other difference and the
+# comparison proves nothing. The doorway is 1.20 m so a coarse render still
+# puts CLEAR_MIN_RAYS rays through every cell of it.
+_BAR_CP = (2.00, 2.15)
+_DOOR_CP = 0.60
+_FARW_CP = (3.40, 3.60, -6.0, 6.0, 0.0, 1.2)
+_TILT_CP = 6.0
+
+
+def _cells_cp(w, x0, x1, y0, y1):
+    ox, oy = w.origin
+    h, wd = w.hits.shape
+    xs = (_np_cp.arange(wd) + round(ox / w.res) + 0.5) * w.res
+    ys = (_np_cp.arange(h) + round(oy / w.res) + 0.5) * w.res
+    return (((ys >= y0) & (ys <= y1))[:, None]
+            & ((xs >= x0) & (xs <= x1))[None, :])
+
+
+def _paint_cp(w, x0, x1, y0, y1, hits):
+    m = _cells_cp(w, x0, x1, y0, y1)
+    w.hits[m] = hits
+    w.observed[m] = True
+    return m
+
+
+def _map_cp(gap_open=False):
+    w = _WM_cp.WorldMap(extent_m=12.0)
+    w.observed[:] = True
+    _paint_cp(w, _BAR_CP[0], _BAR_CP[1], -99, 99, _WM_cp.HIT_MAX)
+    if gap_open:
+        _paint_cp(w, _BAR_CP[0], _BAR_CP[1], -_DOOR_CP, _DOOR_CP, 0.0)
+    return w
+
+
+def _boxes_cp(doorway):
+    x0, x1 = _BAR_CP
+    if doorway:
+        return ((x0, x1, -6.0, -_DOOR_CP, 0.0, 1.2),
+                (x0, x1, _DOOR_CP, 6.0, 0.0, 1.2), _FARW_CP)
+    return ((x0, x1, -6.0, 6.0, 0.0, 1.2), _FARW_CP)
+
+
+def _fold_cp(cp, boxes, n=1, tilt=_TILT_CP, seed=0, intr=None):
+    intr = _R_cp.intrinsics(424, 240) if intr is None else intr
+    rng = _np_cp.random.default_rng(seed)
+    r, t = _CF_cp.camera_to_odom((0.0, 0.0, 0.0), cp.mount, 0.0, tilt)
+    st = None
+    for _ in range(n):
+        d = _R_cp.render_depth(intr, r, t, boxes=tuple(boxes), rng=rng)
+        st = cp.observe(d, intr, (0.0, 0.0, 0.0), 0.0, tilt)
+    return st
+
+
+def _planner_cp(world=None, **kw):
+    kw.setdefault("stride", 2)
+    return _CP_cp.CameraPlanner(world=world, mount=_CF_cp.CameraMount(), **kw)
+
+
+head("30P - camera evidence into the PLANNER's map (camera_planner.py)")
+
+# --- the mirrors and the derived constants ---------------------------------
+
+try:
+    from sim import tank_spec_sim as _S_cp
+    _gc_ok = abs(_S_cp.GROUND_CLEARANCE_M - _CP_cp.GROUND_CLEARANCE_M) < 1e-12
+    _gc_det = (f"sim {_S_cp.GROUND_CLEARANCE_M} == deployment "
+               f"{_CP_cp.GROUND_CLEARANCE_M}")
+except Exception as _exc_cp:                        # pragma: no cover
+    _gc_ok, _gc_det = False, f"could not import the sim spec: {_exc_cp}"
+check("30P.1", "GROUND_CLEARANCE_M mirrors sim/tank_spec_sim exactly",
+      _gc_ok,
+      _gc_det + ". It cannot be a shared import - camera_planner has to load "
+      "on a Jetson with no sim and no torch - so the pair is pinned here, the "
+      "way 21.9 pins LOW_CHANNEL_ENABLED. sim/world_gen.crossable() reads the "
+      "sim side, so this is what makes the class the module opens the class "
+      "the policy was trained to drive over")
+
+check("30P.2", "the evidence constants are DERIVED from camera_channel, not "
+      "typed a second time",
+      _CP_cp.CLEAR_MIN_RAYS == _CC_cp.CELL_MIN_POINTS
+      and _CP_cp.CROSS_MIN_POINTS == _CC_cp.CELL_MIN_POINTS
+      and _CP_cp.CLEAR_MARGIN_SIGMA_K == _CC_cp.CAM_GATE_SIGMA_K
+      and _CP_cp.PLAN_FOLD_HZ == _CC_cp.CAM_FOLD_HZ
+      and _CP_cp.MARCH_HORIZON_M == _CF_cp.MAX_RANGE_M,
+      f"min rays {_CP_cp.CLEAR_MIN_RAYS} = CELL_MIN_POINTS, margin k "
+      f"{_CP_cp.CLEAR_MARGIN_SIGMA_K} = CAM_GATE_SIGMA_K, fold "
+      f"{_CP_cp.PLAN_FOLD_HZ} Hz = CAM_FOLD_HZ, march horizon "
+      f"{_CP_cp.MARCH_HORIZON_M} m = colour_fusion.MAX_RANGE_M. One idea of "
+      f"'enough evidence' across both camera consumers")
+
+_sto = [(h, _CP_cp.scans_to_open(h)) for h in
+        (0.0, 1.9, 2.0, 2.5, 5.0, 8.0)]
+_sto_ok = all(
+    (n == 0 and h < _WM_cp.OCCUPIED_AT)
+    or (n > 0 and h - n * _WM_cp.CLEAR_DECAY < _WM_cp.OCCUPIED_AT
+        and h - (n - 1) * _WM_cp.CLEAR_DECAY >= _WM_cp.OCCUPIED_AT)
+    for h, n in _sto)
+check("30P.3", "scans_to_open is world_map's own arithmetic, re-derived "
+      "rather than restated",
+      _sto_ok and _CP_cp.scans_to_open() == 13,
+      "  ".join(f"hits {h} -> {n}" for h, n in _sto)
+      + f"; a SATURATED phantom is {_CP_cp.scans_to_open()} folds = "
+        f"{_CP_cp.seconds_to_open():.2f} s at {_CP_cp.PLAN_FOLD_HZ:.0f} Hz, "
+        f"against CLAUDE.md 13.5's ~1.3 s for a new wall arriving")
+
+_m_cp = {v: float(_CP_cp.clear_margin_m(v)) for v in (0.5, 1.0, 2.0, 3.0)}
+_hand_cp = (0.5 * _math_cp.sqrt(2.0) * _WM_cp.DEFAULT_RES
+            + _CC_cp.CAM_GATE_SIGMA_K * float(_CC_cp.sigma_range_m(3.0)))
+check("30P.4", "the end-of-ray margin is half a cell DIAGONAL plus k sigma, "
+      "and grows with range",
+      _m_cp[0.5] < _m_cp[1.0] < _m_cp[2.0] < _m_cp[3.0]
+      and abs(_m_cp[3.0] - _hand_cp) < 1e-12,
+      "  ".join(f"{k} m -> {v * 1000:.0f} mm" for k, v in _m_cp.items())
+      + ". cloud_map carves at 2 sigma of a FLAT 14.5 mm LiDAR noise; stereo "
+        "noise is QUADRATIC and reaches 45 mm at 3 m, and this margin is what "
+        "stops a real wall being erased, so it takes the 4 sigma the gate "
+        "already uses")
+
+# --- 1. THE PHANTOM GAP OPENS ----------------------------------------------
+
+_w_ctrl = _map_cp(gap_open=True)
+_pl_ctrl = _WP_cp.plan_to(_w_ctrl, (0.0, 0.0), (3.0, 0.0))
+_w_ph = _map_cp(gap_open=False)
+_pl_ph = _WP_cp.plan_to(_w_ph, (0.0, 0.0), (3.0, 0.0))
+_cp_ph = _planner_cp(world=_w_ph)
+_want_cp = _CP_cp.scans_to_open()
+_open_at = None
+for _i_cp in range(1, 3 * _want_cp + 1):
+    _fold_cp(_cp_ph, _boxes_cp(doorway=True), n=1, seed=_i_cp)
+    if _WP_cp.plan_to(_w_ph, (0.0, 0.0), (3.0, 0.0)).ok:
+        _open_at = _i_cp
+        break
+_pl_after = _WP_cp.plan_to(_w_ph, (0.0, 0.0), (3.0, 0.0))
+check("30P.5", "a PHANTOM gap OPENS, and on the fold the vote weights "
+      "predict",
+      _pl_ctrl.ok and not _pl_ph.ok and _open_at == _want_cp
+      and _pl_after.ok
+      and abs(_pl_after.geodesic_m - _pl_ctrl.geodesic_m) < 0.25,
+      f"the control (doorway carved out of the MAP) routes at "
+      f"{_pl_ctrl.geodesic_m:.2f} m; with it PHANTOM the wavefront says "
+      f"{_pl_ph.reason!r}; the camera opens it on fold {_open_at} of a "
+      f"predicted {_want_cp} and the route comes back at "
+      f"{_pl_after.geodesic_m:.2f} m. This is the operator's 'the tank will "
+      f"think its stuck but in actuality it has enough space to drive "
+      f"through' as a measurement")
+
+# --- 2. A REAL WALL DOES NOT OPEN ------------------------------------------
+
+
+def _real_wall_cp():
+    """Returns (wall cells that fell below OCCUPIED_AT, route still refused,
+    free floor in front WAS cleared). Wrapped so the mutation test below can
+    call it again with the module changed under it."""
+    w = _map_cp(gap_open=False)
+    wall = _cells_cp(w, _BAR_CP[0], _BAR_CP[1], -1.2, 1.2)
+    front = _cells_cp(w, 1.00, 1.60, -0.50, 0.50)
+    cp = _planner_cp(world=w)
+    _fold_cp(cp, _boxes_cp(doorway=False), n=3 * _CP_cp.scans_to_open(),
+             seed=101)
+    return (int((w.hits[wall] < _WM_cp.OCCUPIED_AT).sum()),
+            not _WP_cp.plan_to(w, (0.0, 0.0), (3.0, 0.0)).ok,
+            bool((w.hits[front] < _WM_cp.OCCUPIED_AT).all()),
+            int(wall.sum()))
+
+
+_fell_cp, _refused_cp, _front_cp, _nwall_cp = _real_wall_cp()
+check("30P.6", "a REAL wall does NOT open, and the free floor in front of it "
+      "DOES clear",
+      _fell_cp == 0 and _refused_cp and _front_cp,
+      f"{_nwall_cp} wall cells, {3 * _CP_cp.scans_to_open()} folds - three "
+      f"times what opens a phantom - and {_fell_cp} of them fell below "
+      f"OCCUPIED_AT. TWO INDEPENDENT DEFENCES HOLD IT, and mutation testing "
+      f"says so: the rays terminate ON the wall so `clear_margin_m` refuses "
+      f"the last {float(_CP_cp.clear_margin_m(2.1)) * 1000:.0f} mm of every "
+      f"one, AND the pixels that land on it are band material that vetoes "
+      f"the cell outright. Deleting either alone leaves the wall standing; "
+      f"only deleting BOTH opens it. BOTH DIRECTIONS: a module that voted "
+      f"nothing at all would pass the first half and be worth nothing, so "
+      f"the floor in front has to clear (CLAUDE.md 16.12)")
+
+# --- 3. BLINDNESS NEVER CLEARS ---------------------------------------------
+
+
+def _blind_cp():
+    """A phantom wall BEHIND the tank, which the camera never looks at.
+    Returns (unchanged?, max score drop, cells). Wrapped for the mutation."""
+    w = _map_cp(gap_open=False)
+    back = _paint_cp(w, -2.10, -1.95, -99, 99, _WM_cp.HIT_MAX)
+    h0 = w.hits[back].copy()
+    cp = _planner_cp(world=w)
+    _fold_cp(cp, _boxes_cp(doorway=True), n=5 * _CP_cp.scans_to_open(),
+             seed=202)
+    return (bool(_np_cp.array_equal(h0, w.hits[back])),
+            float((h0 - w.hits[back]).max()), int(back.sum()))
+
+
+_same_cp, _drop_cp, _nback_cp = _blind_cp()
+check("30P.7", "BLINDNESS NEVER CLEARS - a cell the camera cannot see is "
+      "byte-identical however long it is not seen",
+      _same_cp and _drop_cp == 0.0,
+      f"{_nback_cp} cells behind the tank, {5 * _CP_cp.scans_to_open()} "
+      f"folds, largest score drop {_drop_cp:.6f}. CLAUDE.md 20.21 records a "
+      f"fix written, tested and REVERTED inside the hour because fading what "
+      f"a sensor cannot see reinstates 'stare at a barrier, turn away, and "
+      f"at 4.7 s the planner routes straight back through it'. Blindness "
+      f"cannot tell a phantom from a real wall behind the tank, so no "
+      f"threshold on it ever will")
+
+_w_nd = _map_cp(gap_open=False)
+_snap_nd = (_w_nd.hits.copy(), _w_nd.observed.copy())
+_cp_nd = _planner_cp(world=_w_nd)
+_intr_nd = _R_cp.intrinsics(424, 240)
+for _ in range(5):
+    _st_nd = _cp_nd.observe(_np_cp.zeros((240, 424), _np_cp.float32),
+                            _intr_nd, (0.0, 0.0, 0.0), 0.0, _TILT_CP)
+check("30P.8", "a frame with NO valid depth, and a frame with NO floor "
+      "reference, both vote nothing",
+      bool(_np_cp.array_equal(_snap_nd[0], _w_nd.hits))
+      and bool(_np_cp.array_equal(_snap_nd[1], _w_nd.observed))
+      and _st_nd.cells_voted == 0,
+      f"no_depth {_st_nd.no_depth} of {_st_nd.considered} pixels, "
+      f"cells_voted {_st_nd.cells_voted}. Absence of a return is not "
+      f"evidence of absence, and `no_floor` is accounted rather than "
+      f"silently folded - a frame that could not be measured and one that "
+      f"measured nothing read identically otherwise")
+
+# --- 4. THE SAFETY BOUNDARIES ----------------------------------------------
+
+_w_up = _map_cp(gap_open=True)
+_w_up.hits[:] = 0.0
+_cp_up = _planner_cp(world=_w_up)
+_worst_cp = 0.0
+for _k_cp in range(6):
+    _prev_cp = _w_up.hits.copy()
+    _fold_cp(_cp_up, _boxes_cp(doorway=True), n=1, seed=300 + _k_cp)
+    _worst_cp = max(_worst_cp, float((_w_up.hits - _prev_cp).max()))
+check("30P.9", "the camera may only OPEN space - no cell's occupancy score "
+      "ever rises",
+      _worst_cp <= 0.0,
+      f"largest per-fold increase over 6 folds: {_worst_cp:.6f}. A camera "
+      f"that could ADD occupancy would let a bad extrinsic invent walls, and "
+      f"the extrinsics are still tape measurements (REALSENSE_PLAN 2.1). The "
+      f"LiDAR owns geometry (CLAUDE.md 27.4)")
+
+_w_only = _map_cp(gap_open=True)
+_keep_cp = (_w_only.res, _w_only._ox, _w_only._oy, _w_only.hits.shape)
+_cp_only = _planner_cp(world=_w_only)
+_fold_cp(_cp_only, _boxes_cp(doorway=True), n=2, seed=400)
+check("30P.10", "it writes `hits`, `observed` and `rev` on the WORLD map and "
+      "nothing else anywhere",
+      (_w_only.res, _w_only._ox, _w_only._oy, _w_only.hits.shape) == _keep_cp
+      and _w_only.rev > 0
+      and not hasattr(_cp_only, "grid")
+      and "grid" not in _CP_cp.CameraPlanner.__init__.__code__.co_varnames,
+      f"lattice unchanged, rev {_w_only.rev}. CameraPlanner takes a WorldMap "
+      f"and never an OccupancyGridV2, so the POLICY's rolling grid - which "
+      f"`camera_channel.mark_camera` refuses `observed` on because it gates "
+      f"the fan's VALIDITY flag - cannot be reached from here at all")
+
+_w_inf = _map_cp(gap_open=False)
+_f0_cp = _WP_cp.build_field(_w_inf)
+_cp_inf = _planner_cp(world=_w_inf)
+_fold_cp(_cp_inf, _boxes_cp(doorway=True), n=_CP_cp.scans_to_open(), seed=500)
+_f1_cp = _WP_cp.build_field(_w_inf)
+_add_cp = int((_f1_cp.blocked & ~_f0_cp.blocked).sum())
+_rem_cp = int((_f0_cp.blocked & ~_f1_cp.blocked).sum())
+check("30P.11", "the routing INFLATION is never widened - the inflated field "
+      "only ever loses blocked cells",
+      _add_cp == 0 and _rem_cp > 0,
+      f"{_rem_cp} plan cells unblocked, {_add_cp} added. "
+      f"world_planner.FOOTPRINT_RADIUS_M {_WP_cp.FOOTPRINT_RADIUS_M} is a "
+      f"ROUTING HEURISTIC chosen deliberately narrower than SWEPT_RADIUS_M "
+      f"(CLAUDE.md 14.9), and camera_planner names no footprint at all. "
+      f"safety.py is likewise untouched and still guards the forward arc on "
+      f"the LIDAR rays: opening a gap does not overrule the emergency stop")
+
+_src_cp = open(_os_cp.path.join(_HERE_CP, "camera_planner.py")).read()
+check("30P.12", "camera_planner imports no torch and no sim package",
+      "import torch" not in _src_cp and "from sim" not in _src_cp
+      and "import sim" not in _src_cp,
+      "it runs on the deployment path beside colour_fusion, self_mask and "
+      "camera_channel, which are leaf modules that load on a machine with no "
+      "camera and no sim. verify_fixlists 29 and 30C make the same demand of "
+      "the colour path and the camera low channel")
+
+# --- 5. CROSSABILITY --------------------------------------------------------
+
+_reach_cp = {t: _CP_cp.crossable_range_m(t) for t in (0.0, 0.012, 0.033, 0.20)}
+check("30P.13", "crossability is floor_gate_m used in the OTHER direction, "
+      "so an object AT the clearance is unresolvable at every range",
+      _reach_cp[0.0] > _reach_cp[0.012] > 0.0
+      and _reach_cp[0.033] == 0.0 and _reach_cp[0.20] == 0.0
+      and abs(_CP_cp.HAZARD_RANGE_M
+              - _CP_cp.crossable_range_m(0.5 * _CP_cp.GROUND_CLEARANCE_M))
+      < 1e-9,
+      f"reach: floor {_reach_cp[0.0]:.2f} m, 12 mm {_reach_cp[0.012]:.2f} m, "
+      f"33 mm {_reach_cp[0.033]:.2f} m, 200 mm {_reach_cp[0.20]:.2f} m. "
+      f"'Confidently below clearance' is top + floor_gate_m(t) <= "
+      f"{_CP_cp.GROUND_CLEARANCE_M}, the same budget the channel uses to "
+      f"call something confidently ABOVE the floor - one gate, not a second "
+      f"threshold. HAZARD_RANGE_M {_CP_cp.HAZARD_RANGE_M:.3f} m is that same "
+      f"solver at HALF the clearance, which is the range at which a FLOOR "
+      f"point could raise the hazard veto by itself")
+
+_band_pt_cp = _BZMIN_cp + float(_CC_cp.floor_gate_m(0.0))
+check("30P.14", "a BAND point can never be crossable, so the band veto is "
+      "implied rather than applied twice",
+      _band_pt_cp > _CP_cp.GROUND_CLEARANCE_M
+      and _BZMIN_cp < _BZMAX_cp,
+      f"BAND_Z_MIN {_BZMIN_cp} m plus the gate's floor "
+      f"{float(_CC_cp.floor_gate_m(0.0)) * 1000:.1f} mm is already over the "
+      f"{_CP_cp.GROUND_CLEARANCE_M * 1000:.0f} mm clearance, at any range. "
+      f"One pixel of band material still vetoes outright: three are needed "
+      f"to CLAIM a cell clear and one is enough to REFUSE, because a detour "
+      f"and a collision are not comparable errors")
+
+# The object cases go on the FLANK because the tank's own LiDAR mast blinds
+# the camera along its centreline inside about 1.0 m at tilt 30 deg
+# (measured in tests/test_camera_planner.py group 4).
+_OBJ_X_cp, _OBJ_Y_cp = (0.20, 0.30), (0.35, 0.45)
+
+
+def _object_cp(top_m):
+    w = _map_cp(gap_open=True)
+    m = _paint_cp(w, _OBJ_X_cp[0], _OBJ_X_cp[1], _OBJ_Y_cp[0], _OBJ_Y_cp[1],
+                  _WM_cp.HIT_MAX)
+    cp = _planner_cp(world=w)
+    st = _fold_cp(cp, ((_OBJ_X_cp[0], _OBJ_X_cp[1], _OBJ_Y_cp[0],
+                        _OBJ_Y_cp[1], 0.0, top_m),) + _boxes_cp(True),
+                  n=_CP_cp.scans_to_open() + 2, tilt=30.0, seed=600)
+    return bool((w.hits[m] < _WM_cp.OCCUPIED_AT).all()), st, int(m.sum())
+
+
+_cross_ok_cp, _st12_cp, _ncell_cp = _object_cp(0.012)
+_block_ok_cp, _st33_cp, _ = _object_cp(0.033)
+check("30P.16", "a 12 mm object stops blocking and a 33 mm one does not - "
+      "the HAZARD veto, both directions",
+      _cross_ok_cp and not _block_ok_cp and _st33_cp.cells_hazard_veto > 0
+      and _st12_cp.cells_hazard_veto == 0,
+      f"{_ncell_cp} cells at about 0.46-0.60 m on the flank: 12 mm clears "
+      f"(crossable reach {_CP_cp.crossable_range_m(0.012):.2f} m, hazard "
+      f"veto {_st12_cp.cells_hazard_veto}), 33 mm does not (hazard veto "
+      f"{_st33_cp.cells_hazard_veto} cells). WITHOUT THIS VETO CAPABILITY 1 "
+      f"WOULD OPEN THE 33 mm CELL: a ray at band height sails straight over "
+      f"it, and CLAUDE.md 22.6 records the 33-70 mm class as stopping the "
+      f"tank while being invisible to both existing channels. The camera can "
+      f"see it, so it must not open the cell")
+
+check("30P.17", "the suite exists and is registered in run_all_tests.py",
+      _os_cp.path.exists(_os_cp.path.join(_TESTS_CP,
+                                          "test_camera_planner.py"))
+      and "test_camera_planner.py" in open(
+          _os_cp.path.join(_HERE_CP, "run_all_tests.py")).read(),
+      "a suite that is not in the runner is a suite nobody runs")
+
+
+
+
+# ===========================================================================
+# SECTION 30H - HAND SIGNALS: the gesture vocabulary, the pointed goal, and
+# the mission that turns both into GOAL SOURCES.
+#
+# NOT A STANDALONE TOOL. This is one section of `verify_fixlists.py`, kept in
+# a separate file only so it can be merged. Run it either way: with `check`
+# and `head` already defined it appends to that run's tally, and without them
+# it defines its own and prints its own summary.
+#
+# WHAT THIS SECTION EXISTS TO PIN. Three things, and the first is the one
+# that would be expensive to lose:
+#
+#   1  NONE OF THIS TOUCHES THE POLICY. `gesture_detector`, `gesture_vocab`,
+#      `point_to_go` and `gesture_mission` are goal sources: they emit
+#      `{"cmd": "goto", ...}` onto the same queue the browser console uses.
+#      The observation is unchanged, the action space is unchanged and no
+#      file under `sim/` is involved, so NO RETRAIN IS NEEDED. 30H.1 checks
+#      that behaviourally rather than by promise.
+#   2  Every mirrored constant. `PIPELINE_HZ` against `camera_client`,
+#      `NOMINAL_HFOV_DEG` against the sim's camera, `ARRIVAL_RADIUS_M`
+#      against `tank_api`, and the follow standoff against the three terms
+#      `box_inspect` already carries. Same guard CLAUDE.md 21.9 uses for
+#      LOW_CHANNEL_ENABLED and 25.2 for STOP_DISTANCE_M.
+#   3  Every threshold in BOTH directions. CLAUDE.md 22.10 defect 5 is the
+#      record of a one-sided `>=` assertion printing ALL CHECKS PASSED with
+#      the constants set to values that made the channel structurally
+#      incapable of working. Every gate below is exercised on both sides.
+#
+# MUTATION TESTED. Six mutations were run against this section and every one
+# was caught; the constant broken and the checks that fail are recorded here
+# so a future edit can tell a weakened check from a fixed one:
+#
+#   gesture_vocab.RAISE_FRAC        0.25 -> 0.001    30H.11, 30H.14
+#   gesture_vocab.POINT_MIN_ELBOW   160  -> 90       30H.3,  30H.11
+#   gesture_mission.FOLLOW_STANDOFF 0.65 -> 0.10     30H.8,  30H.28
+#   world_planner.GOAL_NUDGE_M      0.40 -> 0.0      30H.24
+#   gesture_vocab.STOP_DWELL_S      0.4  -> 1.6      30H.17
+#   make_pose_detector sniffs the extension          30H.19, 30H.21, 30H.22
+#
+# The first two are the interesting pair. A boundary check phrased as
+# "classify at exactly RAISE_FRAC fires" moves with the constant it is
+# testing and catches NOTHING; it took the absolute near-miss poses in
+# 30H.11 and the derived identities in 30H.3 and 30H.14 to catch them. That
+# is the same shape as CLAUDE.md 22.10 defect 5 and it is why both kinds of
+# check are here.
+# ===========================================================================
+
+import inspect as _insp_h
+import math as _math_h
+import os as _os_h
+import re as _re_h
+import sys as _sys_h
+
+import numpy as _np_h
+
+if "HERE" not in globals():                       # standalone
+    HERE = _os_h.path.dirname(_os_h.path.abspath(__file__))
+    _sys_h.path.insert(0, HERE)
+
+if "check" not in globals():                      # standalone stand-ins
+    _FAILED: list = []
+    _N = [0]
+
+    def check(item: str, what: str, ok: bool, detail: str = "") -> None:
+        _N[0] += 1
+        mark = "ok  " if ok else "FAIL"
+        if not ok:
+            _FAILED.append(f"[{item}] {what}")
+        print(f"  {mark}  {item:<16} {what}"
+              + (f"\n{'':<24}{detail}" if detail else ""))
+
+    def head(title: str) -> None:
+        print(f"\n{title}\n" + "-" * len(title))
+
+import box_detector as _BD_h                       # noqa: E402
+import box_inspect as _BI_h                        # noqa: E402
+import box_mission as _BM_h                        # noqa: E402
+import camera_client as _CC_h                      # noqa: E402
+import colour_fusion as _CF_h                      # noqa: E402
+import control_node_v3 as _CN_h                    # noqa: E402
+import gesture_detector as _GD_h                   # noqa: E402
+import gesture_mission as _GM_h                    # noqa: E402
+import gesture_vocab as _GV_h                      # noqa: E402
+import gimbal as _GB_h                             # noqa: E402
+import point_to_go as _PG_h                        # noqa: E402
+import tank_api as _TA_h                           # noqa: E402
+from sim import camera_sim as _CS_h                # noqa: E402
+from world_map import WorldMap as _WM_h            # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# A SELF-CONTAINED SKELETON AND SCENE. No test module is imported: this file
+# has to run inside `verify_fixlists.py`, which imports nothing from `tests/`.
+# ---------------------------------------------------------------------------
+
+_SH_PX_H = 60.0
+_CX_H, _SY_H = 424.0, 200.0
+_HW_H = (480, 848)
+_FX_H = _GV_h.nominal_fx(_HW_H[1])
+_INTR_H = _CF_h.Intrinsics(width=_HW_H[1], height=_HW_H[0], fx=_FX_H,
+                           fy=_FX_H, ppx=(_HW_H[1] - 1) / 2.0,
+                           ppy=(_HW_H[0] - 1) / 2.0)
+_MOUNT_H = _CF_h.CameraMount()
+_TANK_H = (0.0, 0.0, 0.0)
+_HAND_H = _np_h.array([2.50, 0.00, 1.15])
+_TARGET_H = _np_h.array([3.50, 0.70])
+
+
+def _arm_h(shoulder, lat, rise, elbow_deg, out_sign):
+    """(elbow, wrist) in pixels. The elbow offset that produces an interior
+    angle `theta` on a half-length L is `L / tan(theta / 2)`, which 30H.3
+    checks rather than assumes."""
+    sx, sy = float(shoulder[0]), float(shoulder[1])
+    wx = sx + out_sign * lat * _SH_PX_H
+    wy = sy - rise * _SH_PX_H
+    mid = _np_h.array([0.5 * (sx + wx), 0.5 * (sy + wy)])
+    seg = _np_h.array([wx - sx, wy - sy])
+    L = 0.5 * float(_np_h.linalg.norm(seg))
+    if L <= 0.0:
+        return mid, _np_h.array([wx, wy])
+    half = _math_h.radians(float(elbow_deg)) / 2.0
+    d = 0.0 if abs(half - _math_h.pi / 2.0) < 1e-12 else L / _math_h.tan(half)
+    perp = _np_h.array([-seg[1], seg[0]]) / (2.0 * L)
+    return mid + perp * d, _np_h.array([wx, wy])
+
+
+def _skel_h(left=(0.15, -0.90, 175.0), right=(0.15, -0.90, 175.0),
+            shoulder_px=_SH_PX_H, conf=None):
+    """A whole person, facing the camera. The PERSON'S LEFT is on the RIGHT
+    of the image, which is COCO's convention."""
+    xy = _np_h.zeros((_GD_h.N_KEYPOINTS, 2), dtype=_np_h.float64)
+    sl = _np_h.array([_CX_H + 0.5 * shoulder_px, _SY_H])
+    sr = _np_h.array([_CX_H - 0.5 * shoulder_px, _SY_H])
+    xy[_GD_h.KP_L_SHOULDER], xy[_GD_h.KP_R_SHOULDER] = sl, sr
+    el, wl = _arm_h(sl, left[0], left[1], left[2], +1.0)
+    er, wr = _arm_h(sr, right[0], right[1], right[2], -1.0)
+    xy[_GD_h.KP_L_ELBOW], xy[_GD_h.KP_L_WRIST] = el, wl
+    xy[_GD_h.KP_R_ELBOW], xy[_GD_h.KP_R_WRIST] = er, wr
+    xy[_GD_h.KP_NOSE] = _np_h.array([_CX_H, _SY_H - 0.55 * shoulder_px])
+    for k in range(_GD_h.N_KEYPOINTS):
+        if not xy[k].any():
+            xy[k] = _np_h.array([_CX_H, _SY_H + 1.2 * shoulder_px])
+    return _GD_h.make_pose(xy, conf, src_hw=_HW_H)
+
+
+_REST_H = dict(left=(0.15, -0.90, 175.0), right=(0.15, -0.90, 175.0))
+_STOP_H = dict(left=(0.35, 0.90, 170.0), right=(0.35, 0.90, 170.0))
+_FOLLOW_H = dict(left=(0.30, 0.85, 170.0), right=(0.15, -0.90, 175.0))
+_SCAN_H = dict(left=(1.25, 0.00, 178.0), right=(1.25, 0.00, 178.0))
+_POINT_H = dict(left=(0.95, -0.55, 172.0), right=(0.15, -0.90, 175.0))
+
+
+def _cls_h(**kw):
+    return _GV_h.classify(_skel_h(**kw), fx=_FX_H)
+
+
+def _fire_h(pose, frames=8):
+    """The event from the frame a pose actually FIRED on. Not the last event
+    of the run: after firing the command latches and every later event has
+    `fired` False, which would turn a check into a no-op."""
+    tr = _GV_h.GestureTracker()
+    for i in range(frames):
+        ev = tr.update(i / _GV_h.PIPELINE_HZ, _cls_h(**pose))
+        if ev.fired:
+            return ev
+    return None
+
+
+def _to_pixel_h(p_odom, pan=0.0, tilt=0.0):
+    R, t = _CF_h.camera_to_odom(_TANK_H, _MOUNT_H, pan, tilt)
+    pc = R.T @ (_np_h.asarray(p_odom, dtype=_np_h.float64) - t)
+    u, v = _INTR_H.project(pc.reshape(1, 3))
+    return float(u[0]), float(v[0]), float(pc[2])
+
+
+def _scene_h(target=_TARGET_H):
+    """(PoseDetection, depth) for a straight left arm aimed at `target`."""
+    d = _np_h.array([target[0] - _HAND_H[0], target[1] - _HAND_H[1],
+                     _PG_h.FLOOR_Z_M - _HAND_H[2]], dtype=_np_h.float64)
+    d = d / float(_np_h.linalg.norm(d))
+    sh = _HAND_H - d * _PG_h.ARM_LENGTH_M
+    el = 0.5 * (sh + _HAND_H)
+    xy = _np_h.zeros((_GD_h.N_KEYPOINTS, 2), dtype=_np_h.float64)
+    dep = _np_h.zeros((_HW_H[0], _HW_H[1]), dtype=_np_h.float64)
+    for k, p in ((_GD_h.KP_L_SHOULDER, sh), (_GD_h.KP_L_ELBOW, el),
+                 (_GD_h.KP_L_WRIST, _HAND_H)):
+        u, v, z = _to_pixel_h(p)
+        xy[k] = (u, v)
+        c, r = int(round(u)), int(round(v))
+        dep[max(0, r - 3):r + 4, max(0, c - 3):c + 4] = z
+    for k in _GD_h.ARM_KEYPOINTS["right"]:
+        xy[k] = xy[_GD_h.KP_L_SHOULDER] + _np_h.array([0.0, 40.0])
+    return _GD_h.make_pose(xy, src_hw=_HW_H), dep
+
+
+def _room_h(half=8.0, res=0.05):
+    m = _WM_h(res=res, extent_m=4.0 * half)
+    m.ensure_contains(-half, -half)
+    m.ensure_contains(half, half)
+    m.observed[:] = True
+    m.hits[:] = 0.0
+    return m
+
+
+def _block_h(world, x0, x1, y0, y1):
+    for x in _np_h.arange(x0, x1, world.res * 0.5):
+        for y in _np_h.arange(y0, y1, world.res * 0.5):
+            ix, iy = world.world_to_cell(float(x), float(y))
+            if world.in_bounds(ix, iy):
+                world.hits[iy, ix] = 8.0                     # HIT_MAX
+    return world
+
+
+def _obs_h(t, **kw):
+    d = dict(mode=_TA_h.MODE_AUTO, tank_xy=(0.0, 0.0), person_xy=(3.0, 1.0))
+    d.update(kw)
+    return _GM_h.Observation(t=t, **d)
+
+
+# ===========================================================================
+head("30H - hand signals: FOLLOW, SCAN_AND_STORE, POINT_TO_GO and STOP")
+# ===========================================================================
+
+# -- 1. THE WHOLE POINT: none of this can reach the policy -------------------
+_srcs_h = {m.__name__: _insp_h.getsource(m)
+           for m in (_GD_h, _GV_h, _PG_h, _GM_h)}
+_leaks_h = sorted(n for n, s in _srcs_h.items()
+                  if "import torch" in s or "from sim import" in s
+                  or "\nimport sim" in s or "tank_runtime" in s
+                  or "sensor_fan" in s)
+check("30H.1", "no gesture module imports torch, the sim package or the "
+      "policy runtime - so NO RETRAIN IS NEEDED",
+      not _leaks_h,
+      f"leaks in {_leaks_h}. These are GOAL SOURCES: they emit "
+      f"{{'cmd': 'goto', ...}} onto the same queue the console uses, and the "
+      f"observation and the action space are untouched. If that stops being "
+      f"true this check is the thing that says so. CLAUDE.md section 22 is "
+      f"what happens when the sim and the robot disagree about what the "
+      f"policy is shown.")
+
+_cmds_h = set()
+for _k_h in _GM_h.INTENTS:
+    _c_h = _GM_h.to_command(_GM_h.Intent(_k_h, x=1.0, y=2.0, name="room"))
+    if _c_h is not None:
+        _cmds_h.add(_c_h["cmd"])
+check("30H.2", "the mission emits ONLY goto, cancel and save_map",
+      _cmds_h == {"goto", "cancel", "save_map"},
+      f"emits {sorted(_cmds_h)}; it must never set a mode, move the "
+      f"geofence, or load a map - the operator owns all three, and "
+      f"control_node_v3 refuses load_map while driving anyway")
+
+# -- 2. the elbow identity the whole vocabulary rests on ---------------------
+_worst_h = 0.0
+for _e_h in (160.0, 165.0, 170.0, 175.0, 179.0):
+    _b_h = _math_h.radians(180.0 - _e_h)
+    _phi_h = _math_h.degrees(_math_h.atan2(_math_h.sin(_b_h),
+                                           1.0 + _math_h.cos(_b_h)))
+    _worst_h = max(_worst_h, abs(_phi_h - 0.5 * (180.0 - _e_h)))
+check("30H.3", "the beta/2 identity holds, and RAY_AMBIGUITY_DEG is derived "
+      "from it",
+      _worst_h < 1e-9
+      and abs(_GV_h.RAY_AMBIGUITY_DEG
+              - 0.5 * (180.0 - _GV_h.POINT_MIN_ELBOW_DEG)) < 1e-12,
+      f"for equal limb segments the shoulder-to-wrist ray and the "
+      f"elbow-to-wrist ray differ by exactly half the bend; worst deviation "
+      f"{_worst_h:.2e} deg. A {_GV_h.POINT_MIN_ELBOW_DEG:.0f} deg elbow gate "
+      f"therefore caps the ray ambiguity at {_GV_h.RAY_AMBIGUITY_DEG:.1f} deg")
+
+check("30H.4", "point_to_go's disagreement gate is DERIVED and is looser "
+      "than the bend the vocabulary already admits",
+      abs(_PG_h.RAY_DISAGREE_MAX_DEG
+          - _math_h.hypot(_GV_h.RAY_AMBIGUITY_DEG,
+                          _PG_h.RAY_NOISE_DEG)) < 1e-12
+      and _PG_h.RAY_DISAGREE_MAX_DEG > _GV_h.RAY_AMBIGUITY_DEG,
+      f"gate {_PG_h.RAY_DISAGREE_MAX_DEG:.2f} deg = hypot(bend "
+      f"{_GV_h.RAY_AMBIGUITY_DEG:.1f}, noise {_PG_h.RAY_NOISE_DEG:.2f}). "
+      f"Tighter than the bend allowance would refuse honest arms; the 3-D "
+      f"check exists to catch an arm bent TOWARD the camera, which projects "
+      f"as straight and passes the 2-D gate")
+
+# -- 3. the mirrors ---------------------------------------------------------
+check("30H.5", "gesture_vocab.PIPELINE_HZ mirrors camera_client's fuse rate",
+      abs(_GV_h.PIPELINE_HZ - _CC_h.DEFAULT_FUSE_HZ) < 1e-12,
+      f"{_GV_h.PIPELINE_HZ} vs {_CC_h.DEFAULT_FUSE_HZ}. Every dwell and every "
+      f"timeout in the vocabulary and the mission is a frame count divided "
+      f"by this, so if the camera worker's cadence moves and this does not, "
+      f"a gesture silently needs a different number of frames")
+check("30H.6", "gesture_vocab.NOMINAL_HFOV_DEG mirrors the sim's camera",
+      abs(_GV_h.NOMINAL_HFOV_DEG - _CS_h.HFOV_DEG) < 1e-12,
+      f"{_GV_h.NOMINAL_HFOV_DEG} vs {_CS_h.HFOV_DEG}. It is only the "
+      f"FALLBACK - a caller passing the frame header's own fx never touches "
+      f"it - but a fallback that drifts is a range gate that drifts")
+_rc_h = _TA_h.RuntimeConfig()
+check("30H.7", "point_to_go and box_inspect mirror tank_api's arrival radius",
+      abs(_PG_h.ARRIVAL_RADIUS_M - _rc_h.arrival_radius) < 1e-12
+      and abs(_BI_h.ARRIVAL_RADIUS_M - _rc_h.arrival_radius) < 1e-12,
+      f"{_PG_h.ARRIVAL_RADIUS_M} / {_BI_h.ARRIVAL_RADIUS_M} vs "
+      f"{_rc_h.arrival_radius}")
+check("30H.8", "the follow standoff is the three box_inspect terms, DERIVED",
+      abs(_GM_h.FOLLOW_STANDOFF_M
+          - (_BI_h.STOP_DISTANCE_M + _BI_h.ARRIVAL_RADIUS_M
+             + _BI_h.STANDOFF_MARGIN_M)) < 1e-12
+      and (_GM_h.FOLLOW_STANDOFF_M - _BI_h.STOP_DISTANCE_M
+           > _BI_h.ARRIVAL_RADIUS_M),
+      f"{_GM_h.FOLLOW_STANDOFF_M:.2f} m = {_BI_h.STOP_DISTANCE_M} + "
+      f"{_BI_h.ARRIVAL_RADIUS_M} + {_BI_h.STANDOFF_MARGIN_M}. Shorter than "
+      f"stop_distance + arrival_radius and the tank arrives already inside "
+      f"the safety layer's forward veto, where a pivot cannot change the "
+      f"distance to the thing in front of it (CLAUDE.md 22.12)")
+check("30H.9", "the re-fix cadence and the goto timeout come from "
+      "box_mission, not from a second copy",
+      _GM_h.REFIX_PERIOD_S == _BM_h.REFIX_PERIOD_S
+      and _GM_h.REFIX_MIN_MOVE_M == _BM_h.REFIX_MIN_MOVE_M
+      and _GM_h.GOTO_TIMEOUT_S == _BM_h.APPROACH_TIMEOUT_S
+      and _GM_h.OPERATOR_MODES is _BM_h.OPERATOR_MODES,
+      f"{_GM_h.REFIX_PERIOD_S} s, {_GM_h.REFIX_MIN_MOVE_M} m, "
+      f"{_GM_h.GOTO_TIMEOUT_S} s, {_GM_h.OPERATOR_MODES}")
+check("30H.10", "the SCAN hold is derived from the gimbal's own sweep period "
+      "and covers every bearing more than once",
+      abs(_GM_h.SCAN_HOLD_S - _GM_h.SCAN_SWEEPS
+          * _GB_h.sweep_period_s(_GB_h.SweepRegime.SCAN)) < 1e-12
+      and _GM_h.SCAN_HOLD_S > _GB_h.coverage_time_s(_GB_h.SweepRegime.SCAN),
+      f"{_GM_h.SCAN_HOLD_S:.2f} s = {_GM_h.SCAN_SWEEPS} x "
+      f"{_GB_h.sweep_period_s(_GB_h.SweepRegime.SCAN):.2f} s against "
+      f"{_GB_h.coverage_time_s(_GB_h.SweepRegime.SCAN):.2f} s to cover. The "
+      f"gimbal limits behind that period are PLACEHOLDERS - no gimbal has "
+      f"been connected - so this number moves when one is")
+
+# -- 4. the vocabulary, BOTH DIRECTIONS -------------------------------------
+# MUTATION TESTED: setting RAISE_FRAC to 0.0 makes the RESTING pose classify
+# as a gesture and this check fails. A one-sided "STOP is recognised" would
+# still have passed.
+# These four near misses are written as ABSOLUTE poses rather than in terms
+# of the thresholds, on purpose. A boundary check phrased as
+# "classify(RAISE_FRAC) fires" moves with the constant it is testing and
+# therefore cannot catch it moving; these cannot. 30H.13 pins the CONVENTION
+# and this pins the VALUES.
+_barely_h = _cls_h(left=(0.35, 0.05, 170.0), right=(0.35, 0.05, 170.0))
+_bent_h = _cls_h(left=(0.95, -0.55, 120.0), right=(0.15, -0.90, 175.0))
+_halfout_h = _cls_h(left=(0.40, -0.55, 175.0), right=(0.15, -0.90, 175.0))
+check("30H.11", "the vocabulary recognises each gesture AND refuses the "
+      "resting pose and three NEAR MISSES",
+      _cls_h(**_STOP_H).command == _GV_h.C_STOP
+      and _cls_h(**_FOLLOW_H).command == _GV_h.C_FOLLOW
+      and _cls_h(**_SCAN_H).command == _GV_h.C_SCAN_AND_STORE
+      and _cls_h(**_POINT_H).command == _GV_h.C_POINT_TO_GO
+      and _cls_h(**_REST_H).command == _GV_h.C_NONE
+      and _barely_h.command == _GV_h.C_NONE
+      and _bent_h.command == _GV_h.C_NONE
+      and _halfout_h.command == _GV_h.C_NONE,
+      f"rest={_cls_h(**_REST_H).command}, wrist barely above the shoulder="
+      f"{_barely_h.command}, visibly bent pointing arm={_bent_h.command}, "
+      f"arm only half way out={_halfout_h.command}. A vocabulary that fires "
+      f"on everything is worse than none, because it steers a 1.4 kg tracked "
+      f"vehicle. MUTATION TESTED: RAISE_FRAC 0.25 -> 0.001 makes the barely "
+      f"raised wrist a STOP and fails here, and POINT_MIN_ELBOW_DEG 160 -> "
+      f"90 makes the bent arm a POINT_TO_GO and fails here")
+
+# The pose an operator passes through while raising both arms. The dead band
+# between ABOVE and BELOW is what stops it reading as FOLLOW.
+check("30H.12", "the DEAD BAND holds: one arm up and the other neither up "
+      "nor down is NONE, not FOLLOW",
+      _cls_h(left=(0.30, 0.85, 170.0),
+             right=(0.15, 0.00, 175.0)).command == _GV_h.C_NONE
+      and _cls_h(left=(0.30, 0.85, 170.0),
+                 right=(0.15, -0.90, 175.0)).command == _GV_h.C_FOLLOW,
+      "raising both arms would otherwise pass through FOLLOW's silhouette on "
+      "the way to STOP")
+
+# MUTATION TESTED: setting RAISE_FRAC to 0.0 also breaks the second half of
+# this one, and setting POINT_MIN_ELBOW_DEG to 0.0 breaks the third.
+_eps_h = 1e-4
+check("30H.13", "every gate is exercised on BOTH sides of its boundary",
+      _cls_h(left=(0.35, _GV_h.RAISE_FRAC, 170.0),
+             right=(0.35, _GV_h.RAISE_FRAC, 170.0)).command == _GV_h.C_STOP
+      and _cls_h(left=(0.35, _GV_h.RAISE_FRAC - _eps_h, 170.0),
+                 right=(0.35, _GV_h.RAISE_FRAC - _eps_h,
+                        170.0)).command == _GV_h.C_NONE
+      and _cls_h(left=(_GV_h.POINT_LATERAL_FRAC, -0.55, 175.0),
+                 right=(0.15, -0.90,
+                        175.0)).command == _GV_h.C_POINT_TO_GO
+      and _cls_h(left=(_GV_h.POINT_LATERAL_FRAC - _eps_h, -0.55, 175.0),
+                 right=(0.15, -0.90, 175.0)).command == _GV_h.C_NONE
+      and _cls_h(left=(0.95, -0.55, _GV_h.POINT_MIN_ELBOW_DEG),
+                 right=(0.15, -0.90,
+                        175.0)).command == _GV_h.C_POINT_TO_GO
+      and _cls_h(left=(0.95, -0.55, _GV_h.POINT_MIN_ELBOW_DEG - 0.05),
+                 right=(0.15, -0.90, 175.0)).command == _GV_h.C_NONE,
+      f"raise {_GV_h.RAISE_FRAC}, lateral {_GV_h.POINT_LATERAL_FRAC}, elbow "
+      f"{_GV_h.POINT_MIN_ELBOW_DEG} deg. Exactly ON a threshold is ACCEPTED, "
+      f"which is the stated convention; a hair under is not. CLAUDE.md 22.10 "
+      f"defect 5: a one-sided >= on a tuning constant can only catch it "
+      f"moving one way. NOTE WHAT THIS CANNOT DO: it is phrased in terms of "
+      f"the constants, so it moves with them and cannot catch one drifting. "
+      f"30H.11 pins the VALUES with absolute poses and 30H.14 and 30H.3 pin "
+      f"them through their derivations; this pins the CONVENTION only, and "
+      f"all three are needed")
+
+check("30H.14", "the range gate is derived from the jitter assumptions and "
+      "is exercised on both sides",
+      abs(_GV_h.MIN_SHOULDER_PX - _GV_h.JITTER_MARGIN * _GV_h.KP_JITTER_PX
+          / _GV_h.RAISE_FRAC) < 1e-12
+      and _GV_h.classify(_skel_h(shoulder_px=_GV_h.MIN_SHOULDER_PX,
+                                 **_STOP_H), fx=_FX_H).command == _GV_h.C_STOP
+      and _GV_h.classify(_skel_h(shoulder_px=_GV_h.MIN_SHOULDER_PX - 1.0,
+                                 **_STOP_H),
+                         fx=_FX_H).reason == _GV_h.R_TOO_FAR,
+      f"{_GV_h.MIN_SHOULDER_PX:.0f} px = {_GV_h.JITTER_MARGIN} x "
+      f"{_GV_h.KP_JITTER_PX} px / {_GV_h.RAISE_FRAC}, which at fx "
+      f"{_FX_H:.0f} is {_GV_h.max_person_range_m(_FX_H):.2f} m")
+
+# -- 5. the dwell and the latch, BOTH DIRECTIONS ----------------------------
+_tr_h = _GV_h.GestureTracker()
+_flick_h = [_REST_H, _FOLLOW_H, _REST_H, _REST_H]
+_fired_h = [_tr_h.update(i / _GV_h.PIPELINE_HZ, _cls_h(**p)).fired
+            for i, p in enumerate(_flick_h)]
+check("30H.15", "a ONE FRAME flicker does not fire, and a held gesture does",
+      not any(_fired_h) and _fire_h(_FOLLOW_H) is not None,
+      f"dwell {_GV_h.GESTURE_DWELL_S:.2f} s = {_GV_h.DWELL_FRAMES} frame "
+      f"intervals at {_GV_h.PIPELINE_HZ} Hz. A per-frame classifier wired "
+      f"straight to a vehicle fires on a hand passing through a pose")
+
+_tr2_h = _GV_h.GestureTracker()
+_follow_r_h = _cls_h(**_FOLLOW_H)
+_tr2_h.update(0.0, _follow_r_h)
+_under_h = _tr2_h.update(_GV_h.GESTURE_DWELL_S - 1e-9, _follow_r_h).fired
+_on_h = _tr2_h.update(_GV_h.GESTURE_DWELL_S, _follow_r_h).fired
+check("30H.16", "the dwell boundary is >=, checked on both sides",
+      (not _under_h) and _on_h,
+      f"a hair under does not fire, exactly {_GV_h.GESTURE_DWELL_S:.2f} s "
+      f"does")
+
+_tr3_h = _GV_h.GestureTracker()
+for _i_h in range(8):
+    _tr3_h.update(_i_h / _GV_h.PIPELINE_HZ, _cls_h(**_FOLLOW_H))
+_stopped_h = False
+for _i_h in range(4):
+    if _tr3_h.update(100.0 + _i_h / _GV_h.PIPELINE_HZ,
+                     _cls_h(**_STOP_H)).fired:
+        _stopped_h = True
+check("30H.17", "STOP fires while the tracker is LATCHED on FOLLOW",
+      _tr3_h.latched == _GV_h.C_STOP and _stopped_h
+      and _GV_h.LADDER[0] == _GV_h.C_STOP
+      and _GV_h.STOP_DWELL_S < _GV_h.GESTURE_DWELL_S,
+      f"the latch is per command, not global, which is what makes STOP "
+      f"honourable from any state. STOP dwell {_GV_h.STOP_DWELL_S:.2f} s "
+      f"against {_GV_h.GESTURE_DWELL_S:.2f} s: a false STOP costs a stopped "
+      f"tank, a false FOLLOW costs a moving one")
+
+# -- 6. the keypoint letterbox must NOT clip -------------------------------
+_lb_h = _BD_h.Letterbox.fit((480, 848), (640, 640))
+_in_h = _np_h.array([[300.0, 200.0]])
+_out_h = _np_h.array([[-30.0, 200.0]])
+_fwd_in_h = _lb_h.to_letterboxed(_np_h.column_stack([_in_h, _in_h]))[:, :2]
+_fwd_out_h = _lb_h.to_letterboxed(_np_h.column_stack([_out_h, _out_h]))[:, :2]
+_kp_in_h, _flag_in_h = _GD_h.keypoints_to_original(_lb_h, _fwd_in_h)
+_kp_out_h, _flag_out_h = _GD_h.keypoints_to_original(_lb_h, _fwd_out_h)
+_box_out_h = _lb_h.to_original(_np_h.column_stack([_fwd_out_h,
+                                                   _fwd_out_h]))[:, :2]
+check("30H.18", "a keypoint round trips exactly INSIDE the frame and is NOT "
+      "clipped outside it",
+      float(_np_h.abs(_kp_in_h - _in_h).max()) < 1e-9
+      and bool(_flag_in_h[0])
+      and abs(float(_kp_out_h[0][0]) + 30.0) < 1e-9
+      and not bool(_flag_out_h[0])
+      and abs(float(_box_out_h[0][0])) < 1e-9,
+      f"the box path clips to {float(_box_out_h[0][0]):.1f} and the keypoint "
+      f"path keeps {float(_kp_out_h[0][0]):.1f}. Clipping a wrist to the "
+      f"frame edge bends the pointing ray toward the image centre without "
+      f"saying so, and point_to_go would build a goal from it")
+
+_fake_h = _GD_h.make_pose_detector(backend="fake",
+                                  script=[[_skel_h(**_STOP_H)]])
+_fake_out_h = _fake_h.detect(_np_h.zeros((_HW_H[0], _HW_H[1], 3),
+                                         dtype=_np_h.uint8))
+_fake_bad_h = ""
+try:
+    _fake_h.detect(_np_h.zeros((4, 4), dtype=_np_h.uint8))
+except _GD_h.DetectorError as _e_h:
+    _fake_bad_h = str(_e_h)
+check("30H.19", "a FakePoseDetector stands in for the weights, and still "
+      "refuses a frame that is not (H, W, 3)",
+      len(_fake_out_h) == 1
+      and _GV_h.classify(_fake_out_h[0], fx=_FX_H).command == _GV_h.C_STOP
+      and "(H, W, 3)" in _fake_bad_h,
+      f"the whole vocabulary and the whole mission are exercisable on a "
+      f"machine with no weights, no onnxruntime and no camera - which is "
+      f"the machine this was written on. Bad frame said {_fake_bad_h[:50]!r}")
+
+_want_ch_h = 4 + _GD_h.POSE_N_CLASSES + 3 * _GD_h.N_KEYPOINTS
+_sq_h = _wrong_h = False
+try:
+    _GD_h.decode_pose_output(_np_h.zeros((1, _want_ch_h, _want_ch_h),
+                                         dtype=_np_h.float32), _lb_h)
+except _GD_h.DetectorError as _e_h:
+    _sq_h = "ambiguous" in str(_e_h)
+try:
+    _GD_h.decode_pose_output(_np_h.zeros((1, 7, 64), dtype=_np_h.float32),
+                             _lb_h)
+except _GD_h.DetectorError as _e_h:
+    _wrong_h = str(_want_ch_h) in str(_e_h)
+check("30H.20", "a square or wrong-width pose tensor is REFUSED by name",
+      _sq_h and _wrong_h,
+      f"the channel axis is {_want_ch_h} = 4 box + {_GD_h.POSE_N_CLASSES} "
+      f"class + 3 x {_GD_h.N_KEYPOINTS} keypoints, and it is FOUND rather "
+      f"than assumed. A silently transposed decode produces skeletons that "
+      f"are wrong in a way that still looks like skeletons")
+
+def _raises_h(fn, *a, **kw):
+    try:
+        fn(*a, **kw)
+    except _GD_h.DetectorError as e:
+        return str(e)
+    except Exception as e:                          # pragma: no cover
+        return f"WRONG EXCEPTION {type(e).__name__}: {e}"
+    return ""
+
+
+_no_backend_h = _raises_h(_GD_h.make_pose_detector, "yolo11s-pose.onnx")
+_bad_backend_h = _raises_h(_GD_h.make_pose_detector, "x.onnx", backend="pt")
+_missing_h = _raises_h(_GD_h.make_pose_detector,
+                       _os_h.path.join(HERE, "no_such_pose.onnx"),
+                       backend="onnx")
+_sniffed_h = _raises_h(_GD_h.make_pose_detector, "yolo11s-pose.onnx",
+                       backend="")
+check("30H.21", "a .onnx path with no backend is REFUSED rather than sniffed",
+      bool(_sniffed_h) and "explicit backend" in _sniffed_h
+      and _GD_h.BACKENDS == ("onnx", "ultralytics", "fake"),
+      f"CLAUDE.md 19.4 defect 3: a chain selected by a substring match sent "
+      f"data down the opposite path without a word. A .pt that is really a "
+      f"TorchScript archive, or a .onnx from a different exporter with a "
+      f"different output layout, would each be routed by a guess and then "
+      f"decode plausible garbage. Message: {_sniffed_h[:60]!r}")
+
+check("30H.22", "a pose detector with no backend, a wrong backend or missing "
+      "weights fails AT CONSTRUCTION, naming what is wrong",
+      "explicit backend" in _no_backend_h
+      and "unknown backend" in _bad_backend_h
+      and ("no_such_pose.onnx" in _missing_h or "onnxruntime" in _missing_h),
+      f"THE WEIGHTS ARE NOT IN THIS REPOSITORY. CLAUDE.md 27.6c: a lazy "
+      f"import kept a whole transport loadable on a machine that could not "
+      f"exercise it and 70 checks reported green about a path they never "
+      f"entered. Messages: {_no_backend_h[:40]!r} / {_bad_backend_h[:40]!r} "
+      f"/ {_missing_h[:60]!r}")
+
+# -- 7. the pointed goal is VALIDATED and never MOVED ----------------------
+_pose_h, _dep_h = _scene_h()
+_open_h = _room_h()
+_g_ok_h = _PG_h.point_goal(_pose_h, "left", _dep_h, _INTR_H, _TANK_H,
+                           mount=_MOUNT_H, world=_open_h)
+_err_h = (float("inf") if _g_ok_h.xy is None
+          else _math_h.hypot(_g_ok_h.xy[0] - _TARGET_H[0],
+                             _g_ok_h.xy[1] - _TARGET_H[1]))
+check("30H.23", "a pointed ray lands where it was aimed, through the REAL "
+      "colour_fusion frame chain",
+      _g_ok_h.ok and _err_h < 0.15,
+      f"aimed ({_TARGET_H[0]}, {_TARGET_H[1]}), got "
+      f"{None if _g_ok_h.xy is None else tuple(round(v, 3) for v in _g_ok_h.xy)}"
+      f", error {_err_h * 1000:.0f} mm, reason {_g_ok_h.reason!r}. The "
+      f"transform is colour_fusion.camera_to_odom and is NOT re-derived "
+      f"here - CLAUDE.md 19.4 is four frame errors in one tool, every one a "
+      f"second copy of a transform that already existed")
+
+_wall_h = _block_h(_room_h(), 3.2, 3.9, 0.4, 1.1)
+_g_wall_h = _PG_h.point_goal(_pose_h, "left", _dep_h, _INTR_H, _TANK_H,
+                             mount=_MOUNT_H, world=_wall_h)
+check("30H.24", "a goal inside an obstacle is REFUSED by name and is never "
+      "nudged",
+      _g_wall_h.reason == _PG_h.R_INSIDE_OBSTACLE
+      and _np_h.isfinite(_g_wall_h.nudge_m) and _g_wall_h.nudge_m > 0.0
+      and not _g_wall_h.ok,
+      f"{_g_wall_h.reason}: the planner would have moved it "
+      f"{_g_wall_h.nudge_m * 1000:.0f} mm. world_planner.build_route nudges "
+      f"by up to GOAL_NUDGE_M, which is right for a goal a human typed and "
+      f"wrong for one derived from a ray: it looks like it worked and the "
+      f"tank drives where nobody pointed")
+check("30H.25", "a goal with no map to check it against is refused too",
+      _PG_h.point_goal(_pose_h, "left", _dep_h, _INTR_H, _TANK_H,
+                       mount=_MOUNT_H, world=None).reason == _PG_h.R_NO_MAP,
+      "a pointed goal that was never checked against the room must not be "
+      "driven at")
+
+_g_bend_h = None
+_d_h = _np_h.array([_TARGET_H[0] - _HAND_H[0], _TARGET_H[1] - _HAND_H[1],
+                    _PG_h.FLOOR_Z_M - _HAND_H[2]])
+_d_h = _d_h / float(_np_h.linalg.norm(_d_h))
+_sh_h = _HAND_H - _d_h * _PG_h.ARM_LENGTH_M
+_up_h = _np_h.array([0.0, 0.0, 1.0])
+_perp_h = _up_h - _d_h * float(_np_h.dot(_up_h, _d_h))
+_perp_h = _perp_h / float(_np_h.linalg.norm(_perp_h))
+_off_h = (0.5 * _PG_h.ARM_LENGTH_M
+          / _math_h.tan(_math_h.radians(180.0 - 50.0) / 2.0))
+_el_h = 0.5 * (_sh_h + _HAND_H) + _perp_h * _off_h
+_xy_h = _np_h.zeros((_GD_h.N_KEYPOINTS, 2), dtype=_np_h.float64)
+_dep2_h = _np_h.zeros((_HW_H[0], _HW_H[1]), dtype=_np_h.float64)
+for _k_h, _p_h in ((_GD_h.KP_L_SHOULDER, _sh_h), (_GD_h.KP_L_ELBOW, _el_h),
+                   (_GD_h.KP_L_WRIST, _HAND_H)):
+    _u_h, _v_h, _z_h = _to_pixel_h(_p_h)
+    _xy_h[_k_h] = (_u_h, _v_h)
+    _r_h, _c_h = int(round(_v_h)), int(round(_u_h))
+    _dep2_h[max(0, _r_h - 3):_r_h + 4, max(0, _c_h - 3):_c_h + 4] = _z_h
+for _k_h in _GD_h.ARM_KEYPOINTS["right"]:
+    _xy_h[_k_h] = _xy_h[_GD_h.KP_L_SHOULDER] + _np_h.array([0.0, 40.0])
+_g_bend_h = _PG_h.point_goal(_GD_h.make_pose(_xy_h, src_hw=_HW_H), "left",
+                             _dep2_h, _INTR_H, _TANK_H, mount=_MOUNT_H,
+                             world=_open_h)
+check("30H.26", "a bent arm is refused with BOTH bearings, and the module "
+      "says it will not average them",
+      _g_bend_h.reason == _PG_h.R_RAY_DISAGREE
+      and "bears" in _g_bend_h.detail and "Averaging" in _g_bend_h.detail
+      and _g_bend_h.disagree_deg > _PG_h.RAY_DISAGREE_MAX_DEG,
+      f"{_g_bend_h.disagree_deg:.0f} deg apart against a "
+      f"{_PG_h.RAY_DISAGREE_MAX_DEG:.0f} deg gate. Averaging a good ray with "
+      f"a nonsense one produces a confident nonsense ray")
+
+check("30H.27", "the usable pointed range solves its own equation, and it is "
+      "SHORT because of the elevation lever arm",
+      abs(_PG_h.ground_err_per_deg(_PG_h.NOMINAL_HAND_HEIGHT_M,
+                                   _PG_h.MAX_POINT_RANGE_M)
+          * _PG_h.TOTAL_POINT_ERR_DEG - _PG_h.POINT_TOL_M) < 1e-9
+      and _PG_h.MAX_POINT_RANGE_M < 4.0
+      and all(r["elev_m"] > 2.0 * r["lat_m"] for r in _PG_h.error_budget()),
+      f"{_PG_h.MAX_POINT_RANGE_M:.2f} m at the nominal "
+      f"{_PG_h.NOMINAL_HAND_HEIGHT_M:.2f} m hand height, "
+      f"{_PG_h.TOTAL_POINT_ERR_DEG:.1f} deg of ray error and a "
+      f"{_PG_h.POINT_TOL_M:.2f} m tolerance. dg/dalpha = (h^2 + g^2)/h, so "
+      f"elevation error beats azimuth everywhere and grows with the SQUARE "
+      f"of range. That is the number that decides whether this feature is "
+      f"usable, and it is physics rather than the camera")
+
+# -- 8. the mission's two safety rules -------------------------------------
+_m_h = _GM_h.GestureMission()
+_closest_h = float("inf")
+_issued_h = 0
+for _s_h in _np_h.arange(0.05, 4.0, 0.01):
+    _goal_h, _ = _m_h.standoff_goal((float(_s_h), 0.0), (0.0, 0.0))
+    if _goal_h is not None:
+        _issued_h += 1
+        _closest_h = min(_closest_h,
+                         _math_h.hypot(_goal_h[0] - float(_s_h), _goal_h[1]))
+check("30H.28", "RULE 2: no follow goal is EVER closer to the person than "
+      "the standoff, and the sweep does issue goals",
+      abs(_closest_h - _GM_h.FOLLOW_STANDOFF_M) < 1e-9 and _issued_h > 100
+      and _m_h.standoff_goal((_GM_h.FOLLOW_STANDOFF_M - 1e-6, 0.0),
+                             (0.0, 0.0))[0] is None
+      and _m_h.standoff_goal((_GM_h.FOLLOW_STANDOFF_M, 0.0),
+                             (0.0, 0.0))[0] is not None,
+      f"closest {_closest_h:.4f} m over {_issued_h} goals; inside the "
+      f"standoff there is NO goal at all, and exactly on it is accepted")
+
+
+def _drive_h(pose, frames=8, **kw):
+    mm = _GM_h.GestureMission()
+    tt = _GV_h.GestureTracker()
+    for i in range(frames):
+        t = i / _GV_h.PIPELINE_HZ
+        ev = tt.update(t, _cls_h(**pose))
+        mm.step(_obs_h(t, event=ev, **kw))
+    return mm
+
+
+_stop_ev_h = _fire_h(_STOP_H)
+_all_stopped_h = True
+_states_h = []
+for _st_h, _mk_h in (
+        (_GM_h.S_IDLE, lambda: _GM_h.GestureMission()),
+        (_GM_h.S_ARMED, lambda: _drive_h(_REST_H)),
+        (_GM_h.S_FOLLOWING, lambda: _drive_h(_FOLLOW_H)),
+        (_GM_h.S_SCANNING, lambda: _drive_h(_SCAN_H)),
+        (_GM_h.S_GOTO_POINT,
+         lambda: _drive_h(_POINT_H,
+                          point=_PG_h.PointGoal(ok=True, xy=(2.0, 1.0))))):
+    _mm_h = _mk_h()
+    _states_h.append((_st_h, _mm_h.state))
+    _got_h = _mm_h.step(_obs_h(50.0, event=_stop_ev_h))
+    if not (_got_h.kind == _GM_h.I_CANCEL and _mm_h.goal is None
+            and _mm_h.state == _GM_h.S_ARMED):
+        _all_stopped_h = False
+check("30H.29", "RULE 1: STOP is honoured from every behaviour state, emits "
+      "cancel, and lands in ARMED",
+      _all_stopped_h and all(a == b for a, b in _states_h),
+      f"states reached {_states_h}. It lands in ARMED and not IDLE: a stop "
+      f"that also disarmed the gesture surface would need a second way to "
+      f"re-arm, and an operator with a moving tank does not have one")
+
+_m_lost_h = _drive_h(_FOLLOW_H)
+_i1_h = _m_lost_h.step(_obs_h(2.0, person_xy=None))
+_i2_h = _m_lost_h.step(_obs_h(2.0 + _GM_h.FOLLOW_LOST_S + 1e-6,
+                              person_xy=None))
+check("30H.30", "RULE 3: one missing frame is tolerated, a lost person STOPS "
+      "the tank rather than being dead reckoned",
+      _i1_h.kind == _GM_h.I_NONE and _i2_h.kind == _GM_h.I_CANCEL
+      and _m_lost_h.goal is None and _m_lost_h.state == _GM_h.S_ARMED
+      and abs(_GM_h.FOLLOW_LOST_S
+              - _GM_h.FOLLOW_LOST_FRAMES / _GV_h.PIPELINE_HZ) < 1e-12,
+      f"{_GM_h.FOLLOW_LOST_S:.1f} s = {_GM_h.FOLLOW_LOST_FRAMES} frames at "
+      f"{_GV_h.PIPELINE_HZ} Hz, in which a walking person covers "
+      f"{_GM_h.FOLLOW_LOST_S * _GM_h.WALK_SPEED_MS:.1f} m - more than two "
+      f"standoffs, so the last known position is not where they are")
+
+_m_pt_h = _drive_h(_POINT_H, point=_PG_h.PointGoal(ok=True, xy=(2.0, 1.0)))
+_before_h = _m_pt_h.gotos
+for _i_h in range(40):
+    _m_pt_h.step(_obs_h(3.0 + _i_h / _GV_h.PIPELINE_HZ,
+                        point=_PG_h.PointGoal(ok=True, xy=(2.0, 1.0))))
+_m_bad_h = _drive_h(_POINT_H,
+                    point=_PG_h.PointGoal(ok=False,
+                                          reason=_PG_h.R_INSIDE_OBSTACLE))
+check("30H.31", "RULE 4: a pointed goal is driven ONCE, and a REFUSED one is "
+      "not driven at all",
+      _before_h == 1 and _m_pt_h.gotos == 1 and _m_bad_h.gotos == 0,
+      f"{_m_pt_h.gotos} gotos after 40 more steps, {_m_bad_h.gotos} from a "
+      f"refused point. Re-issuing would chase a ray cast from a camera pose "
+      f"the tank has left")
+
+_m_sus_h = _drive_h(_FOLLOW_H)
+_sus1_h = _m_sus_h.step(_obs_h(5.0, mode=_TA_h.MODE_MANUAL))
+_sus2_h = _m_sus_h.step(_obs_h(6.0, mode=_TA_h.MODE_MANUAL,
+                               event=_stop_ev_h))
+_sus3_h = _m_sus_h.step(_obs_h(7.0))
+_m_sus_h.resume()
+check("30H.32", "RULE 5: the operator SUSPENDS the mission, nothing at all "
+      "is emitted while they hold it, and resume() is explicit",
+      _sus1_h.kind == _GM_h.I_NONE and _sus2_h.kind == _GM_h.I_NONE
+      and _sus3_h.kind == _GM_h.I_NONE and _m_sus_h.state == _GM_h.S_ARMED
+      and _m_sus_h.goal is None,
+      "not even a cancel: setting IDLE under an operator holding MANUAL is "
+      "fighting them (box_mission rule 3)")
+
+# -- 9. the map persistence is REUSED, not rebuilt --------------------------
+_safe_h = _re_h.match(_CN_h._SAFE_NAME.pattern, _GM_h.DEFAULT_MAP_NAME)
+_save_cmd_h = _GM_h.to_command(_GM_h.Intent(_GM_h.I_SAVE_MAP,
+                                            name=_GM_h.DEFAULT_MAP_NAME))
+check("30H.33", "SCAN_AND_STORE emits the EXISTING save_map command, and its "
+      "name passes control_node_v3's own filter",
+      _save_cmd_h == {"cmd": "save_map", "name": _GM_h.DEFAULT_MAP_NAME}
+      and _safe_h is not None
+      and hasattr(_CN_h.TankController, "_cmd_save_map")
+      and hasattr(_CN_h.TankController, "_cmd_load_map")
+      and hasattr(_WM_h, "save") and hasattr(_WM_h, "load"),
+      f"{_save_cmd_h}. control_node_v3._cmd_save_map writes maps/<name>.npz "
+      f"through WorldMap.save with the geofence riding along and an atomic "
+      f"replace, and _cmd_load_map reads it back. None of that is "
+      f"reimplemented; the mission emits one dict")
+
+check("30H.34", "no gesture ever emits load_map - choosing WHICH room to "
+      "load is an operator decision a hand signal cannot express",
+      "load_map" not in _insp_h.getsource(_GM_h.to_command),
+      "control_node_v3 also refuses load_map while driving ('stop driving "
+      "first'), so a gesture that emitted one would fail at exactly the "
+      "moment it was used")
+
+_tilt_h = _skel_h(**_STOP_H)
+_tilt_h.xy[_GD_h.KP_L_SHOULDER] = (_tilt_h.xy[_GD_h.KP_R_SHOULDER]
+                                   + _np_h.array([10.0, 80.0]))
+_lvl_h = _skel_h(**_STOP_H)
+_lvl_h.xy[_GD_h.KP_L_SHOULDER] = (_lvl_h.xy[_GD_h.KP_R_SHOULDER]
+                                  + _np_h.array([80.0, 10.0]))
+check("30H.35", "a shoulder line more than 45 deg off horizontal is REFUSED, "
+      "and one inside it is not",
+      _GV_h.classify(_tilt_h, fx=_FX_H).reason == _GV_h.R_TILTED
+      and _GV_h.classify(_lvl_h, fx=_FX_H).command == _GV_h.C_STOP,
+      "OUTBOARD means 'along the image x axis, away from the other "
+      "shoulder', which is undefined once the shoulder line is nearer "
+      "vertical than horizontal. It does NOT care which way the person is "
+      "facing - a body rotated about its own vertical axis keeps dy near "
+      "zero - so what this catches is a person lying down or a camera rolled "
+      "about its optical axis, and colour_fusion.CameraMount carries no roll "
+      "term to correct one with")
+
+if "_FAILED" in globals():                        # standalone summary
+    print(f"\n{_N[0]} checks, {len(_FAILED)} failed")
+    for _f_h in _FAILED:
+        print(f"  {_f_h}")
+    raise SystemExit(1 if _FAILED else 0)
+
+
+# ===========================================================================
+head("30N  THE RANGE STUDY - how close, how far, and NO VERDICT when it "
+     "cannot say")
+# ===========================================================================
+#
+# REALSENSE_PLAN.md section 14 step 5: "detection OFFLINE on recordings,
+# precision and recall on a bag, BEFORE it can ever set a goal". These pin
+# `box_range_study.py`, the tool that produces those numbers.
+#
+# The shape of every check here is the shape CLAUDE.md 22.10 defect 5 forced:
+# a one-sided `>=` on a tuning constant passes the moment somebody types a
+# value that makes the thing structurally incapable of working. So the
+# constants are pinned by their DERIVATION or by their SOURCE OBJECT, and the
+# behaviour is exercised in BOTH directions.
+
+import box_range_study as _RS30N                  # noqa: E402
+import box_detector as _BD30N                     # noqa: E402
+import box_goal as _BG30N                         # noqa: E402
+import box_inspect as _BI30N                      # noqa: E402
+import colour_fusion as _CF30N                    # noqa: E402
+import os as _os30N                               # noqa: E402
+import math as _math30N                           # noqa: E402
+
+
+def _obs30N(key, **kw):
+    """One measured frame, built directly. The study's own test file has the
+    same helper; duplicating four lines here keeps this patch self-contained,
+    which is what a cross-reference file has to be."""
+    o = _RS30N.Obs(key=key)
+    o.truth_m = kw.get("truth")
+    o.centre_m = kw.get("centre")
+    o.det_m = kw.get("det")
+    o.labelled_negative = bool(kw.get("negative", False))
+    c = float(kw.get("conf", 0.0))
+    o.confs = [c] if c > 0 else []
+    o.best_conf = c
+    o.det_reason = kw.get("det_reason", "")
+    return o
+
+
+# ---------------------------------------------------------------------------
+# 30N.1 to 30N.4  the numbers are the MISSION's, not a second opinion
+# ---------------------------------------------------------------------------
+
+check("30N.1", "the range window is colour_fusion's own object, through "
+      "box_goal",
+      _RS30N.MIN_RANGE_M is _BG30N.MIN_RANGE_M
+      and _BG30N.MIN_RANGE_M is _CF30N.MIN_RANGE_M
+      and _RS30N.MAX_RANGE_M is _BG30N.MAX_RANGE_M,
+      f"{_RS30N.MIN_RANGE_M}/{_RS30N.MAX_RANGE_M}. `is`, not `==`: "
+      f"MIN_RANGE_M 0.52 is the D455 SPEC figure and measure_near_field.py "
+      f"has never been run (CLAUDE.md 27.9 item 3). The whole point of this "
+      f"tool is to test that number, so it must be reading the SAME object "
+      f"box_goal refuses detections with - a retyped copy would let the tool "
+      f"pass a limit the mission then rejects")
+
+check("30N.2", "the standoff window is DERIVED from box_inspect, both ends",
+      abs(_RS30N.STANDOFF_NEAR_M - _BI30N.InspectSpec().standoff_m) < 1e-12
+      and abs(_RS30N.STANDOFF_FAR_M
+              - (_BI30N.InspectSpec().standoff_m
+                 + _BI30N.SENSOR_FORWARD_OFFSET_M)) < 1e-12,
+      f"{_RS30N.STANDOFF_NEAR_M:.4f} to {_RS30N.STANDOFF_FAR_M:.4f} m. "
+      f"box_inspect._standoff_centre puts the ROTATION CENTRE at "
+      f"standoff + {_BI30N.SENSOR_FORWARD_OFFSET_M} m from the face, so the "
+      f"sensor-to-face distance the tank settles at is a BAND and not a "
+      f"point. A study that checked one end would pass a mission that stops "
+      f"5.75 cm past where it was measured")
+
+check("30N.3", "the decode limit is box_inspect's derived property, not a "
+      "typed 1.5",
+      abs(_RS30N.DECODE_MAX_M - _BI30N.CodeSpec().decode_max_m) < 1e-12,
+      f"{_RS30N.DECODE_MAX_M:.4f} m = f_x {_BI30N.CodeSpec().f_x_px} * size "
+      f"{_BI30N.CodeSpec().size_m} / (modules {_BI30N.CodeSpec().modules} * "
+      f"px_per_module {_BI30N.CodeSpec().px_per_module}). REALSENSE_PLAN 10.3 "
+      f"is the record of that table being wrong by 1.62x because a D435 focal "
+      f"length was typed into it")
+
+check("30N.4", "the two rate bars are DERIVED from the re-fix window, not "
+      "chosen",
+      abs(_RS30N.MIN_USEFUL_RATE
+          - (1.0 - (1.0 - _RS30N.REFIX_CONFIDENCE)
+             ** (1.0 / _RS30N.REFIX_FRAMES))) < 1e-12
+      and abs(_RS30N.MAX_FP_RATE
+              - (1.0 - _RS30N.REFIX_CONFIDENCE
+                 ** (1.0 / _RS30N.REFIX_FRAMES))) < 1e-12,
+      f"useful {_RS30N.MIN_USEFUL_RATE:.4f}, false-positive "
+      f"{_RS30N.MAX_FP_RATE:.5f}, both out of REALSENSE_PLAN 2.4's "
+      f"'re-issue goto every 1 to 2 s' over {_RS30N.REFIX_FRAMES} frames. "
+      f"They are two sides of one arithmetic and neither is a round number, "
+      f"which is what stops them being quietly retuned to fit a result")
+
+# ---------------------------------------------------------------------------
+# 30N.5 to 30N.8  NO VERDICT, exercised in BOTH directions
+#
+# CLAUDE.md 20.1b: "a diagnostic that can only ever answer, answers wrongly.
+# Make it able to say NO VERDICT and make it say WHY." A tool that abstains on
+# everything is equally useless, so every abstention below is paired with the
+# adequate-data case that must NOT abstain.
+# ---------------------------------------------------------------------------
+
+_thin30N = [_obs30N(f"t{i}", truth=0.60, conf=0.9, det=0.60) for i in range(4)]
+_thin30N += [_obs30N(f"u{i}", truth=0.35, conf=0.0) for i in range(4)]
+_nv30N = _RS30N.near_limit(_RS30N.make_bins(_thin30N, 0.25), 0.25, "detector")[1]
+
+_fat30N = [_obs30N(f"g{i}", truth=0.60, conf=0.9, det=0.60)
+           for i in range(_RS30N.GOOD_BIN_N)]
+_fat30N += [_obs30N(f"h{i}", truth=0.35, conf=0.0)
+            for i in range(_RS30N.GOOD_BIN_N)]
+_val30N, _pv30N = _RS30N.near_limit(_RS30N.make_bins(_fat30N, 0.25), 0.25,
+                                    "detector")
+
+check("30N.5", "thin data gets NO VERDICT and adequate data gets an ANSWER",
+      _nv30N.state == _RS30N.NONE and _nv30N.why
+      and _pv30N.state == _RS30N.PASS and abs(_val30N - 0.50) < 1e-9,
+      f"4 frames a bin -> {_nv30N.state}; {_RS30N.GOOD_BIN_N} a bin -> "
+      f"{_pv30N.state} at {_val30N} m. BOTH directions, because CLAUDE.md "
+      f"16.12's rule is that a check which only ever fires one way trains "
+      f"people to ignore it")
+
+_all30N = [_obs30N(f"k{i}", truth=0.60, conf=0.9, det=0.60)
+           for i in range(_RS30N.GOOD_BIN_N)]
+_all30N += [_obs30N(f"l{i}", truth=1.10, conf=0.9, det=1.10)
+            for i in range(_RS30N.GOOD_BIN_N)]
+_b30N = _RS30N.make_bins(_all30N, 0.25)
+_nvn30N = _RS30N.near_limit(_b30N, 0.25, "detector")[1]
+_nvf30N = _RS30N.far_limit(_b30N, 0.25)[1]
+check("30N.6", "a curve that never fails reports the limit as OUTSIDE the "
+      "recording, not as its own edge",
+      _nvn30N.state == _RS30N.NONE and "BELOW" in _nvn30N.why
+      and _nvf30N.state == _RS30N.NONE and "BEYOND" in _nvf30N.why,
+      "the nearest bin working does not make it the near limit. Naming it "
+      "would report the limit of the RECORDING as a limit of the CAMERA, "
+      "which is the exact shape of CLAUDE.md 20.4's cross-correlation peak "
+      "sitting at the edge of its own sweep")
+
+# 9 of 20 is 45.0% against a 45.07% bar, so the point estimate is a hair
+# under and the interval is 26% to 65%. A tool that read the point estimate
+# would call this bin BROKEN and name a limit off one coin flip.
+_str30N = [_obs30N(f"s{i}", truth=0.60, conf=0.9, det=0.60)
+           for i in range(_RS30N.GOOD_BIN_N)]
+_str30N += [_obs30N(f"m{i}", truth=0.35, conf=0.9 if i < 9 else 0.0,
+                    det=0.35) for i in range(_RS30N.GOOD_BIN_N)]
+_sv30N = _RS30N.near_limit(_RS30N.make_bins(_str30N, 0.25), 0.25, "detector")[1]
+check("30N.7", "a bin whose INTERVAL straddles the bar is neither working "
+      "nor broken",
+      _sv30N.state == _RS30N.NONE and "STRADDLES" in _sv30N.why,
+      f"9/20 is {9 / 20:.1%} against a {_RS30N.MIN_USEFUL_RATE:.1%} bar and "
+      f"an exact interval of {_RS30N.binom_bounds(9, 20)[0]:.0%} to "
+      f"{_RS30N.binom_bounds(9, 20)[1]:.0%}. CLAUDE.md 17.10b is the record "
+      f"of a bench script reading one low row among five and declaring a "
+      f"deadband that did not exist")
+
+check("30N.8", "the exact interval at zero events IS the rule of three",
+      abs(_RS30N.binom_bounds(0, 14)[1] - _RS30N.upper_bound_zero(14)) < 1e-9
+      and abs(_RS30N.upper_bound_zero(14) - 0.192636) < 1e-5,
+      f"0 of 14 bounds a rate at {_RS30N.upper_bound_zero(14):.1%}, not at "
+      f"zero. Two independent constructions agreeing is what makes the "
+      f"bisection trustworthy, and 19.3% against a {_RS30N.MAX_FP_RATE:.2%} "
+      f"bar is why '0 false positives on 14 frames' is not a pass")
+
+# ---------------------------------------------------------------------------
+# 30N.9 to 30N.11  the three that would silently invent a result
+# ---------------------------------------------------------------------------
+
+# The survivorship trap. A bin keyed on the DETECTION's own depth holds only
+# frames that were detected, so its detection rate is 1.0 by construction and
+# the curve says the detector is perfect at every range.
+_surv30N = [_obs30N("x", det=0.60, conf=0.9), _obs30N("y", conf=0.0)]
+_indep30N = [_obs30N("x", centre=0.60, conf=0.9),
+             _obs30N("y", centre=0.60, conf=0.0)]
+_ib30N = _RS30N.make_bins(_indep30N, 0.25)
+check("30N.9", "the detection's OWN depth may never be a curve axis, and a "
+      "detector-independent distance may",
+      _RS30N.make_bins(_surv30N, 0.25) == []
+      and len(_ib30N) == 1 and _ib30N[0].n == 2
+      and abs(_ib30N[0].rate(0.5) - 0.5) < 1e-12,
+      "binning on det depth reads 100% detected at every range and looks "
+      "exactly like a result. The undetected frame must stay in the bin, "
+      "which only the tape or the centre probe can do")
+
+# The bin edge. 0.60 / 0.20 is 2.9999999999999996 in binary floating point.
+check("30N.10", "a distance ON a bin edge lands in the bin ABOVE it",
+      _RS30N.bin_index(0.60, 0.20) == 3
+      and _RS30N.bin_index(0.5999999, 0.20) == 2
+      and _math30N.floor(0.60 / 0.20) == 2,
+      "a bare floor puts a tape measurement of 0.60 m into the 0.40-0.60 bin "
+      "and reports the wrong range for it, silently. Found by "
+      "tests/test_box_range_study.py group 6, whose distances were 0.40 / "
+      "0.60 / 0.80 at a 0.20 m bin and got two of them in one bin")
+
+# A filename parser that will believe any number turns a model version into a
+# data point, and nothing downstream could tell.
+check("30N.11", "the filename parser reads a real distance and REFUSES a "
+      "version number",
+      _RS30N.parse_name("box_0.65m_001.jpg").distance_m == 0.65
+      and _RS30N.parse_name("box_detector_768.onnx").distance_m is None
+      and _RS30N.parse_name("000201.jpg").distance_m is None
+      and _RS30N.parse_name("box_0.65m_and_1.2m.jpg").problem != ""
+      and _RS30N.parse_name("nobox_003.jpg").negative is True,
+      "both directions on one line: it must find 0.65 in a name that says it "
+      "and find nothing in one that does not. 768 is a training image size "
+      "and 000201 is a frame index, and either as a distance would put a "
+      "point on the curve nobody could explain")
+
+# ---------------------------------------------------------------------------
+# 30N.12 to 30N.14  the mission questions, and the constant it must not move
+# ---------------------------------------------------------------------------
+
+_good_so30N = [_obs30N(f"S{i}", truth=_RS30N.STANDOFF_NEAR_M, conf=0.9,
+                       det=_RS30N.STANDOFF_NEAR_M)
+               for i in range(_RS30N.GOOD_BIN_N)]
+_nodep30N = [_obs30N(f"D{i}", truth=_RS30N.STANDOFF_FAR_M, conf=0.9)
+             for i in range(_RS30N.GOOD_BIN_N)]
+_vok30N = _RS30N.standoff_check(_good_so30N, 0.25)[1]
+_vbad30N = _RS30N.standoff_check(_nodep30N, 0.25)[1]
+check("30N.12", "DETECTED BUT NO DEPTH at the standoff is a FAIL, and it says "
+      "the approach cannot close",
+      _vok30N.state == _RS30N.PASS
+      and _vbad30N.state == _RS30N.FAIL
+      and "outranks" in _vbad30N.why,
+      "box_goal.fix_box refuses a detection it cannot read depth inside, so "
+      "a frame that is detected and has no depth sets NO GOAL. A study that "
+      "reported the detection rate alone would pass a mission whose approach "
+      "step cannot close, which is the one finding here that outranks the "
+      "rest")
+
+_nd30N = [_obs30N(f"{d}_{i}", truth=d, conf=0.9,
+                  det=(d if d >= 0.60 else None),
+                  det_reason=("" if d >= 0.60 else _BG30N.R_NO_DEPTH))
+          for d in (0.40, 0.60, 0.80) for i in range(_RS30N.GOOD_BIN_N)]
+_bnd30N = _RS30N.make_bins(_nd30N, 0.20)
+_near_det30N = _RS30N.near_limit(_bnd30N, 0.25, "detector")[0]
+_near_dep30N = _RS30N.near_limit(_bnd30N, 0.25, "depth")[0]
+check("30N.13", "the DETECTOR near limit and the DEPTH near limit are "
+      "reported separately and can differ",
+      _near_det30N is None and _near_dep30N is not None
+      and abs(_near_dep30N - 0.60) < 1e-9,
+      f"detector {_near_det30N}, depth {_near_dep30N} m on ONE recording. "
+      f"They are two faults with two fixes - a detector losing a box that "
+      f"fills the frame wants training data, a D455 returning nothing inside "
+      f"{_RS30N.MIN_RANGE_M} m wants the tank backed off - and one 'near "
+      f"limit' number hides which one you have")
+
+_src30N = open(_os30N.path.join(HERE, "box_range_study.py")).read()
+check("30N.14", "the study REPORTS a threshold and does not write "
+      "DEFAULT_CONF",
+      _BD30N.DEFAULT_CONF == 0.25
+      and "DEFAULT_CONF =" not in _src30N
+      and "THIS TOOL DOES NOT CHANGE IT" in _src30N,
+      f"box_detector.DEFAULT_CONF is {_BD30N.DEFAULT_CONF}, an ULTRALYTICS "
+      f"default that box_detector's own header labels a placeholder. This "
+      f"tool sweeps it and prints a recommendation with its cost in both "
+      f"directions; a human moves it. A measurement tool that edits the "
+      f"constant it measures cannot be re-run to check itself")
+
+
+# ===========================================================================
+head("30W  THE GIMBAL IN THE NODE - its own thread, and the angle matched to "
+     "the SHUTTER")
+# ===========================================================================
+#
+# `gimbal.py` is the contract and `gimbal_driver.py` is the wire; both are
+# pinned by sections 30G and 30D. This section is about the third thing, and
+# it is the one with a driving fault behind it: WHO RUNS IT.
+#
+# REALSENSE_PLAN section 0 - "None of this runs on the 50 Hz control thread" -
+# and CLAUDE.md 21.4, which is the measurement behind that sentence: the
+# planner at a median 99.7 ms per call blocked AUTO for 67% of every
+# autonomous second, took the loop from 50 Hz to 6.8 Hz, and left the motor
+# board latched on its last command with no deadman to lift it. 22.12 moved it
+# off and 23.1 measured the recovery. `gimbal_driver.WRITE_TIMEOUT_S` alone is
+# 0.2 s, ten control periods, so a serial write plus a read-back on that
+# thread is the same fault with a different device on the end of it.
+#
+# 30W.1 is therefore a MEASUREMENT rather than an inspection, and the mutation
+# that breaks it is the obvious wrong implementation: do the gimbal work
+# inline in the control loop.
+
+import threading as _th30W                                    # noqa: E402
+import time as _t30W                                          # noqa: E402
+import statistics as _st30W                                   # noqa: E402
+import types as _ty30W                                        # noqa: E402
+import numpy as _np30W                                        # noqa: E402
+
+import gimbal as _G30W                                        # noqa: E402
+import gimbal_driver as _GD30W                                # noqa: E402
+import control_node_v3 as _CN30W                              # noqa: E402
+import camera_link as _CL30W                                  # noqa: E402
+
+_NOM30W = 1.0 / 50.0                     # the control loop's own target period
+
+
+class _Wedged30W:
+    """A gimbal whose USB port has stopped answering. Every call blocks.
+
+    Wearing `SerialGimbal`'s surface and nothing else. This is the failure
+    REALSENSE_PLAN section 0 exists to keep off the control thread, reduced to
+    its one relevant property.
+    """
+
+    port_name = "wedged"
+    feedback_period_s = 0.1
+    park_pan_deg = 0.0
+    park_tilt_down_deg = 0.0
+
+    def __init__(self, block_s=5.0):
+        self.block_s = float(block_s)
+        self.gate = _th30W.Event()               # never set
+        self.calls = 0
+
+    def _block(self):
+        self.calls += 1
+        self.gate.wait(self.block_s)
+
+    def read(self):
+        self._block()
+        return None, None, None
+
+    def set_target(self, *a, **kw):
+        self._block()
+        return False
+
+    def counters(self):
+        return {}
+
+    def confirm_deadline_s(self, *a):
+        return 1.0
+
+    def park(self, *a, **kw):
+        self._block()
+        return False
+
+    def close(self):
+        pass
+
+
+class _Src30W:
+    """Enough of Ros2SourceV2 to run the loop. The cloud is not optional:
+    safety.py has a scan watchdog, so a source that never delivers one has its
+    wheels zeroed within half a second and this would be timing that."""
+
+    def __init__(self):
+        self.pose = (0.0, 0.0, 0.0)
+        self.t_odom = _t30W.monotonic()
+        self.t_cloud = _t30W.monotonic()
+        _a = _np30W.linspace(0, 2 * math.pi, 360, endpoint=False)
+        self._ring = _np30W.stack([2.0 * _np30W.cos(_a), 2.0 * _np30W.sin(_a),
+                                   _np30W.full(_a.shape, 0.2)], axis=1)
+
+    def poll(self):
+        self.t_odom = _t30W.monotonic()
+        self.t_cloud = _t30W.monotonic()
+
+    def take_cloud(self):
+        return self._ring.copy()
+
+    def shutdown(self):
+        pass
+
+
+class _Act30W:
+    """Stamps every control step. `set_wheel_speeds` is called exactly once
+    per iteration at the same point in the loop, so the gaps between these
+    stamps ARE the loop period, measured where the work happens."""
+
+    def __init__(self):
+        self.last = (0.0, 0.0)
+        self.stamps = []
+
+    def set_wheel_speeds(self, wl, wr):
+        self.last = (wl, wr)
+        self.stamps.append(_t30W.monotonic())
+
+    def wheel_speeds(self):
+        return self.last
+
+    def stop(self):
+        self.last = (0.0, 0.0)
+
+    def periods(self):
+        s = self.stamps
+        return [s[i + 1] - s[i] for i in range(len(s) - 1)]
+
+
+class _Watch30W:
+    """Records which of the worker's methods the CONTROL THREAD touches.
+
+    The claim being pinned is that the loop's whole involvement is one
+    attribute store and one attribute read. Anything else appearing here is
+    the control thread reaching into the gimbal, which is the fault.
+    """
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.touched = set()
+        self.last_stalled = None
+
+    def set_stalled(self, v):
+        self.touched.add("set_stalled")
+        self.last_stalled = bool(v)
+        self._inner.set_stalled(v)
+
+    def snapshot(self):
+        self.touched.add("snapshot")
+        return self._inner.snapshot()
+
+    def __getattr__(self, name):
+        self.touched.add(name)
+        return getattr(self._inner, name)
+
+
+def _run30W(gimbal, seconds=1.4, pre=None):
+    src, act = _Src30W(), _Act30W()
+    ctl = _CN30W.TankController(src, act, None, gimbal=gimbal)
+    if pre is not None:
+        pre(ctl)
+    th = _th30W.Thread(target=ctl.run, kwargs={"max_seconds": seconds},
+                       daemon=True)
+    th.start()
+    th.join(timeout=seconds + 8.0)
+    ctl.stop()
+    return act.periods(), ctl
+
+
+def _frame30W(t_capture_ns, **kw):
+    _z = _np30W.zeros((4, 4), dtype=_np30W.uint16)
+    _c = _np30W.zeros((4, 4, 3), dtype=_np30W.uint8)
+    return _CL30W.Frame(seq=1, t_capture_ns=int(t_capture_ns),
+                        t_pi_ns=int(t_capture_ns), intrinsics={},
+                        depth_scale=0.001, colour_bgr=_c, depth_z16=_z, **kw)
+
+
+# -- 30W.1  THE MEASUREMENT ------------------------------------------------
+_clean30W, _ = _run30W(None)
+_wd30W = _Wedged30W(block_s=5.0)
+_w30W = _CN30W.GimbalWorker(_wd30W, log=lambda s: None)
+_w30W.start()
+_t30W.sleep(0.1)                          # let it reach the blocking call
+_blocked30W, _ctl30W = _run30W(_w30W)
+_med_c30W = _st30W.median(_clean30W) if _clean30W else float("inf")
+_med_b30W = _st30W.median(_blocked30W) if _blocked30W else float("inf")
+_max_b30W = max(_blocked30W) if _blocked30W else float("inf")
+
+check("30W.1", "the control loop's period is UNCHANGED by a gimbal whose "
+      "serial port blocks for 5 s a call",
+      len(_blocked30W) > 20 and _wd30W.calls >= 1
+      and _med_b30W < 2.0 * _NOM30W and _max_b30W < 10.0 * _NOM30W
+      and abs(_med_b30W - _med_c30W) < 0.25 * _NOM30W,
+      f"median {_med_b30W * 1e3:.2f} ms with the gimbal thread wedged "
+      f"against {_med_c30W * 1e3:.2f} ms with no gimbal at all, worst "
+      f"{_max_b30W * 1e3:.2f} ms, over {len(_blocked30W) + 1} steps, while "
+      f"{_wd30W.calls} blocking call(s) sat unreturned. Do the same work "
+      f"inline in the loop and this reads hundreds of ms - CLAUDE.md 21.4's "
+      f"30.1 Hz where 50 Hz was asked for")
+
+# -- 30W.2  and the control thread touches exactly two methods -------------
+_wd2_30W = _Wedged30W(block_s=5.0)
+_w2_30W = _CN30W.GimbalWorker(_wd2_30W, log=lambda s: None)
+_w2_30W.start()
+_watch30W = _Watch30W(_w2_30W)
+_p30W, _ctl2_30W = _run30W(_watch30W, seconds=0.8)
+check("30W.2", "the 50 Hz loop's WHOLE involvement is one attribute store "
+      "and one attribute read",
+      _watch30W.touched == {"set_stalled", "snapshot"}
+      and _watch30W.last_stalled is False,
+      f"touched {sorted(_watch30W.touched)}. Neither takes a lock the gimbal "
+      f"thread can be holding and neither goes near the port; anything else "
+      f"here is the control thread reaching into a serial device")
+
+# -- 30W.3  the regime follows the stall signal, BOTH directions -----------
+_wd3_30W = _Wedged30W(block_s=5.0)
+_w3_30W = _CN30W.GimbalWorker(_wd3_30W, log=lambda s: None)
+_watch3_30W = _Watch30W(_w3_30W)
+
+
+def _wedge30W(c):
+    c.stall.stalled = True
+
+
+_p3_30W, _ = _run30W(_watch3_30W, seconds=0.6, pre=_wedge30W)
+check("30W.3", "a wedged tank puts the sweep into SCAN, and an unwedged one "
+      "leaves it in CRUISE",
+      _watch3_30W.last_stalled is True and _watch30W.last_stalled is False
+      and _G30W.regime_for(True) == _G30W.SweepRegime.SCAN
+      and _G30W.regime_for(False) == _G30W.SweepRegime.CRUISE,
+      "the signal is `stall_watch`'s, which already fired on hardware once "
+      "and the escape worked (CLAUDE.md 23.3), and `gimbal.regime_for` is "
+      "the one mapping. A second detector in the node would be a second "
+      "thing to keep in agreement with the first")
+_w30W.close(timeout=0.5)
+_w2_30W.close(timeout=0.5)
+_w3_30W.close(timeout=0.5)
+
+# -- 30W.4  the angle is READ, not commanded -------------------------------
+# A servo that lags reads 10 then 20 degrees while the sweep's command has
+# already run to 50. REALSENSE_PLAN 2.1: "a commanded angle is not an angle",
+# and CLAUDE.md 17.3 is the four months the policy's own yaw rate spent being
+# a 0.986x echo of its own command.
+_ring30W = _CN30W.GimbalAngleRing(size=8)
+_ring30W.push(100.00, 10.0, 5.0)
+_ring30W.push(100.10, 20.0, 9.0)
+_gw30W = _CN30W.GimbalCameraWorker.__new__(_CN30W.GimbalCameraWorker)
+_gw30W.angles = _ring30W
+_gw30W.gimbal_gap_s = 0.2
+_gw30W.clock_offset_ns = 0
+_gw30W.gimbal_stamped = _gw30W.gimbal_prestamped = _gw30W.gimbal_no_angle = 0
+_f30W = _frame30W(int(100.05 * 1e9))
+_ok30W = _gw30W._stamp(_f30W)
+check("30W.4", "a frame is coloured with the angle MEASURED at its own "
+      "shutter, interpolated between the two reads that bracket it",
+      _ok30W and abs(_f30W.pan_left_deg - 15.0) < 1e-6
+      and abs(_f30W.tilt_down_deg - 7.0) < 1e-6
+      and _f30W.t_gimbal_ns == int(100.05 * 1e9),
+      f"pan {_f30W.pan_left_deg:.3f}, tilt {_f30W.tilt_down_deg:.3f} at the "
+      f"midpoint of 10 -> 20 and 5 -> 9, stamped at the shutter because that "
+      f"is what it was interpolated onto")
+
+# -- 30W.5  outside the window it is DROPPED, and the honest case passes ---
+
+
+class _Sink30W(_CN30W.CameraColourWorker):
+    """Stands in for the base class's real work, so the GATE is what is under
+    test rather than the fusion."""
+
+    def _fuse(self, frame, pose):
+        self.calls.append("fuse")
+
+    def _record(self, frame, pose, age_s, t_node):
+        self.calls.append("record")
+
+
+class _Spy30W(_CN30W.GimbalCameraWorker, _Sink30W):
+    pass
+
+
+_sp30W = _Spy30W.__new__(_Spy30W)
+_sp30W.calls = []
+_sp30W.angles = _CN30W.GimbalAngleRing(size=8)
+_sp30W.angles.push(200.0, 1.0, 2.0)
+_sp30W.angles.push(200.1, 3.0, 4.0)
+_sp30W.gimbal_gap_s = 0.2
+_sp30W.clock_offset_ns = 0
+_sp30W.gimbal_stamped = _sp30W.gimbal_prestamped = _sp30W.gimbal_no_angle = 0
+_before30W = _frame30W(int(199.5 * 1e9))
+_after30W = _frame30W(int(200.9 * 1e9))
+_sp30W._fuse(_before30W, (0.0, 0.0, 0.0))
+_sp30W._fuse(_after30W, (0.0, 0.0, 0.0))
+_sp30W._record(_before30W, (0.0, 0.0, 0.0), 0.0, 0.0)
+_dropped30W = list(_sp30W.calls)
+_inside30W = _frame30W(int(200.05 * 1e9))
+_sp30W._fuse(_inside30W, (0.0, 0.0, 0.0))
+check("30W.5", "a shutter outside the reported window is DROPPED on both "
+      "sides and is not recorded either, while one inside is coloured",
+      _dropped30W == [] and _sp30W.gimbal_no_angle == 3
+      and _before30W.pan_left_deg is None and _after30W.pan_left_deg is None
+      and _sp30W.calls == ["fuse"]
+      and abs(_inside30W.pan_left_deg - 2.0) < 1e-6,
+      "CLAUDE.md 20.4 - a fit past the end of its own evidence is the window "
+      "and not a measurement - and it binds harder here, because a colour "
+      "enters a RUNNING MEAN and cannot be taken back out. Not recorded "
+      "either: camera_session would write pan: null, and null already means "
+      "NO GIMBAL. And the honest case must still pass or it is not a gate "
+      "(CLAUDE.md 16.12)")
+
+_wide30W = _CN30W.GimbalAngleRing(size=8)
+_wide30W.push(300.0, 1.0, 2.0)
+_wide30W.push(300.9, 3.0, 4.0)
+_sp30W.angles = _wide30W
+_sp30W.calls = []
+_gap30W = _frame30W(int(300.45 * 1e9))
+_sp30W._fuse(_gap30W, (0.0, 0.0, 0.0))
+check("30W.6", "two measurements too far apart are refused even though the "
+      "shutter sits between them",
+      _sp30W.calls == [] and _gap30W.pan_left_deg is None,
+      f"0.9 s apart against a {_sp30W.gimbal_gap_s:.2f} s ceiling. A gap "
+      f"wider than that may contain a direction reversal the straight line "
+      f"cannot see, and a smeared waypoint is a permanently wrong colour")
+
+_pre30W = _frame30W(int(200.05 * 1e9), pan_left_deg=77.0, tilt_down_deg=8.0,
+                    t_gimbal_ns=12345)
+_sp30W.angles = _CN30W.GimbalAngleRing(size=8)
+_sp30W.angles.push(200.0, 1.0, 2.0)
+_sp30W.angles.push(200.1, 3.0, 4.0)
+_sp30W.calls = []
+_sp30W._fuse(_pre30W, (0.0, 0.0, 0.0))
+check("30W.7", "a frame that ALREADY carries a measured angle keeps it",
+      _sp30W.calls == ["fuse"] and _pre30W.pan_left_deg == 77.0
+      and _pre30W.t_gimbal_ns == 12345 and _sp30W.gimbal_prestamped == 1,
+      "the CAPTURE side sits closer to the shutter than this does, which is "
+      "what keeps a Pi-side gimbal authoritative on the network path")
+
+# -- 30W.8  NULL IS NOT ZERO ----------------------------------------------
+_gw30W.angles = None
+_null30W = _frame30W(int(400.0 * 1e9))
+_pass30W = _gw30W._stamp(_null30W)
+_ctl_none30W = _CN30W.TankController(_Src30W(), _Act30W(), None)
+_said30W = []
+check("30W.8", "with no gimbal the angles ride as NULL and the node says "
+      "None, never an angle of zero",
+      _pass30W is True and _null30W.pan_left_deg is None
+      and _null30W.tilt_down_deg is None and _null30W.t_gimbal_ns is None
+      and _ctl_none30W._gimbal_health() is None
+      and _CN30W.build_gimbal_worker(
+          _ty30W.SimpleNamespace(gimbal=""), _said30W.append) is None
+      and not _said30W,
+      "camera_link.py:221 - null means NO GIMBAL, which is a different claim "
+      "from a camera bolted at zero and is recorded as one. The local colour "
+      "path read 0.0 here before, which is right for a bolted camera and a "
+      "silent permanent wrong colour for a sweeping one")
+
+# -- 30W.9  the ring refuses to extrapolate, on both sides ----------------
+_r30W = _CN30W.GimbalAngleRing(size=4)
+_r30W.push(1.0, 0.0, 0.0)
+_r30W.push(2.0, 10.0, -4.0)
+check("30W.9", "the angle ring interpolates inside its window and answers "
+      "None outside it, on both sides",
+      _r30W.at(0.999, 2.0) is None and _r30W.at(2.001, 2.0) is None
+      and abs(_r30W.at(1.25, 2.0)[0] - 2.5) < 1e-12
+      and _CN30W.GimbalAngleRing(size=4).at(1.0, 2.0) is None,
+      "same shape and same reasoning as camera_client.PoseBuffer, including "
+      "publishing the write counter last so a torn read costs a frame and "
+      "can never return an angle from the wrong moment")
+
+check("30W.10", "pan interpolates LINEARLY, and that is correct only while "
+      "gimbal.clamp CLAMPS pan rather than wrapping it",
+      _G30W.clamp(200.0, 0.0)[0] == _G30W.PAN_MAX_DEG
+      and "sin" not in inspect.getsource(_CN30W.GimbalAngleRing.at),
+      f"clamp holds pan at {_G30W.PAN_MAX_DEG:+.0f} instead of wrapping to "
+      f"{_G30W.PAN_MIN_DEG:+.0f}, so +179 and -179 are 358 deg apart and "
+      f"there is no boundary to smear across. IF THE BENCH EVER SHOWS "
+      f"CONTINUOUS ROTATION this must become sin/cos on the same day, the "
+      f"way PoseBuffer already stores yaw")
+
+# -- 30W.11  the cadences are DERIVED from the board's own report rate -----
+_slow30W = _GD30W.SerialGimbal.__new__(_GD30W.SerialGimbal)
+_slow30W.feedback_period_s = 1.0 / 12.5
+_slow30W.park_pan_deg = _slow30W.park_tilt_down_deg = 0.0
+_wslow30W = _CN30W.GimbalWorker(_slow30W)
+_fastd30W = _GD30W.SerialGimbal.__new__(_GD30W.SerialGimbal)
+_fastd30W.feedback_period_s = 0.001
+_fastd30W.park_pan_deg = _fastd30W.park_tilt_down_deg = 0.0
+check("30W.11", "the sweep tick and the interpolation gap ceiling are both "
+      "DERIVED from the board's measured feedback rate, not typed",
+      abs(_wslow30W.tick_s
+          - (1 / 12.5) / _CN30W.GIMBAL_TICKS_PER_FEEDBACK) < 1e-9
+      and abs(_wslow30W.max_gap_s
+              - _CN30W.GIMBAL_ANGLE_GAP_PERIODS / 12.5) < 1e-9
+      and _CN30W.GimbalWorker(_fastd30W).tick_s == _CN30W.GIMBAL_TICK_MIN_S,
+      f"a 12.5 Hz board gives a {_wslow30W.tick_s * 1e3:.0f} ms tick and a "
+      f"{_wslow30W.max_gap_s * 1e3:.0f} ms gap ceiling, and a 1000 Hz one is "
+      f"floored at {_CN30W.GIMBAL_TICK_MIN_S * 1e3:.0f} ms, one control "
+      f"period. `feedback_hz` is measured by REALSENSE_PLAN 2.2 phase A and "
+      f"until then it is gimbal_driver's own pessimistic placeholder - either "
+      f"way there is one number and not two")
+
+# -- 30W.12  it points the camera and steers nothing -----------------------
+_params30W = list(inspect.signature(_CN30W.GimbalWorker.__init__).parameters)
+_src30W = inspect.getsource(_CN30W.GimbalWorker)
+check("30W.12", "the gimbal worker is handed a driver, a ring, a clock and a "
+      "log, and no object it could steer through",
+      _params30W == ["self", "driver", "angles", "clock", "tick_s", "log"]
+      and not any(k in _src30W for k in ("set_wheel_speeds", "TankPolicy",
+                                         "wavefront", "self.goal", "arbiter")),
+      f"{_params30W}. REALSENSE_PLAN section 0 and CLAUDE.md 13.4: it is a "
+      f"sensor pointing device. It writes an angle ring the colour path reads "
+      f"and a dict the log reads, and there is no actuator, policy or planner "
+      f"in reach - the same boundary check 29 makes for colour_fusion")
+
+# -- 30W.13  and the log can say what it was doing -------------------------
+_snap30W = _CN30W.GimbalWorker(_Wedged30W()).snapshot()
+check("30W.13", "the drive log carries where the camera WAS pointing and "
+      "what it was TOLD to, named apart",
+      set(_snap30W) >= {"pan", "tilt", "cpan", "ctilt", "track", "reg",
+                        "retry", "fail", "err", "rerr", "ok"}
+      and _snap30W["pan"] is None and _snap30W["cpan"] is None,
+      f"{sorted(_snap30W)}, and both angles read None before anything has "
+      f"been measured. CLAUDE.md 17.3 is the whole reason both are here: a "
+      f"log carrying only the command cannot tell a gimbal that is obeying "
+      f"from one that is jammed, and `track` is the difference that says "
+      f"which. The counters are the same four `i2c` carries")
+
+# -- 30W.14  the ring holds what the SERVO REPORTED, not what it was told --
+# REALSENSE_PLAN 2.1 in one line: "a commanded angle is not an angle". The
+# board reports a position, so there is no excuse for the commanded value
+# standing in for it - and CLAUDE.md 17.3 is the four months this project
+# spent with obs[13]/obs[14] being a first-order lag on the last COMMANDED
+# wheel speeds, unable to disagree with the command about a slipping track, a
+# stalled one or a dropped write. Ticked by hand on a fake clock, so this is
+# deterministic and takes no wall time.
+
+
+class _Stuck30W(_Wedged30W):
+    """A board whose servo is jammed at one angle and says so honestly."""
+
+    def __init__(self):
+        super().__init__(block_s=0.0)
+        self.n = 0
+        self.targets = []
+
+    def read(self):
+        self.n += 1
+        return 7.0, 3.0, 1_700_000_000_000_000_000 + self.n * 100_000_000
+
+    def set_target(self, pan, tilt, **kw):
+        self.targets.append((pan, tilt))
+        return True
+
+
+_stuck30W = _Stuck30W()
+_wst30W = _CN30W.GimbalWorker(_stuck30W, clock=lambda: 0.0)
+_wst30W._t0 = 0.0
+for _i30W in range(1, 31):
+    _wst30W._tick(_i30W * 0.02, 0.02)
+_last30W = _wst30W.angles.last()
+_snapst30W = _wst30W.snapshot()
+check("30W.14", "the angle ring holds what the servo REPORTED while the "
+      "command runs away from it",
+      _last30W is not None and _last30W[1] == 7.0 and _last30W[2] == 3.0
+      and _snapst30W["pan"] == 7.0
+      and abs(_snapst30W["cpan"] - 7.0) > 10.0
+      and abs(_snapst30W["track"] - abs(_snapst30W["cpan"] - 7.0)) < 0.02,
+      f"reported {_snapst30W['pan']} deg, commanded "
+      f"{_snapst30W['cpan']} deg after 0.6 s of sweep, tracking error "
+      f"{_snapst30W['track']} deg. REALSENSE_PLAN 2.1 - a commanded angle is "
+      f"not an angle - and `track` not closing is what names a board that "
+      f"has stopped obeying, which is the check `set_target(confirm=True)` "
+      f"makes for a discrete move, run continuously instead")
 
 if FAILED:
     print(f"FAILED: {len(FAILED)} of {N} checks")

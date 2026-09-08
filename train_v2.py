@@ -74,9 +74,20 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from rsl_rl.runners import OnPolicyRunner
 
+from sim import tank_spec_sim as S
 from sim import world_gen
 from sim.world_gen import N_LEVELS
-from tank_env_v2 import TankVecEnv
+
+# `from tank_env_v2 import TankVecEnv` USED TO LIVE HERE AND CANNOT ANY MORE.
+# `sim/tank_task.py` DERIVES OBS_DIM, N_ACT and PRICED_ACT from the gimbal
+# flags AT IMPORT, because they are the observation and action contract, so
+# `--gimbal` has to be applied before anything pulls the task in. Importing
+# it inside main() after `configure_gimbal` is what makes the flag mean
+# something; leaving it up here would have made `--gimbal learned` train a
+# 2-action policy while logging that it was 4, which is CLAUDE.md 18.1's
+# silent stale default with a different costume. `configure_gimbal` REFUSES
+# if it is called too late, so getting this wrong fails loudly rather than
+# training for thirty hours on the wrong contract.
 
 # Exploration floor - the run 1 lesson. With entropy_coef 0 the learned std
 # annealed to ~0 by iteration 1000 and learning stalled. The floor keeps
@@ -151,7 +162,10 @@ def install_noise_floor(runner: OnPolicyRunner, min_std: float) -> None:
     print(f"[tank_v2] noise floor active: {kind} clamped to min sigma {min_std}")
 
 
-def install_iteration_hook(runner: OnPolicyRunner, env: TankVecEnv) -> None:
+# `env` is a tank_env_v2.TankVecEnv; the annotation is a STRING because
+# that class can only be imported after --gimbal has been applied, and a
+# module-level annotation would evaluate it at import time.
+def install_iteration_hook(runner: OnPolicyRunner, env: "TankVecEnv") -> None:
     """Tell the task which iteration it is, so the bootstrap forward bonus
     (tank_task.W_BOOT_FORWARD) can decay. Piggybacks on alg.update, which
     runs exactly once per learning iteration. Resume: the runner restores
@@ -255,6 +269,16 @@ def main():
                         "that decides how much room there is to turn around "
                         "in. Below about 1.6 m the goal sampler starts "
                         "failing to place goals at the required clearance.")
+    p.add_argument("--gimbal", type=str, default=S.gimbal_mode(),
+                   choices=list(S.GIMBAL_MODES),
+                   help="off: 258 obs, 2 actions, byte-identical to a "
+                        "pre-gimbal run and the only mode model_4000 loads "
+                        "in. scripted: 263 obs, 4 actions, the camera runs "
+                        "gimbal.sweep_angles and actions 2-3 are ignored "
+                        "(phase A). learned: same widths, the policy aims "
+                        "it (phase B). The widths MATCH ACROSS BOTH PHASES "
+                        "on purpose, so phase B warm-starts from phase A "
+                        "with a plain --resume_ckpt and no input surgery."),
     p.add_argument("--room_max", type=float, default=world_gen.ROOM_MAX_M,
                    help="longest room side, metres")
     p.add_argument("--log_root", type=str, default="",
@@ -277,6 +301,15 @@ def main():
                          f"{args.room_max}: need 0.5 <= min <= max")
     world_gen.ROOM_MIN_M = float(args.room_min)
     world_gen.ROOM_MAX_M = float(args.room_max)
+
+    # BEFORE the task import below, and it raises if it is not.
+    S.configure_gimbal(args.gimbal)
+    from tank_env_v2 import TankVecEnv                       # noqa: E402
+    from sim.tank_task import N_ACT, OBS_DIM                 # noqa: E402
+    from sim.camera_sim import CAM_FOLD_HZ                   # noqa: E402
+    print(f"[tank_v2] gimbal {args.gimbal}: obs {OBS_DIM}, {N_ACT} actions"
+          + ("" if args.gimbal == "off" else
+             f", camera folding at {CAM_FOLD_HZ:g} Hz into the LOW channel"))
     print(f"[tank_v2] rooms {args.room_min:.2f} to {args.room_max:.2f} m "
           f"per side")
 
