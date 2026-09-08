@@ -596,9 +596,11 @@ def is_self(points_camera: np.ndarray,
 # THE NEAR FIELD, AND WHAT WOULD LET IT COME DOWN
 # ---------------------------------------------------------------------------
 #
-# `colour_fusion.MIN_RANGE_M` IS NOT LOWERED BY THIS MODULE AND MUST NOT BE
-# LOWERED ON THE STRENGTH OF IT. The mask removes one of the two reasons the
-# cutoff has to stay at the spec figure; it does not measure the other.
+# BOTH CONDITIONS ARE NOW MET AND `colour_fusion.MIN_RANGE_M` HAS MOVED,
+# 0.52 -> 0.35, on 2026-09-07. This module met the first when it was written;
+# `measure_near_field.py` met the second when it was finally run. The two
+# reasons are kept below because the SHAPE of the argument is what a future
+# session needs, not the conclusion.
 #
 #   the reason this module removes    the body was being refused by an
 #                                     accident of range, so lowering the
@@ -614,19 +616,36 @@ def is_self(points_camera: np.ndarray,
 #                                     test is a wrongly coloured room rather
 #                                     than an uncoloured one.
 #
-# WHAT SETTLES IT: `measure_near_field.py`, which exists, has never been run
-# (CLAUDE.md 27.9 item 3), and prints range against the fraction of the frame
-# returning anything, at the tilt the camera will actually use. The number to
-# take from it is the shortest range at which that fraction is still near one
-# AND the centre reading still agrees with the tape. When that table exists,
-# `colour_fusion.MIN_RANGE_M` and `box_inspect.CodeSpec.min_range_m` move
-# together - verify_fixlists 29 pins them equal so neither can move alone.
+# WHAT SETTLED IT: `measure_near_field.py`, run 2026-09-07, rear bumper into
+# a flat wall at two tilts. The table is beside `colour_fusion.MIN_RANGE_M`.
+# Nothing is ever returned below 0.330 m (n = 10, sd 0.0014, both tilts).
 #
-# The prize is the whole floor inside 0.33 m of the camera (REALSENSE_PLAN
-# 18.3), which is the near field `stall_watch` reverses into.
-NEAR_FIELD_GATE = ("measure_near_field.py has never been run; "
-                   "colour_fusion.MIN_RANGE_M stays at the D455 SPEC figure "
-                   "until it has")
+# THE CRITERION THIS BLOCK ASKED FOR, AND WHY THE ANSWER DEPARTS FROM IT.
+# It asked for "the shortest range at which that fraction is still near one
+# AND the centre reading still agrees with the tape", which reads 0.43 m: the
+# valid fraction is at its scene baseline of 79% there and has halved to 55%
+# by 0.334 m. 0.35 was taken instead, deliberately:
+#
+#   the criterion exists to catch WRONG DEPTH - this block says so above, and
+#   wrong depth passing an occlusion test is a wrongly coloured room. What the
+#   measurement shows degrading near the limit is COVERAGE, not ACCURACY: the
+#   centre reading at 0.334 m carries the same constant 0.049 m residual as
+#   the reading at 1.553 m, so the surviving depth is exactly as good. Wrong
+#   depth appears only once the frame COLLAPSES below about 20% valid, where
+#   two readings came back long by ~9 cm, and that is under 0.30 m.
+#
+#   the cost of the stricter number is not near-field REACH - at every tilt
+#   the firmware allows, the frame's bottom edge is further out than either
+#   blind disc, so 0.35 and 0.43 reach identically. It is the LOW CLASS: at
+#   0.43 a 5 cm obstacle at the bottom of the frame is refused and at 0.35 it
+#   is seen, and the low class is the entire reason the camera is in the
+#   driving loop (it refills the 63 dims section 22 turned off).
+#
+# TO REVERSE THIS, set 0.43 in colour_fusion and let the mirrors follow. The
+# argument above is the thing to disagree with, not the number.
+NEAR_FIELD_GATE = ("measured 2026-09-07: nothing returned below 0.330 m, "
+                   "frame half alive at 0.334 m, full at 0.430 m. "
+                   "colour_fusion.MIN_RANGE_M is 0.35")
 
 
 def _table() -> int:

@@ -163,16 +163,18 @@ _MOUNT = CF.CameraMount()
 # sides move together and neither can be moved alone.
 LENS_HEIGHT_M = float(_MOUNT.base_z_m)
 
-# The D455's minimum depth. SPEC, not a measurement - `colour_fusion` says so
-# in its own comment and `measure_near_field.py` HAS NEVER BEEN RUN. When that
-# table lands, `colour_fusion.MIN_RANGE_M` moves and this follows it.
+# The D455's minimum depth. MEASURED on the tank 2026-09-07 by
+# `measure_near_field.py`; the table is beside `colour_fusion.MIN_RANGE_M`
+# and this follows it because it reads the same object.
 CAM_MIN_RANGE_M = float(CF.MIN_RANGE_M)
 
-# The floor blind disc, DERIVED. A floor point at ground range t is
-# hypot(t, h) away along the beam, so the floor is invisible inside
-# sqrt(min_range^2 - h^2) = 0.324 m of the lens. Cross-checked independently:
-# REALSENSE_PLAN 18.3 tabulates 0.332 m at a lens height of 0.40, and this
-# formula gives sqrt(0.2704 - 0.1600) = 0.332 m exactly.
+# The floor blind disc, DERIVED, and at the measured minimum range it is
+# ZERO. A floor point at ground range t is hypot(t, h) away along the beam, so
+# the floor would be invisible inside sqrt(min_range^2 - h^2) of the lens -
+# but 0.35 m sits BELOW the 0.4064 m lens, so there is no such region at all
+# and the `max(0, ...)` below is load bearing. It read 0.324 m at the 0.52
+# spec figure, where it cross-checked against REALSENSE_PLAN 18.3's
+# independently tabulated 0.332 m at a 0.40 m lens.
 FLOOR_BLIND_DISC_M = math.sqrt(max(CAM_MIN_RANGE_M ** 2 - LENS_HEIGHT_M ** 2,
                                    0.0))
 

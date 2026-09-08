@@ -726,6 +726,13 @@ class TankController:
                 if self.gimbal is not None:
                     self.gimbal.set_stalled(self.stall.stalled
                                             or self.escape.active)
+                    # `policy` is Optional and a dry run really does have
+                    # none, so this is guarded the way `_command_wheels` and
+                    # `_publish` already guard it. False is the honest
+                    # default: with no policy there is no observation, so
+                    # nothing is known to be close and CRUISE is correct.
+                    self.gimbal.set_tight(self.policy is not None
+                                          and self.policy.tight())
 
                 stale_cmd = (st.state != STATE_OK
                              or phase not in POLICY_PHASES)
@@ -2083,6 +2090,7 @@ class GimbalWorker:
         # one store, nothing to lock: the worst case is the regime changing
         # one tick late, which is 50 ms at the placeholder feedback rate.
         self._stalled = False
+        self._tight = False
         # The commanded pose, as a gimbal.GimbalState. None until the first
         # measurement seeds it - see `_tick`.
         self._state = None
@@ -2148,6 +2156,15 @@ class GimbalWorker:
         the thread that must never wait for a serial port.
         """
         self._stalled = bool(stalled)
+
+    def set_tight(self, tight: bool) -> None:
+        """The regime's SECOND input, same shape and same reason.
+
+        Comes from the policy's own latched flag, computed off the very
+        observation it read, so this worker never counts rays itself and
+        never has to know what the fan looks like.
+        """
+        self._tight = bool(tight)
 
     def snapshot(self) -> Dict[str, Any]:
         """The last published block. ONE ATTRIBUTE READ, no lock, no port.
@@ -2228,13 +2245,14 @@ class GimbalWorker:
                          "so the sweep is running open loop from the parked "
                          "pose. Frames will not be coloured.")
             else:
-                self._publish(int(GB.regime_for(bool(self._stalled))))
+                self._publish(int(GB.regime_for(bool(self._stalled),
+                                                bool(self._tight))))
                 return
 
         # 3. THE SWEEP. One monotone phase clock across a regime change, so
         #    switching moves the TARGET and `step_towards` rate limits the
         #    approach rather than the phase jumping as well.
-        reg = GB.regime_for(bool(self._stalled))
+        reg = GB.regime_for(bool(self._stalled), bool(self._tight))
         self.regime = int(reg)
         tgt_pan, tgt_tilt = GB.sweep_angles(now - self._t0, reg)
         self._state = GB.step_towards(self._state, tgt_pan, tgt_tilt, dt)

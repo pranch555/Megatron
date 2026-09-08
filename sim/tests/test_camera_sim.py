@@ -214,10 +214,17 @@ def test_reference_table():
     # sqrt(min_range^2 - h^2). CROSS-CHECK against REALSENSE_PLAN 18.3, which
     # tabulates "cam 0.40 m -> floor invisible within 0.332 m horizontally"
     # from a completely separate derivation.
-    check("the floor blind disc is sqrt(min_range^2 - h^2) = 0.324 m",
-          abs(blind - 0.3244) < 5e-4, f"{blind:.4f}")
-    plan = math.sqrt(C.CAM_MIN_RANGE_M ** 2 - 0.40 ** 2)
-    check("and at h = 0.40 it reproduces REALSENSE_PLAN 18.3's 0.332 m",
+    check("the floor blind disc is sqrt(min_range^2 - h^2), and is ZERO at "
+          "the MEASURED 0.35 m minimum range because that is below the lens",
+          blind == 0.0, f"{blind:.4f} at min_range {C.CAM_MIN_RANGE_M}")
+    # The cross-check against REALSENSE_PLAN 18.3 uses the 0.52 SPEC figure as
+    # a LITERAL on purpose: the plan's table was computed at the spec, so this
+    # validates the FORMULA against an independent derivation and must not
+    # follow CAM_MIN_RANGE_M around. It is the reason the formula was trusted
+    # enough to act on when the measurement finally arrived.
+    plan = math.sqrt(max(0.52 ** 2 - 0.40 ** 2, 0.0))
+    check("and the formula reproduces REALSENSE_PLAN 18.3's 0.332 m at the "
+          "0.40 m lens and 0.52 m spec range it was tabulated for",
           abs(plan - 0.332) < 5e-4, f"{plan:.4f}")
 
     print()
@@ -245,10 +252,32 @@ def test_reference_table():
         print(f"   {tdeg:3d}    {band:22s} {blind:.3f} m            {r5s}")
     print()
 
-    # The published reference, one march step of tolerance (0.025 m).
+    # THE REFERENCE IS DERIVED, NOT PUBLISHED, and that is a change made on
+    # 2026-09-07. It used to be the pasted table
+    #
+    #     {0: (0.65, 3.00), 20: (0.40, 3.00), 30: (0.40, 3.00), 50: (0.40, 0.93)}
+    #
+    # whose near ends were pinned by the 0.324 m floor blind disc at every
+    # tilt but zero. `measure_near_field.py` ran, the minimum range came back
+    # BELOW the lens height, the disc went to zero and three of those four
+    # rows moved in - correctly, and the pasted table failed reading like a
+    # regression in `horizon_visible`. A number that has to be re-pasted every
+    # time an input moves is a number that will be re-pasted wrongly.
+    #
+    # This is NOT circular. The module under test does a MARCH with a running
+    # maximum; the reference below is closed-form trigonometry. A 5 cm cell
+    # top sits (0.05 - h) below the lens, so its elevation is
+    # atan2(0.05 - h, t) and it is in frame while that lies inside
+    # [-theta - phi, -theta + phi]. Nothing occludes a lone cell, so the
+    # horizon does not enter and the two derivations share no code.
     tol = C.CAM_MARCH_STEP_M + 1e-9
-    ref = {0: (0.65, 3.00), 20: (0.40, 3.00), 30: (0.40, 3.00),
-           50: (0.40, 0.93)}
+    _dz = 0.05 - h
+    ref = {}
+    for tdeg in (0, 20, 30, 50):
+        th = math.radians(tdeg)
+        ts = [float(x) for x in t
+              if -th - phi <= math.atan2(_dz, float(x)) <= -th + phi]
+        ref[tdeg] = (min(ts), max(ts)) if ts else None
     bad = [k for k, v in ref.items()
            if got[k] is None or abs(got[k][0] - v[0]) > tol
            or abs(got[k][1] - v[1]) > tol]
@@ -966,11 +995,26 @@ def test_camera_height():
           all(rows[i][1] > rows[i + 1][1] for i in range(len(rows) - 1)),
           f"{rows[0][1]:.3f} m at {rows[0][0]} down to {rows[-1][1]:.3f} m "
           f"at {rows[-1][0]}")
-    check("and the floor blind disc shrinks with height, vanishing once the "
-          "lens is above the minimum range",
-          all(rows[i][2] >= rows[i + 1][2] for i in range(len(rows) - 1))
-          and rows[-1][2] == 0.0,
-          f"{rows[0][2]:.3f} m down to {rows[-1][2]:.3f} m")
+    # THE BLIND DISC IS GONE AT EVERY HEIGHT, AND THAT IS A NEW FACT.
+    #
+    # sqrt(min_range^2 - h^2) needs min_range > h to be real. At the 0.52 m
+    # SPEC figure this column read 0.379 m at the bottom of the band and
+    # 0.324 m at the real mount, and shrank to zero somewhere near 0.52. Then
+    # measure_near_field.py measured the D455's actual minimum at 0.35 m,
+    # which is BELOW every height in the band, so the disc is identically zero
+    # across the whole range.
+    #
+    # This check was written against the spec figure and asserted a monotone
+    # DECREASE, which an all-zero column satisfies trivially - it passed while
+    # testing nothing. Asserting the fact that is now true instead, with the
+    # reason, so that if MIN_RANGE_M ever rises above the bottom of the height
+    # band again this fails and says why.
+    check("the measured 0.35 m minimum range is below every height in the "
+          "band, so there is NO floor blind disc anywhere in it",
+          all(r[2] == 0.0 for r in rows)
+          and C.CAM_MIN_RANGE_M < C.RAND_CAM_HEIGHT_M[0],
+          f"min range {C.CAM_MIN_RANGE_M} against a band starting at "
+          f"{C.RAND_CAM_HEIGHT_M[0]}; discs {[round(r[2], 3) for r in rows]}")
 
     # -- IT REACHES fold(). The check that makes the rest mean anything. ----
     band = torch.full((1,), BAND_LO)

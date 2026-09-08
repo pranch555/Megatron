@@ -256,23 +256,39 @@ HFOV_DEG = 88.97
 VFOV_DEG = 58.14
 
 # D455 minimum depth: under this the two lenses see views too different to
-# match. SPEC, not a measurement - `colour_fusion.MIN_RANGE_M` says so in its
-# own comment, `box_inspect.CodeSpec.min_range_m` carries the same 0.52, and
-# `measure_near_field.py` HAS NEVER BEEN RUN. Its table is what should replace
-# this, and when it lands BOTH this and colour_fusion's move together.
+# match. MEASURED, 2026-09-07 - `measure_near_field.py` was run at last and
+# the 0.52 spec figure this inherited was out by 37%. The table and the choice
+# of 0.35 over the 0.330 hard floor are beside `colour_fusion.MIN_RANGE_M`.
+#
+# ONE THING THE MEASUREMENT FOUND THAT THIS MODULE DOES NOT MODEL, recorded
+# because it is this module's own rule broken the other way. On the robot the
+# camera does not fail RAY BY RAY, it fails the WHOLE FRAME at once: on a flat
+# wall every pixel is further from the lens than the centre, so a gate at 0.33
+# cannot kill anything while the centre still reads 0.334 - and the measured
+# valid fraction went 79% -> 55% -> 3% over three rows, with the frame corners
+# still at 0.42 m in the last of them. This module keeps returning those
+# corners. That is RICHER in sim than on the robot, the direction the header
+# forbids, and it is a change to the visibility path rather than a constant.
 CAM_MIN_RANGE_M = float(_FUSION_MIN_RANGE_M)
 
-# The floor blind disc, DERIVED. A floor point at ground range t is
-# hypot(t, h) away along the beam, so the floor is invisible inside
-# sqrt(min_range^2 - h^2) of the lens:
+# The floor blind disc, DERIVED, and at the measured minimum range it is
+# ZERO. A floor point at ground range t is hypot(t, h) away along the beam, so
+# the floor is invisible inside sqrt(min_range^2 - h^2) of the lens - and with
+# min_range 0.35 m BELOW the 0.4064 m lens height there is no such region:
+# the floor directly under the lens is already outside the minimum range.
 #
-#     sqrt(0.52^2 - 0.4064^2) = 0.324 m
+#     sqrt(0.35^2 - 0.4064^2)  ->  negative, clamped to 0.000 m
+#     sqrt(0.52^2 - 0.4064^2)  =   0.324 m, what this read until 2026-09-07
 #
-# CROSS-CHECK, and it is an independent one: REALSENSE_PLAN 18.3 tabulates
-# "cam 0.40 m -> floor invisible within 0.332 m horizontally", and this
-# formula at h = 0.40 gives sqrt(0.2704 - 0.1600) = 0.332 m exactly. The plan
-# also notes that a camera at or above 0.52 m has NO blind disc at all, which
-# falls straight out of the same formula.
+# CROSS-CHECK on the old value, kept because it validated the formula: 
+# REALSENSE_PLAN 18.3 tabulates "cam 0.40 m -> floor invisible within 0.332 m
+# horizontally", and this formula at h = 0.40 and the spec 0.52 gives
+# sqrt(0.2704 - 0.1600) = 0.332 m exactly.
+#
+# WHAT NOW BOUNDS THE NEAR FLOOR is the bottom edge of the vertical field of
+# view, which is a TILT question and no longer a sensor one. `gimbal.py`'s
+# header carries the table. This also voids the blind-disc half of
+# REALSENSE_PLAN 18.3's case for raising the lens to 0.52 m.
 FLOOR_BLIND_DISC_M = math.sqrt(max(CAM_MIN_RANGE_M ** 2 - LENS_HEIGHT_M ** 2,
                                    0.0))
 
@@ -529,9 +545,14 @@ CAM_LAG_DEPTH = CAM_LAG_STEPS_RANGE[1] + 1
 # a field the robot does not have.
 RAND_CAM_HFOV_DEG = (0.90 * HFOV_DEG, HFOV_DEG)        # 78.3 to 87.0
 RAND_CAM_VFOV_DEG = (0.90 * VFOV_DEG, VFOV_DEG)        # 52.7 to 58.5
-# ERRED FAR: the minimum range is never nearer than spec. `measure_near_field`
-# has not been run, and if it comes back worse than 0.52 this range moves out.
-RAND_CAM_MIN_RANGE_M = (CAM_MIN_RANGE_M, 1.25 * CAM_MIN_RANGE_M)   # 0.52-0.65
+# ERRED FAR: the minimum range is never nearer than the MEASURED 0.35 m.
+# `measure_near_field` HAS now been run and came back BETTER than the 0.52
+# spec, so this range moved DOWN rather than out, and the 1.25x top lands at
+# 0.4375 - which still spans the 0.430 m at which the real frame was last at
+# full coverage. The floor is the measurement, per CLAUDE.md 16.3: a
+# randomisation that excludes reality trains against a machine that does not
+# exist, and the OLD band (0.52, 0.65) excluded the truth entirely.
+RAND_CAM_MIN_RANGE_M = (CAM_MIN_RANGE_M, 1.25 * CAM_MIN_RANGE_M)   # 0.35-0.44
 # ERRED NOISY: never quieter than the spec figure. Scales BOTH the injected
 # noise and the gate together, because on the robot the depth noise model is a
 # per-device calibration and an extractor built for that device uses that
@@ -558,12 +579,21 @@ RAND_CAM_FLOOR_BIAS_M = (-CAM_FLOOR_BIAS_MAX_M, CAM_FLOOR_BIAS_MAX_M)
 # an ADDITION to it, not a replacement - the per-env draw the fleet trains
 # across, with the nominal still equal to the real robot.
 #
-# WHY IT EXISTS. REALSENSE_PLAN 18.3 wants the lens at about 0.52 m and there
-# are THREE independent reasons: at 0.52 the floor blind disc vanishes
-# entirely (it is sqrt(min_range^2 - h^2), which is 0 once h >= min_range),
-# the tank's own LiDAR mast stops shadowing the near floor - measured 0.768 m
-# at today's height against 0.426 m at 0.52 - and the 20 mm crossable
-# obstacle class, which today has NO usable range at all, opens up.
+# WHY IT EXISTS. REALSENSE_PLAN 18.3 wants the lens at about 0.52 m. It gave
+# THREE reasons and ONE OF THEM HAS SINCE EVAPORATED, which is worth recording
+# rather than quietly dropping: it argued that at 0.52 the floor blind disc
+# vanishes, because the disc is sqrt(min_range^2 - h^2) and that is zero once
+# h >= min_range. But `measure_near_field.py` then measured the D455's real
+# minimum at 0.35 m against the 0.52 m SPEC it had been argued from, and 0.35
+# is below every height in this band - so the disc is already identically zero
+# at the height the robot has today, and raising the lens buys nothing there.
+#
+# The two that stand are the ones this band is now justified by:
+#   - the tank's own LiDAR mast stops shadowing the near floor. Measured
+#     through body_horizon_range_m: the floor clears the body at 1.94 m from a
+#     0.3564 m lens and 0.51 m from a 0.5700 m one, and for a robot whose job
+#     is getting out of tight spaces that is the whole ball game.
+#   - the crossable-obstacle class, which the deck occludes at short range.
 #
 # A policy trained at ONE height learns that height into every angle it reads,
 # so raising the camera afterwards costs a whole training run. Trained across

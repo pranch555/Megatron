@@ -105,11 +105,14 @@ or `occluded`, because an operator debugging a room that will not colour has
 to be able to tell "the camera is looking at the tank" from "the depth
 stream has failed", and those want completely different responses.
 
-Today the body is refused anyway, by accident: every modelled body slant is
-0.137 to 0.462 m and `MIN_RANGE_M` is 0.52 m, so it comes back invalid. The
-mask replaces that accident with a name, and it is the thing that would make
-lowering the cutoff safe. `MIN_RANGE_M` IS NOT LOWERED HERE - see
-`self_mask.NEAR_FIELD_GATE` for the measurement that would justify it.
+The body USED to be refused by accident: every modelled body slant is 0.137
+to 0.462 m and `MIN_RANGE_M` was 0.52 m, so it came back invalid. That
+accident is gone. `MIN_RANGE_M` is now the MEASURED 0.35 m (2026-09-07), so
+body surfaces from 0.35 to 0.462 m return valid depth and the mask is the ONLY
+thing refusing them. It is not optional any more: `fuse` still accepts
+`self_body=None`, `stats.self_mask_on` still records which it was, and the
+live path in `camera_client` passes a mask at both call sites. A caller that
+passes None now feeds the tank's own paint into the occlusion test.
 
 AND THE DEPTH IS MIN-FILTERED FIRST. A single pixel is a hole or a spike often
 enough to matter, and near a silhouette the pixel a voxel projects into can
@@ -150,12 +153,33 @@ import numpy as np
 # -- how far the camera is trusted -----------------------------------------
 
 # The D455's minimum depth, the range under which the two lenses see views too
-# different to match. 0.52 m is the SPEC figure REALSENSE_PLAN 10.4 and
-# box_inspect.CodeSpec both carry, and a spec sheet is not a measurement.
-# `measure_near_field.py` measures it ON THE TANK, which is the number that
-# matters, because the camera is 0.4 m up and a spot 0.30 m ahead on the floor
-# is 0.50 m away along the beam. REPLACE THIS WITH THAT TABLE'S ANSWER.
-MIN_RANGE_M = 0.52
+# different to match. MEASURED ON THE TANK, 2026-09-07, by backing the REAR
+# bumper into a flat wall at two tilts (`measure_near_field.py`, run at last).
+# The 0.52 m every file carried was the SPEC figure and it is out by 37%:
+#
+#   near-1% depth, every row where the wall was inside the limit, BOTH runs
+#     0.328 0.332 0.330 0.332 0.330 0.329 0.329 0.329 0.329 0.332
+#     n = 10, mean 0.3300, sd 0.0014.  Nothing is EVER returned below 0.33,
+#     however close the wall is pushed, at either tilt.
+#   last frame still half alive   centre 0.334 at 55% valid  (tilt 0)
+#                                 centre 0.354 at 48% valid  (tilt 25)
+#   full frame                    centre 0.430 at 79% valid
+#
+# 0.35 rather than the 0.330 floor because 0.330 is the nearest value the
+# camera will ever REPORT while 0.35 is where the frame stops being usable,
+# and this constant gates whether the camera saw anything at all. ERRED FAR,
+# the direction the rest of this file errs.
+#
+# ON THE ROBOT IT IS NOT A PER-RAY GATE, AND `camera_sim` MODELS IT AS ONE.
+# On a flat wall every pixel is FURTHER from the lens than the centre is, so a
+# gate at 0.33 cannot kill anything while the centre still reads 0.334 - yet
+# the measured valid fraction went 79% -> 55% -> 3% across those three rows,
+# and at the 3% row the frame corners were still at about 0.42 m. The real
+# camera fails the WHOLE FRAME at once. The sim will keep returning frame
+# edges the robot does not have, which is CLAUDE.md 22's direction of error.
+# Recorded here rather than modelled, because modelling it is a change to the
+# visibility path and this is a constant.
+MIN_RANGE_M = 0.35
 
 # Stereo error grows with the square of range while the LiDAR's does not, so
 # past this the camera is guessing about geometry it is being asked to colour

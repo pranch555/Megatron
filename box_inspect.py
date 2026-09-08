@@ -137,7 +137,19 @@ class GimbalSpec:
     """
 
     camera_h_m: float = 0.35            # above the LEVELLED floor, z = 0
-    tilt_min_deg: float = -25.0         # looking DOWN is negative
+    # Looking DOWN is negative here, the OPPOSITE of gimbal.py, which is
+    # down-positive. The negation is written once in gimbal.py's header and
+    # pinned by verify_fixlists 30G.6, so these two cannot drift.
+    #
+    # tilt_min_deg was -25.0 until 2026-09-07. That came from REALSENSE_PLAN
+    # 11.1's table, which asks for "-25 to +65" because it covers floor to
+    # 1.5 m at this mission's standoffs - a MISSION requirement, not a
+    # mechanical stop. The firmware allows 30 degrees down
+    # (`gimbal_driver.FW_TILT_UP_MIN_DEG`), and once `measure_near_field.py`
+    # showed the near floor is bounded by the frame rather than by the sensor,
+    # those 5 degrees stopped being free to leave on the table: they move the
+    # frame's bottom edge from 0.230 m to 0.185 m of the lens.
+    tilt_min_deg: float = -30.0         # looking DOWN is negative
     tilt_max_deg: float = 65.0
     # Horizontal offset of the lens from the tank's rotation centre. It is
     # pan-dependent in reality (the lens swings about the pan axis), which is
@@ -166,9 +178,11 @@ class CodeSpec:
     modules: int = 21                   # QR version 1
     px_per_module: float = 2.0          # the decoder's floor
     f_x_px: float = 640.0               # D455 RGB 1280 wide, ~90 deg HFOV
-    # D455 minimum depth, roughly 0.52 m on a 95 mm baseline. SPEC, not
-    # measured - REALSENSE_PLAN.md 10.4 and bench step 0.
-    min_range_m: float = 0.52
+    # D455 minimum depth. MEASURED on the tank 2026-09-07 by
+    # `measure_near_field.py`, replacing the 0.52 m spec figure this carried
+    # from REALSENSE_PLAN 10.4. The table is beside colour_fusion.MIN_RANGE_M
+    # and verify_fixlists check 29 pins the two equal. The spec was out by 37%.
+    min_range_m: float = 0.35
 
     @property
     def decode_max_m(self) -> float:

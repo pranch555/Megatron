@@ -213,6 +213,11 @@ class TankPolicyV3:
         # 1.0 means "nothing low within 1.5 m", which is the right boot state
         self.low_n = np.ones(N_ALL, dtype=np.float32)
         self.n_scans = 0
+        # Latched `tight` for gimbal.regime_for. False at boot, which matches
+        # the sim's reset and is honest: nothing has been seen yet, so nothing
+        # is close. `valid` starting at zero means it cannot latch True off an
+        # empty map however near the boot rays read.
+        self._tight = False
         self._held = 0
 
     # -- sensing ------------------------------------------------------------
@@ -237,6 +242,14 @@ class TankPolicyV3:
             self.low_n = np.clip(lo / S.LOW_RAY_MAX_M, 0.0,
                                  1.0).astype(np.float32)
         self.n_scans += 1
+        # The regime's second condition, latched here rather than per step.
+        # The sim re-applies the latch every body step while its rays change
+        # only at a refresh, and the latch is IDEMPOTENT under a fixed count -
+        # True stays True while n > OFF, False stays False while n < ON - so
+        # updating once per refresh gives the identical sequence. Doing it
+        # where the rays actually change is the cheaper of two equal answers.
+        self._tight = GIM.tight_for(
+            GIM.close_ray_count(self.rays_n, self.valid), self._tight)
 
     def push_gimbal(self, pan_deg: float, tilt_deg: float,
                     pan_rate_dps: float = 0.0,
@@ -253,6 +266,17 @@ class TankPolicyV3:
         """
         self.gimbal = GimbalState(float(pan_deg), float(tilt_deg),
                                   float(pan_rate_dps), float(tilt_rate_dps))
+
+    def tight(self) -> bool:
+        """The latched clutter condition `gimbal.regime_for` takes.
+
+        Exposed so the control node does not count the rays a SECOND time:
+        one definition, computed where the observation is built, read by
+        whoever needs it. A node with its own copy of the count is two places
+        for the threshold to drift, which is the whole reason `sensor_fan`
+        owns the ray angles.
+        """
+        return bool(self._tight)
 
     def gimbal_target(self) -> Tuple[float, float]:
         """(pan_deg, tilt_deg) the gimbal should be driven to, from the last
@@ -282,8 +306,9 @@ class TankPolicyV3:
             t_s = self._held_s
         if self._gimbal_t0 is None:
             self._gimbal_t0 = float(t_s)
-        self._gimbal_target = GIM.sweep_angles(float(t_s) - self._gimbal_t0,
-                                               GIM.regime_for(bool(stalled)))
+        self._gimbal_target = GIM.sweep_angles(
+            float(t_s) - self._gimbal_t0,
+            GIM.regime_for(bool(stalled), self._tight))
 
     # -- observation --------------------------------------------------------
 

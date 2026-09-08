@@ -147,19 +147,28 @@ class WedgedDriver:
 class OnControlThreadGimbal:
     """THE BUG THIS FILE EXISTS TO CATCH, written out so it can be measured.
 
-    Wears `GimbalWorker`'s two-method surface and does the serial work inside
-    `set_stalled` - which is to say, on the 50 Hz control thread. That is the
-    naive wiring, and it is the shape of CLAUDE.md 21.4. If group 1's
+    Wears `GimbalWorker`'s store-and-snapshot surface and does the serial work
+    inside `set_stalled` - which is to say, on the 50 Hz control thread. That
+    is the naive wiring, and it is the shape of CLAUDE.md 21.4. If group 1's
     measurement cannot tell this from the real worker then it is measuring
     nothing.
+
+    `set_tight` is the regime's second condition, added 2026-09-07. It is a
+    plain store even here: the point of this stub is one blocking call on the
+    control thread, and a second one would measure a bug twice rather than
+    measure this one honestly.
     """
 
     def __init__(self, block_s: float = 0.2):
         self.block_s = float(block_s)
         self.gate = threading.Event()
+        self.tight = False
 
     def set_stalled(self, stalled: bool) -> None:
         self.gate.wait(self.block_s)             # the write the driver would do
+
+    def set_tight(self, tight: bool) -> None:
+        self.tight = bool(tight)
 
     def snapshot(self):
         return {"pan": None}

@@ -574,14 +574,21 @@ def test_model_and_guards():
 
 def test_near_field_is_gated():
     print("\n10. the near field: what the mask makes POSSIBLE, not what it does")
-    # MIN_RANGE_M is NOT lowered by this work. What this group proves is that
-    # the mask is the thing standing between "lower it" and a wrongly
-    # coloured room, so that when measure_near_field.py finally runs there is
-    # a test saying what the answer buys and what it costs.
-    check("colour_fusion.MIN_RANGE_M is untouched at the D455 spec figure",
-          abs(CF.MIN_RANGE_M - 0.52) < 1e-9, f"{CF.MIN_RANGE_M} m")
-    check("and the module says out loud what would move it",
-          "measure_near_field" in SM.NEAR_FIELD_GATE, SM.NEAR_FIELD_GATE)
+    # MIN_RANGE_M HAS NOW BEEN LOWERED, 0.52 -> 0.35, measure_near_field.py
+    # 2026-09-07. This group was written to say what the mask makes POSSIBLE;
+    # it is now saying what the mask is CARRYING. Body slants run 0.137 to
+    # 0.462 m, so at 0.52 the body was refused by an accident of range and at
+    # 0.35 a third of that span returns valid depth and only the mask stops it
+    # reaching the occlusion test.
+    check("colour_fusion.MIN_RANGE_M is the MEASURED value, not the spec",
+          abs(CF.MIN_RANGE_M - 0.35) < 1e-9, f"{CF.MIN_RANGE_M} m")
+    check("and the module RECORDS the measurement rather than asking for it",
+          "measure" in SM.NEAR_FIELD_GATE.lower()
+          and "never been run" not in SM.NEAR_FIELD_GATE, SM.NEAR_FIELD_GATE)
+    check("the mask is now LOAD BEARING: some body slant returns valid depth "
+          "at this cutoff, where at the 0.52 spec every one was refused",
+          CF.MIN_RANGE_M < 0.462 <= 0.52,
+          f"body slants 0.137 to 0.462 m against a {CF.MIN_RANGE_M} m cutoff")
 
     tilt = 30.0
     body = self_body(MOUNT, 0.0, tilt)

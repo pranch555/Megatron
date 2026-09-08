@@ -174,6 +174,53 @@ RISE_TAU_KNOTS = (
 # a PHENOMENOLOGICAL fit: it reproduces the trajectory by coasting the wheels
 # longer, so simulated wheel speeds are wrong during a stop even though the
 # path is right. The path is what collides with things.
+# ---------------------------------------------------------------------------
+# MASS - 2.8 kg when everything below it was measured, 3.6 kg now
+# ---------------------------------------------------------------------------
+# THERE IS NO MASS TERM IN THE DYNAMICS AND THAT IS DELIBERATE, so these two
+# numbers are not inputs to anything - they are the PROVENANCE of every
+# constant in this section. `sim/tank_dynamics.py` says it plainly: "Mass is
+# not a parameter here: it is already baked into the time constants and the
+# yaw gain, which were measured on the loaded 2.8 kg robot." So a mass change
+# does not move a knob; it invalidates measurements.
+#
+# 2026-09-07: Pranav added payload on the second layer, shifted forward toward
+# the LiDAR. Bare chassis 1.4 kg, additions now 2.2 kg (TANK_SPEC.md records
+# 1.4 + 1.4 = 2.8 for the old configuration).
+MASS_KG = 3.6                   # the robot as it drives TODAY
+MASS_MEASURED_KG = 2.8          # what every constant below was measured at
+MASS_RATIO = MASS_KG / MASS_MEASURED_KG          # 1.286
+#
+# WHAT IS AND IS NOT ADJUSTED FOR IT, because guessing here is worse than
+# saying so. Only the COAST has a physical model clean enough to extrapolate,
+# and even that one is bracketed rather than moved:
+#
+#   the coast          BRACKETED by widening RAND_TAU_SCALE. See its note.
+#   yaw gain           NOT adjusted. More weight means more normal force and
+#                      more track friction, and the direction of the effect on
+#                      a skid-steer gain is not obvious. RAND_YAW_GAIN already
+#                      spans +-25%, which is wide.
+#   stiction           NOT adjusted. RAND_STICTION_FRAC spans 0.55 to 1.00.
+#   top speed          NOT adjusted. The board closes its own speed loop to 1%
+#                      (confirmed four times), so it holds speed against load
+#                      until it saturates.
+#   BODY_OFFSET_X_M    NOT ADJUSTED, AND THIS IS THE ONE THAT NEEDS THE BENCH.
+#                      It is the PRESSURE CENTRE, and mass added high and
+#                      FORWARD moves it forward, which grows SWEPT_RADIUS_M,
+#                      which sizes spawn and goal placement and the collision
+#                      rectangle. A rough estimate - 0.8 kg landing 0.09 m
+#                      ahead of it - is a 2 cm shift and a 7% larger swept
+#                      circle, but that depends entirely on a lever arm nobody
+#                      has measured, so it is NOT applied. The five-minute
+#                      test is a 360 deg pivot over a floor marker (CLAUDE.md
+#                      14.9 is how the current value was obtained).
+#
+# THE BENCH RUN THAT REPLACES ALL OF THIS: measure_coast_3way.py and
+# characterize.py at the new weight, plus the pivot-marker test. Until then
+# the randomisation carries the uncertainty, which is CLAUDE.md 16.3's rule -
+# an unresolved question smaller than the domain randomisation already applied
+# cannot change what the policy learns.
+
 FALL_TAU_S = 0.2609             # CHASSIS, midpoint of carpet-to-wood, 2026-08-22
 FALL_TAU_S_WHEELS = 0.195       # what the ENCODERS see; not what the body does
 FALL_TAU_S_AIR = 0.261          # tracks in the air, for reference
@@ -766,7 +813,40 @@ LOOKAHEAD_2_M = 1.2
 # ---------------------------------------------------------------------------
 # domain randomisation, RETRAIN_PLAN section M
 # ---------------------------------------------------------------------------
-RAND_TAU_SCALE = (0.7, 1.4)     # both rise and fall, keeps the asymmetry
+# WIDENED 2026-09-07 FOR THE 3.6 kg ROBOT. It was (0.7, 1.4), measured at
+# 2.8 kg, and the top end is what moved.
+#
+# THE DERIVATION, because the answer is a BRACKET and not a number. The tank
+# is stopped by two things that scale differently with mass: motor back-EMF
+# and gearbox friction, which do not care what it weighs, and ground friction,
+# which is proportional to the normal force and so does. Stopping distance is
+# v^2 / (2a) with a = F/m, so:
+#
+#   ground friction dominates   F proportional to m   ->   a constant, coast UNCHANGED
+#   motor braking dominates     F independent of m    ->   a ~ 1/m, coast x MASS_RATIO
+#
+# The truth is a mix and nobody has measured which end it sits at, so the
+# range has to hold BOTH: the bottom stays where it was (the mass-independent
+# case, on a grippy surface) and the top is the old top times MASS_RATIO,
+# 1.4 x 1.286 = 1.80 (the fully proportional case on a slippery one).
+#
+# WHY THE NOMINAL DOES NOT MOVE. FALL_TAU_S 0.2609 is a MEASUREMENT, at 2.8 kg
+# and by tape. Scaling it by an unverified model would turn the one honest
+# number here into an estimate, and CLAUDE.md 12.2's rule runs the other way.
+#
+# NOTE WHAT THE OLD RANGE ALREADY DID AND DID NOT DO. 1.286 is inside (0.7,
+# 1.4), so the old range did not EXCLUDE the heavier tank - but only 16% of
+# episodes drew a scale at or above it, so 84% of training was on a robot
+# lighter than the real one. That is skew rather than CLAUDE.md 17.1's
+# exclusion, and it is still worth fixing.
+#
+# CONSEQUENCE FOR THE SAFETY LAYER, re-derived rather than assumed. CLAUDE.md
+# 20.7b sizes stop_distance from STOPPING_DISTANCE_M x RAND_TAU_SCALE[1],
+# which was 0.0939 x 1.4 = 0.1315 m and is now 0.0939 x 1.8 = 0.169 m. Adding
+# the 0.0372 m reaction over a 120 ms stale ray and the 0.062 m from the
+# sensor to the bumper gives a floor of 0.268 m against the 0.30 m in force,
+# so 0.30 still clears - by 32 mm now rather than 69 mm.
+RAND_TAU_SCALE = (0.7, 1.8)     # both rise and fall, keeps the asymmetry
 RAND_TRACK_WIDTH = (0.95, 1.05)
 RAND_YAW_GAIN = (0.8, 1.25)     # carpet versus hard floor
 RAND_BATTERY = (0.85, 1.0)      # scales the wheel speed ceiling

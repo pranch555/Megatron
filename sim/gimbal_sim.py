@@ -52,7 +52,32 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import gimbal as G                                          # noqa: E402
-from gimbal import GIMBAL_OBS_N, SweepRegime, regime_for     # noqa: E402,F401
+from gimbal import (GIMBAL_OBS_N, SweepRegime, regime_for,   # noqa: E402,F401
+                    ALERT_CLOSE_NORM, ALERT_ON_RAYS, ALERT_OFF_RAYS)
+
+
+def close_ray_count(rays_norm: torch.Tensor,
+                    valid: torch.Tensor) -> torch.Tensor:
+    """`gimbal.close_ray_count`, batched. (B, N_ALL) -> (B,) long.
+
+    Same comparison, same validity gate, same constant. Pinned against the
+    scalar version by verify_fixlists, for the reason the whole of this module
+    exists: a batched reimplementation that drifts from its scalar original is
+    section 22 with a new sensor attached.
+    """
+    return ((rays_norm < ALERT_CLOSE_NORM) & (valid > 0.5)).sum(dim=1)
+
+
+def tight_for(n_close: torch.Tensor, was_tight: torch.Tensor) -> torch.Tensor:
+    """`gimbal.tight_for`, batched. Both args (B,), returns (B,) bool.
+
+    The latch is per env and lives in the CALLER's state, not here, so 4096
+    environments cannot share one bool - which is the failure the scalar
+    version's docstring names.
+    """
+    return torch.where(was_tight,
+                       n_close > ALERT_OFF_RAYS,
+                       n_close >= ALERT_ON_RAYS)
 
 # The number of ACTION columns the gimbal takes when the policy aims it.
 #
@@ -259,4 +284,5 @@ def obs_block(pan_deg: torch.Tensor, tilt_deg: torch.Tensor,
 
 __all__ = ["clamp", "sweep_angles", "step_towards", "action_to_target",
            "obs_block", "regime_for", "SweepRegime", "GIMBAL_OBS_N",
+           "close_ray_count", "tight_for",
            "N_GIMBAL_ACT"]

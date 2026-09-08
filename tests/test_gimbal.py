@@ -538,7 +538,7 @@ def test_obs_block():
           left[0] > 0.999 and right[0] < -0.999)
 
     # TILT HITS EXACTLY -1 AND +1 AT ITS STOPS. The range is asymmetric
-    # (-65 up, +25 down), so a divide-by-max would put the up stop at -2.6.
+    # (-65 up, +30 down), so a divide-by-max would put the up stop at -2.2.
     lo = G.obs_block(GimbalState(0.0, G.TILT_MIN_DEG, 0.0, 0.0))[2]
     hi = G.obs_block(GimbalState(0.0, G.TILT_MAX_DEG, 0.0, 0.0))[2]
     check("tilt reads exactly -1 fully UP and +1 fully DOWN, despite the "
@@ -577,8 +577,8 @@ def test_calibration():
           "PLACEHOLDER" in G.limits_source(), G.limits_source())
     check("the placeholder tilt range is box_inspect.GimbalSpec's, NEGATED "
           "once because that file is up-positive and this one is down-positive",
-          (G.TILT_MIN_DEG, G.TILT_MAX_DEG) == (-65.0, +25.0),
-          "GimbalSpec is [-25, +65] up-positive, from REALSENSE_PLAN 11.1's "
+          (G.TILT_MIN_DEG, G.TILT_MAX_DEG) == (-65.0, +30.0),
+          "GimbalSpec is [-30, +65] up-positive, from REALSENSE_PLAN 11.1's "
           "tilt table. verify_fixlists 30 pins the negation.")
 
     root = tempfile.mkdtemp(prefix="gimbal_")
@@ -589,7 +589,7 @@ def test_calibration():
         check("a missing calibration file leaves the placeholders in force "
               "and LIMITS_MEASURED False",
               G.LIMITS_MEASURED is False and lim.measured is False
-              and G.PAN_MAX_DEG == 180.0 and G.TILT_MAX_DEG == 25.0)
+              and G.PAN_MAX_DEG == 180.0 and G.TILT_MAX_DEG == 30.0)
         check("and it names the missing path in limits_source",
               "nope.json" in G.limits_source(), G.limits_source())
 
@@ -720,18 +720,26 @@ def test_conventions():
           all(g.tilt_ok(-G.sweep_angles(float(t), SweepRegime.CRUISE)[1])
               for t in np.linspace(0.0, G.SWEEP_PERIOD_S, 2000)))
 
-    # The near field is a MECHANICAL limit and no sweep can fix it. Stated
-    # here so nobody reads the coverage numbers as covering it.
+    # The near field WAS a mechanical limit no sweep could fix. It is not one
+    # any more: measure_near_field.py ran on 2026-09-07 and the minimum range
+    # came back BELOW the lens height, so the disc is gone and the near floor
+    # is bounded by the bottom of the vertical FOV instead - which IS a tilt
+    # question. Both sides of the clamp are asserted, because a check on the
+    # live value alone would pass for any absurd range under the lens and the
+    # unclamped formula alone threw ValueError the day the range moved.
     check(f"NEAR_FIELD_BLIND_M is derived from the minimum range and the lens "
-          f"height, not typed ({G.NEAR_FIELD_BLIND_M:.4f} m)",
+          f"height, not typed, and is ZERO ({G.NEAR_FIELD_BLIND_M:.4f} m)",
           abs(G.NEAR_FIELD_BLIND_M
-              - math.sqrt(G.MIN_RANGE_M ** 2 - G.CAMERA_HEIGHT_M ** 2)) < 1e-12
-          and 0.30 < G.NEAR_FIELD_BLIND_M < 0.35,
-          "REALSENSE_PLAN 18.3's own table says 'cam 0.40 m -> floor "
-          "invisible within 0.332 m' from different arithmetic. NO TILT "
-          "CHANGES IT: the minimum range is a SLANT range, so pointing "
-          "further down moves the blind disc's contents, never its radius. "
-          "Raising the lens to 0.52 m removes it entirely.")
+              - math.sqrt(max(G.MIN_RANGE_M ** 2
+                              - G.CAMERA_HEIGHT_M ** 2, 0.0))) < 1e-12
+          and G.NEAR_FIELD_BLIND_M == 0.0
+          and abs(math.sqrt(max(0.52 ** 2 - G.CAMERA_HEIGHT_M ** 2, 0.0))
+                  - 0.3244) < 5e-4,
+          "At the old 0.52 spec figure this read 0.3244 m and reproduced "
+          "REALSENSE_PLAN 18.3's 'cam 0.40 m -> floor invisible within "
+          "0.332 m' from different arithmetic. At the measured 0.35 it is "
+          "zero: the floor directly under the lens is 0.4064 m away, already "
+          "outside the minimum range.")
     check("the mirrored camera height and minimum range agree with "
           "colour_fusion, which owns them",
           G.CAMERA_HEIGHT_M == CF.CameraMount().base_z_m

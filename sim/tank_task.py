@@ -694,6 +694,11 @@ class TankTask:
         self.stall_best = torch.full((self.n,), float("inf"),
                                      dtype=torch.float32, device=self.device)
         self.stall_since = zl()
+        # Latched per env; see `_update_tight`. False at reset, which is the
+        # honest start: a fresh episode has an empty map and every ray
+        # invalid, so nothing is close until something has been seen.
+        self.gimbal_tight = torch.zeros(self.n, dtype=torch.bool,
+                                        device=self.device)
         self.gimbal_stalled = torch.zeros(self.n, dtype=torch.bool,
                                           device=self.device)
 
@@ -1340,6 +1345,7 @@ class TankTask:
         # does not have.
         self.gimbal_tick[idx] = 0
         self.gimbal_stalled[idx] = False
+        self.gimbal_tight[idx] = False
         self.stall_best[idx] = float("inf")
         self.stall_since[idx] = 0
         if S.GIMBAL_ENABLED:
@@ -1668,10 +1674,31 @@ class TankTask:
                 + self.gimbal_phase)
 
     def _gimbal_regime(self) -> torch.Tensor:
-        """CRUISE or SCAN per env, from `gimbal.regime_for`."""
-        return torch.where(self.gimbal_stalled,
+        """CRUISE or SCAN per env, from `gimbal.regime_for`.
+
+        TWO CONDITIONS, and the sim has to switch on BOTH of them or the
+        robot runs a trajectory training never showed the policy. `stalled`
+        is the wedge `stall_watch` owns; `tight` is clutter close enough to
+        want full coverage, latched per env in `gimbal_tight`.
+        """
+        return torch.where(self.gimbal_stalled | self.gimbal_tight,
                            torch.full_like(self.gimbal_tick, _REGIME_STALLED),
                            torch.full_like(self.gimbal_tick, _REGIME_DRIVING))
+
+    def _update_tight(self) -> None:
+        """Refresh the latched `tight` flag from the observation's own rays.
+
+        OFF THE OBSERVATION, not off privileged state: `self.rays` and
+        `self.valid` are the arrays that go straight into the fan block, so
+        this counts exactly what `tank_runtime_v3` counts on the robot. A
+        version reading true clearances would be a second definition of
+        "tight" that only the simulator could compute.
+
+        Called once per body step beside `_update_stall`, so the two
+        conditions have the same 20 ms of latency against the regime.
+        """
+        n = GS.close_ray_count(self.rays, self.valid)
+        self.gimbal_tight = GS.tight_for(n, self.gimbal_tight)
 
     def _update_stall(self, geo: torch.Tensor) -> None:
         """`stall_watch.StallWatch.update`, batched, on the true geodesic.
@@ -2249,8 +2276,11 @@ class TankTask:
         terms["progress"] = W_PROGRESS * prog
         self.prev_geo = torch.where(finite, geo, self.prev_geo)
         if S.GIMBAL_ENABLED:
-            # Same geodesic, no second lookup. Feeds gimbal.regime_for.
+            # Same geodesic, no second lookup. Both feed gimbal.regime_for,
+            # and they are refreshed together so the two conditions carry the
+            # same latency against the regime rather than one lagging.
             self._update_stall(geo)
+            self._update_tight()
 
         # -- contact --------------------------------------------------------
         # `hit` is now "entered contact this step", charged once. The pose has

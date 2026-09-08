@@ -2271,9 +2271,10 @@ check("29", "a frame that colours nothing does not erase the run's colour "
 # LOW_CHANNEL_ENABLED and 25.2 pins the safety arc.
 check("29", "the camera's minimum range agrees with box_inspect's",
       abs(_CF.MIN_RANGE_M - _BI29.CodeSpec().min_range_m) < 1e-9,
-      f"{_CF.MIN_RANGE_M} vs {_BI29.CodeSpec().min_range_m}. Both are the "
-      "D455 SPEC figure; measure_near_field.py measures the real one ON THE "
-      "TANK and when that table exists BOTH move")
+      f"{_CF.MIN_RANGE_M} vs {_BI29.CodeSpec().min_range_m}. MEASURED on the "
+      "tank 2026-09-07 by measure_near_field.py, replacing a 0.52 spec figure "
+      "that was out by 37%. They move together or the box mission and the "
+      "colour fusion disagree about what the camera can see")
 _mnf29 = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            "measure_near_field.py")).read()
 _h29 = float(re.search(r"CAMERA_HEIGHT_M\s*=\s*([0-9.]+)", _mnf29).group(1))
@@ -2483,14 +2484,27 @@ check("30G.3", "gimbal MIN_RANGE_M is colour_fusion's",
       f"{_GB.MIN_RANGE_M} against {_CF30.MIN_RANGE_M}")
 check("30G.4", "and NEAR_FIELD_BLIND_M is DERIVED from those two rather than "
       "typed",
-      abs(_GB.NEAR_FIELD_BLIND_M
-          - _math30.sqrt(_GB.MIN_RANGE_M ** 2 - _GB.CAMERA_HEIGHT_M ** 2)) < 1e-12
-      and 0.30 < _GB.NEAR_FIELD_BLIND_M < 0.35,
-      f"{_GB.NEAR_FIELD_BLIND_M:.4f} m. It independently reproduces "
-      "REALSENSE_PLAN 18.3's own table row 'cam 0.40 m -> floor invisible "
-      "within 0.332 m'. NO TILT CHANGES IT - the minimum range is a SLANT "
-      "range - so no sweep can cover the immediate near field and the "
-      "docstring says so rather than implying coverage it cannot deliver")
+      (abs(_GB.NEAR_FIELD_BLIND_M
+           - _math30.sqrt(max(_GB.MIN_RANGE_M ** 2
+                              - _GB.CAMERA_HEIGHT_M ** 2, 0.0))) < 1e-12
+       and _GB.NEAR_FIELD_BLIND_M == 0.0
+       # BOTH SIDES OF THE CLAMP. Asserting only that the live value is 0.0
+       # would pass for any minimum range under the lens height including an
+       # absurd one, and asserting only the formula would have thrown a
+       # ValueError the moment the range went below the height - which is
+       # exactly what it did on 2026-09-07. CLAUDE.md 22.10 defect 5 is the
+       # record of what a one-sided assertion on a constant is worth.
+       and abs(_math30.sqrt(max(0.52 ** 2 - 0.4064 ** 2, 0.0))
+               - 0.3244) < 5e-4
+       and _math30.sqrt(max(0.35 ** 2 - 0.4064 ** 2, 0.0)) == 0.0),
+      f"{_GB.NEAR_FIELD_BLIND_M:.4f} m at the MEASURED 0.35 m minimum range "
+      "(measure_near_field.py, run 2026-09-07). It read 0.3244 m at the 0.52 "
+      "spec figure and reproduced REALSENSE_PLAN 18.3's table row 'cam 0.40 m "
+      "-> floor invisible within 0.332 m'. The disc is GONE because 0.35 is "
+      "below the 0.4064 m lens height, so the near floor is now bounded by "
+      "the bottom of the vertical FOV - which IS a tilt question, against the "
+      "'NO TILT CHANGES IT' that stood here until the bench ran. gimbal.py's "
+      "header carries the table and the reversal")
 
 # THE TILT SIGN, ASSERTED AS A DIRECTION THROUGH THE REAL FUSION. CLAUDE.md
 # 14.1: a unit-circle assertion does not test a FRAME. box_inspect.GimbalSpec
@@ -2959,17 +2973,19 @@ check("30S.11", "and the drive log can say whether the mask was even running",
       "asked' with it off, and they are the same number otherwise - "
       "CLAUDE.md 26, where silence looked exactly like working")
 
-# MIN_RANGE_M IS NOT LOWERED BY THIS WORK, and the reason is written down
-# rather than remembered. The mask removes one of the two reasons the cutoff
-# has to stay; the other needs a bench run that has never happened.
-check("30S.12", "the near-field cutoff is still the D455 SPEC figure, with the "
-      "measurement that would move it named in the code",
-      abs(_CF30.MIN_RANGE_M - 0.52) < 1e-9
-      and "measure_near_field" in _SM.NEAR_FIELD_GATE,
-      f"MIN_RANGE_M {_CF30.MIN_RANGE_M}. measure_near_field.py exists and "
-      "has never been run (CLAUDE.md 27.9 item 3); below the real minimum "
-      "the stereo returns wrong depth rather than none, and wrong depth "
-      "passing an occlusion test is a wrongly coloured room")
+# MIN_RANGE_M HAS NOW BEEN LOWERED, 0.52 -> 0.35 on 2026-09-07, and both
+# conditions this block used to guard were met first: the mask removed one of
+# the two reasons the cutoff had to stay, and the bench removed the other.
+check("30S.12", "the near-field cutoff is the MEASURED value rather than the "
+      "spec, and the gate RECORDS the measurement instead of asking for it",
+      abs(_CF30.MIN_RANGE_M - 0.35) < 1e-9
+      and "measure" in _SM.NEAR_FIELD_GATE.lower()
+      and "never been run" not in _SM.NEAR_FIELD_GATE,
+      f"MIN_RANGE_M {_CF30.MIN_RANGE_M}, measured by measure_near_field.py "
+      "2026-09-07 against the 0.52 spec figure it replaces. THE MASK IS NOW "
+      "LOad-BEARING: body slants run 0.137 to 0.462 m and the old cutoff was "
+      "refusing them by accident, so a `fuse` call with self_body=None now "
+      "feeds the tank's own paint into the occlusion test")
 
 
 # ===========================================================================
@@ -3107,8 +3123,8 @@ check("30B.2", "the camera range window is colour_fusion's own object",
       and _BG.EDGE_MARGIN_PX is _CFx.EDGE_MARGIN_PX,
       f"box_goal {_BG.MIN_RANGE_M}/{_BG.MAX_RANGE_M} against colour_fusion "
       f"{_CFx.MIN_RANGE_M}/{_CFx.MAX_RANGE_M}. `is`, not `==`: the near limit "
-      f"is still the D455 SPEC figure and measure_near_field.py has never been "
-      f"run (CLAUDE.md 27.9 item 3), so when it IS run both must move together")
+      f"MOVED on 2026-09-07 when measure_near_field.py was run, 0.52 -> 0.35, "
+      f"and sharing the object is what carried it here without an edit")
 
 check("30B.3", "and the near limit agrees with box_inspect's CodeSpec",
       abs(_BG.MIN_RANGE_M - _BIx.CodeSpec().min_range_m) < 1e-9,
@@ -4148,11 +4164,21 @@ check("30SC.5", "the floor blind disc is DERIVED, sqrt(min_range^2 - h^2), "
       "and reproduces REALSENSE_PLAN 18.3's independently tabulated 0.332 m "
       "at a 0.40 m camera",
       (abs(_CS30.FLOOR_BLIND_DISC_M
-           - math.sqrt(_CS30.CAM_MIN_RANGE_M ** 2 - _CS30.LENS_HEIGHT_M ** 2))
-       < 1e-12
-       and abs(math.sqrt(_CS30.CAM_MIN_RANGE_M ** 2 - 0.40 ** 2) - 0.332)
-       < 5e-4),
-      f"{_CS30.FLOOR_BLIND_DISC_M:.4f} m at the shipped 0.4064 m lens")
+           - math.sqrt(max(_CS30.CAM_MIN_RANGE_M ** 2
+                           - _CS30.LENS_HEIGHT_M ** 2, 0.0))) < 1e-12
+       and _CS30.FLOOR_BLIND_DISC_M == 0.0
+       # BOTH SIDES OF THE CLAMP, per CLAUDE.md 22.10 defect 5. The old form
+       # reproduced REALSENSE_PLAN 18.3's 0.332 m row from the 0.52 spec and
+       # threw ValueError the moment a measured range below the lens height
+       # arrived, which is what happened on 2026-09-07.
+       and abs(math.sqrt(max(0.52 ** 2 - 0.40 ** 2, 0.0)) - 0.332) < 5e-4
+       and math.sqrt(max(_CS30.CAM_MIN_RANGE_M ** 2
+                         - _CS30.LENS_HEIGHT_M ** 2, 0.0)) == 0.0),
+      f"{_CS30.FLOOR_BLIND_DISC_M:.4f} m at the shipped 0.4064 m lens and the "
+      f"MEASURED {_CS30.CAM_MIN_RANGE_M} m minimum range. The disc is GONE - "
+      "0.35 sits below the lens - so the near floor is bounded by the bottom "
+      "of the vertical FOV, which is a TILT question. This also voids the "
+      "blind-disc half of REALSENSE_PLAN 18.3's case for raising the lens")
 
 check("30SC.6", "the gate's floor-tilt budget and the domain randomisation's "
       "tilt bound are ONE constant, so they cannot drift apart",
@@ -4789,14 +4815,15 @@ check("30C.14", "the lens height and the near limit come from colour_fusion, "
       and CCH.CAM_MIN_RANGE_M == float(CFU.MIN_RANGE_M)
       and CCH.LOW_Z_MAX_M == float(RX1.BAND_Z_MIN)
       and abs(CCH.FLOOR_BLIND_DISC_M
-              - math.sqrt(CCH.CAM_MIN_RANGE_M ** 2
-                          - CCH.LENS_HEIGHT_M ** 2)) < 1e-12,
+              - math.sqrt(max(CCH.CAM_MIN_RANGE_M ** 2
+                              - CCH.LENS_HEIGHT_M ** 2, 0.0))) < 1e-12
+      and CCH.FLOOR_BLIND_DISC_M == 0.0,
       f"lens {CCH.LENS_HEIGHT_M:.4f} m, near limit "
       f"{CCH.CAM_MIN_RANGE_M:.2f} m, floor blind disc DERIVED at "
-      f"{CCH.FLOOR_BLIND_DISC_M:.3f} m. When `measure_near_field.py` is "
-      f"finally run, colour_fusion.MIN_RANGE_M moves and all three follow. "
-      f"REALSENSE_PLAN 18.3 wants the camera at 0.50-0.52 m, and raising it "
-      f"moves base_z_m alone.")
+      f"{CCH.FLOOR_BLIND_DISC_M:.3f} m. `measure_near_field.py` WAS run, "
+      f"2026-09-07, colour_fusion.MIN_RANGE_M moved 0.52 -> 0.35 and all "
+      f"three followed without an edit - which is what sharing the object "
+      f"buys. The disc is zero because the near limit is below the lens.")
 
 # -- 15. it must load on the Jetson -----------------------------------------
 _srcf = inspect.getsource(CCH)
@@ -6077,8 +6104,8 @@ check("30N.1", "the range window is colour_fusion's own object, through "
       and _BG30N.MIN_RANGE_M is _CF30N.MIN_RANGE_M
       and _RS30N.MAX_RANGE_M is _BG30N.MAX_RANGE_M,
       f"{_RS30N.MIN_RANGE_M}/{_RS30N.MAX_RANGE_M}. `is`, not `==`: "
-      f"MIN_RANGE_M 0.52 is the D455 SPEC figure and measure_near_field.py "
-      f"has never been run (CLAUDE.md 27.9 item 3). The whole point of this "
+      f"MIN_RANGE_M is the 0.35 m MEASURED on the tank 2026-09-07, not the "
+      f"0.52 spec it replaced. The whole point of this "
       f"tool is to test that number, so it must be reading the SAME object "
       f"box_goal refuses detections with - a retyped copy would let the tool "
       f"pass a limit the mission then rejects")
@@ -6488,13 +6515,17 @@ _w2_30W = _CN30W.GimbalWorker(_wd2_30W, log=lambda s: None)
 _w2_30W.start()
 _watch30W = _Watch30W(_w2_30W)
 _p30W, _ctl2_30W = _run30W(_watch30W, seconds=0.8)
-check("30W.2", "the 50 Hz loop's WHOLE involvement is one attribute store "
+check("30W.2", "the 50 Hz loop's WHOLE involvement is the two regime stores "
       "and one attribute read",
-      _watch30W.touched == {"set_stalled", "snapshot"}
+      _watch30W.touched == {"set_stalled", "set_tight", "snapshot"}
       and _watch30W.last_stalled is False,
-      f"touched {sorted(_watch30W.touched)}. Neither takes a lock the gimbal "
-      f"thread can be holding and neither goes near the port; anything else "
-      f"here is the control thread reaching into a serial device")
+      f"touched {sorted(_watch30W.touched)}. `set_tight` joined `set_stalled` "
+      f"on 2026-09-07 when the regime gained its second condition; it is the "
+      f"same shape - one bool, no lock the gimbal thread can be holding, and "
+      f"nowhere near the port. The set is pinned EXACTLY rather than as a "
+      f"subset, so a fourth method appearing here is a failure and not a "
+      f"silent widening: anything else is the control thread reaching into a "
+      f"serial device")
 
 # -- 30W.3  the regime follows the stall signal, BOTH directions -----------
 _wd3_30W = _Wedged30W(block_s=5.0)
@@ -6693,7 +6724,12 @@ check("30W.12", "the gimbal worker is handed a driver, a ring, a clock and a "
       f"{_params30W}. REALSENSE_PLAN section 0 and CLAUDE.md 13.4: it is a "
       f"sensor pointing device. It writes an angle ring the colour path reads "
       f"and a dict the log reads, and there is no actuator, policy or planner "
-      f"in reach - the same boundary check 29 makes for colour_fusion")
+      f"in reach - the same boundary check 29 makes for colour_fusion. NOTE "
+      f"this greps the worker's SOURCE TEXT, so a docstring naming one of "
+      f"those types trips it too. That is deliberately blunt: the cost is "
+      f"rewording a comment, and the thing it is guarding is the boundary "
+      f"REALSENSE_PLAN section 0 puts between a sensor pointer and anything "
+      f"that can move the tank")
 
 # -- 30W.13  and the log can say what it was doing -------------------------
 _snap30W = _CN30W.GimbalWorker(_Wedged30W()).snapshot()
@@ -6754,6 +6790,160 @@ check("30W.14", "the angle ring holds what the servo REPORTED while the "
       f"not an angle - and `track` not closing is what names a board that "
       f"has stopped obeying, which is the check `set_target(confirm=True)` "
       f"makes for a discrete move, run continuously instead")
+
+# ===========================================================================
+# 30A  THE SECOND REGIME CONDITION - driving in clutter (2026-09-07)
+# ===========================================================================
+#
+# Pranav asked for "a mode where both the intel cam and the lidar work
+# together to drive the tank ... for driving on high alert where the tank will
+# have to avoid a lot of obstacles and get through tight areas". It is NOT a
+# third SweepRegime - see `gimbal.SweepRegime` for the three reasons, the
+# binding one being that `obs_block` deliberately keeps the regime out of the
+# observation, so a policy could not tell a third member from SCAN.
+# ---------------------------------------------------------------------------
+import math as _m30A
+import numpy as _np30A
+import torch as _t30A
+
+import gimbal as _G30A
+import sensor_fan as _F30A
+from sim import gimbal_sim as _GS30A
+import camera_channel as _CC30A
+import ray_extractor_v2 as _RX30A
+from sim import tank_spec_sim as _S30A
+
+head("30A  THE TIGHT CONDITION - the regime's second input")
+
+check("30A.1", "regime_for is SCAN on EITHER condition and CRUISE only when "
+      "neither holds",
+      (_G30A.regime_for(False, False) is _G30A.SweepRegime.CRUISE
+       and _G30A.regime_for(False, True) is _G30A.SweepRegime.SCAN
+       and _G30A.regime_for(True, False) is _G30A.SweepRegime.SCAN
+       and _G30A.regime_for(True, True) is _G30A.SweepRegime.SCAN
+       # and the OLD one-argument call is byte-identical, so every caller not
+       # yet taught the second condition keeps its behaviour exactly
+       and _G30A.regime_for(False) is _G30A.SweepRegime.CRUISE
+       and _G30A.regime_for(True) is _G30A.SweepRegime.SCAN),
+      "all four rows of the truth table plus the one-argument form, which "
+      "defaults tight=False so an untaught caller cannot silently flip a "
+      "regime the simulator is not flipping")
+
+# THE THRESHOLD IS TESTED AGAINST THE REASON FOR IT, not against itself. A
+# check that `ALERT_CLOSE_M == 0.60` is a grep in python clothing (CLAUDE.md
+# 22.10 defect 5); this marches the real fan against the real geometries and
+# asserts the DISCRIMINATION the constant exists to make.
+def _rays30A(range_fn):
+    ang = [_m30A.degrees(a) for a in _F30A.all_angles_rad()]
+    r = _np30A.array([min(range_fn(a), _RX30A.RAY_MAX) for a in ang],
+                     dtype=_np30A.float32)
+    return r / _RX30A.RAY_MAX, _np30A.ones(len(ang), dtype=_np30A.float32)
+
+def _corridor30A(half_w):
+    def f(a):
+        s = abs(_m30A.sin(_m30A.radians(a)))
+        return half_w / s if s > 1e-6 else 1e3
+    return f
+
+_n_corr30A = _G30A.close_ray_count(*_rays30A(_corridor30A(1.22)))
+_n_wall30A = _G30A.close_ray_count(*_rays30A(
+    lambda a: (0.50 / _m30A.sin(_m30A.radians(a))
+               if _m30A.sin(_m30A.radians(a)) > 1e-6 else 1e3)))
+_n_09_30A = _G30A.close_ray_count(*_rays30A(_corridor30A(0.45)))
+_n_07_30A = _G30A.close_ray_count(*_rays30A(_corridor30A(0.35)))
+check("30A.2", "the threshold DISCRIMINATES: threading a doorway trips it, "
+      "driving past a wall does not, and an ordinary room never does",
+      (_n_corr30A < _G30A.ALERT_ON_RAYS
+       and _n_wall30A < _G30A.ALERT_ON_RAYS
+       and _n_09_30A >= _G30A.ALERT_ON_RAYS
+       and _n_07_30A >= _G30A.ALERT_ON_RAYS
+       # and the OFF threshold sits below the ON one, or there is no latch
+       and _G30A.ALERT_OFF_RAYS < _G30A.ALERT_ON_RAYS),
+      f"rays under {_G30A.ALERT_CLOSE_M} m, of {len(_F30A.all_angles_rad())}: "
+      f"the real 2.44 m corridor {_n_corr30A}, one wall at 0.50 m "
+      f"{_n_wall30A}, a 0.9 m doorway {_n_09_30A}, a 0.7 m doorway "
+      f"{_n_07_30A}, against ON {_G30A.ALERT_ON_RAYS} / OFF "
+      f"{_G30A.ALERT_OFF_RAYS}. This marches the REAL sensor_fan angles "
+      f"against each geometry rather than asserting the constant equals "
+      f"itself")
+
+check("30A.3", "the latch holds in BOTH directions, so a count sitting on the "
+      "threshold cannot chatter the gimbal between two trajectories",
+      (_G30A.tight_for(_G30A.ALERT_ON_RAYS, False) is True
+       and _G30A.tight_for(_G30A.ALERT_ON_RAYS - 1, False) is False
+       and _G30A.tight_for(_G30A.ALERT_OFF_RAYS + 1, True) is True
+       and _G30A.tight_for(_G30A.ALERT_OFF_RAYS, True) is False
+       # the whole point of the gap: a count between the two thresholds keeps
+       # whatever state it was in, in both directions
+       and _G30A.tight_for(_G30A.ALERT_OFF_RAYS + 1, False) is False
+       and _G30A.tight_for(_G30A.ALERT_ON_RAYS - 1, True) is True),
+      f"ON at {_G30A.ALERT_ON_RAYS}, OFF at {_G30A.ALERT_OFF_RAYS}, and a "
+      f"count between them holds its state either way")
+
+check("30A.4", "an INVALID ray is never close, so a cold start in an empty "
+      "room does not boot into SCAN",
+      (_G30A.close_ray_count(_np30A.zeros(8), _np30A.zeros(8)) == 0
+       and _G30A.close_ray_count(_np30A.zeros(8), _np30A.ones(8)) == 8),
+      "every episode starts with an empty map since COLD_START_FRAC went to "
+      "1.0 (CLAUDE.md 14.3), so counting unswept bearings as close would put "
+      "the wrong regime on the first seconds of every episode in training and "
+      "every boot on the robot")
+
+_rs30A = _t30A.rand(16, len(_F30A.all_angles_rad()))
+_vs30A = (_t30A.rand(16, len(_F30A.all_angles_rad())) > 0.3).float()
+_nb30A = _GS30A.close_ray_count(_rs30A, _vs30A)
+_ns30A = [_G30A.close_ray_count(_rs30A[i].numpy(), _vs30A[i].numpy())
+          for i in range(16)]
+_wt30A = _t30A.rand(16) > 0.5
+check("30A.5", "the BATCHED port counts and latches identically to the scalar "
+      "one, row for row",
+      (_nb30A.tolist() == _ns30A
+       and _GS30A.tight_for(_nb30A, _wt30A).tolist()
+       == [_G30A.tight_for(_ns30A[i], bool(_wt30A[i])) for i in range(16)]),
+      f"16 random rows agree on the count and on the latch. The simulator "
+      f"runs the batched one at 4096 envs and the robot runs the scalar one, "
+      f"and a reimplementation that drifts is section 22 with a new sensor")
+
+check("30A.6", "the two mirrors the SCAN tilt is derived from are the numbers "
+      "they mirror",
+      (abs(_G30A.LOW_CLASS_TOP_M - float(_RX30A.BAND_Z_MIN)) < 1e-12
+       and abs(_G30A.CAM_RAY_MAX_M - float(_CC30A.CAM_RAY_MAX_M)) < 1e-12
+       and abs(_G30A.ALERT_CLOSE_NORM
+               - _G30A.ALERT_CLOSE_M / float(_RX30A.RAY_MAX)) < 1e-12
+       # and RAY_MAX really is the divisor BOTH observations use, or the
+       # normalised threshold means two different distances on the two sides
+       and abs(float(_RX30A.RAY_MAX) - float(_S30A.RAY_MAX_M)) < 1e-12),
+      f"LOW_CLASS_TOP_M {_G30A.LOW_CLASS_TOP_M} against BAND_Z_MIN "
+      f"{_RX30A.BAND_Z_MIN}, CAM_RAY_MAX_M {_G30A.CAM_RAY_MAX_M} against "
+      f"camera_channel's {_CC30A.CAM_RAY_MAX_M}, and the normalised threshold "
+      f"against ray_extractor_v2.RAY_MAX {_RX30A.RAY_MAX}, which is also "
+      f"tank_spec_sim.RAY_MAX_M {_S30A.RAY_MAX_M} - the divisor the "
+      f"observation itself uses, so the number compared is the number the "
+      f"policy reads. gimbal.py must load on the Jetson with numpy alone so "
+      f"it cannot import any of the three")
+
+_want30A = min(_G30A._TILT_CLASS_HORIZON_DEG, _G30A.GimbalLimits().tilt_max_deg)
+_near30A = _G30A.CAMERA_HEIGHT_M / _m30A.tan(_m30A.radians(
+    _G30A.SCAN_TILT_DOWN_DEG + _G30A.DEPTH_VFOV_HALF_DEG))
+check("30A.7", "the SCAN tilt is DERIVED from the two requirements rather "
+      "than typed, and whatever limits are in force still bound it",
+      (abs(_G30A.SCAN_TILT_DOWN_DEG - _want30A) < 1e-9
+       # It is built at IMPORT from the dataclass defaults, so a calibration
+       # that NARROWS the tilt range afterwards can leave it outside - and
+       # that is fine, because `sweep_angles` returns `clamp(pan, tilt)` and
+       # the clamp is what enforces the limits in force. Asserting
+       # SCAN_TILT <= TILT_MAX_DEG directly would fail the moment a bench
+       # file narrowed the range, which is the supported case.
+       and _G30A.clamp(0.0, _G30A.SCAN_TILT_DOWN_DEG)[1]
+       <= _G30A.TILT_MAX_DEG + 1e-9
+       and _G30A.sweep_angles(0.0, _G30A.SweepRegime.SCAN)[1]
+       <= _G30A.TILT_MAX_DEG + 1e-9),
+      f"{_G30A.SCAN_TILT_DOWN_DEG:.2f} deg down = min(class horizon "
+      f"{_G30A._TILT_CLASS_HORIZON_DEG:.2f}, tilt max "
+      f"{_G30A.GimbalLimits().tilt_max_deg:.1f}), putting the frame's bottom "
+      f"edge {_near30A:.3f} m from the lens. It read a typed 20.0 until "
+      f"2026-09-07, argued from a 0.324 m floor blind disc that "
+      f"measure_near_field.py has since measured out of existence")
 
 if FAILED:
     print(f"FAILED: {len(FAILED)} of {N} checks")

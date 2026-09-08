@@ -57,23 +57,50 @@ Four of this project's ten silent killers were frame or sign errors
 > `colour_fusion.camera_to_odom` really lowers the look vector - and never
 > merely that a number is in range.
 
--- THE NEAR FIELD IS A MECHANICAL LIMIT AND NO SWEEP CAN FIX IT -----------
+-- THE NEAR FIELD IS A TILT QUESTION NOW, AND IT WAS NOT BEFORE -----------
 
-Stated here rather than buried, because a sweep that implies coverage it
-cannot deliver is worse than one that admits the hole.
+REWRITTEN 2026-09-07 on a measurement. What stood here said "NO TILT ANGLE
+CHANGES THAT" and it was correct when written. It is false now, and the
+reversal is more useful than either statement, so both are kept.
 
-The lens sits at 0.4064 m (`CAMERA_HEIGHT_M`) and the D455's minimum depth is
-about 0.52 m (`MIN_RANGE_M`), so the floor is invisible inside a disc of
-radius `sqrt(0.52^2 - 0.4064^2) = 0.324 m` around the camera. NO TILT ANGLE
-CHANGES THAT: it is a slant range, so pointing further down only moves the
-blind disc's contents, never its radius. It independently reproduces
-REALSENSE_PLAN 18.3's own table row, "cam 0.40 m -> floor invisible within
-0.332 m", from a different arithmetic.
+THE OLD ARGUMENT, which was sound. The lens sits at 0.4064 m
+(`CAMERA_HEIGHT_M`) and the minimum depth was BELIEVED to be 0.52 m, so the
+floor was invisible inside a disc of radius sqrt(0.52^2 - 0.4064^2) = 0.324 m.
+A minimum range is a SLANT range, so pointing further down moves that disc's
+contents and never its radius: no sweep can reach inside it, and the fix was
+mechanical. REALSENSE_PLAN 18.3 named it - raise the lens to 0.52 m and the
+disc vanishes.
 
-The fix is mechanical and REALSENSE_PLAN 18.3 already names it: raising the
-lens to 0.52 m removes the blind disc entirely. Until someone raises it, the
-immediate near field belongs to the LiDAR and to memory, and the sweep below
-does not pretend otherwise.
+WHAT CHANGED. `measure_near_field.py` was finally run and the minimum depth is
+0.35 m, not 0.52 (the table is beside `colour_fusion.MIN_RANGE_M`). 0.35 is
+BELOW the lens height, so the disc does not shrink, it CEASES TO EXIST: the
+floor directly under the lens is 0.4064 m away, already outside the minimum
+range. `NEAR_FIELD_BLIND_M` computes 0.0 and its `max(0, ...)` is now load
+bearing rather than defensive.
+
+SO THE NEAR FLOOR IS BOUNDED BY THE FRAME, NOT BY THE SENSOR, and tilt moves
+the frame. The bottom edge sits `tilt + DEPTH_VFOV_HALF_DEG` below horizontal
+and meets the floor at `CAMERA_HEIGHT_M / tan(that)`. TRUE tilt, not
+commanded - see `colour_fusion.CameraMount.tilt_zero_deg`:
+
+    true tilt below horizontal    bottom edge    floor reached
+             20 deg                 49 deg          0.353 m
+             25 deg                 54 deg          0.295 m
+             30 deg                 59 deg          0.244 m
+             36 deg                 65 deg          0.189 m   firmware clamp
+
+TWO COSTS BOUND HOW MUCH OF THAT IS WORTH TAKING. Tilting down spends the
+horizon: past about 29 degrees the TOP of the frame dips below level and the
+camera stops seeing any floor beyond a finite range. And the tank fills the
+picture - `self_mask`'s measured table is 8.42% of the frame at 0 degrees of
+tilt, 35.58% at 30 and 51.48% at 45.
+
+AHEAD, NONE OF THIS APPLIES. The LiDAR mast blocks the forward floor to about
+0.77 m (`self_mask`, proven with a mask on/off control: a 33 mm object at
+0.75 m reads 3.00 m with the mask on and 0.60 m with it off). A fixed occluder
+at a fixed elevation is not something a tilt angle reaches around. The near
+floor is a REAR-FACING capability on this robot, which is exactly why
+`SWEEP_TILT_FRONT_DEG` is shallow and `SWEEP_TILT_REAR_DEG` is not.
 
 -- EVERY LIMIT HERE IS A PLACEHOLDER AND SAYS SO --------------------------
 
@@ -130,18 +157,41 @@ POLICY_DT_S = 0.08
 # verify_fixlists 30 so it cannot be raised in one file only.
 CAMERA_HEIGHT_M = 0.4064
 
-# MIRROR of colour_fusion.MIN_RANGE_M. The D455's minimum depth, 0.52 m, is
-# the SPEC figure and a spec sheet is not a measurement:
-# `measure_near_field.py` measures it ON THE TANK and has still not been run
-# (CLAUDE.md 27.9 item 3). When that table exists, BOTH move.
-MIN_RANGE_M = 0.52
+# MIRROR of colour_fusion.MIN_RANGE_M. MEASURED on the tank 2026-09-07 by
+# `measure_near_field.py`, which CLAUDE.md 27.9 item 3 had open since
+# 2026-09-04. The table and the reasoning for 0.35 over the 0.330 hard floor
+# are in colour_fusion; verify_fixlists 30 pins the pair equal.
+MIN_RANGE_M = 0.35
 
-# DERIVED, and it is the honest statement of what the camera cannot see.
-# The minimum range is a SLANT range, so the floor is blind inside a disc of
-# this radius about the lens whatever the tilt is. 0.3244 m at the current
-# height. `max(0, ...)` because at a lens height above MIN_RANGE_M the disc
-# vanishes, which is exactly REALSENSE_PLAN 18.3's argument for 0.52 m.
+# DERIVED, and since 2026-09-07 it is ZERO. The minimum range is a SLANT
+# range, so the floor would be blind inside a disc of this radius about the
+# lens whatever the tilt is - but the MEASURED 0.35 m sits BELOW the 0.4064 m
+# lens height, so there is no such disc at all. The `max(0, ...)` is what
+# carries that and is now load bearing.
+#
+# IT READ 0.3244 m UNTIL THE BENCH RAN, and two things were derived against
+# that number and are now wrong in their REASONING even where their VALUE has
+# not moved yet:
+#
+#   SCAN_TILT_DOWN_DEG      argues 20 degrees is enough because it reaches
+#                           "within 3 cm of the closest floor the camera can
+#                           see at all". There is no such floor now, so the
+#                           argument is void and the constant is unfinished.
+#   REALSENSE_PLAN 18.3     the case for raising the lens to 0.52 m. The
+#                           blind-disc half of it is void. The rear-view half
+#                           is separate physics and stands.
 NEAR_FIELD_BLIND_M = math.sqrt(max(0.0, MIN_RANGE_M ** 2 - CAMERA_HEIGHT_M ** 2))
+
+# MIRROR of ray_extractor_v2.BAND_Z_MIN, which `camera_channel` re-exports as
+# LOW_Z_MAX_M: the TOP of the class the camera channel reports. Above it the
+# LiDAR's own sensing band already sees the obstacle and the main fan keeps
+# meaning what it always meant. This file must load on the Jetson with numpy
+# alone so it cannot import either; verify_fixlists 30G pins the pair.
+LOW_CLASS_TOP_M = 0.07
+
+# MIRROR of camera_channel.CAM_RAY_MAX_M, itself sensor_fan's RAY_MAX: how far
+# the camera channel reports at all. Pinned the same way.
+CAM_RAY_MAX_M = 3.0
 
 # The D455's DEPTH vertical field of view, 58 degrees, so 29 degrees either
 # side of the centre ray. The depth FOV is the one that matters here and it is
@@ -185,10 +235,20 @@ class GimbalLimits:
     # range of about -25 to +65 degrees covers floor to 1.5 m at the standoff
     # distances this mission uses". Negated once, here:
     #     down-positive min = -(up-positive max) = -65   (looking UP)
-    #     down-positive max = -(up-positive min) = +25   (looking DOWN)
+    #     down-positive max = -(up-positive min) = +30   (looking DOWN)
     # verify_fixlists 30 pins that negation, so the two files cannot drift.
+    #
+    # THE DOWN LIMIT WAS +25 UNTIL 2026-09-07 and that was a MISSION figure,
+    # not a mechanical stop: REALSENSE_PLAN 11.1's table asks for "-25 to +65"
+    # because that covers floor to 1.5 m at the box mission's standoffs. The
+    # FIRMWARE allows +30 down (`gimbal_driver.FW_TILT_UP_MIN_DEG` -30 through
+    # the tilt sign), so 25 was leaving 5 degrees of real near field on the
+    # table for no reason once `measure_near_field.py` showed the near floor
+    # is a tilt question at all. 25 -> 30 moves the frame's bottom edge from
+    # 0.230 m to 0.185 m of the lens. Past 30 is a FIRMWARE clamp and no
+    # constant here reaches it.
     tilt_min_deg: float = -65.0
-    tilt_max_deg: float = +25.0
+    tilt_max_deg: float = +30.0
 
     # RATES. The ST3215-class serial bus servo's spec sheet is about 0.222 s
     # per 60 degrees at 12 V unloaded, which is 270 deg/s. A camera on the end
@@ -240,12 +300,46 @@ class SweepRegime(IntEnum):
               be coloured at all, or only frames captured while it is parked".
               A frame taken mid-slew may be worth nothing.
 
-      SCAN    the tank is boxed in and needs a way out. This is the case
-              `stall_watch.py` already detects (CLAUDE.md 20.22, and 23.3
-              where it fired on hardware and the escape worked). Here COVERAGE
-              COMPLETENESS BEATS DWELL BIAS: a wedged tank needs to know about
-              all of its surroundings, not the statistically best-lit part of
-              them.
+      SCAN    the tank needs to know about EVERYTHING around it, quickly.
+              Here COVERAGE COMPLETENESS BEATS DWELL BIAS: the statistically
+              best-lit part of the surroundings is not the useful part when
+              anything might be the thing that matters.
+
+              TWO CONDITIONS PRODUCE IT, added 2026-09-07:
+
+                wedged  `stall_watch.py` already detects it (CLAUDE.md 20.22,
+                        and 23.3 where it fired on hardware and the escape
+                        worked).
+                tight   driving through clutter or a gap the tank has to
+                        thread. Pranav, 2026-09-07: *"i want a mode where both
+                        the intel cam and the lidar work together to drive the
+                        tank. this mode is for driving on high alert where the
+                        tank will have to avoid a lot of obstacles and get
+                        through tight areas."*
+
+              THERE IS NO THIRD REGIME FOR THE SECOND CONDITION, and that is a
+              decision with three reasons behind it rather than a shortcut:
+
+                - the trajectory asked for was "full fast traverse at a deep
+                  constant tilt", which IS `_scan_waypoints`. Nothing about
+                  its shape differs.
+                - the only thing that could differ is the TILT, and the two
+                  requirements land within a degree of each other at these
+                  limits - inside the 0.98 deg of measured backlash. Wedged
+                  wants the deepest reachable; driving wants the deepest at
+                  which the top of the camera channel's class is still in
+                  frame at the channel's own reporting horizon, which is
+                  `_TILT_CLASS_HORIZON_DEG` below. See `SCAN_TILT_DOWN_DEG`.
+                - `obs_block` deliberately does NOT put the regime in the
+                  observation, so a policy could not tell two regimes apart
+                  even if they existed. A member the policy cannot see, whose
+                  trajectory is byte-identical, is machinery with no effect.
+
+              WHAT WOULD SPLIT THEM: a measured tilt limit past
+              `_TILT_CLASS_HORIZON_DEG`. Then the two requirements stop
+              coinciding, ALERT takes the shallower of the two and this
+              becomes a real third member. The derivation is already written
+              down so that day is an edit and not a rediscovery.
 
     THE REGIME IS PASSED IN, and that is the part that matters. If the robot
     switched to SCAN on a stall and the simulator never did, the policy would
@@ -262,15 +356,123 @@ class SweepRegime(IntEnum):
     SCAN = 1
 
 
-def regime_for(stalled: bool) -> SweepRegime:
-    """The ONE mapping from "is the tank wedged" to which sweep to run.
+def regime_for(stalled: bool, tight: bool = False) -> SweepRegime:
+    """The ONE mapping from the tank's situation to which sweep to run.
 
-    One line, and it is a function rather than an `if` at each call site for
-    the same reason `sensor_fan` owns the ray angles: two call sites deriving
-    the same thing is two places for them to stop agreeing. `stall_watch.py`
-    owns the detection; this owns nothing but the mapping.
+    A function rather than an `if` at each call site for the same reason
+    `sensor_fan` owns the ray angles: two call sites deriving the same thing
+    is two places for them to stop agreeing. `stall_watch.py` owns the wedge
+    detection and `tight_for` owns the clutter detection; this owns nothing
+    but the mapping.
+
+    `tight` DEFAULTS TO FALSE so every existing caller keeps its behaviour
+    byte for byte until it is taught the second condition. That matters more
+    than it looks: a caller that silently started passing None would flip a
+    regime the simulator was not flipping, which is the divergence this whole
+    file exists to prevent.
+
+    THE WEDGE WINS WHEN BOTH ARE TRUE. They map to the same regime today so
+    the precedence is unobservable, and it is written explicitly anyway,
+    because when the two regimes do split (see `SweepRegime`) a tank that is
+    BOTH wedged and in clutter is wedged first - that is the condition with an
+    escape manoeuvre attached to it.
     """
-    return SweepRegime.SCAN if stalled else SweepRegime.CRUISE
+    if stalled:
+        return SweepRegime.SCAN
+    return SweepRegime.SCAN if tight else SweepRegime.CRUISE
+
+
+# -- the second condition, and its threshold is MEASURED off the fan --------
+#
+# A fan ray reading under this counts as CLOSE. 0.60 m is not a guess: it is
+# the value that separates the geometries this robot actually meets, counted
+# by marching `sensor_fan.all_angles_rad()` against each one. Rays under the
+# threshold, out of 63:
+#
+#     the real 2.44 m corridor (CLAUDE.md 25.1)     0
+#     a 1.2 m corridor                              0
+#     driving past one wall at 0.50 m               9
+#     a 0.9 m doorway (curriculum level 1-3)       24
+#     a 0.7 m doorway (curriculum level 4)         34
+#
+# That is the discrimination the mode is for: threading a doorway trips it,
+# driving alongside a wall does not, and an ordinary room never does.
+ALERT_CLOSE_M = 0.60
+
+# ON at 16 and OFF at 8, which is where the table above says to put them: 16
+# sits between "one wall at 0.50 m" (9) and "a 0.9 m doorway" (24), so passing
+# a wall cannot trip it and threading a gap must.
+#
+# TWO THRESHOLDS, NOT ONE, and the gap is the whole point. A single threshold
+# chatters when the count sits on it, and a gimbal that flips between a dwell
+# sweep and a fast traverse every few hundred milliseconds tracks NEITHER
+# trajectory - it spends its life slewing between two targets and dwells
+# nowhere. Worse for the policy, the sim and the robot would have to agree
+# about which side of the threshold a marginal count fell on, and they will
+# not, which is a section 22 divergence hiding in a rounding difference.
+ALERT_ON_RAYS = 16
+ALERT_OFF_RAYS = 8
+
+# The threshold as the OBSERVATION carries it. The fan block is stored divided
+# by `sensor_fan.RAY_MAX` and clipped to [0, 1], and `CAM_RAY_MAX_M` above IS
+# that same RAY_MAX - `camera_channel` takes its horizon from it precisely so
+# the main fan and the camera channel share one scale. Counting in normalised
+# units rather than de-normalising means the number compared is the number the
+# policy reads, byte for byte, on both sides.
+ALERT_CLOSE_NORM = ALERT_CLOSE_M / CAM_RAY_MAX_M
+
+
+def close_ray_count(rays_norm, valid) -> int:
+    """How many rays read closer than `ALERT_CLOSE_M`, from the OBSERVATION.
+
+    `rays_norm` is the fan block as the observation carries it - metres over
+    `RAY_MAX`, clipped to [0, 1] - and `valid` is its validity block. Both are
+    the whole N_ALL fan, front and rear: a tight place is tight behind you as
+    well, and the rear sectors are the half a reversing escape depends on.
+
+    INVALID RAYS DO NOT COUNT, and that is the one judgement in here. An
+    unswept bearing has no range to be close, and letting it count would put
+    the sweep into SCAN on a cold start in an empty room - every episode
+    begins that way since `COLD_START_FRAC` went to 1.0 (CLAUDE.md 14.3), so
+    the regime would be wrong for the first seconds of every single episode
+    in training and every boot on the robot.
+
+    It lives here rather than at the two call sites because the sim and the
+    robot must count the SAME thing: `sim/gimbal_sim.close_ray_count` is the
+    batched port and verify_fixlists pins the two against each other, exactly
+    as it does for `sweep_angles`.
+    """
+    r = np.asarray(rays_norm, dtype=np.float64).reshape(-1)
+    v = np.asarray(valid, dtype=np.float64).reshape(-1) > 0.5
+    if r.shape != v.shape:
+        raise ValueError(f"rays {r.shape} and valid {v.shape} must match")
+    return int(((r < ALERT_CLOSE_NORM) & v).sum())
+
+
+def tight_for(n_close: int, was_tight: bool = False) -> bool:
+    """Is the tank in clutter tight enough to want full coverage, latched.
+
+    PURE, and the latch state is passed IN rather than kept here, for the same
+    reason `regime_for` takes `stalled` rather than reading a stall watcher:
+    the simulator runs 4096 of these at once and the robot runs one, and a
+    module-level bool would be shared by all of them in the sim and would make
+    the two sides disagree on the first marginal count.
+
+    `n_close` is how many rays of the fan read under `ALERT_CLOSE_M`. The
+    CALLER counts them, because the caller is the side that owns the fan -
+    `sim/tank_task` has it as a tensor and `control_node_v3` has it as the
+    observation it just built, and neither should have to hand this module a
+    ray array to get one bool back.
+
+    COUNT THEM OFF THE OBSERVATION, not off privileged state. The observation
+    is the one thing `test_runtime_v3` pins between the simulator and the
+    deployment twin to 1e-6, so a condition derived from it cannot drift the
+    way one derived from two separate internal representations can.
+    """
+    n = int(n_close)
+    if was_tight:
+        return n > ALERT_OFF_RAYS
+    return n >= ALERT_ON_RAYS
 
 
 # ==========================================================================
@@ -347,18 +549,39 @@ SCAN_FAST_FRAC = 0.90
 SWEEP_TILT_FRONT_DEG = 5.0
 SWEEP_TILT_REAR_DEG = 20.0
 
-# TILT DURING SCAN is CONSTANT, and 20 degrees down is derived rather than
-# copied. A wedged tank's obstacles are close, so the frame should reach as
-# near the body as the camera physically can. At CAMERA_HEIGHT_M with a
-# +-29 degree depth half-FOV, a centre tilt of 20 degrees down puts the
-# frame's bottom edge at 49 degrees down, which lands on the floor at
-#     0.4064 / tan(49 deg) = 0.353 m
-# against the 0.324 m NEAR_FIELD_BLIND_M the minimum range imposes. So the
-# frame reaches within 3 cm of the closest floor the camera can see at all,
-# and tilting further down would only push the far edge up while buying
-# nothing at the near end. The top edge sits 9 degrees ABOVE horizontal, so a
-# standing obstacle is still in frame.
-SCAN_TILT_DOWN_DEG = 20.0
+# TILT DURING SCAN is CONSTANT, and it is DERIVED. It read a typed 20.0 until
+# 2026-09-07, argued from reaching "within 3 cm of the closest floor the
+# camera can see at all" - the 0.324 m `NEAR_FIELD_BLIND_M`. That disc is now
+# ZERO (`measure_near_field.py` measured the minimum range at 0.35 m, below
+# the lens), so the argument is void: there is no closest floor to reach, and
+# tilting further down buys near field all the way to the stop.
+#
+# TWO REQUIREMENTS BOUND IT, and it is the smaller of them:
+#
+#   the deepest the gimbal can go        `tilt_max_deg`, +30 at the firmware
+#   the deepest at which the TOP of the  `_TILT_CLASS_HORIZON_DEG`. Below this
+#   camera channel's class is still in   the far edge of the frame climbs
+#   frame at the channel's own horizon   inside the 3.0 m the channel reports,
+#                                        so the sweep would be throwing away
+#                                        range the channel was going to use.
+#
+# The second is 35.5 degrees, so at today's limits the FIRST binds and this is
+# 30.0. They are within a degree of each other, which is inside the measured
+# 0.98 degrees of backlash - and that is precisely why the driving-in-clutter
+# case does not get a regime of its own (see `SweepRegime`). A measured stop
+# past 35.5 separates them.
+#
+# ANGLES HERE ARE TRUE ANGLES. The servo zero offset lives in
+# `colour_fusion.CameraMount.tilt_zero_deg` and the driver applies it, so
+# commanded equals true by the time it reaches this file. That slot is 0.0 and
+# UNCALIBRATED today, and a bench reading of about 6 degrees nose-down is
+# outstanding; until it is written there, every angle in this file is short by
+# whatever it turns out to be.
+_TILT_CLASS_HORIZON_DEG = (
+    math.degrees(math.atan((CAMERA_HEIGHT_M - LOW_CLASS_TOP_M) / CAM_RAY_MAX_M))
+    + DEPTH_VFOV_HALF_DEG)
+SCAN_TILT_DOWN_DEG = min(_TILT_CLASS_HORIZON_DEG,
+                         GimbalLimits().tilt_max_deg)
 
 
 # ==========================================================================
@@ -931,6 +1154,9 @@ __all__ = [
     "FRONT_BAND_DEG", "FLANK_BAND_DEG", "QUARTER_BAND_DEG",
     "SWEEP_FAST_FRAC", "SWEEP_DWELL_RATIO", "SCAN_FAST_FRAC",
     "SWEEP_TILT_FRONT_DEG", "SWEEP_TILT_REAR_DEG", "SCAN_TILT_DOWN_DEG",
+    "LOW_CLASS_TOP_M", "CAM_RAY_MAX_M",
+    "ALERT_CLOSE_M", "ALERT_ON_RAYS", "ALERT_OFF_RAYS", "ALERT_CLOSE_NORM",
+    "tight_for", "close_ray_count",
     "clamp", "sweep_angles", "step_towards", "action_to_target", "obs_block",
     "regime_for", "sweep_period_s", "coverage_time_s",
     "load_calibration", "limits", "limits_source", "CALIB_PATH",

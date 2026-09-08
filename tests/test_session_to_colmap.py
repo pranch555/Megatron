@@ -1481,12 +1481,20 @@ def test_scale_check():
         # Points strung along the same line the cameras travel, so many of
         # them are inside MIN_RANGE_M of SOME camera while being a normal
         # 1.0 m from the one that saw them.
-        # y = 0.35 puts the points closer to the TRACK than MIN_RANGE_M
-        # while each one is still a perfectly ordinary distance from the pose
-        # that saw it - which is exactly the real geometry: you drive past a
-        # wall you photographed from further back.
+        # The lateral offset is DERIVED from SANITY_MIN_M, not typed. It was
+        # the literal 0.35, chosen when MIN_RANGE_M was 0.52 - and on
+        # 2026-09-07 measure_near_field.py moved MIN_RANGE_M to exactly 0.35,
+        # so `near_some` fell to 0, the fixture stopped exercising the case
+        # and this check failed reading like a regression in check_scale. It
+        # was a constant caught up with a literal.
+        #
+        # The offset has to be INSIDE SANITY_MIN_M for the case to exist at
+        # all, while each point stays an ordinary distance from the pose that
+        # saw it - which is the real geometry: you drive past a wall you
+        # photographed from further back.
+        _lat = 0.6 * S2C.SANITY_MIN_M
         walk = np.stack([np.linspace(0.0, 2.2, 400),
-                         np.full(400, 0.35), np.zeros(400)], axis=1)
+                         np.full(400, _lat), np.zeros(400)], axis=1)
         rep = S2C.check_scale(moved, walk)
         near_some = sum(
             1 for p in walk
