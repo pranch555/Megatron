@@ -154,6 +154,17 @@ def replay(name):
     path = os.path.join(HERE, "logs", name)
     if not os.path.exists(path):
         return None
+    # A CLONE HAS THE FILE AND NOT THE CONTENT. logs/*.jsonl go through git
+    # LFS, and the Colab notebook clones with GIT_LFS_SKIP_SMUDGE=1 on
+    # purpose - these logs are 1.3 GB and a training run does not need them.
+    # So `exists` is True and the file is a 128-byte pointer, which reaches
+    # json.loads as `version https://git-lfs.github.com/spec/v1` and raises.
+    # Found 2026-09-08 when a fresh Colab clone failed this suite and gated
+    # the whole training run shut. Absent and un-fetched are the same
+    # question to this test, so they take the same answer: SKIP.
+    with open(path, "rb") as _f:
+        if _f.read(42).startswith(b"version https://git-lfs.github.com/spec"):
+            return None
     wa, fires = StallWatch(), []
     for ln in open(path):
         d = json.loads(ln)

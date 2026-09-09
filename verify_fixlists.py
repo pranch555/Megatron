@@ -36,6 +36,7 @@ import sim.footprint as FP                      # noqa: E402
 import sensor_fan as FAN                        # noqa: E402
 
 FAILED: list[str] = []
+SKIPPED: list[str] = []
 N = 0
 
 
@@ -46,6 +47,31 @@ def check(item: str, what: str, ok: bool, detail: str = "") -> None:
     if not ok:
         FAILED.append(f"[{item}] {what}")
     print(f"  {mark}  {item:<16} {what}" + (f"\n{'':<24}{detail}" if detail else ""))
+
+
+def skip(item: str, what: str, why: str) -> None:
+    """A question this MACHINE cannot answer, which is not the same as a
+    failing answer.
+
+    Added 2026-09-08, when a fresh Colab clone came back with 30B.24 failing
+    and the whole run gated shut. That check confirms the golden distortion
+    coefficients against `capture_study/frames.jsonl`, which is gitignored
+    and therefore on NO clone; its else-branch failed on purpose, written
+    when this file only ever ran on the machine holding the data.
+
+    A check that CANNOT pass on a fresh clone is not a gate, it is a
+    machine-specific audit, and wiring one into a training gate means the
+    gate can never open. But it must not quietly pass either - that is how a
+    provenance claim rots. So it is counted, named, and printed in the
+    summary, and it does NOT set the exit code.
+
+    Use this ONLY for a missing input. A check whose data is present and
+    whose answer is wrong must FAIL.
+    """
+    global N
+    N += 1
+    SKIPPED.append(f"[{item}] {what} - {why}")
+    print(f"  SKIP  {item:<16} {what}\n{'':<24}{why}")
 
 
 def head(title: str) -> None:
@@ -3648,12 +3674,13 @@ if _os30.path.exists(_cap30):
           f"are NOT zeros, which contradicts the older 'the D455 colour "
           f"stream is SDK-rectified' claim; the capture is the referee")
 else:                                                       # pragma: no cover
-    check("30B.24", "the golden coefficients ARE what the camera reported",
-          False,
-          f"{_cap30} is absent, so the provenance behind 30.23's golden "
-          f"values cannot be confirmed on this machine. The model itself is "
-          f"still pinned by 30.23. Copy capture_study/frames.jsonl over, or "
-          f"delete this check and say why in the same breath")
+    skip("30B.24", "the golden coefficients ARE what the camera reported",
+         f"capture_study/frames.jsonl is absent. It is GITIGNORED "
+         f"(capture_study/*.jsonl), so it is on no clone anywhere - a fresh "
+         f"checkout can never answer this, which is why it skips rather than "
+         f"fails. The MODEL is still pinned by 30.23 on every machine; only "
+         f"its PROVENANCE against the real capture needs the session data. "
+         f"Copy capture_study/frames.jsonl over to confirm it.")
 
 
 # ===========================================================================
@@ -8270,11 +8297,17 @@ check("32.13", "the deferred-import hook answers for the four runtime names "
 _sh32.rmtree(_dir32, ignore_errors=True)
 
 
+if SKIPPED:
+    print(f"\nSKIPPED: {len(SKIPPED)} of {N} checks - data this machine does "
+          f"not have, NOT a passing answer")
+    for s_ in SKIPPED:
+        print(f"  - {s_}")
 if FAILED:
     print(f"FAILED: {len(FAILED)} of {N} checks")
     for f in FAILED:
         print(f"  - {f}")
     sys.exit(1)
-print(f"ALL {N} CHECKS PASSED - every item in chnages.md and aug20night.md "
-      f"is applied")
+print(f"ALL {N - len(SKIPPED)} CHECKS PASSED"
+      + (f", {len(SKIPPED)} SKIPPED" if SKIPPED else "")
+      + " - every item in chnages.md and aug20night.md is applied")
 sys.exit(0)
