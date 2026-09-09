@@ -595,6 +595,10 @@ def main() -> int:
                          "Empty (the default) means no gimbal and changes "
                          "nothing. With one, a learned-aiming policy aims the "
                          "REAL camera while driving a SIMULATED room.")
+    ap.add_argument("--no-sweep", action="store_true",
+                    help="do NOT run the scripted sweep when the policy is "
+                         "not aiming: HOLD the angle instead. Same flag and "
+                         "meaning as the node's.")
     ap.add_argument("--clock-offset-ms", type=float, default=0.0,
                     help="this machine's realtime minus the gimbal server "
                          "host's, MEASURED. Only used with a tcp:// gimbal; "

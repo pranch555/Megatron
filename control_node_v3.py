@@ -2366,6 +2366,7 @@ class GimbalWorker:
     def __init__(self, driver, *, angles: Optional[GimbalAngleRing] = None,
                  clock: Callable[[], float] = time.monotonic,
                  tick_s: Optional[float] = None,
+                 sweep_when_idle: bool = True,
                  log: Optional[Callable[[str], None]] = None):
         self.driver = driver
         self.angles = angles if angles is not None else GimbalAngleRing()
@@ -2382,6 +2383,14 @@ class GimbalWorker:
         self.max_gap_s = GIMBAL_ANGLE_GAP_PERIODS * period
         self._seed_s = GIMBAL_SEED_PERIODS * period
 
+        # DOES THE CAMERA MOVE WHEN THE POLICY IS NOT AIMING IT? True is the
+        # old behaviour and stays the default: a sweep is the right idle
+        # trajectory for a robot that has to build a map. False HOLDS the
+        # last commanded angle instead, which is what you want when the
+        # question is "is the policy aiming, and where" - a metronome and a
+        # policy aiming badly look identical, and one of them is running
+        # even when the policy is not being consulted at all.
+        self.sweep_when_idle = bool(sweep_when_idle)
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         # Written by the CONTROL thread, read by the gimbal thread. One bool,
@@ -2410,6 +2419,7 @@ class GimbalWorker:
         self.errors = 0           # exceptions caught in a tick
         self.regime = int(GB.SweepRegime.CRUISE)
         self.aimed_ticks = 0
+        self.held_ticks = 0       # ticks holding because the sweep is off
         self.seeded_from = ""     # "read" or "park", for the log
         self.parked: Optional[bool] = None
         self._snap: Dict[str, Any] = self._build_snapshot()
@@ -2598,8 +2608,19 @@ class GimbalWorker:
                  and (now - self._aim_t) <= AIM_STALE_S)
         if aimed:
             tgt_pan, tgt_tilt = aim
-        else:
+        elif self.sweep_when_idle:
             tgt_pan, tgt_tilt = GB.sweep_angles(now - self._t0, reg)
+        else:
+            # HOLD, and keep COMMANDING the hold. Not the same as sending
+            # nothing: the server's deadman parks the servo after 2.0 s of
+            # silence, so "stop moving" has to be an actively repeated
+            # target or the camera snaps to park and that reads as a fault.
+            # `self._state` is seeded from the MEASURED position on the
+            # first tick, so this holds where the camera physically is
+            # rather than anywhere it was assumed to be.
+            tgt_pan = self._state.pan_deg
+            tgt_tilt = self._state.tilt_deg
+            self.held_ticks += 1
         self.aimed_ticks += int(aimed)
         self._state = GB.step_towards(self._state, tgt_pan, tgt_tilt, dt)
         d.set_target(self._state.pan_deg, self._state.tilt_deg, confirm=False)
@@ -2744,6 +2765,18 @@ class GimbalWorker:
             "ctilt": None if cmd is None else round(cmd.tilt_deg, 2),
             "track": track,
             "reg": self.regime if regime is None else int(regime),
+            # IS THE POLICY AIMING, OR IS THIS THE METRONOME? Counted since
+            # `set_aim` landed and exposed nowhere until 2026-09-09, which
+            # made the one question a learned-aiming drive exists to answer
+            # unanswerable from its own log: a policy aiming badly, a policy
+            # not being consulted at all, and a scripted sweep all move the
+            # camera plausibly and look identical on every field above.
+            #
+            # `_tick` falls back to the sweep whenever the aim is missing or
+            # older than AIM_STALE_S, so this rising is the ONLY evidence the
+            # aim is both arriving and fresh. One integer at 50 Hz, the same
+            # cost as the four counters beside it.
+            "aimed": int(self.aimed_ticks),
             # The driver's own write-verification counters, the same shape and
             # the same names `i2c` uses where they mean the same thing.
             "retry": c.get("retries", 0), "fail": c.get("failures", 0),
@@ -2785,6 +2818,18 @@ class GimbalWorker:
             f"{GB.coverage_time_s(GB.SweepRegime.SCAN):.1f} s to cover. "
             f"It POINTS THE CAMERA and steers nothing.",
         ]
+        if not self.sweep_when_idle:
+            out = [
+                "GIMBAL    : --no-sweep. The camera HOLDS its angle whenever "
+                "the policy is not aiming it, so nothing moves it but the "
+                "policy.",
+                "            This is the mode to watch a learned aim in: a "
+                "scripted sweep and a policy aiming badly look identical, "
+                "and the sweep runs even when",
+                "            the policy is never consulted. Watch `aimed` in "
+                "the drive log - if it is not rising, the camera is holding "
+                "and the policy is not aiming.",
+            ]
         if not GB.LIMITS_MEASURED:
             out.append(
                 "            LIMITS AND RATES ARE PLACEHOLDERS, not "
@@ -2878,7 +2923,12 @@ def build_gimbal_worker(a, log):
             log("            no gimbal - it is NOT recorded as a gimbal at "
                 "zero. Nothing else is affected; the tank drives.")
             return None
-    w = GimbalWorker(drv, log=log)
+    # `getattr` because sim_server and the tests build args objects of their
+    # own, and a builder that REQUIRES a flag every caller must remember is
+    # the 18.1 shape: one caller forgets, nothing raises, and the camera
+    # sweeps in a run that asked it not to.
+    w = GimbalWorker(drv, log=log,
+                     sweep_when_idle=not getattr(a, "no_sweep", False))
     try:
         w.start()
     except Exception as e:                                    # noqa: BLE001
@@ -3578,6 +3628,16 @@ def main() -> int:
                          "whether the POLICY aims the camera or a scripted "
                          "sweep does, so an unrecorded 263 file is assumed "
                          "'learned'.")
+    ap.add_argument("--no-sweep", action="store_true",
+                    help="do NOT run the scripted sweep when the policy is "
+                         "not aiming the camera: HOLD the last angle "
+                         "instead. Only the policy moves it. Use this to "
+                         "watch a learned aim - a metronome and a policy "
+                         "aiming badly look identical, and the sweep runs "
+                         "even when the policy is never consulted. With a "
+                         "SCRIPTED-gimbal checkpoint this parks the camera "
+                         "for the whole drive, which is a fair thing to want "
+                         "and a surprising thing to get by accident.")
     ap.add_argument("--clock-offset-ms", type=float, default=0.0,
                     help="Jetson realtime minus Pi realtime, MEASURED. The "
                          "budget is about 4 ms (rotation at 5 m at W_MAX, "
