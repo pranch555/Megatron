@@ -577,6 +577,28 @@ def main() -> int:
     # contract off the checkpoint; the override is for a run trained before
     # checkpoints recorded their own mode, where 263 inputs cannot say
     # whether the sweep or the policy was aiming.
+    # THE REAL GIMBAL, ON A SIMULATED TANK. This is the only way to watch a
+    # learned-aiming policy actually aim without the whole robot up: the node
+    # needs ROS to start (Ros2SourceV2 is built unconditionally), so testing
+    # the aim on hardware otherwise means LiDAR, FAST-LIO and a live map
+    # before the camera has moved once. Here the tank is fake, the policy and
+    # the gimbal are real, and nothing can drive into anything.
+    #
+    # Same flag and same spelling as control_node_v3's, and it goes through
+    # the SAME build_gimbal_worker - a local serial port or a tcp:// endpoint
+    # served by gimbal_server.py. A second builder here would be a second
+    # place for the limits-before-driver import order to go wrong.
+    ap.add_argument("--gimbal", default="", metavar="PORT_OR_ENDPOINT",
+                    help="the pan-tilt board, as a LOCAL SERIAL PORT "
+                         "(/dev/ttyUSB0) or a NETWORK ENDPOINT "
+                         "(tcp://10.10.10.1:5557) served by gimbal_server.py. "
+                         "Empty (the default) means no gimbal and changes "
+                         "nothing. With one, a learned-aiming policy aims the "
+                         "REAL camera while driving a SIMULATED room.")
+    ap.add_argument("--clock-offset-ms", type=float, default=0.0,
+                    help="this machine's realtime minus the gimbal server "
+                         "host's, MEASURED. Only used with a tcp:// gimbal; "
+                         "same meaning and same direction as the node's.")
     ap.add_argument("--gimbal-contract", default=_CN.GIMBAL_CONTRACT_AUTO,
                     choices=list(_CN.GIMBAL_CONTRACTS),
                     help="how wide the POLICY is. auto reads it off the "
@@ -619,7 +641,18 @@ def main() -> int:
 
     cfg = RuntimeConfig(speed_scale=a.speed)
     cloud_map = None if a.no_cloud else CloudMap(res=a.cloud_voxel)
+    # THE REAL GIMBAL, BUILT THE NODE'S WAY. build_gimbal_worker reads only
+    # `gimbal` and `clock_offset_ms` off its args object, so a shim is enough
+    # and this file does not grow a second copy of the load-calibration-then-
+    # import-driver ordering that block exists to enforce.
+    gimbal_worker = _CN.build_gimbal_worker(a, log=lambda m: print(f"  {m}",
+                                                                  flush=True))
+    if a.gimbal and gimbal_worker is not None:
+        for line in gimbal_worker.banner():
+            print(f"  {line}", flush=True)
+
     ctl = TankController(src, act, policy, config=cfg, world=world,
+                         gimbal=gimbal_worker,
                          vel_from_wheels=True, cloud_map=cloud_map,
                          # Same switch as the node, so the console sim can
                          # reproduce the ON case. Without it the ON path was
