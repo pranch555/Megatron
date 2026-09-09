@@ -203,7 +203,7 @@ instead of finishing early. For the verdict alone, add `--levels 0,1`.
 ## 7. Gate 3: the 64-env sanity run, 200 iterations, about 2.5 minutes
 
 ```python
-!python /content/Megatron/train_v2.py --num_envs 64 --max_iterations 200
+!python /content/Megatron/train_v2.py --num_envs 64 --max_iterations 200 --gimbal learned
 ```
 
 This is mandatory before any long run. What you are checking:
@@ -239,7 +239,7 @@ one if you forget which is which.
 ## 8. The full run
 
 ```python
-!python /content/Megatron/train_v2.py --num_envs 4096 --max_iterations 2000
+!python /content/Megatron/train_v2.py --num_envs 4096 --max_iterations 2000 --gimbal learned
 ```
 
 Startup: the initial world generation is a per-env python loop, measured at

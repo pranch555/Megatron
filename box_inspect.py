@@ -22,7 +22,7 @@ the 50 Hz control thread - REALSENSE_PLAN.md section 0, and CLAUDE.md 21.4 for
 what happens when something heavy does.
 
 THE ONE IDEA THAT MAKES IT SIMPLE. The whole driving stack is 2-D and stays
-2-D: world_map is a 5 cm grid over the 0.07-0.35 m band, the wavefront routes
+2-D: world_map is a 5 cm grid over the 0.07-0.48 m band, the wavefront routes
 in 2-D, the policy reads a 2-D ray fan. A box on a table is at 0.9 m and none
 of those layers can represent it.
 
@@ -523,7 +523,7 @@ def _view_geometry(face: Face, standoff_xy, spec: InspectSpec
 class CloudIndex:
     """Voxel-key membership over cloud_map's points, built once and reused.
 
-    world_map cannot answer this: it is 2-D over the 0.07-0.35 m band, so it
+    world_map cannot answer this: it is 2-D over the 0.07-0.48 m band, so it
     has no opinion about whether a table blocks the view of a box on top of
     it. cloud_map keeps every height from -0.60 to +4.00 m and its own header
     says why. This is the layer the mission reads.

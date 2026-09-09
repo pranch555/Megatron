@@ -24,7 +24,8 @@ and the source JSON sits on disk next to this file.
 | Bare body length | **0.270 m** | tape, re-measured 2026-08-20 |
 | Total length, including LiDAR/front extension | **0.3048 m** (12 in) | tape, re-measured 2026-08-20 |
 | Width | **0.1905 m** (7.5 in) | tape, re-measured 2026-08-12 |
-| Height, floor to top with LiDAR fitted | **0.3048 m** (12 in) | tape, re-measured 2026-08-20 |
+| Height, floor to top of the camera stack | **0.4318 m** (17 in) | tape, 2026-09-08 |
+| Height, floor to top with only the LiDAR fitted | 0.3048 m (12 in) | tape, 2026-08-20; superseded as the tank's height by the row above |
 | Footprint radius | **0.1797 m** | computed; sim's 0.18 is right to 0.2% |
 | Aspect ratio | **1.60 : 1** | circle model is 1.89x too wide for straight gaps |
 | Track width, geometric | **0.1524 m** (6 in) | tape |
@@ -199,6 +200,11 @@ all three dimensions at once:
 | Width | 0.359 m (bounding circle) | **0.1905 m** | **1.89x too wide** |
 | Length | 0.359 m (bounding circle) | 0.3048 m | 0.054 m too long |
 
+The height row is the 2026-08-12 reading and is kept as written. Both of its
+numbers have since moved: the tank grew to **0.4318 m** when the camera stack
+went on, and the band top followed it to **0.48 m**, so the height error is now
+about 5 cm rather than 20. See the sensing-band row in section 6.
+
 Width is by far the worst of the three, and it is the one that decides whether
 a doorway is passable.
 
@@ -290,8 +296,11 @@ horizontal range `r` vertically by `r * sin(theta)`.
 | 2.0 m | 0.105 m | 0.140 m |
 | 3.0 m | 0.157 m | **0.209 m** |
 
-The sensing band is **0.28 m tall** (0.07 to 0.35). At 3 m the drift alone
-consumes three quarters of it, and it does so silently: obstacles do not read
+The sensing band is **0.41 m tall** (0.07 to 0.48). It was 0.28 m (0.07 to
+0.35) when the table above was measured, and the lid rose to 0.48 on
+2026-09-08 to follow the tank's own taped 0.4318 m height. At 3 m the drift
+alone consumed three quarters of the old band and consumes half of the
+current one, and it does so silently either way: obstacles do not read
 as closer or farther, they walk out of the band and vanish. This is the same
 failure as silent killer 1 in `CLAUDE.md` 11.3, just smaller in magnitude.
 
@@ -430,7 +439,7 @@ read as evidence that the Jetson is short of headroom.
 | W_MAX | 0.6 rad/s | achievable | ok |
 | Ray count / spacing | 16 at 22.5 deg | **32 at 11.25 deg** | **FIX**, 16 rays are 0.39 m apart at 1 m and miss chair legs |
 | Ray max range | 3.0 m | same | ok |
-| Sensing band | 0.07-0.50 m | **0.07-0.35 m** | **FIXED 2026-08-12.** The tank is 0.3048 m tall with the LiDAR fitted, so the old 0.50 top made it believe it was about 0.20 m taller than it is and refuse overhangs it fits under |
+| Sensing band | 0.07-0.50 m | **0.07-0.48 m** | **FIXED 2026-08-12, RE-DERIVED 2026-09-08.** The lid is the tank's own height plus the headroom an overhang must leave to be passed: `0.4318 + 0.048 = 0.480 m`. It was **0.35** from 2026-08-12 to 2026-09-08, argued from a 0.3048 m tank with only the LiDAR fitted, which was true until the gimbal, the RealSense and the riser that lifts the lens clear of the LiDAR took the tank to 17 in. A lid below the tank's own height reports an overhang the tank hits as open floor; a lid far above it refuses overhangs it fits under, which is what the old 0.50 did |
 | Ray noise sigma | 0.05 m | **0.0145 m** | **FIX**, 3.4x too noisy |
 | Ray coverage | perfect 360 | **9/16 stationary** | **FIX** |
 | Low-obstacle sensing | not modelled | fewer than **1 ring** across a 0.10 m object beyond 1.5 m | **FIX**, clip the low channel at 1.5 m in sim too |

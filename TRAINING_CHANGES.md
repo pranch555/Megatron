@@ -295,6 +295,11 @@ tell any of it apart from bare floor.
 | `RAY_MIN_M 0.10` | `ray_extractor.py` | see 1.2 |
 | Look-through-only decay | `ray_extractor.py` | see 5.1 |
 
+(The `--floor-z` row quotes the tank at 0.3048 m, which was its height with
+only the LiDAR fitted and was correct when this was written. Taped 2026-09-08
+with the camera stack on it is **0.4318 m**, and the sensing lid followed to
+0.48 m. The row is left as written; the defect it records is unaffected.)
+
 ---
 
 ## 7. DEPLOYMENT CHANGES MADE 2026-08-18 (this session)

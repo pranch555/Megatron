@@ -122,6 +122,14 @@ REAR_BLIND_IDX = tuple(
 #     were in the way, but an object at the band bottom (0.07 m) is first
 #     seen about 0.363 m from the sensor
 #
+#     (The 0.3302 m "tank top" in that derivation was never the tank's
+#     height - it is the chassis LENGTH, copied into a height by hand, the
+#     same error ray_extractor.py records at its own band lid. The taped
+#     height is 0.4318 m as of 2026-09-08. The derivation is left as
+#     written because the DECK EDGE at 0.249 m is what occludes, not the
+#     top of the stack, so nothing above the deck enters the arithmetic and
+#     0.363 m is unaffected. Do not re-derive it off 0.3302.)
+#
 # A one-to-one sim cannot train on 0.15 while the robot is plausibly blind
 # until ~0.36: that teaches the policy it gets fresh close-in returns that
 # hardware may never provide. Until a direct near-field scan says otherwise,

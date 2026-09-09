@@ -274,7 +274,30 @@ class SimOccupancyGrid:
         # Window sized to the BODY, not to footprint.py's 0.60 m clearance
         # window: only cells the rectangle can actually cover matter here,
         # which is 13 x 13 rather than 35 x 35, about 7x less work per call.
-        self._body_half_len = 0.5 * S.LENGTH_M
+        #
+        # THE BARE BODY, NOT THE ENVELOPE. This read `S.LENGTH_M` (0.3048)
+        # until 2026-09-08 while `ray_extractor_v2.clear_footprint` has always
+        # used `BARE_BODY_LENGTH_M` (0.2700), and that module says why:
+        # LENGTH_M is the COLLISION envelope and includes the LiDAR
+        # extension, which is up in the air. A 15 cm object can sit under
+        # that overhang, inside the sensing band, so erasing the cell is a
+        # claim the body does not support. What is provably standing on the
+        # floor is the bare box.
+        #
+        # Measured over 24 headings on the 5 cm grid: the envelope erased 22
+        # cells a call against the bare body's 20, so the SIM WAS CLEARING
+        # 10% MORE GROUND THAN THE ROBOT, mean 2 cells and up to 4, and the
+        # extra cells are exactly the ones at the nose and tail. The error
+        # ran in the direction that matters: the sim's map came up cleaner
+        # near the body than the robot's ever will, which is the phantom
+        # cage of CLAUDE.md 20.20 being trained away rather than trained
+        # against. Found by a documentation sweep that noticed the two
+        # docstrings quoting different chassis lengths for the same
+        # rectangle - the comments disagreed because the code did.
+        #
+        # Pinned against the robot's copy in verify_fixlists; clearing is the
+        # one operation where being conservative means clearing LESS.
+        self._body_half_len = 0.5 * S.BARE_BODY_LENGTH_M
         self._body_half_wid = 0.5 * S.WIDTH_M
         self._body_offset_x = S.BODY_OFFSET_X_M
         reach = (math.hypot(self._body_half_len, self._body_half_wid)
@@ -596,7 +619,7 @@ class SimOccupancyGrid:
         that argument does not apply, because the robot is physically there.
 
         The RECTANGLE, not the bounding circle: the circle is 0.1906 m and
-        the chassis is 0.3048 x 0.1905, so a circle covers corners the body
+        the bare chassis is 0.2700 x 0.1905, so a circle covers corners the body
         does not occupy and would erase real obstacles alongside it. Same
         rule, same shape and same three writes as
         ray_extractor_v2.clear_footprint - occupancy and low go to zero, and

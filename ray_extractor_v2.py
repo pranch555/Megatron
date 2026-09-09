@@ -511,7 +511,7 @@ class OccupancyGridV2(OccupancyGrid):
         measurement rather than a guess.
 
         The RECTANGLE, not the bounding circle. The circle is 0.1906 m and
-        the chassis is 0.3302 x 0.1905, so the circle covers corners the
+        the bare chassis is 0.2700 x 0.1905, so the circle covers corners the
         robot does not occupy and could erase a real obstacle alongside it.
         Returns the number of cells cleared.
         """
@@ -650,7 +650,7 @@ class OccupancyGridV2(OccupancyGrid):
         through, so its bin has a far anchor and it IS faded. That is a real
         discriminator, not a guess: the L2 sits ~0.25 m up tilted 29.719 deg
         down, so a beam that reaches 1.5 m passes through 0.20 m range at
-        about 0.217 m of height - inside the 0.07 to 0.35 m band, which is
+        about 0.217 m of height - inside the 0.07 to 0.48 m band, which is
         exactly where a tall near obstacle would have stopped it.
 
         This is deliberately NOT the fix that was written here and reverted

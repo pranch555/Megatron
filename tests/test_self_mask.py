@@ -171,17 +171,26 @@ def test_tilt_sweep():
     #
     # The silhouette's top edge is the grazing ray over the LiDAR box's
     # top-front corner. Dilated by MASK_DILATE_M it sits at
-    #     x = _X_ENVELOPE_FRONT + m,  z = TOTAL_HEIGHT_M + m
+    #     x = _X_ENVELOPE_FRONT + m,  z = LIDAR_TOP_M + m
     # and its depression below the optical axis at tilt T is
     #     atan2(z_lens - z, x - x_lens) - T
     # so the first masked row is ppy + fy * tan(that), and everything below
     # it can be masked. The roll union lifts the edge further, by at most
     # ROLL * rho at the corner, so the measured top row must sit at or above
     # the roll-free prediction and within that allowance of it.
+    #
+    # LIDAR_TOP_M, not TOTAL_HEIGHT_M. The two were the same 0.3048 until
+    # 2026-09-08, when the tank was taped at 17 in and TOTAL_HEIGHT_M went to
+    # 0.4318 while the modelled boxes stayed where they are - the camera
+    # stack above the LiDAR has no box yet, and self_mask.py names that hole
+    # in place. This prediction is about the SILHOUETTE, so it has to name
+    # the top of the tallest MODELLED box; naming the tank's real height
+    # would predict an edge for geometry the mask does not draw, and every
+    # measured number in the table below is unchanged by the split.
     m = SM.MASK_DILATE_M
     x_lens, z_lens = MOUNT.base_x_m, MOUNT.base_z_m
     x_c = SM._X_ENVELOPE_FRONT + m
-    z_c = SM.TOTAL_HEIGHT_M + m
+    z_c = SM.LIDAR_TOP_M + m
     dep = math.atan2(z_lens - z_c, x_c - x_lens)
     print(f"{'tilt':>6} {'pixels':>9} {'rows':>9} {'top row':>9} "
           f"{'predicted':>10} {'slack px':>9}")
@@ -472,10 +481,15 @@ def test_model_and_guards():
           abs(0.5 * (lo[0][0] + hi[0][0]) - SM.BODY_OFFSET_X_M) < 1e-12,
           f"centre {0.5 * (lo[0][0] + hi[0][0]):+.4f} m, "
           f"S.BODY_OFFSET_X_M {SM.BODY_OFFSET_X_M:+.4f}")
-    check("the LiDAR box stands ON the deck and reaches the total height",
+    check("the LiDAR box stands ON the deck and reaches the top of the LiDAR",
           abs(lo[1][2] - hi[0][2]) < 1e-12
-          and abs(hi[1][2] - SM.TOTAL_HEIGHT_M) < 1e-12,
-          "no gap between the two, or a ray would thread between them")
+          and abs(hi[1][2] - SM.LIDAR_TOP_M) < 1e-12,
+          "no gap between the two, or a ray would thread between them. It "
+          f"reaches LIDAR_TOP_M {SM.LIDAR_TOP_M:.4f} m and NOT TOTAL_HEIGHT_M "
+          f"{SM.TOTAL_HEIGHT_M:.4f} m: the two agreed at 12 in until the tank "
+          "was taped at 17 in on 2026-09-08, and the "
+          f"{SM.TOTAL_HEIGHT_M - SM.LIDAR_TOP_M:.4f} m of camera stack above "
+          "the LiDAR is the hole self_mask.py names rather than covers")
     check("the LiDAR box reaches the front of the COLLISION envelope and no "
           "further", abs(hi[1][0] - SM._X_ENVELOPE_FRONT) < 1e-12,
           f"{hi[1][0]:.4f} m, envelope front "

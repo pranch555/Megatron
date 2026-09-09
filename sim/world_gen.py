@@ -94,7 +94,7 @@ DYN_RADIUS_M = 0.18
 # OBSTACLE HEIGHTS, added 2026-08-17.
 #
 # The world used to be a bool lattice: every obstacle infinitely tall and
-# therefore always inside the 0.07-0.35 m sensing band, always seen, at every
+# therefore always inside the 0.07-0.48 m sensing band, always seen, at every
 # range, with probability 1. Nothing in 22,400 audited training frames was
 # ever solid-but-unseen. So the policy had no defence at all against the case
 # that actually beat it on hardware: a bag it drove into and never saw.
@@ -128,13 +128,30 @@ FREE_CLUTTER_CELLS = (1, 3)         # 5 to 15 cm on a side
 # HEIGHT MIX for free-standing items, 2026-08-18. Wall clutter draws heights
 # uniformly over 0.035-0.60, which is right for furniture. Free-standing
 # floor items are shoes, bags, books, toys, boxes: mostly BELOW the tank's
-# 0.3302 m, and the class that matters most is the 33-70 mm trap. Measured
+# own height, and the class that matters most is the 33-70 mm trap. Measured
 # with the uniform draw the trap was only 5% of short cells and free items
 # read as "all taller than the tank" in the viewer. Bands and their weights:
 #   trap      0.033-0.070   stops the tank, main fan blind      30%
 #   low box   0.070-0.200   in band, well below the tank        30%
-#   tank-ish  0.200-0.400   around the tank's own height        25%
+#   tank-ish  0.200-0.400   was the tank's own height in 2026-08   25%
 #   tall      0.400-0.600   a bin or a stool                    15%
+#
+# The height these bands were spaced against was 0.3302 m, which was itself
+# the chassis LENGTH copied into a height by hand and was never the tank's
+# height. The taped height is 0.4318 m as of 2026-09-08, so EVERY band above
+# is now below the tank and the "tank-ish" label no longer brackets anything.
+# The bands are left alone deliberately: they are a distribution over the
+# obstacle classes that exist on a floor, not a function of the tank, and
+# moving them would change what the curriculum trains without a measurement
+# asking for it.
+#
+# Note the band LID does not enter any of this. `visible()` is
+# `height >= band_lo` with NO upper bound, so what a sim obstacle's height
+# decides is only whether it clears the band FLOOR. `BAND_Z_MAX` going
+# 0.35 -> 0.48 on 2026-09-08 therefore changes nothing here; it changes what
+# the ROBOT keeps out of a real cloud, which is a case the sim does not
+# generate at all because every obstacle here is a solid column standing on
+# the floor rather than an overhang. See ray_extractor.BAND_Z_MAX.
 FREE_HEIGHT_BANDS = ((0.033, 0.070), (0.070, 0.200),
                      (0.200, 0.400), (0.400, 0.600))
 FREE_HEIGHT_WEIGHTS = (0.30, 0.30, 0.25, 0.15)

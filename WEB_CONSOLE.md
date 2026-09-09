@@ -154,9 +154,11 @@ real floor.**
 
 The fake LiDAR returns full-height structure and the floor between here and
 there, so the **Cloud** view can be exercised without carrying a tank into a
-room. Every one of those extra points falls outside the 0.07 to 0.35 m band
-that both `OccupancyGridV2.update` and `_visibility` filter on, so the policy
-path is unaffected - and `tests/test_cloud_map.py` group 9 asserts that by
+room. None of those extra points can reach the policy: the floor returns sit
+below the band's 0.07 m floor and are dropped by the filter both
+`OccupancyGridV2.update` and `_visibility` apply, and the wall stripes that do
+fall inside the 0.07 to 0.48 m band land on cells a band slice has already
+painted. `tests/test_cloud_map.py` group 9 asserts that by
 running the grid both ways on the same seed and comparing the codes, the rays,
 the validity flags and the low channel bit for bit, rather than by saying so
 here.
@@ -301,7 +303,7 @@ space as clear is how an operator sends the tank into a wall it has not seen.
 
 **Map / Cloud**, top right. The two grids above are the tank's OPINIONS - one
 says where it may drive, the other says what its rays read right now. Both are
-2-D, both keep only the 0.07 to 0.35 m band, and both throw away the floor, the
+2-D, both keep only the 0.07 to 0.48 m band, and both throw away the floor, the
 ceiling, the tops of the tables and everything above knee height.
 
 The **Cloud** view is the raw thing: every return the LiDAR has made, at every
@@ -429,7 +431,7 @@ FAST-LIO writes), `.ply` (ascii or binary little-endian, which is what Polycam
 exports), `.npy`, `.npz`, `.xyz`.
 
 **The cloud must be floor-levelled, with the floor at z = 0**, because the
-importer keeps only the 0.07 to 0.35 m band. If nothing lands in that band the
+importer keeps only the 0.07 to 0.48 m band. If nothing lands in that band the
 import is refused and it tells you the z range it actually saw, which is
 almost always the levelling. `sensor_geom.load_level_rotation` and
 `floor_plane.py` are what do the levelling on the robot.

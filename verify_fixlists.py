@@ -1099,6 +1099,37 @@ check("20.19", "no bench script's usage block sends you to a retired tree "
       "loudly or, worse, runs the OLD tree's copy"
       if not _bad else "; ".join(_bad))
 
+# 20.20  EVERY COLAB LAUNCH COMMAND NAMES ITS GIMBAL MODE EXPLICITLY.
+#
+# Same class as 20.19 and same class as 18.1: a command a human copies
+# verbatim, carrying a default that is a VALID value and the wrong one.
+# `train_v2.py --gimbal` defaults to `off`, which trains a 258-dim two-action
+# policy with no camera aiming in it, and it does so silently - the banner
+# looks normal and the run is only discovered to be worthless 15 to 30 hours
+# later. Found 2026-09-08: neither the notebook nor colab_setup.md passed the
+# flag at all, so every documented path to a retrain trained the wrong
+# contract. Behavioural in the sense that matters here - it reads the actual
+# launch lines, not prose about them.
+_gb_cmds = []
+for _f in ("Tank_Train.ipynb", "colab_setup.md"):
+    _fp = os.path.join(HERE, _f)
+    if not os.path.isfile(_fp):
+        continue
+    for _ln in open(_fp, encoding="utf-8").read().splitlines():
+        if "train_v2.py" in _ln and "--num_envs" in _ln:
+            _gb_cmds.append((_f, _ln.strip().strip('",\\n ')))
+_gb_bad = [f"{f}: {c}" for f, c in _gb_cmds if "--gimbal" not in c]
+check("20.20", "every Colab train_v2 command names --gimbal explicitly",
+      bool(_gb_cmds) and not _gb_bad,
+      f"{len(_gb_cmds)} launch commands checked, all explicit. --gimbal "
+      f"defaults to `off` (258 dims, 2 actions), so an omitted flag trains a "
+      f"policy that cannot aim the camera and nothing says so until the run "
+      f"ends"
+      if _gb_cmds and not _gb_bad else
+      ("no train_v2 launch command found in either file - the check has gone "
+       "blind, which is worse than a failure" if not _gb_cmds
+       else "MISSING --gimbal: " + "; ".join(_gb_bad)))
+
 # 20.4  THE FORWARD STOP DISTANCE. 16.3 decided 0.30 and the robot ran 0.25
 # for two months because RuntimeConfig shadows SafetyConfig.
 import tank_api as _TA                                  # noqa: E402
@@ -1530,8 +1561,9 @@ check("24.1", "and it CANNOT reach the policy: the grid, the rays, the "
       all(_np.array_equal(a, b) for a, b in zip(_full_v, _band_v))
       and int((~_in_v).sum()) > 1000,
       f"{int((~_in_v).sum())} of {_cl_v.shape[0]} points per scan are outside "
-      f"the 0.07-0.35 m band and every one of them is filtered twice, by "
-      f"OccupancyGridV2.update and by _visibility")
+      f"the {_RX2.BAND_Z_MIN:.2f}-{_RX2.BAND_Z_MAX:.2f} m band and every one "
+      f"of them is filtered twice, by OccupancyGridV2.update and by "
+      f"_visibility")
 
 # THE CURSOR. An append-only layer is only correct if each client's tail is
 # computed from what THAT client has, and if forgetting the cloud invalidates
@@ -1752,6 +1784,53 @@ check("25.3", "a cell a metre away is untouched",
       and float(_g.grid[0, _i0, _j0 + 20]) == 5.0,
       "an eraser with too wide a reach deletes real obstacles, which is "
       "strictly worse than the phantoms it removes")
+
+# THE TWO ERASERS MUST CLAIM THE SAME RECTANGLE, and until 2026-09-08 they
+# did not. The sim used S.LENGTH_M (0.3048, the COLLISION envelope) while
+# ray_extractor_v2 used BARE_BODY_LENGTH_M (0.2700) and gave its reason: the
+# envelope includes the LiDAR extension, which is up in the air, and a 15 cm
+# object can sit under that overhang inside the sensing band. Measured over
+# 24 headings on the 5 cm grid, the sim erased 22 cells a call against the
+# robot's 20 - 10% more ground, mean 2 cells and up to 4, all of them at the
+# nose and tail. That is the phantom cage of 20.20 being trained AWAY
+# instead of trained against.
+#
+# WHY THIS IS A CONSTANT PIN AND NOT A CELL COUNT. The obvious check - clear
+# the same pose in both grids and compare how many cells went to zero - was
+# written, run, and thrown away, because the two grids cannot agree on a
+# count even with identical rectangles. The ROBOT's window ROLLS with the
+# robot, so the body sits at a fixed phase against the cell boundaries and
+# clears exactly 15 cells at yaw 0 and at yaw 90 whatever its position; the
+# SIM's grid is world-fixed, so its phase varies and the same rectangle
+# covers 18 to 24. Measured over 36 poses: they agree exactly in 6 of them
+# and differ by up to 9. A count assertion would have been an equality
+# pinned on something the system only promises up to grid phase - the
+# failure 25.7 already records once.
+#
+# So what is pinned is the SHAPE, exactly the way 21.9 pins
+# LOW_CHANNEL_ENABLED and 30P.19 pins the sensing lid: three mirrored
+# numbers, plus the half-length the sim's constructor actually derives from
+# them, which is the line that was wrong.
+import ray_extractor_v2 as _RXE                          # noqa: E402
+_er_pairs = (("body length", _RXE.BODY_LENGTH_M, S.BARE_BODY_LENGTH_M),
+             ("body width", _RXE.BODY_WIDTH_M, S.WIDTH_M),
+             ("body offset x", _RXE.BODY_OFFSET_X_M, S.BODY_OFFSET_X_M))
+_er_bad = [f"{n}: robot {a} vs sim {b}"
+           for n, a, b in _er_pairs if abs(a - b) > 1e-12]
+_er_half = SG.SimOccupancyGrid(1, n_cells=20, res=S.GRID_RES_M,
+                               device="cpu")._body_half_len
+check("25.3", "the simulator's body eraser claims the same rectangle as the "
+      "robot's",
+      not _er_bad and abs(_er_half - 0.5 * S.BARE_BODY_LENGTH_M) < 1e-12,
+      f"half-length {_er_half:.4f} m from the BARE body {S.BARE_BODY_LENGTH_M}"
+      f", and all three mirrored dimensions agree. The sim derived this from "
+      f"the 0.3048 m collision ENVELOPE until 2026-09-08 and cleared 10% more "
+      f"ground than the robot every call; clearing is the one operation where "
+      f"being conservative means clearing LESS, so the bare box is the only "
+      f"claim the chassis supports"
+      if not _er_bad and abs(_er_half - 0.5 * S.BARE_BODY_LENGTH_M) < 1e-12
+      else f"half-length {_er_half} against "
+           f"{0.5 * S.BARE_BODY_LENGTH_M}; {_er_bad}")
 
 # THE RECTANGLE, NOT THE CIRCLE. Half width is 0.0953 m and the bounding
 # radius is 0.1797, so a cell 0.15 m off the flank is inside the circle and
@@ -2812,9 +2891,13 @@ _pairs30 = (("BODY_LENGTH_M", _SM.BODY_LENGTH_M, S.BARE_BODY_LENGTH_M),
 _bad30 = [f"{n}: {a} vs {b}" for n, a, b in _pairs30 if abs(a - b) > 1e-12]
 check("30S.1", "the chassis box mirror agrees with the simulator's",
       not _bad30,
-      f"{_bad30 if _bad30 else 'all five'}. The two 0.3048s are a LENGTH and "
-      "a HEIGHT that happen to agree at 12 inches, so both are pinned "
-      "separately - conflating them would be invisible until one moved")
+      f"{_bad30 if _bad30 else 'all five'}. ENVELOPE_LENGTH_M "
+      f"{_SM.ENVELOPE_LENGTH_M:.4f} and TOTAL_HEIGHT_M "
+      f"{_SM.TOTAL_HEIGHT_M:.4f} were BOTH 0.3048 - a LENGTH and a HEIGHT "
+      "agreeing at 12 inches - which is why they are pinned separately. On "
+      "2026-09-08 the HEIGHT moved to a taped 17 in with the camera stack "
+      "and the LENGTH did not, so the coincidence this check was written "
+      "against has now actually ended")
 
 # The two constants that are IMPORTED rather than mirrored have to stay
 # imported, or the mask silently keeps a stale copy of a measured value.
@@ -4963,6 +5046,7 @@ import world_map as _WM_cp                                     # noqa: E402
 import world_planner as _WP_cp                                 # noqa: E402
 import test_camera_channel as _R_cp                            # noqa: E402
 from ray_extractor import BAND_Z_MAX as _BZMAX_cp              # noqa: E402
+import ray_extractor as _rx_lid_cp                             # noqa: E402
 from ray_extractor import BAND_Z_MIN as _BZMIN_cp              # noqa: E402
 
 
@@ -5324,6 +5408,66 @@ check("30P.17", "the suite exists and is registered in run_all_tests.py",
       "a suite that is not in the runner is a suite nobody runs")
 
 
+# THE SENSING LID IS THE TANK'S OWN HEIGHT (2026-09-08). BAND_Z_MAX decides
+# one thing: whether an overhang with clear air under it is an obstacle or
+# something to drive under - `camera_planner.above_band` is that decision by
+# name. So the lid is only ever correct RELATIVE to how tall the tank is, and
+# for a year it read 0.35 "because the tank is 0.3048 m tall". The tank was
+# then taped at 17 in when the camera stack went on and the justification
+# expired without the number moving, which is CLAUDE.md 18.1's stale-default
+# shape applied to a REASON rather than to a path.
+#
+# Asserted on BOTH sides, per CLAUDE.md 22.10 defect 5 - a one-sided `>=` on
+# a tuning constant only catches it moving one way:
+#   STRICTLY ABOVE   an overhang whose underside is exactly at the tank's top
+#                    does not clear it, so that return must still be folded
+#                    in as an obstacle. `>=` here would pass a lid AT the
+#                    tank's height and refuse nothing.
+#   WITHIN 10 cm     a lid far above the tank refuses shelves it fits under,
+#                    which is the fault the 0.50 lid had, and it is how a
+#                    number justified by an OLD height drifts back in.
+# Behavioural rather than arithmetic: it folds a single return at each height
+# through the real OccupancyGrid and reads back whether the point was USED,
+# because that is the thing the lid actually does to the observation.
+def _lid_used_cp(h):
+    """Points USED when one return at height h is folded into a fresh grid."""
+    g = _rx_lid_cp.OccupancyGrid()
+    pts = _np_cp.array([[0.5, 0.0, float(h)]], dtype=_np_cp.float32)
+    return int(g.update(pts, (0.0, 0.0)))
+
+
+_lid_at_cp = _lid_used_cp(S.HEIGHT_M)
+_lid_over_cp = _lid_used_cp(_BZMAX_cp + 1e-3)
+_lid_gap_cp = _BZMAX_cp - S.HEIGHT_M
+check("30P.18", "the sensing lid is pinned to the tank's own HEIGHT: an "
+      "overhang at exactly tank height is still an obstacle, one above the "
+      "lid is drive-under, and the lid cannot drift far from either",
+      _lid_at_cp == 1 and _lid_over_cp == 0
+      and 0.0 < _lid_gap_cp <= 0.10,
+      f"BAND_Z_MAX {_BZMAX_cp:.4f} m sits {_lid_gap_cp * 100:.1f} cm over "
+      f"S.HEIGHT_M {S.HEIGHT_M:.4f} m. A return at exactly the tank's top "
+      f"was folded in ({_lid_at_cp} point), one 1 mm over the lid was not "
+      f"({_lid_over_cp}). ray_extractor cannot import the sim - it runs on "
+      f"the Jetson - so the pair is pinned here, the way 30P.1 pins "
+      f"GROUND_CLEARANCE_M and 21.9 pins LOW_CHANNEL_ENABLED. NOT pinned by "
+      f"this check, and still open: sim/tank_spec_sim.BAND_Z_MAX "
+      f"({S.BAND_Z_MAX:.4f} m) is a hand-kept MIRROR of the same lid, "
+      f"pinned by 30P.19 below")
+
+# The mirror 30P.18 named. `sim/tank_spec_sim` cannot import `ray_extractor`
+# (the sim must build on a machine with no deployment stack) and
+# `ray_extractor` must not import the sim (it runs on the Jetson), so the lid
+# exists twice and neither copy can reach the other. Only `sim/room_eval.py`
+# reads the sim's copy today, which is precisely why a drift there would be
+# silent: room_eval is a held-out evaluator, not the training path, so a
+# stale lid would quietly re-score the scanned room against a tank height
+# that no longer exists. Same shape as 21.9 (LOW_CHANNEL_ENABLED) and 25.2
+# (the safety arc), and the same fix: assert the pair, do not share an import.
+check("30P.19", "the simulator's copy of the sensing lid equals the robot's",
+      abs(float(S.BAND_Z_MAX) - float(_BZMAX_cp)) < 1e-12,
+      f"sim {S.BAND_Z_MAX} against robot {_BZMAX_cp}. These are two hand-kept "
+      f"copies of one number and only room_eval reads the sim's, so nothing "
+      f"but this check would ever notice them parting")
 
 
 # ===========================================================================

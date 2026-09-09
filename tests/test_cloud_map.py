@@ -6,12 +6,21 @@ view needed the simulator's fake LiDAR to return the FULL HEIGHT of what it
 hits instead of three slices at 10, 22 and 34 cm, because a room drawn as
 three horizontal slices cannot exercise a 3-D view. That is a change to the
 array the occupancy grid is fed, on the same call, one line earlier. The claim
-is that it cannot matter - every added point is outside the 0.07-0.35 m band
-that both `OccupancyGridV2.update` and `_visibility` filter on - and this
-project's own history says an unmeasured claim of that shape is how the low
-channel spent two weeks reading the floor (CLAUDE.md 22). So group 7 does not
-argue it: it runs the grid both ways on the same seed and compares the codes,
-the rays, the validity flags and the low channel, bit for bit.
+is that it cannot matter - the floor returns sit below BAND_Z_MIN and are
+dropped by the filter `OccupancyGridV2.update` and `_visibility` both apply,
+and the wall stripes that land INSIDE the 0.07-0.48 m band share their XY with
+a band slice that is emitted unconditionally, so they paint a cell that is
+already painted - and this project's own history says an unmeasured claim of
+that shape is how the low channel spent two weeks reading the floor
+(CLAUDE.md 22). So group 7 does not argue it: it runs the grid both ways on
+the same seed and compares the codes, the rays, the validity flags and the low
+channel, bit for bit.
+
+(This paragraph used to say every added point was OUTSIDE the band. That was
+loose even at the old 0.35 lid - stripes at 0.14 and 0.26 m were always inside
+it - and the lid moving to 0.48 on 2026-09-08 brought 0.38 in as well. Only
+the stated reason was wrong; the group has measured the conclusion the whole
+time and still passes.)
 
 Run:  python tests/test_cloud_map.py
 """

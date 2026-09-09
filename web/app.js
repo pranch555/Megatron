@@ -344,7 +344,7 @@ function buildMapCanvas(header, cells, layer) {
  *
  * The two grid layers above are the tank's OPINIONS: the planner map is where
  * it believes it may drive, the observation grid is what its rays read right
- * now. Both are 2-D, both keep only the 0.07-0.35 m band, and both throw away
+ * now. Both are 2-D, both keep only the 0.07-0.48 m band, and both throw away
  * the floor, the ceiling, the tops of the tables and everything above knee
  * height - which is right for a policy and useless for a person, because that
  * discarded majority is exactly what makes a room legible.

@@ -566,7 +566,7 @@ class TankController:
         self.grid = OccupancyGridV2(z_min=BAND_Z_MIN, z_max=BAND_Z_MAX,
                                     low_enabled=self.low_channel)
         # THE LIDAR'S OWN MAP, FOR A HUMAN, AND FOR NOTHING ELSE. The grid
-        # above keeps the 0.07-0.35 m band and throws the rest of every scan
+        # above keeps the 0.07-0.48 m band and throws the rest of every scan
         # away, which is right for the policy and useless for a person: a
         # room is legible from its floor, its ceiling, the tops of its
         # tables and the whole of the person standing in it. CloudMap keeps

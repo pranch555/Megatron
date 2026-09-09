@@ -793,14 +793,38 @@ class CameraPlanner:
         THE GEOMETRY. A ray from the lens L to its endpoint P is only evidence
         about the LiDAR's band, so it is walked over the sub-segment where its
         own height lies in [BAND_Z_MIN, BAND_Z_MAX], and only up to
-        `clear_margin_m` short of P. With the lens at 0.4064 m, above
-        BAND_Z_MAX, a horizontal ray never enters the band at all and a ray
-        depressed by theta covers ground range
+        `clear_margin_m` short of P.
+
+        THE LENS MOVED INSIDE THE BAND ON 2026-09-08, and this paragraph used
+        to say the opposite. The lid was 0.35 m, below the lens at 0.4064, so
+        a LEVEL ray never entered the band and every scrap of band evidence
+        had to be bought with gimbal tilt. The tank was then taped at 0.4318 m
+        and the lid follows the tank's height, so at 0.48 m the lens now sits
+        4.2 cm BELOW it. A level ray is inside the band for its whole length.
+
+        That is not a quirk, it is the right answer: the lens is below the top
+        of the tank, so whatever it sees looking level is by definition
+        something the tank would hit. Measured through this function on the
+        group 2 scene, distinct band-crossing rays per fold:
+
+            tilt        0 deg     6 deg    20 deg
+            lid 0.35    10 635    11 550    13 982
+            lid 0.48    19 471    20 941    18 816
+
+        Note the trend INVERTED. Under the old lid more tilt bought more band;
+        now level buys the most and tilting spends rays on the floor. Nothing
+        schedules the tilt off this - `gimbal.SCAN_TILT_DOWN_DEG` is derived
+        from the LOW-class horizon at BAND_Z_MIN and is untouched - but a
+        LEARNED aim will find it, and it is why a scripted sweep tuned under
+        the old lid would now be aiming at the wrong thing.
+
+        A ray depressed by theta still covers ground range
 
             (h - BAND_Z_MAX) / tan(theta)  to  (h - BAND_Z_MIN) / tan(theta)
 
-        so the reach is a function of the GIMBAL TILT, and at tilt 0 the
-        vertical field alone spans roughly 0.1 m to past 3 m across the frame.
+        wherever the lens is ABOVE the lid; with the lens below it the near
+        end is simply the lens itself and the far end is where the ray falls
+        past BAND_Z_MIN. Either way the reach is a function of GIMBAL TILT.
         That is a real property of a camera mounted above the band, it is
         measured in `tests/test_camera_planner.py` group 2, and it is why the
         module reports `rays_cast` rather than assuming every pixel helps.

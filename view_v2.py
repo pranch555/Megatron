@@ -24,7 +24,7 @@ What you are looking at, per environment (colours FIXED 2026-08-18: the
 old viewer extruded every occupied cell to wall height, so a 35 mm shoe
 rendered as a 2 m pillar and the drive-over items were not drawn at all):
   grey         walls, partitions, alcoves - 2 m, always visible
-  orange       SHORT solid objects inside the 0.07-0.35 m sensing band
+  orange       SHORT solid objects inside the 0.07-0.48 m sensing band
                (boxes, bags, legs) drawn at their TRUE height
   red          THE TRAP: solid, 33-70 mm, taller than the ground clearance
                so it stops the tank, shorter than the band so the main fan
@@ -157,7 +157,7 @@ def set_pose(prim, x, y, z, yaw_deg):
 
 # Colours by what the SENSOR can do with the object, not by what it is.
 COL_WALL = Gf.Vec3f(0.55, 0.55, 0.60)     # 2 m, always in band
-COL_BAND = Gf.Vec3f(0.95, 0.55, 0.15)     # short, inside 0.07-0.35: main fan sees it
+COL_BAND = Gf.Vec3f(0.95, 0.55, 0.15)     # short, inside 0.07-0.48: main fan sees it
 COL_TRAP = Gf.Vec3f(0.90, 0.15, 0.15)     # 33-70 mm: solid AND invisible to the main fan
 COL_LOW = Gf.Vec3f(0.75, 0.85, 0.20)      # under 33 mm: drive-over, low channel only
 LOW_DRAW_H = 0.012                        # plates this thick so they are visible at all

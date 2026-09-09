@@ -721,7 +721,7 @@ physically unreachable.
 ### 11.1 THE KEY INSIGHT: the gimbal makes height free
 
 The whole driving stack is 2-D and it must stay that way. `world_map` is a
-5 cm 2-D grid over the 0.07 to 0.35 m band, the wavefront routes in 2-D, the
+5 cm 2-D grid over the 0.07 to 0.48 m band, the wavefront routes in 2-D, the
 policy reads a 2-D ray fan, and every one of those is a contract that section
 22 and section 25 exist because somebody broke.
 
@@ -776,7 +776,7 @@ already holds every height is the layer the mission reads, and the layer that
 steers never learns about tables.
 
 A box on a table also has a second useful property: the table legs ARE in the
-0.07 to 0.35 m band, so the planner already knows not to drive through them,
+0.07 to 0.48 m band, so the planner already knows not to drive through them,
 and CLAUDE.md 12.5 records that driving under furniture is a requirement rather
 than an accident. The tank parks beside the table and looks up. Nothing new.
 

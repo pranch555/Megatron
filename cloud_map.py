@@ -4,7 +4,7 @@ by the camera when there is one, and streamed to the console as a delta.
 
 WHAT THIS IS AND WHAT IT IS NOT.
 
-    world_map.WorldMap      2-D, 5 cm, three states, the 0.07-0.35 m BAND
+    world_map.WorldMap      2-D, 5 cm, three states, the 0.07-0.48 m BAND
                             only. It is what the wavefront routes on and it
                             is the tank's opinion about where it may drive.
     ray_extractor_v2        2-D, rolling, forgets in seconds. What the policy

@@ -166,13 +166,15 @@ class Ros2SourceV2:
         # FLOOR. `floor_z=None` means TRACK IT, which is the default and the
         # right answer. A hand-typed constant has to be correct AND the tilt
         # calibration behind it has to still be true; on 2026-08-17 neither
-        # was, the 0.07-0.35 m band ended up 0.32-0.60 m above the real floor,
-        # and the tank drove through a bag it reported as clear road.
+        # was, the band of the day - 0.07-0.35 m, the lid is 0.48 since
+        # 2026-09-08 - ended up 0.32-0.60 m above the real floor, and the
+        # tank drove through a bag it reported as clear road.
         #
         # The tracker fits a PLANE, so it corrects the floor height and any
         # residual mount tilt together. Tilt is the half that matters at
-        # range: 4 degrees displaces a point 3 m out by 21 cm against a 28 cm
-        # band. Passing an explicit --floor-z still works and pins it.
+        # range: 4 degrees displaces a point 3 m out by 21 cm, which was most
+        # of the 28 cm band this was written against and is half of the 41 cm
+        # band today. Passing an explicit --floor-z still works and pins it.
         self.floor_z = None if floor_z is None else float(floor_z)
         self.floor = FloorPlane() if floor_z is None else None
 

@@ -142,7 +142,29 @@ BODY_LENGTH_M = 0.2700          # S.BARE_BODY_LENGTH_M, the bare deck
 BODY_WIDTH_M = 0.1905           # S.WIDTH_M
 BODY_OFFSET_X_M = -0.0325       # S.BODY_OFFSET_X_M, box centre behind (x, y)
 ENVELOPE_LENGTH_M = 0.3048      # S.LENGTH_M, bare body PLUS the LiDAR nose
-TOTAL_HEIGHT_M = 0.3048         # S.HEIGHT_M, floor to the top of the LiDAR
+TOTAL_HEIGHT_M = 0.4318         # S.HEIGHT_M, floor to the top of the TANK
+LIDAR_TOP_M = 0.3048            # floor to the top of the LiDAR, which is what
+                                # the "lidar" box below actually models
+
+# 30S.1's own warning came true on 2026-09-08: it said the two 0.3048s were a
+# LENGTH and a HEIGHT agreeing by coincidence and that conflating them would
+# be invisible "until the day one of them moves". The HEIGHT moved, to a
+# taped 17 in, when the gimbal and the RealSense went on. ENVELOPE_LENGTH_M
+# is unchanged.
+#
+# THE MASK DOES NOT YET MODEL THE CAMERA STACK, AND THIS IS THE HOLE.
+# Everything between LIDAR_TOP_M and TOTAL_HEIGHT_M - the riser, the gimbal
+# bracket and the RealSense housing - is 12.7 cm of the robot with no box
+# around it. Where the camera can see any of that, those returns are folded
+# into the room as obstacles that travel with the tank, which is exactly the
+# phantom-cage shape of CLAUDE.md 20.20 arriving through the camera instead
+# of the LiDAR.
+#
+# It is NOT padded blind, per the header's rule that every uncertain
+# dimension is modelled tight: a box guessed too wide deletes real floor
+# right where the near view is worth the most. Closing it needs one tape
+# measurement of the stack's width and depth. Until then the hole is named
+# here rather than covered, and `mask_stats` reports the gap.
 
 # THE DECK. An upper bound, not a measurement. See the header: the LiDAR is
 # bolted to the deck, so the deck is at or below the sensor's own origin.
@@ -183,7 +205,7 @@ BODY_BOXES: Tuple[Tuple[str, Tuple[float, float, float],
      (_X_BODY_FRONT, _Y_HALF, BODY_TOP_M)),
     ("lidar",
      (SENSOR_FORWARD_OFFSET_M - MAST_HALF_M, -MAST_HALF_M, BODY_TOP_M),
-     (_X_ENVELOPE_FRONT, MAST_HALF_M, TOTAL_HEIGHT_M)),
+     (_X_ENVELOPE_FRONT, MAST_HALF_M, LIDAR_TOP_M)),
 )
 
 # ---------------------------------------------------------------------------
@@ -666,7 +688,9 @@ def _table() -> int:
           f"behind the rotation centre")
     print(f"body model: deck {BODY_LENGTH_M:.4f} x {BODY_WIDTH_M:.4f} x "
           f"{BODY_TOP_M:.4f} m, lidar box {2 * MAST_HALF_M:.4f} m wide to "
-          f"{TOTAL_HEIGHT_M:.4f} m")
+          f"{LIDAR_TOP_M:.4f} m")
+    print(f"UNMODELLED: {TOTAL_HEIGHT_M - LIDAR_TOP_M:.4f} m of camera stack "
+          f"between {LIDAR_TOP_M:.4f} and {TOTAL_HEIGHT_M:.4f} m has no box")
     print(f"\n{'tilt':>6}  {'margin':>8}  {'pixels':>8}  {'rows':>8}")
     for tilt in (0.0, 15.0, 30.0, 45.0):
         b = self_body(mount, 0.0, tilt)

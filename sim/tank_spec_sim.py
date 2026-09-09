@@ -24,7 +24,15 @@ import math
 BARE_BODY_LENGTH_M = 0.2700
 LENGTH_M = 0.3048               # 12 in total, including the LiDAR extension
 WIDTH_M = 0.1905                # 7.5 in
-HEIGHT_M = 0.3048               # 12 in total height with the LiDAR fitted
+# TAPED 2026-09-08: 17 in, floor to the top of the camera stack. It read
+# 0.3048 (12 in, LiDAR only) until then, and the tank grew when the gimbal,
+# the RealSense and the riser that lifts the lens clear of the LiDAR went on.
+# HEIGHT is not LENGTH: they agreed at 12 inches by coincidence and the
+# coincidence has now ended, which is exactly what self_mask 30S.1 warned
+# would one day happen. Nothing in the 2D collision path reads this - the
+# footprint is a rectangle in plan - so what it decides is the SENSING LID
+# (ray_extractor.BAND_Z_MAX, pinned against this) and the camera self mask.
+HEIGHT_M = 0.4318               # 17 in, floor to the top of the camera stack
 GROUND_CLEARANCE_M = 0.0330     # 1.3 in
 FOOTPRINT_RADIUS_M = 0.5 * math.hypot(LENGTH_M, WIDTH_M)      # 0.1797
 
@@ -396,7 +404,14 @@ RAY_NOISE_STD_M = 0.0145        # measured; the old sim used 0.05, 3.4x too much
 GRID_RES_M = 0.05               # collision and sensing grid
 PLAN_RES_M = 0.10               # wavefront planning grid
 BAND_Z_MIN = 0.07
-BAND_Z_MAX = 0.35               # total height is 0.3048 m, not 0.50
+BAND_Z_MAX = 0.48               # MIRROR of ray_extractor.BAND_Z_MAX; the
+                                # tank is HEIGHT_M 0.4318 tall and this passes
+                                # an overhang only if it leaves 4.8 cm of
+                                # headroom. Read by sim/room_eval.py alone -
+                                # world_gen has no ceiling and `visible()` no
+                                # upper bound, so the TRAINING world has no
+                                # overhangs and this lid is not in the
+                                # observation the policy learns from.
 
 # ---------------------------------------------------------------------------
 # THE SAFETY VETO, MIRRORED FROM THE ROBOT (2026-08-27)

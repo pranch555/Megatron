@@ -31,11 +31,17 @@ the 157.5 deg REAR BLIND ARC of the 32 deg downward L2 mount, and range noise.
 
 It also returns the FULL HEIGHT of what it hits, plus the floor between here
 and there, because the console's cloud layer is a 3-D view and a room drawn as
-three horizontal slices at 10, 22 and 34 cm cannot exercise it. Every one of
-those extra points falls outside the 0.07-0.35 m band, which both
-`OccupancyGridV2.update` and `_visibility` filter on, so the policy path is
-unchanged - and tests/test_cloud_map.py asserts that rather than asserting it
-in prose. See SimSource._structure.
+three horizontal slices at 10, 22 and 34 cm cannot exercise it. None of those
+extra points can reach the policy, for one of two reasons: the floor returns
+sit below BAND_Z_MIN and are dropped by the `z_min <= z <= z_max` filter that
+`OccupancyGridV2.update` and `_visibility` both apply, and the wall stripes
+that DO fall inside the band share their XY with a band slice that is painted
+unconditionally, so they paint a cell that was already painted. Corrected
+2026-09-08: this used to read "every one of those extra points falls outside
+the band", which was never quite true - stripes at 0.14 and 0.26 m were inside
+the 0.35 lid as well, and 0.38 joined them when the lid went to 0.48. The
+CONCLUSION was always right and is what tests/test_cloud_map.py measures bit
+for bit rather than asserting in prose. See SimSource._structure.
 """
 
 from __future__ import annotations
@@ -72,8 +78,9 @@ SCAN_BEAMS = 540
 BAND_HEIGHTS = (0.10, 0.22, 0.34)  # the three slices the sim band uses
 
 # The cloud layer's half of the fake LiDAR. None of this reaches the policy:
-# every point it produces is outside the 0.07-0.35 m band that
-# OccupancyGridV2 and _visibility both filter on. See SimSource._structure.
+# what it puts outside the 0.07-0.48 m band is dropped by the filter
+# OccupancyGridV2 and _visibility both apply, and what it puts inside the band
+# lands on cells a band slice has already painted. See SimSource._structure.
 STRIPE_STEP_M = 0.12               # vertical spacing up a hit surface
 FLOOR_RANGES_M = (0.5, 0.8, 1.2, 1.7, 2.3, 3.0)
 FLOOR_NOISE_M = 0.008              # NOT the measured 0.023; see _structure
@@ -269,7 +276,7 @@ def default_room() -> Tuple[SimRoom, Tuple[float, float, float]]:
     room.clear_rect(3.2, 1.9, 3.2 + t, 2.8)     # 0.9 m doorway
 
     # Heights are for the CLOUD layer only - every one of these spans the
-    # 0.07-0.35 m band, so the occupancy grid, the rays and the policy see
+    # 0.07-0.48 m band, so the occupancy grid, the rays and the policy see
     # exactly what they saw before this argument existed.
     room.rect(0.8, 3.4, 1.7, 4.3, height=0.75)  # a desk
     room.rect(1.9, 0.6, 2.3, 1.1, height=0.45)  # a box
@@ -389,12 +396,26 @@ class SimSource:
             block[:, 2] = z
             pts.append(block)
 
-        # THE THREE BAND SLICES ABOVE ARE UNCHANGED AND STAY FIRST. What
-        # follows is strictly additional and strictly OUTSIDE the band, so
-        # `OccupancyGridV2.update` and `_visibility` both drop every one of
-        # these points on their `z_min <= z <= z_max` filter and the policy
-        # path is bit-identical. It exists for the cloud layer, which is the
-        # only thing in the stack that keeps a full-height return.
+        # THE THREE BAND SLICES ABOVE ARE UNCHANGED AND STAY FIRST, and
+        # they are emitted for EVERY hit regardless of that surface's
+        # height. What follows is strictly additional and cannot change the
+        # policy path, by two separate mechanisms:
+        #
+        #   floor returns    z ~ 0, below BAND_Z_MIN, so the
+        #                    `z_min <= z <= z_max` filter in
+        #                    `OccupancyGridV2.update` and `_visibility`
+        #                    drops them outright
+        #   wall stripes     share their XY with a band slice above, so the
+        #                    ones that land INSIDE the band paint a cell
+        #                    that is already painted
+        #
+        # The second mechanism is the one this comment used to omit: it said
+        # the extra points were "strictly OUTSIDE the band", which was never
+        # true - stripes at 0.14 and 0.26 m sat inside the old 0.35 lid too,
+        # and 0.38 joined them when the lid went to 0.48 on 2026-09-08. The
+        # bit-identical result is asserted by tests/test_cloud_map.py rather
+        # than argued here. It exists for the cloud layer, which is the only
+        # thing in the stack that keeps a full-height return.
         pts.extend(self._structure(hx, hy, ang[hit], d[hit], sx, sy))
         self._cloud = np.concatenate(pts, axis=0) if pts else None
         self.t_cloud = now

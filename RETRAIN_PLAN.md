@@ -354,21 +354,42 @@ flags so unswept sectors are explicitly marked rather than silently reported as
 clear. That solves the real problem, which was never the rear itself but the
 inability to tell "empty" from "unknown".
 
-### D.2 Sensing band drops to 0.07-0.35 m - APPLIED 2026-08-12
+### D.2 The sensing band lid is the tank's own height - 0.07-0.35 m APPLIED 2026-08-12, 0.07-0.48 m FROM 2026-09-08
 
-The old band was 0.07 to 0.50 m while **the tank is only 0.3048 m tall with
+The old band was 0.07 to 0.50 m while **the tank was only 0.3048 m tall with
 the LiDAR fitted**. It treated anything up to 0.50 m as a blocking obstacle,
 so the robot believed it was about 0.20 m taller than it is and refused gaps
 and overhangs it fits under.
 
-`BAND_Z_MAX` is now **0.35 m** in `ray_extractor.py`. That blocks any overhang
-leaving under about 2 cm of headroom and passes everything above it. Nothing is
-lost: an object occupying only 0.35-0.50 m with nothing below it is, by
-definition, something the tank drives under.
+`BAND_Z_MAX` went to **0.35 m** in `ray_extractor.py`. That blocked any
+overhang leaving under about 2 cm of headroom and passed everything above it.
+Nothing was lost: an object occupying only 0.35-0.50 m with nothing below it
+is, by definition, something the tank drives under.
+
+**THAT ARGUMENT EXPIRED WITH THE 0.3048 m TANK.** The gimbal, the RealSense
+and the riser that lifts the lens clear of the LiDAR took the tank to a TAPED
+17 in, so from 2026-09-08 the lid is re-derived on the height it now has:
+
+    tank top, taped 2026-09-08                        0.4318 m
+    headroom an overhang must leave to be passed       0.048 m
+    BAND_Z_MAX                                         0.480 m
+
+`BAND_Z_MAX` is therefore **0.48 m**, and it is the tank's own height plus
+headroom for exactly the reason it always was. The 4.8 cm carries the same
+design intent the 2 cm did, re-derived rather than carried over: a shelf at
+0.50 m still passes, a coffee table at 0.40 m is now correctly refused. While
+the lid sat at 0.35 the band threw away 8.2 cm of things that hit the tank and
+reported them as open floor.
 
 The sim band must match exactly, including the three-slice ray minimum, which
 moves from 0.10/0.22/0.34 to roughly **0.10/0.20/0.30**. Preserve the invariant
 that everything collidable is ray-visible.
+
+(Those three slices are the retired Isaac room world, and the slice heights
+above were spaced under the 0.35 lid. The current sim marches a 2-D occupancy
+grid over the whole band and takes no slices, so what carries forward is only
+the invariant and the requirement that `sim/tank_spec_sim.BAND_Z_MAX` mirrors
+`ray_extractor.BAND_Z_MAX`, which `verify_fixlists` pins.)
 
 ~~**Still open, LOW:** the floor cutoff of 0.07 m was chosen against an assumed
 0.05 m noise level, so it could likely drop to 0.05 m and catch obstacles
@@ -531,7 +552,7 @@ inversion R.2 exists to fix.
 | 5.4 | `ARRIVAL_RADIUS` | 0.15 m | **0.25 m** - robot plateaus at 0.155 | **HIGH** |
 | 5.5 | Ray count / spacing | 16 at 22.5 deg | **32 at 11.25 deg** | section C |
 | 5.6 | Ray max range | 3.0 m | keep | ok |
-| 5.7 | Sensing band | 0.07-0.50 m | **0.07-0.35 m** | section D.2, applied |
+| 5.7 | Sensing band | 0.07-0.50 m | **0.07-0.48 m** | section D.2, applied 2026-08-12 at 0.35, re-derived 2026-09-08 on the taped 0.4318 m tank |
 | 5.8 | Ray noise sigma | 0.05 m | **0.0145 m measured** | **FIX** |
 | 5.9 | Control rate | 50 Hz | keep, no time dilation needed at V_MAX 0.31 | ok |
 | 5.10 | Ray march floor | fused into `SELF_RADIUS` 0.20 m | **`RAY_MIN_M` 0.10 m**, split out; `SELF_RADIUS` stays 0.20 as the cloud filter | **HIGH**, R.5 |

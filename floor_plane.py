@@ -2,16 +2,23 @@
 
 WHY THIS EXISTS
 
-The sensing band is 0.07 to 0.35 m above the floor. That is 28 cm tall, and
+The sensing band is 0.07 to 0.48 m above the floor. That is 41 cm tall, and
 its position depends entirely on knowing where the floor is. Until now that
 came from a hand-typed `--floor-z` whose default was 0.0 and whose correct
 value is about -0.25, plus a tilt calibration file that was measured once and
 had drifted 3 to 4 degrees by the time it mattered.
 
 Both errors have the same shape: they move the band relative to the world, and
-a 28 cm window has no margin to spare. A 4 degree residual tilt displaces a
-point 3 m away by 21 cm, which is most of the band. Obstacles walk out of it,
-and the tank drives into things it reports as clear.
+the window has no margin to spare. A 4 degree residual tilt displaces a point
+3 m away by 21 cm, which is half of the band. Obstacles walk out of it, and
+the tank drives into things it reports as clear.
+
+The numbers above were written against the 28 cm band the lid gave before
+2026-09-08, when it was raised 0.35 -> 0.48 to follow the tank's own taped
+0.4318 m height. A 41 cm window is more forgiving of tilt than a 28 cm one,
+so this module is if anything less load-bearing than it was - but only for
+the DISPLACEMENT half. The floor HEIGHT half is unchanged: the band's floor
+is still 0.07 m, and getting the floor wrong still moves both edges together.
 
 The fix is to stop asserting where the floor is and start measuring it. The
 floor is the largest flat surface the LiDAR sees by an enormous margin, and
@@ -112,7 +119,7 @@ class FloorPlane:
 
         floor.update(points_levelled, robot_xy)
         h = floor.height_above(points_levelled)      # metres above the floor
-        band = (h >= 0.07) & (h <= 0.35)
+        band = (h >= 0.07) & (h <= 0.48)
     """
 
     def __init__(self, fit_radius_m: float = FIT_RADIUS_M,

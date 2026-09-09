@@ -19,9 +19,18 @@ because the old warp-based pipeline ray-cast against the mesh directly. The
 analytic sim marches an occupancy grid instead, so the mesh has to be
 projected onto the same 5 cm lattice `world_gen` produces:
 
-  1. keep triangles whose z span overlaps the sensing band 0.07-0.35 m
-     (BAND_Z_MAX is 0.35 now, not the 0.50 the npz was built with - the tank
-     is 0.3048 m tall with the LiDAR fitted, see RETRAIN_PLAN D.2)
+  1. keep triangles whose z span overlaps the sensing band 0.07-0.48 m
+     (BAND_Z_MAX is 0.48, not the 0.50 the npz was built with. The lid is the
+     tank's own height plus headroom, so it moved when the tank did:
+
+         tank top, taped 2026-09-08                        0.4318 m
+         headroom an overhang must leave to be passed       0.048 m
+         BAND_Z_MAX                                         0.480 m
+
+     It read 0.35 from 2026-08-12 to 2026-09-08, argued from a 0.3048 m tank.
+     That argument was correct until the gimbal, the RealSense and the riser
+     that lifts the lens clear of the LiDAR took the tank to 17 in. See
+     RETRAIN_PLAN D.2 and ray_extractor.BAND_Z_MAX for the derivation)
   2. sample each triangle densely enough that no 5 cm cell is missed
   3. mark those cells occupied, in the sim's occ[ix, iy] convention
   4. seal everything outside the scan footprint, so the planner cannot leak

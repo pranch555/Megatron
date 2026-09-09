@@ -3,9 +3,12 @@
 Turns a FAST-LIO2 point cloud into the 16 ray distances TankPolicy expects.
 
 Pipeline, matching the sim sensing band exactly:
-  1. keep cloud points whose height above the floor is in [0.07, 0.35] m
-     (0.35 is the tank's own 0.3302 m height plus a small margin - anything
-     taller than the tank is an overhang it can drive under, not an obstacle)
+  1. keep cloud points whose height above the floor is in [0.07, 0.48] m
+     (0.48 is the tank's own TAPED 0.4318 m height plus 4.8 cm of headroom -
+     anything taller than that is an overhang it can drive under, not an
+     obstacle. This line said 0.3302 until 2026-09-08, which was neither the
+     old height nor the new one: it was the chassis LENGTH, copied into a
+     height by hand. See BAND_Z_MAX below for the derivation that replaced it)
   2. drop them into a 5 cm rolling 2D occupancy grid, ~8 m across, that
      recenters on the robot. Flattening the height band into a 2D grid IS the
      column-min the sim performs by taking the min over three height slices,
@@ -48,11 +51,40 @@ from sensor_fan import SENSOR_FORWARD_OFFSET_M
 RAY_COUNT = 16
 RAY_MAX = 3.0
 BAND_Z_MIN = 0.07     # m above floor - below this is scan noise (sim band v2)
-BAND_Z_MAX = 0.35     # m above floor - the tank is 0.3048 m tall, so anything
-                      # higher than this it can drive UNDER. The old 0.50 made
-                      # the robot believe it was about 0.20 m taller than it is and
-                      # refuse gaps it fits through. 0.35 blocks any overhang
-                      # leaving under ~2 cm of headroom and passes the rest.
+# THE LID IS THE TANK'S OWN HEIGHT, and it moved on 2026-09-08.
+#
+# The rule this encodes, in Pranav's words: "i want the tank to be able to go
+# under things that are taller than it. if its not taller then i would like
+# the tank to avoid it." So the lid is where the tank stops, plus headroom.
+#
+# It read 0.35 for a year, justified by "the tank is 0.3048 m tall". That
+# justification stopped being true when the camera went on: the gimbal, the
+# RealSense and the riser that lifts the lens clear of the LiDAR bring the
+# tank to a TAPED 17 in = 0.4318 m. A lid at 0.35 therefore threw away
+# returns from 0.35 to 0.4318 m - 8.2 cm of things that hit the tank -
+# and reported them as open floor.
+#
+#     tank top, taped 2026-09-08                        0.4318 m
+#     headroom an overhang must leave to be passed       0.048 m
+#     BAND_Z_MAX                                         0.480 m
+#
+# The 4.8 cm of headroom is the same design intent the 0.35 had (block an
+# overhang that leaves nothing, pass the rest), re-derived on the new height
+# rather than carried over: a shelf at 0.50 m still passes with 6.8 cm to
+# spare, a coffee table at 0.40 m is now correctly refused.
+#
+# THIS ONLY EVER MATTERED FOR OVERHANGS, which is why it is not a retrain.
+# A solid box standing on the floor returns off its FRONT FACE all the way
+# up, so it was always inside 0.07-0.35 and always reported. The lid decides
+# one thing only: what happens to something with clear air beneath it - a
+# table top, a desk, a counter, a windowsill. The simulator generates no
+# overhangs at all (`world_gen` builds solid columns and `visible()` has no
+# upper bound), so no policy has ever been trained on this case in either
+# direction, and raising the lid moves the ROBOT toward the sim rather than
+# away from it. See CLAUDE.md 22 for what the reverse costs.
+#
+# Pinned against S.HEIGHT_M in verify_fixlists; the two cannot move alone.
+BAND_Z_MAX = 0.48
 
 # Grid defaults
 RESOLUTION = 0.05     # m per cell

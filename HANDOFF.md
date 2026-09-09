@@ -76,6 +76,15 @@ a 0.25 m stop distance.
 | 7 | **`control_node_v2.py` has zero tests.** `test_runtime_v2.py` passes 26/26 but covers only `tank_runtime_v2.py` and `ray_extractor_v2.py`. Both of the top defects live in the untested file. | OPEN |
 | 8 | **The planner commits to a 0.38 m gap.** Measured. The chassis diagonal is 0.3594 m and the narrowest doorway in the whole curriculum is 0.70 m, so the planner routes through gaps half the width of anything the policy ever practised. | recorded |
 
+**Two numbers in rows 2 and 3 are dated, not current** (noted 2026-09-08, rows
+left as written). The tank measured 0.3048 m with only the LiDAR fitted; the
+gimbal, the RealSense and the riser that lifts the lens clear of the LiDAR take
+it to a taped **0.4318 m**. The sensing band followed it: the lid is
+`0.4318 + 0.048 = 0.480 m`, so the band is 0.07-0.48 m and 0.41 m tall rather
+than the 0.07-0.35 m and 28 cm quoted above. The DEFECTS those rows describe
+are unaffected - a band in the wrong place relative to the floor is wrong at
+any lid - and both are still fixed.
+
 ## 0.4 TRAINING DEFECTS FOUND, all measured, all fixed
 
 Measured by loading `v2b_model_3999_FINAL.pt` into the real task and running
@@ -835,7 +844,8 @@ cd C:\IsaacLab
 | | |
 |---|---|
 | Driven wheels | **2**, one motor per side, tracks |
-| Chassis | 0.3048 x 0.1905 x 0.3302 m, radius 0.1797 m, **1.60:1** |
+| Chassis | 0.3048 long x 0.1905 wide m, radius 0.1797 m, **1.60:1** |
+| Height | **0.4318 m** (17 in), taped 2026-09-08 with the camera stack on. This cell read 0.3302 m until then, which was never a height at all - it is an old chassis LENGTH copied across by hand. With only the LiDAR fitted the tank stood 0.3048 m |
 | Mass | **2.8 kg** loaded (1.4 bare) - 40% above anything ever trained |
 | Track width | 0.1524 m geometric, **0.168 m effective**, skid factor 1.10 |
 | Sprocket | 0.0508 m dia, rolling radius 0.02743 m, 1980 counts/rev |

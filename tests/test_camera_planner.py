@@ -315,8 +315,17 @@ def test_real_wall():
           all(r[1] > 0 for r in reach) and len({r[1] for r in reach}) == 3,
           "  ".join(f"tilt {t:.0f} deg -> {n} rays, {c} cells"
                     for t, n, c in reach)
-          + f"; the lens is at {CC.LENS_HEIGHT_M:.4f} m, above BAND_Z_MAX "
-            f"{BAND_Z_MAX}, so a horizontal ray never enters the band at all")
+          + f"; the lens is at {CC.LENS_HEIGHT_M:.4f} m and BAND_Z_MAX is "
+            f"{BAND_Z_MAX}, so a LEVEL ray is "
+            + ("inside the band for its whole length - the lens sits below "
+               "the lid because the lid follows the tank's 0.4318 m height "
+               "and the lens does not"
+               if CC.LENS_HEIGHT_M < BAND_Z_MAX else
+               "above the band and never enters it")
+          + ". This assertion is deliberately loose (three tilts, three "
+            "distinct nonzero counts) so it survives the lid moving; the "
+            "counts themselves are NOT pinned, and they roughly doubled at "
+            "tilt 0 when the lid went 0.35 -> 0.48")
 
 
 # ---------------------------------------------------------------------------
