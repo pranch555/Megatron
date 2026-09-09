@@ -710,6 +710,28 @@ def gimbal_mode() -> str:
     return "learned" if GIMBAL_POLICY_AIMS else "scripted"
 
 
+def obs_dim_for(mode: str) -> int:
+    """Observation width for a gimbal mode, WITHOUT importing tank_task.
+
+    Anything that has to choose a mode must choose it BEFORE `tank_task` is
+    imported - the module derives OBS_DIM and N_ACT at import time and
+    `configure_gimbal` refuses to run afterwards. So a tool that reads a
+    checkpoint's width and infers the contract from it (play_v2 does, and
+    control_node_v3 does the deployment equivalent) cannot ask tank_task
+    what the widths ARE. This answers that, from the same two sources
+    tank_task derives them from and in the same order.
+
+    The formula is the contract, not the integer - CLAUDE.md 13.3, which
+    records this reading 212 while the fan was 40 + 11 earlier the same day.
+    `verify_fixlists` asserts this against the live `tank_task.OBS_DIM` for
+    whichever mode the run configured, so the two cannot part.
+    """
+    import sensor_fan as _FAN
+    from sim import gimbal_sim as _GS
+    base = 19 + 4 * _FAN.N_FAN + 3 * _FAN.N_REAR      # tank_task.O_GIMBAL
+    return base + (0 if mode == "off" else int(_GS.GIMBAL_OBS_N))
+
+
 def configure_gimbal(mode: str) -> None:
     """Set both flags from one mode name, and REFUSE if it is already too late.
 

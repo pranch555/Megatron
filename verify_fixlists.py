@@ -330,6 +330,23 @@ import tank_runtime_v3 as RT                    # noqa: E402
 check("CLAUDE 14.7", "and the deployment runtime derives the SAME number",
       RT.OBS_DIM == TT.OBS_DIM and RT.O_RAY == TT.O_RAY)
 
+# AND THE MODE-INDEXED ANSWER AGREES WITH THE LIVE ONE. `S.obs_dim_for` is
+# the only way to learn an observation width WITHOUT importing tank_task,
+# which is what a tool has to do when it must pick a gimbal mode before that
+# import happens - `play_v2` reads a checkpoint's first layer and infers the
+# contract from it. Two copies of one formula, so they are pinned equal, and
+# the pin is on the CONFIGURED mode so it holds in every mode this file is
+# ever run under.
+_odm = S.gimbal_mode()
+check("CLAUDE 14.7", "the mode-indexed obs width agrees with the live one",
+      S.obs_dim_for(_odm) == TT.OBS_DIM
+      and S.obs_dim_for("off") + 5 == S.obs_dim_for("learned"),
+      f"mode {_odm}: obs_dim_for says {S.obs_dim_for(_odm)}, tank_task says "
+      f"{TT.OBS_DIM}; off {S.obs_dim_for('off')} and learned "
+      f"{S.obs_dim_for('learned')}. The gimbal block is a TAIL block, so "
+      f"the two widths differ by exactly gimbal_sim.GIMBAL_OBS_N and dims "
+      f"0..257 keep their meaning byte for byte")
+
 
 # ===========================================================================
 head("STILL OPEN - not failures, but decide these BEFORE training")
@@ -1110,16 +1127,26 @@ check("20.19", "no bench script's usage block sends you to a retired tree "
 # flag at all, so every documented path to a retrain trained the wrong
 # contract. Behavioural in the sense that matters here - it reads the actual
 # launch lines, not prose about them.
+# THE SCRIPT LIST IS THE PART THAT WENT WRONG FIRST. This check originally
+# looked at `train_v2.py` alone, so it passed while the notebook's EXPERT
+# GATE cell still ran at the default `off` - gating a contract the run would
+# not use - and the GRADING cell could not load a 263-dim checkpoint at all.
+# Every script that builds the task from a mode belongs here.
+#
+# play_v2.py is deliberately ABSENT: it reads the contract off the
+# checkpoint's own first layer and configures the world to match, so a flag
+# there is an override rather than a requirement.
+_GB_SCRIPTS = ("train_v2.py", "expert_gate.py")
 _gb_cmds = []
 for _f in ("Tank_Train.ipynb", "colab_setup.md"):
     _fp = os.path.join(HERE, _f)
     if not os.path.isfile(_fp):
         continue
     for _ln in open(_fp, encoding="utf-8").read().splitlines():
-        if "train_v2.py" in _ln and "--num_envs" in _ln:
+        if any(t in _ln for t in _GB_SCRIPTS) and "--num_envs" in _ln:
             _gb_cmds.append((_f, _ln.strip().strip('",\\n ')))
 _gb_bad = [f"{f}: {c}" for f, c in _gb_cmds if "--gimbal" not in c]
-check("20.20", "every Colab train_v2 command names --gimbal explicitly",
+check("20.20", "every Colab command that BUILDS the task names --gimbal",
       bool(_gb_cmds) and not _gb_bad,
       f"{len(_gb_cmds)} launch commands checked, all explicit. --gimbal "
       f"defaults to `off` (258 dims, 2 actions), so an omitted flag trains a "

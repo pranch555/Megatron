@@ -176,7 +176,7 @@ skips off the dev machine.
 ## 6. Gate 2: the scripted expert
 
 ```python
-!python /content/Megatron/expert_gate.py --num_envs 64 --episodes 200
+!python /content/Megatron/expert_gate.py --num_envs 64 --episodes 200 --gimbal learned
 ```
 
 Also mandatory, and it is the gate that has caught the most. A hand-written

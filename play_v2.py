@@ -69,7 +69,14 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from sim import tank_spec_sim as S                 # noqa: E402
 from tank_api import deployed_ckpt_path            # noqa: E402
-from sim.tank_task import N_ACT, OBS_DIM, TankTask, to_sensor  # noqa: E402
+# sim.tank_task is imported INSIDE main(), not here. It derives OBS_DIM,
+# N_ACT and PRICED_ACT from the gimbal mode at import time, and
+# `S.configure_gimbal` RAISES once it has been imported - so a module-level
+# import would freeze this script at the default mode (`off`, 258 dims, 2
+# actions) and make `--gimbal` a flag that silently does nothing. That is
+# the trap `train_v2.py` documents at its own deferred import, and it bit
+# here on 2026-09-08: grading a 263-dim gimbal run was impossible because
+# this file could only ever build a 258-dim world for it.
 
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -130,6 +137,42 @@ def newest_checkpoint(roots=None) -> str:
             if key > best_key:
                 best, best_key = p, key
     return best
+
+
+def _ckpt_gimbal_mode(path: str) -> str:
+    """Which observation contract this checkpoint was trained under.
+
+    Read from `actor.0.weight`, whose second dimension IS the observation
+    width, so it is the checkpoint stating its own contract rather than a
+    filename or a folder date being trusted. `control_node_v3` carries the
+    same reader for the deployment path; the two are NOT shared, because
+    this is the sim path and importing the node here would drag the whole
+    deployment stack (grid, safety, world map) into a grading script. The
+    pair is pinned instead, the way 21.9 pins LOW_CHANNEL_ENABLED.
+
+    SCRIPTED AND LEARNED ARE BOTH 263 WIDE with 4 actions, so this cannot
+    separate them and says `learned`. That is the safe way round: both build
+    an identical observation and an identical net, and the only difference
+    is who chooses the aim at run time, which grading does not exercise.
+    """
+    try:
+        ck = torch.load(path, weights_only=False, map_location="cpu")
+        w = ck["model_state_dict"]["actor.0.weight"]
+    except Exception as exc:                       # noqa: BLE001
+        raise SystemExit(
+            f"cannot read the contract from {path}: {exc}. Pass --gimbal "
+            f"explicitly (off / scripted / learned).")
+    n_obs = int(w.shape[1])
+    if n_obs == S.obs_dim_for("off"):
+        return "off"
+    if n_obs == S.obs_dim_for("learned"):
+        return "learned"
+    raise SystemExit(
+        f"{path} has a {n_obs}-wide observation, which is neither the "
+        f"{S.obs_dim_for('off')} of `off` nor the "
+        f"{S.obs_dim_for('learned')} of a gimbal run. This checkpoint was "
+        f"trained against a different sensor_fan geometry and no --gimbal "
+        f"value will make it load.")
 
 
 def load_actor(path: str, device) -> torch.nn.Module:
@@ -209,6 +252,14 @@ def main():
     p.add_argument("--max_steps", type=int, default=1500)
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--device", type=str, default="cuda:0")
+    p.add_argument("--gimbal", type=str, default="auto",
+                   choices=("auto", "off", "scripted", "learned"),
+                   help="observation contract to build. auto reads it off "
+                        "the checkpoint's first layer: 258 wide is `off`, "
+                        "263 is a gimbal run. scripted and learned are BOTH "
+                        "263x4, so auto cannot tell them apart and assumes "
+                        "learned - pass the mode explicitly to grade a "
+                        "scripted run.")
     p.add_argument("--nominal", action="store_true",
                    help="pin domain randomisation to the measured values")
     p.add_argument("--csv", type=str, default="")
@@ -246,6 +297,22 @@ def main():
             print("Pass --checkpoint, or --log_root, or set $TANK_LOG_ROOT.")
             return 1
         print("no run folder found; falling back to the DEPLOYED checkpoint")
+    # THE CONTRACT COMES OFF THE CHECKPOINT, so grading cannot quietly build
+    # the wrong world. 18.1's rule: a stale default is still a VALID name,
+    # and `off` would load nothing here - it would fail strict=True with a
+    # shape error, which is loud but leaves the run ungradeable.
+    mode = args.gimbal
+    if mode == "auto":
+        mode = _ckpt_gimbal_mode(ck)
+        print(f"gimbal     : {mode} (read off the checkpoint)")
+    else:
+        print(f"gimbal     : {mode} (from --gimbal)")
+    S.configure_gimbal(mode)
+
+    global N_ACT, OBS_DIM, TankTask, to_sensor
+    from sim.tank_task import (N_ACT, OBS_DIM, TankTask,   # noqa: E402
+                               to_sensor)
+
     policy, it = load_actor(ck, dev)
     print(f"checkpoint : {ck}")
     print(f"iteration  : {it}")
