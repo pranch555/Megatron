@@ -150,10 +150,19 @@ def _ckpt_gimbal_mode(path: str) -> str:
     deployment stack (grid, safety, world map) into a grading script. The
     pair is pinned instead, the way 21.9 pins LOW_CHANNEL_ENABLED.
 
-    SCRIPTED AND LEARNED ARE BOTH 263 WIDE with 4 actions, so this cannot
-    separate them and says `learned`. That is the safe way round: both build
-    an identical observation and an identical net, and the only difference
-    is who chooses the aim at run time, which grading does not exercise.
+    THE RUN RECORDS ITS OWN MODE and that is read FIRST. `train_v2` writes
+    {"tank": {"gimbal": ..., "obs_dim": ..., ...}} into the checkpoint's
+    `infos` slot for exactly this, because SCRIPTED AND LEARNED ARE BOTH 263
+    WIDE with 4 actions - deliberately, so phase 2 can warm-start from phase
+    1 with a plain --resume_ckpt - and no weight in the file separates them.
+    The width is the FALLBACK, for checkpoints written before that metadata
+    existed; there it cannot tell the two apart and says `learned`, which is
+    the safe way round because both build an identical observation and an
+    identical net and differ only in who aims the camera at run time.
+
+    When both are present they are CROSS-CHECKED. A recorded contract that
+    disagrees with the weights it ships beside is worse than no record at
+    all, so it is refused rather than silently preferred.
     """
     try:
         ck = torch.load(path, weights_only=False, map_location="cpu")
@@ -163,6 +172,16 @@ def _ckpt_gimbal_mode(path: str) -> str:
             f"cannot read the contract from {path}: {exc}. Pass --gimbal "
             f"explicitly (off / scripted / learned).")
     n_obs = int(w.shape[1])
+    rec = ((ck.get("infos") or {}).get("tank") or {})
+    mode = rec.get("gimbal")
+    if mode in ("off", "scripted", "learned"):
+        if int(rec.get("obs_dim", n_obs)) != n_obs:
+            raise SystemExit(
+                f"{path} records gimbal `{mode}` with obs_dim "
+                f"{rec.get('obs_dim')}, but its actor is {n_obs} wide. The "
+                f"recorded contract and the weights disagree - pass --gimbal "
+                f"explicitly and treat this checkpoint as suspect.")
+        return mode
     if n_obs == S.obs_dim_for("off"):
         return "off"
     if n_obs == S.obs_dim_for("learned"):
