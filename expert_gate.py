@@ -325,6 +325,21 @@ def main() -> int:
     # not. Everything the gate touches - the expert's action width, the
     # observation it reads, the task itself - is derived from these flags.
     S.configure_gimbal(args.gimbal)
+
+    # THE BENCH GIMBAL, NOT THE PLACEHOLDERS. `train_v2.py` calls this, so a
+    # run trains against the measured limits; until this line landed the
+    # grading tools did not, and graded that policy against a gimbal with a
+    # 1.55x different sweep period and a different rate ceiling. Both
+    # `gimbal.action_to_target` (which scales an aim action BY the ceiling)
+    # and `gimbal.obs_block` (which normalises the achieved rates by it) read
+    # those globals, so grading on placeholders measures a policy against a
+    # servo it never trained on. CLAUDE.md section 22 with a new device.
+    import gimbal as _GBC                                      # noqa: PLC0415
+    _GBC.load_calibration()
+    if not _GBC.LIMITS_MEASURED and S.GIMBAL_ENABLED:
+        print(f"WARNING: gimbal limits are PLACEHOLDERS "
+              f"({_GBC.limits_source()}); this does NOT match a run trained "
+              f"against a bench file. Run measure_gimbal.py.")
     bind_task()
 
     levels = ([int(x) for x in args.levels.split(",") if x != ""]

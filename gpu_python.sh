@@ -2,7 +2,7 @@
 # gpu_python.sh - run a sim script on the Orin's GPU.
 #
 #   ./gpu_python.sh expert_gate.py --num_envs 64 --episodes 64
-#   ./gpu_python.sh play_v2.py --checkpoint checkpoints/2026-08-30_15-40-11/model_4000.pt --level 3
+#   ./gpu_python.sh play_v2.py --checkpoint checkpoints/2026-09-09_04-44-42/model_3400.pt --level 3
 #
 # Uses /mnt/ssd/tank_venv_gpu, NOT the deployment venv. The deployment venv
 # carries the generic pip torch (+cpu) and the robot drives on it; this one

@@ -1290,17 +1290,35 @@ check("21.1", "run_tank.sh's literal CKPT agrees with tank_api",
       f"exposed by 18.1 - which is exactly why it can drift the OTHER way "
       f"and nobody notices")
 # The dimension is the one thing a wrong checkpoint CANNOT fake if it is old
-# enough, and the one thing that is free to check. 258 is DERIVED from
-# sensor_fan (19 head + 4 x 50 fan + 3 x 13 rear), so a 144 or a 212 proves
-# a stale tree trained it.
+# enough, and the one thing that is free to check. Both widths are DERIVED -
+# 258 from sensor_fan (19 head + 4 x 50 fan + 3 x 13 rear) and 263 as that
+# plus gimbal.GIMBAL_OBS_N - so a 144 or a 212 proves a stale tree trained
+# it.
+#
+# IT IS NO LONGER "258 OR IT IS OLD". This check asserted exactly that until
+# 2026-09-09, when the deployed policy became a 263-dim gimbal one and the
+# check failed on a checkpoint that was perfectly correct. Widening it to
+# "either width" alone would have thrown the test away, so it now asserts
+# the stronger and actually load-bearing thing: the width must be one of the
+# two derived contracts AND it must agree with the mode the node infers for
+# that same file. A file whose weights and whose recorded contract disagree
+# is the one failure this can still catch, and it is the one that matters -
+# the node configures the entire stack from the inference.
 if os.path.exists(_ckpt):
     _sd = torch.load(_ckpt, map_location="cpu",
                      weights_only=False)["model_state_dict"]
     _obs = tuple(_sd["actor.0.weight"].shape)[1]
-    check("21.1", "and it is a 258-dim v3 policy, not an older contract",
-          _obs == _RT3.OBS_DIM,
+    _mode_d, _why_d = _CN.checkpoint_gimbal_mode(_ckpt)
+    _want_d = (_CN.OBS_DIM_OFF if _mode_d == "off" else _CN.OBS_DIM_GIMBAL)
+    check("21.1", "and it is a v3 policy on one of the two DERIVED contracts, "
+          "with its width agreeing with the mode the node infers for it",
+          _obs in (_CN.OBS_DIM_OFF, _CN.OBS_DIM_GIMBAL) and _obs == _want_d,
           f"actor.0.weight takes {_obs} inputs; the fan derives "
-          f"{_RT3.OBS_DIM} = 19 + 4*{FAN.N_FAN} + 3*{FAN.N_REAR}")
+          f"{_CN.OBS_DIM_OFF} = 19 + 4*{FAN.N_FAN} + 3*{FAN.N_REAR} and the "
+          f"gimbal contract adds "
+          f"{_CN.OBS_DIM_GIMBAL - _CN.OBS_DIM_OFF} for "
+          f"{_CN.OBS_DIM_GIMBAL}. The node reads this file as {_mode_d!r} "
+          f"({_why_d}), which needs {_want_d}")
 
 check("17.7", "the odom watchdog is set from the MEASURED publish rate",
       SAFE.SafetyConfig().odom_max_age > 0.41,
@@ -7897,13 +7915,29 @@ check("32.1", "the node's derived widths ARE the runtime's, both contracts",
       f"in {S.gimbal_mode()!r}, which is why the runtime reads "
       f"{_RT32.OBS_DIM}")
 
-# -- 32.2  the REAL deployed checkpoint infers to `off` ---------------------
+# -- 32.2  the REAL deployed checkpoint infers to a CONSISTENT contract -----
+# This asserted `off` until 2026-09-09, when the deployed policy became the
+# 263-dim gimbal one and the check failed on a correct checkpoint. What it
+# is FOR is that the node's inference reads the real file rather than a
+# default, and says which width it read; which of the three modes that
+# happens to be is a property of whichever checkpoint is deployed today, and
+# pinning it made the check a second copy of DEPLOYED_CKPT.
+#
+# So it now asserts the invariant instead: whatever mode comes back, the
+# width the node would build for it is the width the file actually has, and
+# the reason names that width. That holds across every future bump in either
+# direction and still fails on the case that matters - an inference that
+# disagrees with the weights.
 _ck32 = _TA32.deployed_ckpt_path()
 _m32, _why32 = _CN32.checkpoint_gimbal_mode(_ck32)
-check("32.2", "the deployed checkpoint infers `off` from its own width, and "
-      "says which width it read",
-      _m32 == "off" and str(_CN32.OBS_DIM_OFF) in _why32,
-      f"{_TA32.DEPLOYED_CKPT} -> {_m32!r}: {_why32}")
+_obs32, _meta32 = _CN32.read_checkpoint_contract(_ck32)
+_w32 = _CN32.OBS_DIM_OFF if _m32 == "off" else _CN32.OBS_DIM_GIMBAL
+check("32.2", "the deployed checkpoint infers a contract whose width IS the "
+      "file's own, and says which width it read",
+      (_m32 in S.GIMBAL_MODES and _obs32 == _w32
+       and str(_obs32) in _why32),
+      f"{_TA32.DEPLOYED_CKPT} -> {_m32!r} (needs {_w32} inputs), file has "
+      f"{_obs32}: {_why32}")
 
 # -- 32.3  a 263-dim checkpoint infers to a GIMBAL mode ---------------------
 # No 263 checkpoint exists in this tree yet - the four under checkpoints/ are
@@ -8140,9 +8174,19 @@ out["spec_is_one_object"] = (sys.modules["tank_spec_sim"]
 print("JSON32" + json.dumps(out))
 """
 _O32 = _sub32(_SUB_OFF32 % {"here": HERE, "ckpt": _ck32})
-check("32.8", "the `off` path is unchanged: 258 dims, 2 actions, both flags "
-      "False, and the same four objects the module used to import",
-      (_O32.get("mode") == "off"
+# `mode` is REPORTED here and no longer ASSERTED. It used to be pinned to
+# "off", which only held while the deployed checkpoint happened to be a
+# 258-dim one; when it became the 263-dim gimbal policy this failed on a
+# subprocess that was behaving perfectly. The property is better without it,
+# and is now the one actually worth defending: READING a checkpoint's
+# contract must have NO SIDE EFFECT on the widths. The subprocess infers
+# `learned` off the deployed file and then, having called nothing but
+# bind_runtime(), must still be a 258-dim 2-action runtime - only
+# configure_gimbal may move that.
+check("32.8", "inferring a contract does not CONFIGURE one: the untouched "
+      "path is still 258 dims, 2 actions, both flags False, and the same "
+      "four objects the module used to import",
+      (_O32.get("mode") in S.GIMBAL_MODES
        and _O32.get("obs_dim") == _CN32.OBS_DIM_OFF
        and _O32.get("n_act") == 2
        and _O32.get("enabled") is False and _O32.get("aims") is False
@@ -8295,6 +8339,184 @@ check("32.13", "the deferred-import hook answers for the four runtime names "
       "also called from TankController.__init__ and from main()")
 
 _sh32.rmtree(_dir32, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# 33  THE GIMBAL POLICY IS WIRED AT BOTH ENDS (2026-09-09)
+# ---------------------------------------------------------------------------
+# model_3400 is the first deployed policy that AIMS THE CAMERA, and wiring a
+# 263-dim 4-action checkpoint is two loops, not one. Section 32 pins the
+# contract inference. This section pins the two places the wiring was
+# actually missing, and both had the same signature: everything green, the
+# tank driving, and the camera quietly not doing its job.
+
+head("33  the gimbal policy is wired at both ends")
+
+import sim_server as _SS33                                        # noqa: E402
+
+# -- 33.1  the console must not FREEZE the width before it reads the file ---
+# `sim_server` imported `tank_runtime_v3` in its module header, so OBS_DIM was
+# derived at 258 before load_pilot ever looked at the checkpoint. The first
+# 263-dim policy therefore failed on a size mismatch and the console fell
+# back to StubPilot - pure pursuit, with an error message that blamed "a v2
+# (112/144-dim) checkpoint" and pointed two contracts the wrong way. The
+# console would have been driving a hand-written reflex while the operator
+# believed they were watching the trained network.
+_ss33 = open(os.path.join(HERE, "sim_server.py")).read()
+_ss33_tree = ast.parse(_ss33)
+_top33 = {n.module for n in ast.walk(_ss33_tree)
+          if isinstance(n, ast.ImportFrom) and n.col_offset == 0}
+_top33 |= {a.name for n in ast.walk(_ss33_tree)
+           if isinstance(n, ast.Import) and n.col_offset == 0
+           for a in n.names}
+check("33.1", "sim_server does NOT import tank_runtime_v3 at module level, so "
+      "the console can still choose a width when it reads the checkpoint",
+      "tank_runtime_v3" not in _top33,
+      f"a module-level import freezes OBS_DIM at {_CN32.OBS_DIM_OFF} before "
+      f"load_pilot runs, and a {_CN32.OBS_DIM_GIMBAL}-dim policy then drops "
+      f"to StubPilot with a banner nobody reads as 'wrong contract'")
+
+# -- 33.2  and it really does load the DEPLOYED policy, not the stub --------
+# The behavioural half, because 33.1 alone is a shape test. This is the whole
+# claim WEB_CONSOLE.md makes about the console - "the pilot is the real
+# policy" - checked against whichever checkpoint tank_api actually deploys.
+# IN A SUBPROCESS, and that is not a convenience. By this point in this file
+# `sim.tank_task` has long since been imported, so `configure_gimbal` refuses
+# outright - correctly, since a width already derived cannot be un-derived.
+# Calling load_pilot here would measure THIS file's import order rather than
+# the console's. A real `sim_server` process imports nothing first, which is
+# the state a subprocess reproduces and an in-process call cannot.
+_SUB_PILOT33 = r"""
+import json, sys
+sys.path.insert(0, %(here)r)
+import sim_server as SS
+pilot, kind, msg = SS.load_pilot(%(ckpt)r)
+out = {"kind": kind, "msg": msg,
+       "task_imported_first": "sim.tank_task" in sys.modules}
+import tank_runtime_v3 as RT
+out["obs_dim"], out["n_act"] = RT.OBS_DIM, RT.N_ACT
+print("JSON32" + json.dumps(out))
+"""
+if os.path.exists(_ckpt):
+    _P33 = _sub32(_SUB_PILOT33 % {"here": HERE, "ckpt": _ckpt})
+    _obs33, _ = _CN32.read_checkpoint_contract(_ckpt)
+    check("33.2", "and load_pilot returns the REAL policy for the deployed "
+          "checkpoint, on a runtime built to that checkpoint's own width",
+          (_P33.get("kind") == "policy"
+           and _P33.get("obs_dim") == _obs33),
+          f"{_P33}. StubPilot exists for a fresh clone with no LFS, not for "
+          f"a contract the console forgot to configure - and the console "
+          f"failing over to pure pursuit looks exactly like it working")
+else:
+    skip("33.2", "and load_pilot returns the REAL policy for the deployed "
+         "checkpoint, on a runtime built to that checkpoint's own width",
+         "the deployed checkpoint is not in this clone")
+
+# -- 33.3  the aim comes BACK, not just out ---------------------------------
+# `GimbalWorker.set_aim` carries the policy's aim OUT to the servo and landed
+# 2026-09-08. NOTHING carried the servo's answer BACK: no caller of
+# `tank_runtime_v3.push_gimbal` existed anywhere in the node, so the five
+# tail dims sat at the boot GimbalState(0, 0, 0, 0) for a whole drive while
+# the simulator trained the policy against a live one. CLAUDE.md section 22
+# with the sign flipped.
+#
+# It is not cosmetic because `gimbal.action_to_target` INTEGRATES:
+# target = angle_now + a * MAX_RATE * POLICY_DT_S. With angle_now frozen the
+# integration cannot accumulate, so the camera cannot leave one policy period
+# of travel from centre however long the policy holds an action.
+_src33 = inspect.getsource(_CN32.TankController)
+check("33.3", "the node feeds the MEASURED gimbal pose back into the "
+      "observation, and does it from the run loop",
+      ("push_gimbal" in _src33 and "_feed_gimbal_obs()" in _src33
+       and hasattr(_CN32.GimbalWorker, "measured_state")),
+      "tank_runtime_v3.push_gimbal is the only input on the gimbal path the "
+      "policy reads; with no caller the five tail dims are a constant on the "
+      "robot and live in training")
+
+_gs33 = _GB32.GimbalState(0.0, 0.0, 0.0, 0.0)
+for _ in range(60):
+    _p33, _t33 = _GB32.action_to_target(_gs33, 1.0, 0.0)
+    _gs33 = _GB32.GimbalState(_p33, _t33, 0.0, 0.0)
+_frz33 = _GB32.action_to_target(_GB32.GimbalState(0.0, 0.0, 0.0, 0.0), 1.0, 0.0)
+check("33.3", "and the reason it matters is measurable: a TRACKED state "
+      "reaches the pan stop where a FROZEN one is trapped near centre",
+      (abs(_gs33.pan_deg - _GB32.PAN_MAX_DEG) < 1e-6
+       and abs(_frz33[0]) < 0.25 * (_GB32.PAN_MAX_DEG - _GB32.PAN_MIN_DEG)),
+      f"60 decisions at a=+1 reach {_gs33.pan_deg:+.1f} deg tracked and "
+      f"{_frz33[0]:+.1f} deg frozen, on a "
+      f"{_GB32.PAN_MAX_DEG - _GB32.PAN_MIN_DEG:.0f} deg range. "
+      f"tests/test_gimbal_node.py group 11 pins the wiring behaviourally")
+
+# -- 33.4  and null is not zero, on the way in as well as on the way out ----
+# `_build_snapshot` already keeps `pan: None` apart from `pan: 0.0` for the
+# LOG. The observation needs the same distinction for a harder reason: zero
+# pan and zero tilt is a perfectly reachable pose, so a caller handed a
+# manufactured zero cannot tell it from a real reading, and the policy would
+# integrate its aim from a fiction while every counter looked healthy.
+
+
+class _Silent33:
+    """A board that answers, and never reports a position."""
+
+    port_name = "silent33"
+    feedback_period_s = 0.05
+    park_pan_deg = 0.0
+    park_tilt_down_deg = 0.0
+
+    def read(self):
+        return None, None, None
+
+    def set_target(self, *a, **kw):
+        return True
+
+    def counters(self):
+        return {}
+
+    def confirm_deadline_s(self, *a):
+        return 1.0
+
+    def park(self, *a, **kw):
+        return True
+
+    def close(self):
+        pass
+
+
+_w33 = _CN32.GimbalWorker(_Silent33(), clock=lambda: 0.0)
+_none33 = _w33.measured_state()
+for _i33 in range(4):
+    _w33._tick(_i33 * _w33.tick_s, _w33.tick_s)
+# -- 33.5  everything that BUILDS a gimbal world loads the bench file -------
+# `train_v2.py` has called `gimbal.load_calibration()` since 2026-09-08, so a
+# run trains against the measured limits. The GRADING tools did not, so
+# model_3400 - trained at a measured 279.55 deg/s pan - was graded against
+# the 180 deg/s placeholder, and the console ran the same mismatch. Both
+# `action_to_target` (which scales an aim action BY the ceiling) and
+# `obs_block` (which normalises the achieved rates by it) read those
+# globals, and tank_env_v2 already records the sweep period differing 1.55x
+# between the two. That is a policy measured against a servo it never met.
+#
+# TEXT, not behaviour, and deliberately: the call rebinds process-global
+# module state, so exercising it here would leave every later check running
+# against whichever file this machine happens to have. The behaviour that
+# matters - that the limits are READ at call time rather than copied - is
+# already pinned by sim/tests/test_gimbal_sim.
+for _f335 in ("train_v2.py", "play_v2.py", "play_v2_deadband.py",
+              "expert_gate.py", "sim_server.py", "control_node_v3.py"):
+    _s335 = open(os.path.join(HERE, _f335)).read()
+    check("33.5", f"{_f335} loads the bench gimbal calibration rather than "
+          f"running on placeholder limits",
+          "load_calibration()" in _s335,
+          "a run trains against tank_gimbal_calib.json and anything that "
+          "grades or drives it must read the same file, or the aim rate "
+          "ceiling and the sweep period differ from training")
+
+
+check("33.4", "measured_state reports None rather than a pose of zero when "
+      "the board has not reported, both before and after ticking",
+      _none33 is None and _w33.measured_state() is None,
+      "a manufactured zero is indistinguishable from a real centred "
+      "reading, and the policy would integrate its aim from it")
 
 
 if SKIPPED:

@@ -33,7 +33,7 @@ USAGE (from C:/IsaacLab, no Isaac Sim app is launched - the body is analytic)
   .\\isaaclab.bat -p C:/tank_rl/play_v2.py --level 3 --num_envs 64 --episodes 200
 
   .\\isaaclab.bat -p C:/tank_rl/play_v2.py --level 4 --episodes 200 ^
-      --checkpoint checkpoints/2026-08-30_15-40-11/model_4000.pt
+      --checkpoint checkpoints/2026-09-09_04-44-42/model_3400.pt
 
 Defaults to the newest checkpoint under whichever log root exists: the
 Windows C:/IsaacLab/logs/tank_v2, the Colab Drive mount, or <repo>/logs/tank_v2
@@ -327,6 +327,21 @@ def main():
     else:
         print(f"gimbal     : {mode} (from --gimbal)")
     S.configure_gimbal(mode)
+
+    # THE BENCH GIMBAL, NOT THE PLACEHOLDERS. `train_v2.py` calls this, so a
+    # run trains against the measured limits; until this line landed the
+    # grading tools did not, and graded that policy against a gimbal with a
+    # 1.55x different sweep period and a different rate ceiling. Both
+    # `gimbal.action_to_target` (which scales an aim action BY the ceiling)
+    # and `gimbal.obs_block` (which normalises the achieved rates by it) read
+    # those globals, so grading on placeholders measures a policy against a
+    # servo it never trained on. CLAUDE.md section 22 with a new device.
+    import gimbal as _GBC                                      # noqa: PLC0415
+    _GBC.load_calibration()
+    if not _GBC.LIMITS_MEASURED and S.GIMBAL_ENABLED:
+        print(f"WARNING: gimbal limits are PLACEHOLDERS "
+              f"({_GBC.limits_source()}); this does NOT match a run trained "
+              f"against a bench file. Run measure_gimbal.py.")
 
     global N_ACT, OBS_DIM, TankTask, to_sensor
     from sim.tank_task import (N_ACT, OBS_DIM, TankTask,   # noqa: E402

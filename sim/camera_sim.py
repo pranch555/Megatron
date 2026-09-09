@@ -133,7 +133,7 @@ otherwise notice the duplication and unify them.
 
 Those 63 dims are the constant 1.0 on both sides today, so NO TRAINED
 CHECKPOINT HAS EVER LEARNED ANYTHING FROM THEM - including
-`checkpoints/2026-08-30_15-40-11/model_4000.pt`, the current best policy at
+`checkpoints/2026-08-30_15-40-11/model_4000.pt`, the last policy trained at
 258 dims and 2 actions. Giving the camera its own normalisation cannot
 invalidate it. Do not "fix" `CAM_RAY_MAX_M` back to `S.LOW_RAY_MAX_M`.
 

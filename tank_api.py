@@ -64,50 +64,98 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 # default loads strict=True, prints the usual banner, and drives a worse
 # policy with no error to notice.
 #
-# checkpoints/2026-08-30_15-40-11/model_4000.pt is the FIRST policy trained
-# on the CLAUDE.md 25 world, and that is the whole reason it supersedes
-# model_3000. Still phase 1 - 4096 envs, `--max_level 4`, static rooms only,
-# no dynamic obstacles and no map lies - but the rooms and the plant are the
-# ones section 25 measured against the robot:
+# checkpoints/2026-09-09_04-44-42/model_3400.pt is the FIRST policy that AIMS
+# THE CAMERA, and that is the whole reason it supersedes model_4000. It is a
+# different CONTRACT, not merely newer weights, and that is the thing to hold
+# on to when reading anything above:
 #
-#   ROOM_MIN_M 1.8, short side drawn then long   29.2% of rooms are at or
-#                                                under the real 2.44 m
-#                                                corridor, against 0.0%
-#   the SAFETY VETO is modelled                  forward stripped inside
-#                                                STOP_DISTANCE_M, pivot kept
-#   the BODY ERASER is modelled                  clear_footprint/clear_swept
-#   the LOW CHANNEL is OFF on both sides         section 22, and the world
-#                                                lifts the 33-250 mm class
-#                                                into the main band
+#   model_4000      258 inputs, 2 actions      v, w
+#   model_3400      263 inputs, 4 actions      v, w, pan, tilt
 #
-# model_3000 saw none of that: its narrowest training room, 3.0 m, was wider
-# than any room this tank has ever driven in.
+# The extra five inputs are gimbal.obs_block - sin/cos of pan, normalised
+# tilt, and both ACHIEVED rates - and the two extra actions are a RATE
+# command on the camera, integrated one policy period at a time by
+# gimbal.action_to_target. HANDOFF_GIMBAL section 1 is the design.
 #
-# Measured from the run's own event file at iteration 4000, against
-# model_3000's run at ITS ceiling (CLAUDE.md 21.1) - and read the two
-# columns knowing the task got harder, not easier:
+# Trained FROM SCRATCH in the learned-aiming mode rather than resumed off a
+# scripted phase A: mean_level 0.82 and noise_std 0.378 over iterations
+# 0-99 are a fresh run, not a warm start off a policy already at the cap.
+# HANDOFF_GIMBAL section 5 offered the resume as the cheaper path; this run
+# did not need it.
 #
-#                    model_3000 run    this run      note
-#   mean_level           3.98            3.95        both AT the cap
-#   success_rate        ~88%            79-85%       narrower rooms
-#   bump_rate           ~17%            14-20%       narrower rooms
-#   goals_reached        ~3.3            3.35        unchanged
-#   Reward / progress    0.171           0.134       the corridor tax
+# THE RUN RECORDS ITS OWN CONTRACT, so nothing downstream has to infer it:
 #
-# Flat from about iteration 2000, so 2500 through 4000 are equivalent within
-# iteration noise; 4000 is simply the newest. The run stopped at iteration
-# 4016 of a requested 5000 without writing a final checkpoint, so this file
-# is 16 iterations shy of where it ended - the same shape as 15.1, and it
-# does not matter on a curve that had been flat for 2000.
+#   infos["tank"] = {"gimbal": "learned", "obs_dim": 263, "n_act": 4,
+#                    "max_level": 4, "room_min_m": 1.8, "room_max_m": 7.5}
 #
-# NOT graded frozen yet, and NOT driven. See CLAUDE.md 25.8: grade it with
-# play_v2_deadband.py, not play_v2.py, or the dither number is not
-# comparable to anything (25.6).
+# control_node_v3.checkpoint_gimbal_mode reads that and configures the whole
+# stack from it, so bumping this constant is the only edit a gimbal
+# checkpoint needs. A 263-dim file with NO recorded mode would be assumed
+# LEARNED and said out loud; this one does not reach that branch.
+#
+# It also trained against MEASURED gimbal limits rather than the placeholders
+# HANDOFF_GIMBAL section 3 records as unmeasured: the event file carries
+# gimbal_limits_measured 1 and pan rate 279.55 deg/s, which is
+# tank_gimbal_calib.json of 2026-09-07. control_node_v3 calls
+# gimbal.load_calibration() at startup, so the robot uses the same numbers.
+#
+# Measured from the two runs' own event files, model_3400 over iterations
+# 3300-3405 against model_4000 over 3900-4016, both AT their level-4 cap and
+# both on the section 25 rooms:
+#
+#                      model_4000    model_3400
+#   mean_level             3.95          3.96      both at the cap
+#   success_rate          82.1%         87.2%
+#   bump_rate             17.5%         14.7%
+#   goals_reached          3.39          3.50
+#   Reward / progress     0.143         0.149
+#   Reward / look           n/a         0.024      the aiming term
+#
+# Better on every comparable metric while carrying two more action
+# dimensions. Do NOT compare mean_reward across the two: 46.3 against 71.3
+# is mostly W_LOOK, a term the older contract does not have.
+#
+# Flat from about iteration 2000 - success, bump and progress all move
+# inside iteration noise after it - so 2500 through 3400 are equivalent and
+# 3400 is simply the newest. The run stopped at 3405 without writing a final
+# checkpoint, the same shape as 15.1 and model_4000's own 4016, and it does
+# not matter on a curve that has been flat for 1400 iterations.
+#
+# GRADED FROZEN 2026-09-09, level 3, 64 episodes, 32 envs, deterministic
+# mean action, curriculum frozen - against model_4000 run identically on the
+# same tool the same day, which is the only way these numbers mean anything
+# (25.6: two figures are not comparable because they share a name):
+#
+#                            model_4000   model_3400    bar
+#   success                      87.5%       93.8%
+#   stuck (wedged, terminal)     12.5%        4.7%
+#   episodes touching anything   14.1%        7.8%      under 10%
+#   goals : contacts            15.14:1     26.22:1     D3 >= 3.0
+#   goals per episode             3.31        3.69
+#   min clearance p50            0.156       0.194 m
+#   yaw sign changes / m          1.59        1.90      the dither meter
+#
+# It is the first checkpoint to clear the CONTACT bar at level 3 since
+# model_1999 (CLAUDE.md 18), and it clears it while model_4000 does not.
+#
+# The one number that went the wrong way is the dither meter, 1.59 -> 1.90
+# flips per metre. Not diagnosed: it is a body-yaw measure and the new terms
+# are about the camera, so the obvious story (the policy yaws the chassis to
+# help the camera look) is a STORY. Six hypotheses on this project have
+# already been killed by a measurement after a story fitted perfectly. If it
+# matters, measure it before repricing anything.
+#
+# Grade with play_v2_deadband.py, not play_v2.py, or the dither number is
+# not comparable to anything (25.6). Its --gimbal defaults to `off`, not
+# `auto`, so a 263-dim checkpoint needs `--gimbal learned` spelled out; it
+# fails loudly by size if you forget.
+#
+# NOT DRIVEN. Nothing in this bump has touched hardware.
 #
 # Relative on purpose: the tree moves between the Jetson, the Mac and Colab,
 # and an absolute path is the 20.26 failure with a different prefix. Callers
 # resolve it against the repo root with deployed_ckpt_path().
-DEPLOYED_CKPT = "checkpoints/2026-08-30_15-40-11/model_4000.pt"
+DEPLOYED_CKPT = "checkpoints/2026-09-09_04-44-42/model_3400.pt"
 
 
 def deployed_ckpt_path(repo_root: str = "") -> str:

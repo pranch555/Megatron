@@ -7,6 +7,71 @@
 Everything below is on `main`, commit `2813214`, pushed. 58 files, 32 220
 insertions.
 
+> **2026-09-09: THE RETRAIN HAPPENED AND IS NOW THE DEPLOYED POLICY.**
+> `checkpoints/2026-09-09_04-44-42/model_3400.pt` - phase B, `--gimbal
+> learned`, trained FROM SCRATCH rather than resumed off a scripted phase A.
+> `tank_api.DEPLOYED_CKPT` names it and every launcher follows. Section 0's
+> `test_runtime_v3` gap was closed before it trained (the file now covers
+> the 263-dim state), and it trained against the MEASURED gimbal limits, so
+> section 3's "every gimbal limit is a PLACEHOLDER" and section 4's
+> placeholder slew rate are **out of date**: `tank_gimbal_calib.json` of
+> 2026-09-07 is real, `LIMITS_MEASURED` is true, pan rate is 279.55 deg/s
+> and `PAN_SIGN` was resolved on the bench at -1.
+>
+> **WIRING IT UP FOUND TWO HOLES, BOTH THE SHAPE THIS FILE WARNS ABOUT.**
+> Neither was a wrong value; both were a correct thing with nothing calling
+> it, which is precisely why 34 green suites did not notice.
+>
+> 1. **THE AIM WENT OUT AND NOTHING CAME BACK.** `GimbalWorker.set_aim`
+>    carries the policy's aim to the servo and its own docstring describes
+>    the hole it was written to close. The MIRROR of it was still open:
+>    nothing in the node ever called `tank_runtime_v3.push_gimbal`, so the
+>    five gimbal observation dims sat at the boot `GimbalState(0,0,0,0)` for
+>    a whole drive while the simulator fed the policy a live one. It is not
+>    cosmetic, because `gimbal.action_to_target` INTEGRATES:
+>    `target = angle_now + a * rate * POLICY_DT_S`. With `angle_now` frozen
+>    the integration cannot accumulate. Measured against the bench limits,
+>    60 decisions at `a = +1`:
+>
+>        state tracked   pan +180.0 deg      the stop
+>        state frozen    pan  +22.4 deg      12.4% of a 360 deg range
+>
+>    Fixed: `GimbalWorker.measured_state()` (measured angles, rates
+>    DIFFERENCED between board reports, `None` and never a zero pose when
+>    the board is silent) and `TankController._feed_gimbal_obs()`, called
+>    every step immediately before the decision. Pinned by
+>    `tests/test_gimbal_node.py` group 11 - including a real 1 s controller
+>    run asserting 50 pushes at the 50 Hz loop rate, mutation tested by
+>    deleting the call site - and by `verify_fixlists` 33.3/33.4.
+>
+> 2. **THE CONSOLE WOULD HAVE DRIVEN PURE PURSUIT.** `sim_server.py`
+>    imported `tank_runtime_v3` in its module header, which derives OBS_DIM
+>    at import, so the width was frozen at 258 before `load_pilot` ever read
+>    the checkpoint. The first 263-dim policy therefore failed on a size
+>    mismatch and fell back to `StubPilot` - with a banner, but with an
+>    error message blaming "a v2 (112/144-dim) checkpoint", pointing two
+>    contracts the wrong way. Fixed with the same deferred bind the node
+>    uses; `--gimbal-contract` added for symmetry. `verify_fixlists`
+>    33.1/33.2, the second in a subprocess because by then this file has
+>    already imported the task.
+>
+> **AND THE GRADING TOOLS WERE MEASURING AGAINST THE WRONG SERVO.**
+> `train_v2.py` calls `gimbal.load_calibration()`; `play_v2.py`,
+> `play_v2_deadband.py`, `expert_gate.py` and `sim_server.py` did not. So a
+> policy trained at a measured 279.55 deg/s was graded against the 180 deg/s
+> placeholder - `action_to_target` scales the aim action BY that ceiling and
+> `obs_block` normalises the achieved rates by it, and `tank_env_v2` already
+> records the sweep period differing 1.55x between the two. All four load it
+> now; `verify_fixlists` 33.5 pins all six files.
+>
+> Suites after all of it: `run_all_tests.py` 35 passed 0 failed 3 skipped,
+> `verify_fixlists.py` **452**. Still NOTHING ON HARDWARE - no gimbal, no
+> board, no tank on the machine this was wired on.
+>
+> One thing to know before grading: `play_v2_deadband.py --gimbal` defaults
+> to `off`, not `auto` like `play_v2.py`, so a 263-dim checkpoint needs
+> `--gimbal learned` spelled out. It fails loudly by size if you forget.
+
 ---
 
 ## 0. THE ONE THING THAT MUST HAPPEN BEFORE THE RETRAIN

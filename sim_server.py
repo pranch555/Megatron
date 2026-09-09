@@ -55,11 +55,18 @@ from typing import Optional, Tuple
 import numpy as np
 
 from cloud_map import CloudMap, VOXEL_M as CLOUD_VOXEL_M
-from control_node_v3 import (MAP_DIR, TankController, cloud_caps, forward_arc,
-                             robot_caps)
+import control_node_v3 as _CN
+from control_node_v3 import (MAP_DIR, TankController, checkpoint_gimbal_mode,
+                             cloud_caps, forward_arc, robot_caps)
 from ray_extractor_v2 import BAND_Z_MAX, BAND_Z_MIN
 from tank_api import RuntimeConfig, deployed_ckpt_path
-from tank_runtime_v3 import N_ALL, TankPolicyV3
+# `tank_runtime_v3` is NOT imported here, and that is load-bearing. It derives
+# OBS_DIM and N_ACT from the gimbal flags AT IMPORT, so importing it in this
+# header would freeze the console at 258 dims before anything had looked at
+# the checkpoint - and a 263-dim gimbal policy would then fail to load and
+# drop silently to StubPilot. control_node_v3 solved this with a deferred
+# bind (its `bind_runtime`/PEP 562 `__getattr__`); this file uses the same
+# one rather than growing a second copy of the mechanism.
 from webserver import TankServer
 from world_map import WorldMap
 
@@ -115,7 +122,7 @@ class StubPilot:
     def reset(self) -> None:
         self.cmd_v = 0.0
         self.cmd_w = 0.0
-        self.rays = np.full(N_ALL, 3.0, dtype=np.float32)
+        self.rays = np.full(_CN.N_ALL, 3.0, dtype=np.float32)
 
     def push_scan(self, rays_m, valid, low_m=None) -> None:
         self.rays = np.asarray(rays_m, dtype=np.float32)
@@ -142,22 +149,60 @@ class StubPilot:
         return self.cmd_v, self.cmd_w
 
 
-def load_pilot(path: str, allow_stub: bool = True):
+def load_pilot(path: str, allow_stub: bool = True,
+               contract: str = _CN.GIMBAL_CONTRACT_AUTO):
     """(pilot, kind, message). Never raises: a missing or mismatched
-    checkpoint must not stop the console from coming up."""
+    checkpoint must not stop the console from coming up.
+
+    THE CONTRACT IS READ OFF THE FILE FIRST, exactly as `control_node_v3`
+    does it, and only then is the runtime allowed to import. Until
+    2026-09-09 this function called `TankPolicyV3` against a runtime already
+    frozen at 258 dims by a module-level import, so the first 263-dim gimbal
+    policy loaded here failed on a size mismatch and fell back to StubPilot -
+    with a banner, but with an error message that blamed "a v2 (112/144-dim)
+    checkpoint" and sent the reader looking two contracts in the wrong
+    direction. The console would have been driving pure pursuit while the
+    operator believed they were watching the policy.
+
+    `allow_stub` is unchanged and still exists for the fresh-clone-without-
+    LFS case that StubPilot was written for.
+    """
     if not os.path.isfile(path):
         if not allow_stub:
             return None, "none", f"{path} not found - MANUAL driving only"
         return StubPilot(), "stub", f"{path} not found - using the STUB pilot"
+    mode, why = checkpoint_gimbal_mode(path, contract)
+    # THE BENCH GIMBAL, NOT THE PLACEHOLDERS, and for the same reason
+    # control_node_v3 does it: `gimbal.action_to_target` scales an aim action
+    # BY the rate ceiling and `gimbal.obs_block` normalises the achieved
+    # rates by it, so a console running placeholders exercises a policy
+    # against a servo 1.55x off the one it trained on. Harmless when the
+    # contract is `off` - nothing reads those globals - and free either way.
+    import gimbal as _GBC                                      # noqa: PLC0415
+    _GBC.load_calibration()
     try:
-        return TankPolicyV3(path), "policy", f"policy: {path}"
+        # BEFORE the bind, never after: configure_gimbal cannot retroactively
+        # change a width the runtime has already derived.
+        S.configure_gimbal(mode)
+    except (RuntimeError, ValueError) as exc:
+        # Something in this process imported the task or the runtime first,
+        # or the contract name is not one. Either way the width is already
+        # decided and pretending otherwise would be the silent failure.
+        return ((StubPilot(), "stub", f"could not configure {mode!r}: {exc}")
+                if allow_stub else (None, "none", f"could not configure "
+                                    f"{mode!r}: {exc}"))
+    _CN.bind_runtime()
+    try:
+        return (_CN.TankPolicyV3(path), "policy",
+                f"policy: {path} [gimbal {mode}: {why}]")
     except Exception as exc:                                   # noqa: BLE001
         msg = str(exc)
         if "size mismatch" in msg or "Missing key" in msg:
-            msg = (f"{os.path.basename(path)} does not match the v3 "
-                   "observation contract; tank_runtime_v3 is the 258-dim "
-                   "runtime (CLAUDE.md 13.3). A v2 (112/144-dim) checkpoint "
-                   "cannot drive this node.")
+            msg = (f"{os.path.basename(path)} does not match the "
+                   f"{mode!r} observation contract this console built "
+                   f"({_CN.OBS_DIM_OFF} dims off, {_CN.OBS_DIM_GIMBAL} with "
+                   f"the gimbal). The contract was inferred as: {why}. A v2 "
+                   f"(112/144-dim) checkpoint cannot drive this node at all.")
         if not allow_stub:
             return None, "none", f"could not load {path}: {msg}"
         return StubPilot(), "stub", f"could not load {path}: {msg}"
@@ -527,6 +572,17 @@ def main() -> int:
                     help="start with the whole room already mapped, as if a "
                          "survey had been imported. Use this to try clicking "
                          "goals across the room straight away.")
+    # Same flag, same spelling and same default as control_node_v3's, because
+    # the console exists to exercise what the tank runs. `auto` reads the
+    # contract off the checkpoint; the override is for a run trained before
+    # checkpoints recorded their own mode, where 263 inputs cannot say
+    # whether the sweep or the policy was aiming.
+    ap.add_argument("--gimbal-contract", default=_CN.GIMBAL_CONTRACT_AUTO,
+                    choices=list(_CN.GIMBAL_CONTRACTS),
+                    help="how wide the POLICY is. auto reads it off the "
+                         "checkpoint: 258 inputs is 'off', 263 is a gimbal "
+                         "contract, and a run trained since 2026-09-08 "
+                         "records which of the two it was.")
     ap.add_argument("--no-stub", action="store_true",
                     help="refuse the stand-in pilot; MANUAL only if the "
                          "checkpoint will not load")
@@ -540,7 +596,8 @@ def main() -> int:
     act = SimActuator(tank)
 
     policy, kind, message = load_pilot(a.checkpoint,
-                                       allow_stub=not a.no_stub)
+                                       allow_stub=not a.no_stub,
+                                       contract=a.gimbal_contract)
     print(f"  pilot     : {message}")
 
     world = WorldMap()

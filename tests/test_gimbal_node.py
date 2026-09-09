@@ -643,6 +643,194 @@ def main() -> int:                                            # noqa: C901
           f"jammed")
 
     # =======================================================================
+    print("\n11. THE AIM COMES BACK - the measured angle into the "
+          "OBSERVATION")
+    # =======================================================================
+    # The other half of group 9. Group 9 proves the aim reaches the servo;
+    # this proves the servo's answer reaches the POLICY. Until
+    # `_feed_gimbal_obs` landed nothing in the node called
+    # `tank_runtime_v3.push_gimbal`, so the five tail dims of the 263-dim
+    # observation sat at the boot GimbalState(0, 0, 0, 0) for a whole drive
+    # while the simulator trained the policy against a live one. That is
+    # CLAUDE.md section 22 with the sign flipped - a channel live in
+    # training and constant on the robot - and it is the identical hole
+    # `GimbalWorker.set_aim` was written to close on the way out.
+    # The feedback path is gated on the 263-dim contract, which is the
+    # right gate: with the 258-dim one the runtime has no gimbal dims for a
+    # push to land in. So the group has to ask for the contract it tests.
+    _g11_prev = (CN.S.GIMBAL_ENABLED, CN.S.GIMBAL_POLICY_AIMS)
+    CN.S.configure_gimbal("learned")
+    board11 = LiveBoard(rate_dps=180.0, feedback_period=0.05)
+    wk11, _ = worker_on(board11, log=lambda s: None)
+    check("a worker that has never had a report says None, not a pose of "
+          "zero",
+          wk11.measured_state() is None,
+          "zero pan and zero tilt is a REACHABLE pose, so a caller cannot "
+          "tell an invented one from a real one - the same distinction "
+          "_build_snapshot keeps between pan: None and pan: 0.0")
+    wk11.start()
+    time.sleep(0.6)
+    st11 = wk11.measured_state()
+    wk11.close(timeout=8.0)
+    check("and once the board reports, it carries a MEASURED pose with "
+          "differenced rates",
+          st11 is not None and isinstance(st11, G.GimbalState),
+          f"{st11}")
+
+    # The rates must be DIFFERENCED MEASUREMENTS, never the commanded ones.
+    # CLAUDE.md 17.3: obs 13/14 were a 0.986x echo of their own command for
+    # four months, and a gimbal reporting its commanded rate while jammed
+    # against a stop is the identical lie.
+    src11 = inspect.getsource(CN.GimbalWorker._update_rates)
+    check("the achieved rate is differenced from two MEASUREMENTS, and a "
+          "long gap yields zero rather than an invented one",
+          "self._pan" in src11 and "prev_pan" in src11
+          and "max_gap_s" in src11 and "_state" not in src11,
+          "a rate taken from self._state would be the commanded "
+          "trajectory, which is a model and not a measurement")
+
+    # THE CONTROLLER ACTUALLY CALLS IT. A method nothing calls is the bug
+    # this group exists for, so assert the CALL and not just the method.
+    class _RecPolicy:
+        """The whole surface `control_node_v3` uses on a policy, recording
+        the one call this group is about. Anything thinner and the loop
+        raises before it reaches the call site, which would make the test
+        pass for the wrong reason."""
+
+        def __init__(self):
+            self.pushes = []
+
+        def push_gimbal(self, pan, tilt, pr=0.0, tr=0.0):
+            self.pushes.append((pan, tilt, pr, tr))
+
+        def push_scan(self, *a, **kw):
+            pass
+
+        def tight(self):
+            return False
+
+        def set_command(self, *a, **kw):
+            pass
+
+        def gimbal_target(self):
+            return (0.0, 0.0)
+
+        def step(self, *a, **kw):
+            return 0.0, 0.0
+
+    class _Shell:
+        log = staticmethod(lambda m: None)
+        logger = None
+        step = 0
+        _feed_gimbal_obs = CN.TankController._feed_gimbal_obs
+
+        def __init__(self, policy, gimbal):
+            self.policy = policy
+            self.gimbal = gimbal
+            self._gobs_pushed = 0
+            self._gobs_missing = 0
+            self._gobs_warned = False
+
+    class _Reporting:
+        """A board already reporting a known pose."""
+        port_name = "rep"
+        feedback_period_s = 0.05
+        park_pan_deg = 0.0
+        park_tilt_down_deg = 0.0
+
+        def __init__(self):
+            self.t_ns = 0
+
+        def read(self):
+            self.t_ns += int(self.feedback_period_s * 1e9)
+            return 41.0, -7.0, self.t_ns
+
+        def set_target(self, *a, **kw):
+            return True
+
+        def counters(self):
+            return {}
+
+        def confirm_deadline_s(self, *a):
+            return 1.0
+
+        def park(self, *a, **kw):
+            return True
+
+        def close(self):
+            pass
+
+    wk11b = CN.GimbalWorker(_Reporting(), clock=lambda: 0.0)
+    for _i11 in range(4):
+        wk11b._tick(_i11 * wk11b.tick_s, wk11b.tick_s)
+    pol11 = _RecPolicy()
+    sh11 = _Shell(pol11, wk11b)
+    sh11._feed_gimbal_obs()
+    check("the CONTROL LOOP pushes that pose into the policy observation",
+          len(pol11.pushes) == 1
+          and abs(pol11.pushes[0][0] - 41.0) < 1e-9
+          and abs(pol11.pushes[0][1] + 7.0) < 1e-9,
+          f"{pol11.pushes}. A push_gimbal with no caller is exactly the "
+          f"fault: every suite stays green and the policy reads a constant")
+
+    # AND THE HONEST NEGATIVE, per CLAUDE.md 16.12 - a check that only ever
+    # fires one way trains people to ignore it.
+    class _Silent(_Reporting):
+        def read(self):
+            return None, None, None
+
+    sh11b = _Shell(_RecPolicy(), CN.GimbalWorker(_Silent(),
+                                                 clock=lambda: 0.0))
+    sh11b._feed_gimbal_obs()
+    check("a board that is not reporting pushes NOTHING and is counted, "
+          "rather than pushing a zero pose",
+          not sh11b.policy.pushes and sh11b._gobs_missing == 1,
+          f"pushes={sh11b.policy.pushes} missing={sh11b._gobs_missing}")
+
+    # THE LOAD-BEARING NUMBER. gimbal.action_to_target INTEGRATES:
+    # target = angle_now + a * MAX_RATE * POLICY_DT_S. With angle_now frozen
+    # the integration cannot accumulate, so the camera is trapped in one
+    # policy period of travel from centre however long the policy holds an
+    # action. This is why the missing call was not cosmetic.
+    _tracked = G.GimbalState(0.0, 0.0, 0.0, 0.0)
+    for _ in range(60):
+        _p11, _t11 = G.action_to_target(_tracked, 1.0, 0.0)
+        _tracked = G.GimbalState(_p11, _t11, 0.0, 0.0)
+    _frozen = G.action_to_target(G.GimbalState(0.0, 0.0, 0.0, 0.0), 1.0, 0.0)
+    _cone = G.MAX_PAN_RATE_DPS * G.POLICY_DT_S
+    check("a TRACKED state reaches the pan stop and a FROZEN one cannot "
+          "leave one policy period of centre",
+          (abs(_tracked.pan_deg - G.PAN_MAX_DEG) < 1e-6
+           and abs(_frozen[0] - _cone) < 1e-6
+           and _cone < 0.25 * (G.PAN_MAX_DEG - G.PAN_MIN_DEG)),
+          f"tracked {_tracked.pan_deg:+.1f} deg vs frozen "
+          f"{_frozen[0]:+.1f} deg, on a "
+          f"{G.PAN_MAX_DEG - G.PAN_MIN_DEG:.0f} deg range")
+    # AND THE RUN LOOP MUST ACTUALLY CALL IT. The bug was never a wrong
+    # method, it was a right method with NO CALLER - which every unit test
+    # of the method itself passes straight through. So drive the real
+    # controller for a moment and assert the pushes arrive.
+    board11c = LiveBoard(rate_dps=180.0, feedback_period=0.05)
+    wk11c, _ = worker_on(board11c, log=lambda s: None)
+    wk11c.start()
+    pol11c = _RecPolicy()
+    ctl11 = CN.TankController(_FakeSource(), _TimingActuator(), pol11c,
+                              gimbal=wk11c)
+    th11 = threading.Thread(target=ctl11.run, kwargs={"max_seconds": 1.0},
+                            daemon=True)
+    th11.start()
+    th11.join(timeout=9.0)
+    ctl11.stop()
+    wk11c.close(timeout=8.0)
+    check("and the RUN LOOP calls it every step, so a real drive feeds the "
+          "observation rather than only a unit test",
+          len(pol11c.pushes) > 10 and ctl11._gobs_pushed == len(pol11c.pushes),
+          f"{len(pol11c.pushes)} pushes over a 1 s run, counter "
+          f"{ctl11._gobs_pushed}")
+
+    (CN.S.GIMBAL_ENABLED, CN.S.GIMBAL_POLICY_AIMS) = _g11_prev
+
+    # =======================================================================
     print("\n10. THE REAL SERIAL TRANSPORT, over a pty")
     # =======================================================================
     # CLAUDE.md 27.6c: a lazy import kept camera_link loadable on a machine

@@ -363,11 +363,17 @@ def checkpoint_gimbal_mode(path: str,
 #                the rooms, the safety veto and the map, and left
 #                S.POSE_LAG_STEPS_RANGE alone, so everything below still
 #                holds for it unchanged.
+#   model_3400   trained 2026-09-09 04:44, WITH the lag. The gimbal work
+#                added five observation dims and two actions and did not
+#                touch S.POSE_LAG_STEPS_RANGE, which is still (2, 20) body
+#                steps = 40 to 400 ms, so everything below holds for it
+#                unchanged as well. A camera the policy aims does not
+#                change how late its POSE is.
 #
 # So the original justification for this constant - "the sim has no lag, so
 # leading moves the robot toward the training distribution" - was true for
 # model_1999 and EXPIRED the moment model_3000 was trained. DEFAULT_CKPT is
-# model_4000. Measured on drive_v3_2026-08-24_01-45-18 with the lead live,
+# model_3400. Measured on drive_v3_2026-08-24_01-45-18 with the lead live,
 # the pose reaching the policy is 13-15 ms old against a trained band of 40
 # to 400: the robot is now OVER-LED relative to training, not under-led.
 #
@@ -628,6 +634,13 @@ class TankController:
         self._stall_goal = None
         self._lead_used = 0.0
         self._stage = {}
+        # THE GIMBAL FEEDBACK PATH, counted so a drive log can say whether
+        # the policy ever saw where its own camera was pointing. A count of
+        # zero pushes on a learned-aiming drive is the whole fault, and
+        # without a counter it looks exactly like a working one.
+        self._gobs_pushed = 0
+        self._gobs_missing = 0
+        self._gobs_warned = False
         self.t0 = time.monotonic()
 
         # Map cache, so the server thread never touches a mutating array.
@@ -896,6 +909,22 @@ class TankController:
                     _t = _mark()
                     self._replan((lx, ly))
                     self._stage["plan"] = _mark() - _t
+
+                # WHERE THE CAMERA IS, INTO THE OBSERVATION. The other
+                # half of set_aim: the aim goes out on the gimbal block
+                # below, and this is the measurement coming back. It sits
+                # HERE, immediately before the decision, so the policy reads
+                # the newest board report rather than one 20 ms control step
+                # behind it - the simulator models a feedback lag of its own
+                # (`gimbal_obs_lag`) and adding an avoidable one on top
+                # would be lag this policy never trained against.
+                #
+                # Guarded on a real measurement, never defaulted: with no
+                # gimbal, no policy, or a board that has not reported, the
+                # runtime keeps its boot state and the five tail dims read
+                # "centred and still", which is what a tank with no gimbal
+                # honestly has. See GimbalWorker.measured_state.
+                self._feed_gimbal_obs()
 
                 mode = self.arbiter.mode
                 _t = _mark()
@@ -1367,6 +1396,51 @@ class TankController:
         self.plan = wp.route_from(self._route, robot_xy, LOOKAHEADS_M)
 
     # -- who drives the wheels ----------------------------------------------
+
+    def _feed_gimbal_obs(self) -> None:
+        """The gimbal's MEASURED pose into the policy observation.
+
+        The input half of the learned-aiming loop. `GimbalWorker.set_aim`
+        carries the policy's aim OUT to the servo; this carries the servo's
+        answer BACK into the five tail dims of the 263-dim observation, via
+        `tank_runtime_v3.push_gimbal`.
+
+        NOTHING CALLED push_gimbal BEFORE THIS. The runtime has exposed it
+        since the gimbal landed and the node never used it, so the policy
+        read `GimbalState(0, 0, 0, 0)` for an entire drive while the
+        simulator trained it against a live one - CLAUDE.md section 22 with
+        the sign flipped, and the exact hole `set_aim`'s own docstring
+        describes on the output side. See `GimbalWorker.measured_state` for
+        what it costs: the camera cannot leave a 22.4 deg cone.
+
+        SILENT WHEN THERE IS NOTHING TO SAY, LOUD WHEN IT MATTERS. No
+        gimbal, no policy or a 258-dim contract are all ordinary and are
+        just counted. A board that is not reporting while the POLICY is the
+        thing aiming is none of those: the aim is being computed from a
+        fiction, so it says so once and then stops, because a message per
+        step at 50 Hz is a message nobody reads (CLAUDE.md 16.12).
+        """
+        if self.policy is None or not S.GIMBAL_ENABLED:
+            return
+        st = self.gimbal.measured_state() if self.gimbal is not None else None
+        if st is None:
+            self._gobs_missing += 1
+            if S.GIMBAL_POLICY_AIMS and not self._gobs_warned:
+                self._gobs_warned = True
+                cone = GB.MAX_PAN_RATE_DPS * GB.POLICY_DT_S
+                self.log(
+                    "GIMBAL    : the policy is aiming the camera but the "
+                    "board is not reporting a position, so its aim "
+                    "integrates from a frozen centre and the camera cannot "
+                    f"leave a +/-{cone:.1f} deg cone")
+                if self.logger:
+                    self.logger.event("gimbal_obs_blind",
+                                      cone_deg=round(cone, 1),
+                                      step=self.step)
+            return
+        self.policy.push_gimbal(st.pan_deg, st.tilt_deg,
+                                st.pan_rate_dps, st.tilt_rate_dps)
+        self._gobs_pushed += 1
 
     def _command_wheels(self, mode, pose, v, w, k) -> Tuple[float, float, str]:
         c = self.cfg.snapshot()
@@ -2324,6 +2398,11 @@ class GimbalWorker:
         self._last_t_ns: Optional[int] = None
         self._pan: Optional[float] = None
         self._tilt: Optional[float] = None
+        # ACHIEVED rates, differenced between consecutive board reports.
+        # Zero until two measurements exist, which reads as "parked or
+        # jammed" - the conservative direction `push_gimbal` asks for.
+        self._rate_p = 0.0
+        self._rate_t = 0.0
 
         self.ticks = 0            # sweep steps commanded
         self.reads = 0            # fresh measurements pushed into the ring
@@ -2468,6 +2547,7 @@ class GimbalWorker:
         if pan is None:
             self.no_read += 1
         else:
+            prev_p, prev_t, prev_ns = self._pan, self._tilt, self._last_t_ns
             self._pan, self._tilt = float(pan), float(tilt)
             if t_ns is not None and t_ns != self._last_t_ns:
                 # Only a NEW stamp is a new measurement. Between board
@@ -2477,6 +2557,7 @@ class GimbalWorker:
                 self._last_t_ns = int(t_ns)
                 self.reads += 1
                 self.angles.push(int(t_ns) * 1e-9, self._pan, self._tilt)
+                self._update_rates(prev_p, prev_t, prev_ns, int(t_ns))
 
         # 2. SEED FROM THE MEASUREMENT, not from zero. The servo is where it
         #    is, and commanding a sweep from an assumed pose slews it across
@@ -2524,6 +2605,81 @@ class GimbalWorker:
         d.set_target(self._state.pan_deg, self._state.tilt_deg, confirm=False)
         self.ticks += 1
         self._publish(int(reg))
+
+    def _update_rates(self, prev_pan: Optional[float],
+                      prev_tilt: Optional[float],
+                      prev_ns: Optional[int], t_ns: int) -> None:
+        """ACHIEVED rates, differenced between two consecutive MEASUREMENTS.
+
+        Never the commanded rate. CLAUDE.md 17.3 is four months lost to
+        obs 13/14 being "a 0.986x echo of its own command, by construction",
+        and a gimbal reporting its commanded rate while jammed against a stop
+        is the identical lie - the policy reads dims 3 and 4 precisely so it
+        can notice that it is stuck, and a modelled rate can never say so.
+
+        THE NOISE IS SMALL ENOUGH TO DIFFERENCE, and that is measured rather
+        than assumed. `tank_gimbal_calib.json` records read_noise_deg 0.0879
+        at feedback_hz 17.97, so differencing two independent samples over
+        one 55.7 ms period carries sqrt(2) x 0.0879 / 0.0557 = 2.2 deg/s of
+        noise against a 279.55 deg/s ceiling - 0.8% of full scale, on a
+        channel `obs_block` clips to [-1, 1] anyway.
+
+        A GAP LONGER THAN THE RING'S OWN TOLERANCE YIELDS ZERO. Over a long
+        silence the difference is an average across the gap, not the rate
+        now, and inventing a rate for a board that stopped reporting is the
+        confident wrong answer `push_gimbal` explicitly warns against. Zero
+        reads as parked or jammed, which is the honest and conservative
+        claim.
+        """
+        if prev_pan is None or prev_tilt is None or prev_ns is None:
+            self._rate_p = 0.0
+            self._rate_t = 0.0
+            return
+        dt = (int(t_ns) - int(prev_ns)) * 1e-9
+        if dt <= 0.0 or dt > self.max_gap_s:
+            self._rate_p = 0.0
+            self._rate_t = 0.0
+            return
+        self._rate_p = (float(self._pan) - float(prev_pan)) / dt
+        self._rate_t = (float(self._tilt) - float(prev_tilt)) / dt
+
+    def measured_state(self) -> Optional[GB.GimbalState]:
+        """WHERE THE CAMERA ACTUALLY IS, for the policy observation. Or None.
+
+        None means the board has never reported a position, and it is a
+        DIFFERENT CLAIM from an angle of zero - the same distinction
+        `_build_snapshot` keeps between `pan: None` and `pan: 0.0`. The
+        caller must not substitute a zero, because zero pan and zero tilt is
+        a perfectly reachable pose and the policy cannot tell an invented one
+        from a real one.
+
+        WHY THIS EXISTS AT ALL. `tank_runtime_v3.push_gimbal` feeds the five
+        tail dims of the 263-dim observation, and until this method landed
+        NOTHING IN THE NODE CALLED IT: the runtime's gimbal state stayed at
+        the boot `GimbalState(0, 0, 0, 0)` for the whole drive while the
+        simulator fed the policy a live one. That is the mirror image of
+        CLAUDE.md section 22, where the low channel was a constant in
+        training and live on the robot, and it is the same hole
+        `GimbalWorker.set_aim` was written to close on the OUTPUT side - the
+        aim reached the gimbal and the gimbal's position never came back.
+
+        AND UNDER LEARNED AIMING IT IS NOT COSMETIC, because
+        `gimbal.action_to_target` INTEGRATES: `target = angle_now + a * rate
+        * POLICY_DT_S`. With `angle_now` frozen at zero the integration
+        cannot accumulate, so every decision commands at most one policy
+        period of travel from CENTRE and the camera is confined to that
+        cone. Measured against the bench limits in tank_gimbal_calib.json:
+
+            state tracked, 60 decisions at a = +1   pan +180.0 deg
+            state frozen,  60 decisions at a = +1   pan  +22.4 deg
+
+        22.4 of 360 degrees, 12.4% of the range, with every suite green and
+        the camera moving plausibly the whole time.
+        """
+        if self._pan is None or self._tilt is None:
+            return None
+        return GB.GimbalState(float(self._pan), float(self._tilt),
+                              float(self._rate_p), float(self._rate_t))
 
     def _shutdown(self) -> None:
         """PARK, then close the port. Runs in the thread's `finally`."""

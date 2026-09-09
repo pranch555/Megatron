@@ -43,45 +43,54 @@ set -uo pipefail
 TANK_HOME=/mnt/ssd/Megatron
 ROS_ENV=/mnt/ssd/tank_ros_ws/tank_env.sh
 VENV_PY=/mnt/ssd/tank_venv/bin/python
-# 258-dim v3 policy. model_4000 (2026-08-30) is the FIRST policy trained on
-# the CLAUDE.md section 25 world, which is why it supersedes model_3000.
-# Still phase 1 - 4096 envs, --max_level 4, so STATIC ROOMS ONLY, no dynamic
-# obstacles and no map lies - and still on the corrected coast (FALL_TAU_S
-# 0.2609, 16.1), the L2's 6.5% long range, and the four section 17 defects
-# (pose lag, proprioception lag, motor deadband, yaw-smoothness cost).
+# 263-dim v3 policy, and it AIMS THE CAMERA. model_3400 (2026-09-09) is the
+# first policy on the gimbal contract, which is why it supersedes
+# model_4000 - a different observation and action width, not just newer
+# weights:
 #
-# WHAT IS NEW versus model_3000, and every item is something the ROBOT does
-# that the simulator did not:
+#   model_4000      258 inputs, 2 actions      v, w
+#   model_3400      263 inputs, 4 actions      v, w, pan, tilt
 #
-#   rooms 1.8 to 7.5 m, short side then long   29.2% of training rooms are
-#       now at or under the real 2.44 m corridor, against 0.0%. model_3000's
-#       narrowest room was 3.0 m - wider than any room this tank has driven.
-#   the SAFETY VETO is modelled                forward stripped inside
-#       STOP_DISTANCE_M with the pivot kept, exactly as safety.py case 5
-#       does to the real tank. model_3000 never met a referee.
-#   the BODY ERASER is modelled                clear_footprint / clear_swept
-#   the LOW CHANNEL is OFF on both sides       section 22
+# Nothing here has to be told which: the checkpoint RECORDS its own contract
+# ("gimbal": "learned", obs_dim 263, n_act 4) and control_node_v3 reads it
+# and configures the stack from it. The banner prints what it found.
 #
-# Measured at iteration 4000 from the run's own event file: mean_level 3.95
-# (AT the cap), success 79-85%, bump 14-20%, goals/episode 3.35. Against
-# model_3000's ~88% and ~17% on the OLD wide rooms - so it holds roughly the
-# same numbers on a task that got harder, which is the result.
+# It keeps everything model_4000 had - the section 25 rooms (1.8 to 7.5 m,
+# short side then long, so 29.2% are at or under the real 2.44 m corridor),
+# the modelled SAFETY VETO, the modelled BODY ERASER, the low channel off on
+# both sides - and it is still phase 1: 4096 envs, --max_level 4, STATIC
+# ROOMS ONLY, no dynamic obstacles and no map lies.
 #
-# Flat from about iteration 2000. The run stopped at 4016 of a requested
-# 5000 without a final checkpoint, so this file is 16 iterations shy of the
-# end of a curve that had been flat for 2000.
+# Measured from the two runs' own event files, both AT the level-4 cap:
+#
+#                      model_4000    model_3400
+#   success_rate          82.1%         87.2%
+#   bump_rate             17.5%         14.7%
+#   goals_reached          3.39          3.50
+#
+# Better on every comparable metric while carrying two more action
+# dimensions. mean_reward is NOT comparable across the two contracts - the
+# newer one includes W_LOOK, the aiming term.
+#
+# Flat from about iteration 2000; the run stopped at 3405 without a final
+# checkpoint, so this file is 5 iterations shy of the end of a curve that
+# had been flat for 1400.
 #
 # NOT graded frozen and NOT driven. Phase 2 (--resume_ckpt, --max_level 7,
 # movers and map lies) has still never been trained, so this policy has
 # never seen a moving obstacle.
 #
-# Superseded: checkpoints/2026-08-24_10-37-12/model_3000.pt.
+# THE GIMBAL IS A SEPARATE FLAG. This names the policy; --gimbal PORT is
+# what gives it something to aim. Without it the tank drives correctly and
+# its two aim outputs go nowhere, which the banner says.
+#
+# Superseded: checkpoints/2026-08-30_15-40-11/model_4000.pt.
 #
 # KEEP THIS IN STEP WITH tank_api.DEPLOYED_CKPT. It is passed explicitly so
 # an operator reading this file can see which policy is about to drive, but
 # that makes it a SECOND copy of the path, which is how CLAUDE.md 18.1
 # happened. verify_fixlists 21.1 fails if the two ever disagree.
-CKPT=checkpoints/2026-08-30_15-40-11/model_4000.pt
+CKPT=checkpoints/2026-09-09_04-44-42/model_3400.pt
 LIDAR_IF=enP8p1s0
 I2C_BUS=7
 FASTLIO_CFG=unilidar_l2.yaml

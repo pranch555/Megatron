@@ -164,9 +164,17 @@ the validity flags and the low channel bit for bit, rather than by saying so
 here.
 
 **The pilot is the real policy.** `sim_server.py` defaults `--checkpoint` to
-`tank_api.DEPLOYED_CKPT`, the same 258-dim policy `control_node_v3.py` drives
-(`checkpoints/2026-08-24_10-37-12/model_3000.pt`), so the console exercises
-the trained network and not a stand-in. `StubPilot` - pure pursuit with a
+`tank_api.DEPLOYED_CKPT`, the same policy `control_node_v3.py` drives, so the
+console exercises the trained network and not a stand-in. The path is
+deliberately NOT repeated here: this paragraph named `model_3000` for two
+checkpoint bumps after that stopped being true, which is CLAUDE.md 18.1 in a
+document instead of in code. Read `tank_api.py` for which policy that is.
+
+It reads the OBSERVATION CONTRACT off the checkpoint the same way the node
+does, so a 258-dim policy and a 263-dim gimbal one both just load;
+`--gimbal-contract` overrides it for a pre-2026-09-08 run that did not
+record its own mode. The startup line names the contract it inferred and
+why. `StubPilot` - pure pursuit with a
 clearance brake, nothing learned - survives only as the FALLBACK for when
 that file is missing, e.g. a fresh clone without LFS. When it is in use the
 console shows an orange banner and `hello.caps.policy` reads `"stub"`; with
