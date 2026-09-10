@@ -728,9 +728,27 @@ def sec_gimbal(d):
     else:
         da = np.diff(aimed)
         da = da[(da >= 0) & (da < 1e4)]          # ignore a restart's reset
-        gained, n = da.sum(), max(len(da), 1)
-        print(f"\n   POLICY AIMED on {gained:.0f} worker ticks over "
-              f"{n} steps ({gained / n:.2f} per step)")
+        gained = da.sum()
+        # NORMALISE BY THE STEPS WHERE THE POLICY COULD AIM AT ALL, not by
+        # the whole log. `set_aim` is only called on the policy path, so an
+        # idle tank cannot aim and counting its steps against the policy
+        # buries the answer: the first run of this section reported "0.12
+        # per step" for a drive that aimed on 585 of 662 AUTO steps, which
+        # is 88% and the opposite conclusion. The denominator was the bug.
+        phases = [str(st.get("phase", "")) for st in d.steps
+                  if isinstance(st.get("gim"), dict) and st.get("gim")]
+        n_pol = sum(1 for ph in phases if ph in ("auto", "explore"))
+        print(f"\n   POLICY AIMED on {gained:.0f} worker ticks")
+        if n_pol >= 10:
+            print(f"     over {n_pol} steps on the policy path "
+                  f"(auto/explore): {gained / n_pol:.2f} per step")
+            print(f"     over {len(da)} steps of the WHOLE log: "
+                  f"{gained / max(len(da), 1):.2f} per step - low here just")
+            print("       means the tank was idle, not that the aim failed")
+        else:
+            print(f"     the tank was never on the policy path in this log "
+                  f"({n_pol} such steps), so there was nothing to aim for.")
+            print("     NO VERDICT on the aim - set a goal and drive again.")
         print("   rising = the model is flying the camera. Flat = it is not,")
         print("   and every angle below is the sweep or a hold.")
 
