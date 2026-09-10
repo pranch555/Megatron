@@ -97,6 +97,19 @@ R_WHEEL = S.WHEEL_RADIUS_M
 TRACK = S.TRACK_WIDTH_EFF_M
 
 
+# THE PAN LIMITS, DERIVED. Typed here they would go stale the first time a
+# bench run widened them, and the whole point of `gimbal.py` is that both the
+# robot and the simulator read one definition. Falls back to a plain full
+# circle when `gimbal` will not import, so a log can still be read on a
+# machine that has none of the hardware modules.
+try:
+    import gimbal as _GIM
+    _GIM.load_calibration()
+    _GIMLIM = (_GIM.PAN_MIN_DEG, _GIM.PAN_MAX_DEG)
+except Exception:                                          # noqa: BLE001
+    _GIMLIM = (-180.0, 180.0)
+
+
 def load(path):
     steps, events = [], []
     with open(path) as f:
@@ -659,6 +672,111 @@ def sec_loop(d):
     print("       a large p95 here means the stall is NOT in the stages.")
 
 
+def sec_gimbal(d):
+    """HOW WELL DID THE GIMBAL DO, and WHO WAS AIMING IT?
+
+    The gimbal block has ridden every step as `gim` since the worker landed
+    and NOTHING read it - not this file, not the console. The counters were
+    collected at both ends and displayed nowhere, which is the same shape as
+    `aimed_ticks` being counted and never published: the data existed and
+    the question could not be answered.
+
+    THE FIRST NUMBER IS WHO AIMED, and everything else is worthless without
+    it. A scripted sweep, a policy aiming badly and a policy never consulted
+    all move the camera plausibly. `aimed` is the worker's cumulative count
+    of ticks where the POLICY's aim was fresh and used, so its RATE over
+    AUTO steps is the fraction of the drive the model was actually flying
+    the camera. Under `--no-sweep` a low number means the camera held still;
+    under the default it means the metronome ran.
+
+    `track` is the SERVO's own error, |measured - commanded| in degrees, and
+    it answers a different question: not where the policy looked but whether
+    the hardware went there. A large track with a healthy `aimed` is a servo
+    that cannot keep up with what the policy asks, which makes the trained
+    aim a fiction on this hardware - CLAUDE.md 17.3 with a new device.
+    """
+    print("\n7. THE GIMBAL: who aimed it, and did it go where it was told?")
+    gim = [s.get("gim") for s in d.steps]
+    have = [g for g in gim if isinstance(g, dict) and g]
+    if len(have) < 20:
+        print("   no gimbal block in this log - the drive ran without one,")
+        print("   or predates it. Nothing to measure, and that is not the")
+        print("   same as a gimbal that did badly.")
+        return
+
+    pan = np.array([g.get("pan") if g.get("pan") is not None else np.nan
+                    for g in have], float)
+    trk = np.array([g.get("track") if g.get("track") is not None else np.nan
+                    for g in have], float)
+    reported = np.isfinite(pan)
+    print(f"\n   steps with a gimbal block   {len(have)} of {len(d.steps)}")
+    print(f"   of those, REPORTING a position   {reported.sum()} "
+          f"({100.0 * reported.mean():.1f}%)")
+    if reported.sum() < 10:
+        print("   the board never reported a position, so the policy's aim")
+        print("   integrated from a frozen centre and the angles rode as")
+        print("   NULL. NO VERDICT on how well it aimed - fix the feedback")
+        print("   first (GimbalWorker.measured_state).")
+        return
+
+    # -- WHO AIMED IT -----------------------------------------------------
+    aimed = np.array([g.get("aimed", 0) or 0 for g in have], float)
+    if np.all(aimed == 0):
+        print("\n   AIMED: 0 for the whole drive. Either this log predates the")
+        print("   counter, or the policy never aimed once - with --no-sweep")
+        print("   that means the camera HELD, without it the sweep ran.")
+    else:
+        da = np.diff(aimed)
+        da = da[(da >= 0) & (da < 1e4)]          # ignore a restart's reset
+        gained, n = da.sum(), max(len(da), 1)
+        print(f"\n   POLICY AIMED on {gained:.0f} worker ticks over "
+              f"{n} steps ({gained / n:.2f} per step)")
+        print("   rising = the model is flying the camera. Flat = it is not,")
+        print("   and every angle below is the sweep or a hold.")
+
+    # -- DID IT GO WHERE IT WAS TOLD --------------------------------------
+    t = trk[np.isfinite(trk)]
+    if len(t):
+        print(f"\n   servo tracking error |measured - commanded|")
+        print(f"     median {np.median(t):5.2f} deg   p90 {np.percentile(t, 90):5.2f}"
+              f"   max {t.max():6.2f}")
+        print("     a big error with a healthy AIMED is a servo that cannot")
+        print("     keep up with what the policy asks, not a bad policy")
+
+    # -- WHERE DID IT LOOK ------------------------------------------------
+    p = pan[reported]
+    fwd = np.mean(np.abs(p) <= 45.0) * 100.0
+    flank = np.mean((np.abs(p) > 45.0) & (np.abs(p) <= 135.0)) * 100.0
+    rear = np.mean(np.abs(p) > 135.0) * 100.0
+    print(f"\n   where it looked   forward +/-45 {fwd:5.1f}%   "
+          f"flank {flank:5.1f}%   rear {rear:5.1f}%")
+    print(f"     pan range visited {p.min():+7.1f} to {p.max():+7.1f} deg "
+          f"of {_GIMLIM[0]:+.0f}..{_GIMLIM[1]:+.0f}")
+    # COVERAGE, in 30 deg bins, because "it moved" and "it looked around"
+    # are different claims and a camera oscillating over 20 degrees
+    # satisfies the first.
+    bins = np.arange(-180.0, 181.0, 30.0)
+    hit = np.unique(np.clip(np.digitize(p, bins) - 1, 0, len(bins) - 2))
+    print(f"     coverage {len(hit)} of {len(bins) - 1} 30-deg sectors visited")
+
+    # -- JAMMED AGAINST A STOP --------------------------------------------
+    at_stop = np.mean((p <= _GIMLIM[0] + 1.0) | (p >= _GIMLIM[1] - 1.0)) * 100
+    if at_stop > 1.0:
+        print(f"\n   AT A PAN STOP on {at_stop:.1f}% of reporting steps. The")
+        print("   policy can observe this (obs_block reports zero rate when")
+        print("   jammed), but a policy living on a stop is not aiming.")
+
+    # -- WAS THE HARDWARE THE FAULT ---------------------------------------
+    last = have[-1]
+    bad = {k: last.get(k, 0) for k in ("retry", "fail", "err", "rerr", "stale")
+           if last.get(k, 0)}
+    print(f"\n   board counters at the end: "
+          f"{bad if bad else 'all zero - the board obeyed'}")
+    link = last.get("link")
+    if link:
+        print(f"   link: rtt {link.get('rtt')} ms, age {link.get('age')} ms, "
+              f"msgs {link.get('n')}, dropped {link.get('drop')}")
+
 def sec_header(d, path):
     cfg = next((e for e in d.events if e.get("kind") == "config"), {})
     print("=" * 74)
@@ -707,6 +825,7 @@ def main() -> int:
     sec_pose_lag(d)
     sec_turn_and_drive(d)
     sec_loop(d)
+    sec_gimbal(d)
     print()
     return 0
 
