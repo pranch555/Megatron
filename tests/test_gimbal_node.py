@@ -607,9 +607,15 @@ def main() -> int:                                            # noqa: C901
     # =======================================================================
     params = list(inspect.signature(CN.GimbalWorker.__init__).parameters)
     src9 = inspect.getsource(CN.GimbalWorker)
-    check("the worker is handed a driver, a ring, a clock and a log - and no "
-          "object it could steer through",
-          params == ["self", "driver", "angles", "clock", "tick_s", "log"],
+    # The list is EXACT on purpose - the point is that nothing steerable can
+    # be handed in, and an exact list catches an actuator or a policy being
+    # added where a loose "no forbidden names" check would not. It is
+    # updated, not loosened, when a plain value joins it: `sweep_when_idle`
+    # is a bool and there is nothing to steer through a bool.
+    check("the worker is handed a driver, a ring, a clock, a sweep switch and "
+          "a log - and no object it could steer through",
+          params == ["self", "driver", "angles", "clock", "tick_s",
+                     "sweep_when_idle", "log"],
           f"{params}. There is no actuator, no policy and no planner in "
           f"reach: REALSENSE_PLAN section 0 and CLAUDE.md 13.4")
     check("and nothing in it names a wheel, a policy or a goal",
@@ -827,6 +833,66 @@ def main() -> int:                                            # noqa: C901
           len(pol11c.pushes) > 10 and ctl11._gobs_pushed == len(pol11c.pushes),
           f"{len(pol11c.pushes)} pushes over a 1 s run, counter "
           f"{ctl11._gobs_pushed}")
+
+    # --no-sweep: the camera must move ONLY when the policy aims it. Both
+    # directions, because a flag that cannot be shown to change anything is
+    # not a flag (CLAUDE.md 16.12 - test the honest case as well).
+    class _Rec:
+        port_name = "rec"
+        feedback_period_s = 0.05
+        park_pan_deg = 0.0
+        park_tilt_down_deg = 0.0
+
+        def __init__(self):
+            self.t = 0
+            self.pan = 0.0
+            self.tilt = 0.0
+            self.targets = []
+
+        def read(self):
+            self.t += int(self.feedback_period_s * 1e9)
+            return self.pan, self.tilt, self.t
+
+        def set_target(self, p, t, confirm=False):
+            self.targets.append(p)
+            self.pan, self.tilt = p, t
+            return True
+
+        def counters(self):
+            return {}
+
+        def confirm_deadline_s(self, *a):
+            return 1.0
+
+        def park(self, *a, **kw):
+            return True
+
+        def close(self):
+            pass
+
+    spans = {}
+    for _sw in (True, False):
+        _b = _Rec()
+        _w = CN.GimbalWorker(_b, clock=lambda: 0.0, sweep_when_idle=_sw)
+        for _i in range(60):                      # no aim is ever set
+            _w._tick(_i * _w.tick_s, _w.tick_s)
+        spans[_sw] = (max(_b.targets) - min(_b.targets), _w.held_ticks)
+    check("--no-sweep HOLDS the camera when nothing is aiming it, and the "
+          "default still sweeps",
+          spans[True][0] > 45.0 and spans[False][0] == 0.0
+          and spans[False][1] == 60 and spans[True][1] == 0,
+          f"pan span over 60 idle ticks: sweep {spans[True][0]:.1f} deg, "
+          f"no-sweep {spans[False][0]:.1f} deg. The hold is a REPEATED "
+          f"target, not silence - gimbal_server parks the servo after 2.0 s "
+          f"of quiet, so holding has to keep being said")
+
+    # And the thing that makes a learned aim observable at all.
+    check("the gimbal snapshot carries `aimed`, so a log can say whether the "
+          "POLICY aimed or the metronome ran",
+          "aimed" in CN.GimbalWorker(_Rec(), clock=lambda: 0.0).snapshot(),
+          "counted since set_aim landed and published nowhere: a policy "
+          "aiming badly, a policy never consulted and a scripted sweep are "
+          "identical on every other field")
 
     (CN.S.GIMBAL_ENABLED, CN.S.GIMBAL_POLICY_AIMS) = _g11_prev
 

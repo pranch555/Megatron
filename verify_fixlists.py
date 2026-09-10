@@ -6981,9 +6981,15 @@ check("30W.11", "the sweep tick and the interpolation gap ceiling are both "
 # -- 30W.12  it points the camera and steers nothing -----------------------
 _params30W = list(inspect.signature(_CN30W.GimbalWorker.__init__).parameters)
 _src30W = inspect.getsource(_CN30W.GimbalWorker)
-check("30W.12", "the gimbal worker is handed a driver, a ring, a clock and a "
-      "log, and no object it could steer through",
-      _params30W == ["self", "driver", "angles", "clock", "tick_s", "log"]
+# The list is EXACT on purpose: the point is that nothing STEERABLE can be
+# handed in, and an exact list catches an actuator or a policy appearing
+# where a loose "no forbidden names" scan would not. So it is updated, never
+# loosened, when a plain value joins it - `sweep_when_idle` is a bool, and
+# there is nothing to steer through a bool.
+check("30W.12", "the gimbal worker is handed a driver, a ring, a clock, a "
+      "sweep switch and a log, and no object it could steer through",
+      _params30W == ["self", "driver", "angles", "clock", "tick_s",
+                     "sweep_when_idle", "log"]
       and not any(k in _src30W for k in ("set_wheel_speeds", "TankPolicy",
                                          "wavefront", "self.goal", "arbiter")),
       f"{_params30W}. REALSENSE_PLAN section 0 and CLAUDE.md 13.4: it is a "
