@@ -2136,7 +2136,7 @@ check("27", "the standoff clears stop_distance and is inside the decode "
 
 print("\n" + "=" * 74)
 # ==========================================================================
-head("28  BATTERY, 4S")
+head("28  BATTERY, whatever pack is configured")
 # ==========================================================================
 # The pack went 3S -> 4S on 2026-09-03 and every guard in the tree was a 3S
 # LOW guard left behind: 10.00 V in motor_symmetry_test.py is 2.50 V per cell
@@ -2144,29 +2144,56 @@ head("28  BATTERY, 4S")
 # There was no HIGH guard anywhere at all.
 import motor_bridge as _MB
 
-check("28", "the pack is described once and every threshold is DERIVED",
-      _MB.BATTERY_CELLS == 4
-      and abs(_MB.BATTERY_LOW_V - 4 * _MB.CELL_LOW_V) < 1e-9
-      and abs(_MB.BATTERY_CRITICAL_V - 4 * _MB.CELL_CRITICAL_V) < 1e-9
-      and abs(_MB.BATTERY_FULL_V - 4 * _MB.CELL_FULL_V) < 1e-9,
-      f"{_MB.BATTERY_CELLS}S, low {_MB.BATTERY_LOW_V:.2f} critical "
-      f"{_MB.BATTERY_CRITICAL_V:.2f} full {_MB.BATTERY_FULL_V:.2f} V. Four "
-      "scripts typed their own 3S threshold and all four were wrong the day "
-      "the pack changed")
+# THE CELL COUNT IS NOT PINNED, and pinning it was wrong. This asserted
+# `== 4` until 2026-09-09, when a 3S pack went back on the tank and the check
+# failed on a correctly reconfigured file. The pack is a property of the
+# ROBOT and changes; what must never change is that it is described ONCE and
+# everything follows it. So the derivation is what is checked, for whatever
+# count is set - which is also the only form that keeps working the next time
+# the pack changes.
+_n_cells = _MB.BATTERY_CELLS
+check("28", "the pack is described once and every threshold is DERIVED from "
+      "the cell count, whatever it is",
+      isinstance(_n_cells, int) and _n_cells >= 2
+      and abs(_MB.BATTERY_LOW_V - _n_cells * _MB.CELL_LOW_V) < 1e-9
+      and abs(_MB.BATTERY_CRITICAL_V - _n_cells * _MB.CELL_CRITICAL_V) < 1e-9
+      and abs(_MB.BATTERY_FULL_V - _n_cells * _MB.CELL_FULL_V) < 1e-9
+      # The HIGH guard has to follow the pack too, and "above full" is NOT
+      # enough to assert - mutation tested: putting the typed 17.00 back on a
+      # 3S config still satisfies 17.00 > 12.60 and the check passed while
+      # the guard was useless. The property is that THE NEXT PACK SIZE UP,
+      # FULLY CHARGED, IS CAUGHT: that is the case the guard exists for, and
+      # on 12 V motors a full 4S is 140% of rated.
+      and _MB.BATTERY_HIGH_V > _MB.BATTERY_FULL_V
+      and _MB.battery_state((_n_cells + 1) * _MB.CELL_FULL_V)[0] == "high",
+      f"{_n_cells}S, low {_MB.BATTERY_LOW_V:.2f} critical "
+      f"{_MB.BATTERY_CRITICAL_V:.2f} full {_MB.BATTERY_FULL_V:.2f} high "
+      f"{_MB.BATTERY_HIGH_V:.2f} V. Four scripts typed their own 3S "
+      "threshold and all four were wrong the day the pack changed")
 
 # BOTH SIDES. CLAUDE.md 22.10 defect 5: a one-sided >= assertion on a tuning
 # constant only catches it moving one way, and mutating that constant to an
 # absurd value still passed. So exercise the CLASSIFIER, not the number.
-_bcases = [(16.80, "ok"), (14.80, "ok"), (14.00, "ok"),
-           (13.90, "low"), (13.20, "critical"), (12.00, "critical"),
-           (17.00, "high"), (18.50, "high"),
+# DERIVED FROM THE CONSTANTS, not typed as 4S voltages. Typed cases pass only
+# for the pack they were written against, which is how this check failed on a
+# correct file. Both BOUNDARIES are exercised on both sides, including the
+# deliberate asymmetry battery_state documents: LOW is exclusive (exactly
+# BATTERY_LOW_V reads ok) and CRITICAL is inclusive (exactly
+# BATTERY_CRITICAL_V reads critical).
+_bcases = [(_MB.BATTERY_FULL_V, "ok"), (_MB.BATTERY_NOMINAL_V, "ok"),
+           (_MB.BATTERY_LOW_V, "ok"),
+           (_MB.BATTERY_LOW_V - 0.10, "low"),
+           (_MB.BATTERY_CRITICAL_V + 0.10, "low"),
+           (_MB.BATTERY_CRITICAL_V, "critical"),
+           (_MB.BATTERY_CRITICAL_V - 1.20, "critical"),
+           (_MB.BATTERY_HIGH_V, "high"), (_MB.BATTERY_HIGH_V + 1.70, "high"),
            (0.0, "unknown"), (None, "unknown")]
 _bbad = [(v, want, _MB.battery_state(v)[0]) for v, want in _bcases
          if _MB.battery_state(v)[0] != want]
-check("28", "and battery_state classifies a 4S pack correctly on BOTH sides",
+check("28", "and battery_state classifies the CONFIGURED pack correctly on BOTH sides of every boundary",
       not _bbad,
-      f"{len(_bbad)} of {len(_bcases)} misclassified: {_bbad}. A full 4S pack "
-      "rests at 16.8 V and must read ok, or the check false-alarms on every "
+      f"{len(_bbad)} of {len(_bcases)} misclassified: {_bbad}. A full pack "
+      "must read ok, or the check false-alarms on every "
       "drive and the operator learns to ignore it (CLAUDE.md 16.12)")
 
 _b3s = {"motor_symmetry_test.py": "mv < 10000",

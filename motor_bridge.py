@@ -57,17 +57,24 @@ from typing import Sequence
 # figures. Changing the pack is one edit, here, and every caller follows. That
 # is CLAUDE.md 12.2's rule: a constant a human types in four places will be
 # wrong in at least one of them.
-BATTERY_CELLS = 4
+# 2026-09-09: the pack fitted is a 3S again, confirmed against the board's own
+# reading. It matters because the guard is NOT symmetric about a wrong answer:
+# at 12.55 V a 4S config reports 3.14 V per cell and screams CHARGE IT NOW,
+# while the same voltage on the 3S actually fitted is 4.18 V per cell, i.e.
+# full. One of those refuses to let a healthy tank drive and the other lets a
+# damaged pack keep driving, so the cell count is the thing to be sure of
+# rather than the thresholds.
+BATTERY_CELLS = 3
 
 CELL_FULL_V = 4.20          # fully charged, resting
 CELL_NOMINAL_V = 3.70
 CELL_LOW_V = 3.50           # land the drive
 CELL_CRITICAL_V = 3.30      # refuse to start; under 3.0 is permanent damage
 
-BATTERY_FULL_V = BATTERY_CELLS * CELL_FULL_V           # 16.80 on 4S
-BATTERY_NOMINAL_V = BATTERY_CELLS * CELL_NOMINAL_V     # 14.80
-BATTERY_LOW_V = BATTERY_CELLS * CELL_LOW_V             # 14.00
-BATTERY_CRITICAL_V = BATTERY_CELLS * CELL_CRITICAL_V   # 13.20
+BATTERY_FULL_V = BATTERY_CELLS * CELL_FULL_V           # 12.60 on 3S
+BATTERY_NOMINAL_V = BATTERY_CELLS * CELL_NOMINAL_V     # 11.10 on 3S
+BATTERY_LOW_V = BATTERY_CELLS * CELL_LOW_V             # 10.50 on 3S
+BATTERY_CRITICAL_V = BATTERY_CELLS * CELL_CRITICAL_V   # 9.90 on 3S
 
 # THE HIGH GUARD, WHICH DID NOT EXIST AT ALL BEFORE 2026-09-03.
 # A full 4S pack rests at 16.8 V and TANK_SPEC.md rates these motors
@@ -81,7 +88,22 @@ BATTERY_CRITICAL_V = BATTERY_CELLS * CELL_CRITICAL_V   # 13.20
 # learn to ignore it". 17.00 V sits above any healthy 4S resting voltage and
 # below anything a 5S pack would ever read, so what it actually catches is the
 # wrong pack being fitted.
-BATTERY_HIGH_V = 17.00
+# IT HAS TO DERIVE, and on 3S that stops being a detail. The typed 17.00 was
+# chosen for a 4S pack: above a healthy 16.8 V rest, below anything 5S. Left
+# typed on a 3S config it can NEVER fire - a full 4S pack rests at 16.8 V,
+# under the 17.00 - so the one case the guard exists for, THE WRONG PACK
+# FITTED, would be exactly the case it misses. And that case is the expensive
+# one: TANK_SPEC.md rates these motors at 12 V, so a full 4S is 140% of rated.
+#
+# The margin is the same 0.20 V the typed value used (16.80 -> 17.00), kept so
+# the reasoning behind it survives the pack change rather than being re-chosen.
+#
+# WHAT IT STILL CANNOT CATCH, said plainly: a FLAT 4S pack reads about 12.5 V,
+# under this threshold, and looks like a healthy 3S. The high guard catches a
+# charged wrong pack, not a discharged one. Count the balance leads if it
+# matters - 3S has 4 wires, 4S has 5.
+BATTERY_HIGH_MARGIN_V = 0.20
+BATTERY_HIGH_V = BATTERY_FULL_V + BATTERY_HIGH_MARGIN_V    # 12.80 on 3S
 
 
 def battery_state(volts):
