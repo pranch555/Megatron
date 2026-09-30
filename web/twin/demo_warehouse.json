@@ -1,0 +1,78 @@
+{
+  "name": "Demo warehouse",
+  "site": "Distribution Centre 01",
+  "floor": {"w": 28.0, "d": 18.0},
+  "walls": {"height": 4.6, "thickness": 0.28},
+  "doors": [
+    {"wall": "west", "from": 11.8, "to": 15.8, "label": "D1"}
+  ],
+  "zones": [
+    {"id": "A", "label": "ZONE A", "color": "#6fcf7c", "x0": 0.0, "z0": 0.0, "x1": 11.0, "z1": 18.0, "label_at": [5.6, 16.9]},
+    {"id": "B", "label": "ZONE B", "color": "#6ab4e8", "x0": 11.0, "z0": 0.0, "x1": 28.0, "z1": 8.0, "label_at": [19.5, 6.6]},
+    {"id": "C", "label": "ZONE C", "color": "#f0a95a", "x0": 11.0, "z0": 8.0, "x1": 28.0, "z1": 18.0, "label_at": [15.4, 17.1]}
+  ],
+  "rack_defaults": {"bays": 5, "levels": 4, "bay_w": 1.4, "depth": 1.1, "level_h": 0.85},
+  "racks": [
+    {"id": "A1", "x": 1.0,   "z": 0.2,  "axis": "x", "face": "+z"},
+    {"id": "A2", "x": 1.0,   "z": 3.35, "axis": "x", "face": "-z"},
+    {"id": "A3", "x": 1.0,   "z": 4.45, "axis": "x", "face": "+z"},
+    {"id": "A4", "x": 1.0,   "z": 7.6,  "axis": "x", "face": "-z"},
+    {"id": "B1", "x": 12.0,  "z": 0.2,  "axis": "x", "face": "+z"},
+    {"id": "B2", "x": 20.0,  "z": 0.2,  "axis": "x", "face": "+z"},
+    {"id": "B3", "x": 12.0,  "z": 3.35, "axis": "x", "face": "-z"},
+    {"id": "B4", "x": 20.0,  "z": 3.35, "axis": "x", "face": "-z"},
+    {"id": "C1", "x": 26.65, "z": 9.5,  "axis": "z", "face": "-x"},
+    {"id": "C2", "x": 23.55, "z": 9.5,  "axis": "z", "face": "+x"},
+    {"id": "C3", "x": 22.45, "z": 9.5,  "axis": "z", "face": "-x"},
+    {"id": "C4", "x": 19.35, "z": 9.5,  "axis": "z", "face": "+x"}
+  ],
+  "signs": [
+    {"wall": "north", "at": 4.5,  "text": "A"},
+    {"wall": "north", "at": 15.5, "text": "B"},
+    {"wall": "north", "at": 23.5, "text": "C"},
+    {"wall": "west",  "at": 2.35, "text": "1"},
+    {"wall": "west",  "at": 6.55, "text": "2"},
+    {"wall": "west",  "at": 13.8, "text": "D1"}
+  ],
+  "dock": {"x": 14.0, "z": 12.6, "heading_deg": 90},
+  "decor": [
+    {"type": "pallet", "x": 2.6, "z": 11.4, "stack": 3},
+    {"type": "pallet", "x": 4.4, "z": 11.4, "stack": 2},
+    {"type": "pallet", "x": 2.6, "z": 13.4, "stack": 2},
+    {"type": "pallet", "x": 4.4, "z": 13.4, "stack": 3},
+    {"type": "pallet", "x": 7.4, "z": 11.4, "stack": 1},
+    {"type": "pallet", "x": 7.4, "z": 13.4, "stack": 2}
+  ],
+  "prefill": {"fraction": 0.45, "seed": 11},
+  "catalogue": {
+    "prefix": "SKU-",
+    "start": 10001,
+    "seed": 7,
+    "names": [
+      ["Hydraulic fittings", "Hardware"],
+      ["Stainless fasteners", "Hardware"],
+      ["Bearing assemblies", "Mechanical"],
+      ["Drive belts", "Mechanical"],
+      ["Servo motors", "Electrical"],
+      ["Cable harnesses", "Electrical"],
+      ["Circuit breakers", "Electrical"],
+      ["LED panel lights", "Electrical"],
+      ["Safety gloves", "PPE"],
+      ["Hi-vis vests", "PPE"],
+      ["Hard hats", "PPE"],
+      ["Packing tape", "Packaging"],
+      ["Stretch wrap", "Packaging"],
+      ["Corrugated cartons", "Packaging"],
+      ["Pneumatic valves", "Fluid power"],
+      ["Air filters", "Fluid power"],
+      ["Lubricant cases", "Consumables"],
+      ["Cleaning supplies", "Consumables"],
+      ["Sensor modules", "Electronics"],
+      ["Control boards", "Electronics"],
+      ["Aluminium profiles", "Raw material"],
+      ["Steel brackets", "Raw material"],
+      ["Spare wheels", "Mechanical"],
+      ["Battery packs", "Electronics"]
+    ]
+  }
+}

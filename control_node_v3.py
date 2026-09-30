@@ -3182,6 +3182,13 @@ def build_camera_worker(a, cloud_map, log, src=None, gimbal=None):
     kls = CameraColourWorker if gimbal is None else GimbalCameraWorker
     extra = ({} if gimbal is None
              else {"angles": gimbal.angles, "gimbal_gap_s": gimbal.max_gap_s})
+    # THE DIGITAL TWIN'S QR READER rides the frames this worker already has,
+    # because only one process can open the D455. It copies a few frames a
+    # second on this thread and decodes on its own, so it costs the colour
+    # path about a millisecond per copy and can never block it.
+    twin_tap = build_twin_tap(a, log)
+    if twin_tap is not None:
+        extra["frame_tap"] = twin_tap.offer
     w = kls(cloud_map, PoseBuffer(),
             endpoint=a.camera, capture=capture,
             mount=mount,
@@ -3197,8 +3204,51 @@ def build_camera_worker(a, cloud_map, log, src=None, gimbal=None):
     except Exception as e:
         log(f"CAMERA    : could not subscribe to {a.camera}: "
             f"{type(e).__name__}: {e}. Camera OFF.")
+        if twin_tap is not None:
+            twin_tap.close()
         return None
+    w.twin_tap = twin_tap
+    if twin_tap is not None:
+        twin_tap.start()
     return w
+
+
+def twin_page_port(a) -> int:
+    """The port the doors and the warehouse twin are served on, for the
+    console's view switch (web/theme/theme.js builds the address on the
+    browser's own hostname). Taken from --twin when it is given, since that is
+    the server the QR reads already go to, else twin_server.DEFAULT_PORT;
+    tests/test_twin.py pins that the two defaults agree."""
+    from urllib.parse import urlparse
+    try:
+        port = urlparse(getattr(a, "twin", "") or "").port
+    except ValueError:
+        port = None
+    return int(port or 8090)
+
+
+def build_twin_tap(a, log):
+    """The QR reader that fills the digital twin, or None. Never raises.
+
+    `--twin` is the twin server's URL (twin_server.py). Each code the camera
+    reads is POSTed there on a background thread and fills the one rack slot
+    that code belongs to. A twin that is down, or OpenCV that is missing,
+    turns the twin off and says so; the tank drives exactly as without it.
+    """
+    url = getattr(a, "twin", "")
+    if not url:
+        return None
+    try:
+        import twin_qr
+        return twin_qr.QrFrameTap(
+            twin_qr.TwinPoster(url, source="amr", token=a.twin_token, log=log),
+            hz=a.twin_hz, camera=("d455" if a.camera == CAMERA_LOCAL else "network"),
+            log=log)
+    except ImportError as e:
+        log(f"TWIN      : --twin needs OpenCV ({e}). The twin is OFF.")
+    except Exception as e:                      # noqa: BLE001
+        log(f"TWIN      : could not start the QR reader: {type(e).__name__}: {e}. OFF.")
+    return None
 
 
 def cloud_caps(cloud: Optional[CloudMap]) -> Dict[str, Any]:
@@ -3601,6 +3651,18 @@ def main() -> int:
                          f"{CAMERA_FUSE_HZ}). The wire cost is per COLOURED "
                          "VOXEL, not per frame, and a room does not change 30 "
                          "times a second.")
+    ap.add_argument("--twin", default="", metavar="URL",
+                    help="the digital twin server, e.g. http://localhost:8090 "
+                         "(twin_server.py). Needs --camera. Every QR code the "
+                         "camera reads is sent there and fills the rack slot "
+                         "that code belongs to. Reads the frames the camera "
+                         "already has, on its own thread; steers nothing.")
+    ap.add_argument("--twin-hz", type=float, default=3.0,
+                    help="QR decodes per second for --twin (default 3). One "
+                         "decode is about 12 ms with no code in view and about "
+                         "125 ms with one, measured on this Orin.")
+    ap.add_argument("--twin-token", default="",
+                    help="the twin server's --token, if it was started with one")
     ap.add_argument("--gimbal", default="", metavar="PORT_OR_ENDPOINT",
                     help="the Waveshare pan-tilt board, as a LOCAL SERIAL "
                          "PORT (/dev/ttyUSB0) or as a NETWORK ENDPOINT "
@@ -3809,6 +3871,9 @@ def main() -> int:
     # ordering `build_gimbal_worker` explains.
     gimbal = build_gimbal_worker(a, log)
     camera = build_camera_worker(a, cloud_map, log, src, gimbal=gimbal)
+    if a.twin and camera is None:
+        log("TWIN      : --twin given but the camera is OFF, so nothing can read "
+            "a QR code. Add --camera local.")
     ctl = TankController(src, actuator, policy, config=cfg, world=world,
                          low_channel=a.low_channel, cloud_map=cloud_map,
                          camera=camera, gimbal=gimbal,
@@ -3938,6 +4003,10 @@ def main() -> int:
                  # is not recoverable from the cloud afterwards.
                  camera=(a.camera or None),
                  camera_live=bool(ctl.camera is not None),
+                 # Which twin server this drive's QR reads went to, and
+                 # whether the reader actually started (it needs --camera).
+                 twin=a.twin or None,
+                 twin_live=bool(getattr(ctl.camera, "twin_tap", None)),
                  camera_mount=(ctl.camera.mount.as_dict()
                                if ctl.camera is not None else None),
                  clock_offset_ms=a.clock_offset_ms,
@@ -3966,7 +4035,8 @@ def main() -> int:
     server = TankServer(ctl.snapshots, ctl.commands, map_source=ctl.map_source,
                         host=a.host, port=a.port, token=a.token,
                         caps=dict(robot_caps(), policy=policy_kind,
-                                  cloud=cloud_caps(ctl.cloud)), log=log)
+                                  cloud=cloud_caps(ctl.cloud),
+                                  twin_port=twin_page_port(a)), log=log)
     server.start()
     # EVERY address, not one. The console binds 0.0.0.0 and has always been
     # reachable on all of them; it used to advertise only the address the
@@ -3998,6 +4068,8 @@ def main() -> int:
         logger.close()
         if ctl.camera is not None:
             ctl.camera.close()
+            if getattr(ctl.camera, "twin_tap", None) is not None:
+                ctl.camera.twin_tap.close()
         # PARK ON THE WAY OUT, and after the camera has stopped reading the
         # ring. `GimbalWorker.close` parks and closes the port on the worker
         # thread, bounded by the park's own confirm deadline plus a margin,

@@ -7065,3 +7065,345 @@ colouring. Measured, and it looks like a stall if you do not know it.
 6. The Hailo detector (`pi5-jetson-link-plan` phase 3, proven at 87.5 fps) is
    not wired in. Part 3 of the wire format is reserved for it and carries an
    empty list today.
+
+---
+
+## 28. THE GIMBAL ON THE BENCH, AND WHAT THE 09-09 DRIVES SAY ABOUT THE CAMERA (2026-09-28)
+
+`HANDOFF_GIMBAL.md` is still the reference for the gimbal and the camera
+contract. This section is one tool fix and five findings read out of the two
+2026-09-09 gimbal drives. **Nothing here has been driven.**
+
+### 28.1 `gimbal_point.py` OVER THE NETWORK COULD NOT HOLD AN ANGLE (FIXED)
+
+Pranav ran it at `--pan 180` against the real gimbal on the Pi, to measure the
+camera's roll looking backwards:
+
+```
+   target     pan +180.00  tilt +0.00   confirmed
+   MEASURED   pan  +84.87               <- averaged while still swinging
+   hold       +173.63, +179.25, SILENT, SILENT, +0.44, +0.44, ...
+```
+
+Three defects with one root. `NetworkGimbal.set_target` returns as soon as the
+socket has the bytes, and says so in its docstring. The tool read that as
+arrival.
+
+1. **The hold only READ.** `gimbal_server.py` parks the servo after
+   `DEADMAN_S` 2.0 s without a command, so the camera swung home about two
+   seconds after arriving, and `measure_camera_tilt.py` measured the FRONT
+   floor as if it were the rear. At `--pan 0` this is invisible, because park
+   IS 0/0, which is how it survived its first use.
+2. **MEASURED averaged a camera in motion**: -95.41 on the pan-0 run and
+   +84.87 on the pan-180 run.
+3. **The backlash approach never happened**: the target overtook the approach
+   point 0.1 s after it was sent.
+
+Fix: one shared keepalive clock (`_Feeder`, `KEEPALIVE_S` 0.25 s, half the
+server's 0.5 s warn threshold) fed through every phase, and `_arrive`, which
+waits for the READ-BACK to sit inside the calibrated 1.96 deg settle band for
+`STILL_S` 0.3 s under a bounded deadline, and refuses the row when it never
+does. `--read` still commands nothing. The pan error is wrapped.
+
+Verified: `tests/test_gimbal_point.py`, 10 checks, against a fake Pi with the
+2.0 s deadman, the measured 0.17 s latency and 18 Hz feedback. Its group 1
+reproduces the field failure before any check leans on the fake. Mutation
+tested: disable the keepalive and the two deadman checks fail. **My own first
+version failed check 3**: a timer per phase let the silences add up across
+the hand-overs to 0.615 s, over the warn threshold. `--fake` (the serial path)
+is unchanged. **Not yet run against the real gimbal.**
+
+Suites on this Jetson after the change: `run_all_tests.py` **35 passed, 1
+failed, 3 skipped**, the new suite registered and passing; the one failure is
+28.8 and predates this. `verify_fixlists.py` **186 ok, 0 FAIL**, then stops
+at section 29 on a missing OpenCV. Neither venv here runs it end to end: the
+GPU venv has no `cv2` and the deployment venv has no `tensordict`.
+
+### 28.2 THE PI MOVED ADDRESS - use Tailscale, `100.127.194.60`
+
+The 09-09 drives used `tcp://192.168.94.68:5557`. The Jetson is now on
+10.0.0.233 with no interface on that subnet, and the Pi took 10.0.0.133 by
+DHCP, so every command went nowhere. The Pi's Tailscale address does not
+move: measured one-way 6.5 to 20.6 ms on the direct path. If Tailscale falls
+back to a relay the first packet measured 47 ms round trip, still inside the
+sim's gimbal command-lag band. The old address is not hard-coded anywhere.
+
+### 28.3 THE CAMERA'S 63 OBSERVATION DIMS ARE DEAD ON THE ROBOT
+
+`camera_channel.CameraLowChannel` is built and tested and its own docstring
+says it is NOT wired into `control_node_v3`. In
+`drive_v3_2026-09-09_19-28-43`, camera live, the low channel read "nothing"
+on **74,170 of 74,170 steps**. `model_3400` trained with `camera_low=True`,
+so it trained with a live camera channel and drives with it pinned at clear.
+Section 22's shape with the quiet sign. `camera_planner` is not wired either.
+**Until it is, the learned aim points the camera at nothing the policy
+reads.**
+
+### 28.4 THE LEARNED AIM IS A STAIRCASE ON THE ROBOT (diagnosed, NOT fixed)
+
+Pranav: *"it would move a couple cm and stop and repeat this super fast so it
+looks very jerky."* Measured over the 961 policy-path steps (about 19 s) in
+the two 09-09 gimbal drives:
+
+```
+   commanded pan FLAT inside a slew        61.8% of steps
+   servo under 10 deg/s mid-slew           26.0% of report intervals
+   average pan speed while moving          27 deg/s, p90 50   (ceiling 280)
+   tilt on its 30 deg-down stop            90.7%
+```
+
+The cause is where `gimbal.action_to_target` integrates FROM. The sim adds
+`a * rate * POLICY_DT_S` to the TRUE angle every body step. The robot adds it
+to the MEASURED angle once per decision, and that lags the command by the
+measured 0.17 s, 8 to 13 deg mid-slew. So each new target lands barely ahead
+of the pose already commanded, the command reaches it and holds until the
+next decision, and a servo at SPD 0 / ACC 0 does each stair as a burst and a
+stop. The proposed fix is deployment-side: integrate from the COMMANDED pose
+on every worker tick, cap its lead over the read-back, and match the rate to
+what the sim trained. With a command lag of L body steps the sim's servo runs
+at `22.4 a / (L + 1)` deg per body step, about 140 deg/s at `|a| = 1` and the
+nominal L 7. Small sample; the staircase is in the commands themselves, which
+is arithmetic rather than noise.
+
+### 28.5 FAST-LIO DIED AGAIN, ten minutes in
+
+`drive_v3_2026-09-09_19-28-43`: `watchdog_odom` on every step from about 600 s
+to the end at 1733 s, and **40,974 of 49,655 camera frames (82%) had no
+pose**. The third long drive to lose the estimator (21.7 item 3). Keep camera
+recordings under about 8 minutes and check `no_pose` before trusting one.
+
+### 28.6 CAMERA ROLL AND TILT, measured at pan 0 twice
+
+Roll -3.78 and -3.83 deg (sd 0.01), matching 09-05's -3.76, so the camera has
+not moved. **The pan-180 half was not taken** (28.1), so whether the roll is
+the camera on its bracket or the base below it is still open.
+
+Tilt read 4.39 with the gimbal reporting +0.26 down, and 4.19 with it
+reporting -0.09, so the mount's own zero is 4.13 and 4.28. The 0.15 deg
+spread is inside the 0.98 deg backlash that the approach step exists to pin,
+and the approach was not happening (28.1). **`measure_camera_tilt.py --write`
+does not subtract the gimbal's reported tilt**, while
+`colour_fusion.camera_to_odom` adds it (`tilt_down_deg + tilt_zero_deg`), so
+the number it writes double counts whatever the gimbal reads. Not written:
+`tank_camera_mount.json` still says 4.63.
+
+The roll error at the image edge is `lateral * sin(roll)`, and at 3 m depth
+the edge of the 88.97 deg frame is 2.95 m out: **12.9 cm at 2.5 deg, 19 cm at
+3.78**. `colour_fusion.load_mount`'s "2 degrees of roll is 3.5 cm" and the
+mount file's "6.6 cm" are about 3x low; `measure_camera_tilt.py`'s own
+printout is right. For the obstacle channel roll costs nothing, because it
+fits its own floor plane every frame up to 12 deg.
+
+### 28.7 DIRECTION, 2026-09-28
+
+Pranav: box detection first, gimbal-assisted escape from tight spaces last.
+Agreed, with an ownership split so nothing competes: the RL policy drives the
+wheels, the box mission owns the gimbal and only ever hands out goals through
+the console's command queue. Proposed, not yet confirmed: drive the box phase
+with `model_3000`, which has no gimbal in its contract and the best hardware
+record (7 of 7, section 23), because `model_3400` would aim the camera itself.
+Missing for the box phase: a QR decoder (none exists in the repo), the node
+wiring for `box_mission`, and the inventory log.
+
+### 28.8 THE CAMERA PLANNER'S FOLD DOES NOT FIT 5 Hz ON THE JETSON
+
+`tests/test_camera_planner.py` fails here and passed on the Mac it was
+written on. One 848x480 fold at stride 2 takes **463.1 ms** uncontended
+(437.8 ms under load) against the 200 ms a 5 Hz fold allows, 83,708 rays
+marched. Stride 8 takes 54.5 ms and fits. The test's own message anticipated
+exactly this ("the Jetson is slower, so re-measure there and raise
+`stride`"). Nothing is affected today because `camera_planner` is not wired
+(28.3), but the stride has to be chosen on this machine before it is.
+
+---
+
+## 29. THE WAREHOUSE DIGITAL TWIN (2026-09-29)
+
+Pranav: *"i want to add a digital twin to the frontend. this will be for
+managers that want to check their warehouse"*, then, rejecting a mesh or
+splat twin: *"i want something that will look like its made from software"*
+(a Sewio-style isometric cutaway was the reference), and finally the scope:
+*"for now it does not have to depict a real thing... if the AMR scans the qr
+code it should just add that item on one of the racks... each qr code should
+associate with a given space on the racks."*
+
+**Built, tested, rendered in a real browser engine. NOT run on the tank.**
+
+### 29.1 What it is
+
+A DRAWN warehouse whose racks fill in live. Nothing in the scene is
+captured: walls, zones and racks come from `web/twin/demo_warehouse.json`,
+and the only live input is "code X was read". ONE CODE, ONE SLOT: every one
+of the 240 slots has exactly one catalogue code. A read FILLS an empty slot
+(a box slides in), VERIFIES a stocked one (its tag and a lid sticker turn
+green) or RESCANS a verified one; an unknown code is REJECTED and shown as
+rejected, never dropped.
+
+```
+   camera frame -> twin_qr.QrFrameTap -> POST /api/scan -> twin_server.py
+                   (own thread, 3 Hz)                      |
+                                        Server-Sent Events v
+                                        web/twin/ (three.js r186, vendored)
+```
+
+| file | what |
+|---|---|
+| `twin_layout.py` | the JSON expanded into racks, slots, codes; refuses overlaps, off-floor racks, a rack loaded along its axis |
+| `twin_server.py` | stdlib HTTP + SSE on port 8090; state saved to `twin_data/state.json` (gitignored); `/labels` prints QR sheets |
+| `twin_qr.py` | decoder, debouncer, background poster, the frame tap |
+| `twin_scan.py` | read codes WITHOUT the robot stack: `--source d455`, `webcam`, `image`, `fake` |
+| `twin_qr_sheet.py` | printable 8 cm labels, `--empty` for the codes that make a box appear |
+| `web/twin/` | the page; `twin_logic.js` is the part with no three.js in it, tested under node |
+| `camera_client.py` | `CameraColourWorker(frame_tap=...)`: every frame is offered to the tap before any gate. None, the default, is byte for byte the old worker |
+| `control_node_v3.py` | `--twin URL`, `--twin-hz`, `--twin-token`; `twin` and `twin_live` in the drive log's `config` event |
+
+**Nothing in it can drive the tank.** It is a separate process on a separate
+port with no route to `tank_api.CommandQueue`, which is the reason it is not
+a page on the operator console.
+
+**The AMR drawn in the twin is a STAND-IN.** The warehouse is fictional, so
+there is no real pose to put it at; it drives to the slot just read so a
+viewer sees where the item went. "Animate AMR" off applies every read at once.
+
+### 29.2 How to run it
+
+```
+cd /mnt/ssd/Megatron
+/mnt/ssd/tank_venv/bin/python twin_server.py            # prints every URL
+# on the robot, reading codes while driving:
+./run_tank.sh --camera local --twin http://localhost:8090
+# or with the robot stack NOT running (only one process can open the D455):
+/mnt/ssd/tank_venv/bin/python twin_scan.py --source d455
+# no camera at all:
+/mnt/ssd/tank_venv/bin/python twin_scan.py --source fake --every 4
+```
+
+Labels: `http://<jetson>:8090/labels?empty=1&limit=24`, print at 100%.
+
+### 29.3 The QR detector, measured
+
+`cv2.QRCodeDetectorAruco`, not `cv2.QRCodeDetector`. This Orin, OpenCV 5.0.0,
+one 25-module code in a noisy 1280x800 frame, 10-run means:
+
+```
+                          code 60 px      code 110 px     empty frame
+    QRCodeDetector        85.7 ms MISSED  152.8 ms        64.7 ms
+    QRCodeDetectorAruco  124.5 ms read    122.6 ms        11.6 ms
+```
+
+At the default 3 Hz that is about 3.5% of one core with nothing in view and
+about 37% with a code in view, on the tap's own thread. **Its cost alongside a
+running control loop has NOT been measured**; `--twin-hz` is the knob.
+
+### 29.4 Five things found on the way
+
+1. **Chrome's `--screenshot` headless mode does not run the page.** It drew
+   one frame and never ticked `requestAnimationFrame`, so a working page
+   screenshotted as "Connecting" with no boxes, four times, and it looked
+   exactly like a broken event stream. Driving the same headless browser
+   over the DevTools protocol showed the page live in 12 s with no errors.
+   `?debug=1` now draws the page's own state (stage, rev, fps, AMR phase,
+   last error) so a screenshot can say why. SwiftShader renders it at 1 to 5
+   frames a second; `?lite=1` drops shadows for weak GPUs.
+2. **A lying `Content-Length` held a handler thread forever.** Found by a bad
+   test of mine. `_Handler.timeout = 15`.
+3. **`hidden` loses to a CSS `display` rule**, so the demo menu showed on
+   load. `[hidden] { display: none !important; }`.
+4. **Two TIMING checks failed under load and pass on a quiet machine.**
+   `test_cloud_map` "control thread pays under 1 ms" read 6.74 ms while a
+   software-rendering browser held every core, and 0.48 ms rerun alone.
+   `verify_fixlists` 24.1 read 1.06 ms on its single run of 8 submits;
+   repeated six times alone it reads 0.31 to 0.47 ms. Neither file was
+   touched. 24.1 is a single-draw bar with no stated distribution, which is
+   13.6b's shape; left as it is, flagged here.
+5. **`demo_warehouse.json` was edited outside my patches** mid-session: the
+   three `label_at` positions and the dock (now 14.0, 12.6 facing 90). Kept
+   as found. At `[19.5, 6.6]` "ZONE B" sits behind rack C4 from the
+   default view; `[24.0, 6.7]` is visible.
+
+### 29.5 Verified, and what is not
+
+- `tests/test_twin.py` **43 checks**, registered in `run_all_tests.py`: the
+  layout, what a scan means and that it persists, the server over real HTTP
+  (event stream, token, traversal), a real OpenCV encode read back, the
+  debouncer, the tap's rate limit (mutation tested: remove it and check 28
+  fails, 30 copies of 30), a scan held while the server is down and
+  delivered after, the tap in `CameraColourWorker` including one that
+  throws, `--twin` in the node, one end-to-end frame-to-slot, and the page
+  logic under node (all 240 routes from the dock clear of every rack).
+- `run_all_tests.py` with `tank_venv`: **36 passed** (test_cloud_map on the
+  quiet rerun), 3 skipped, 1 failed, and that one is 28.8's camera planner
+  fold timing, unchanged.
+- `verify_fixlists.py` via `gpu_python.sh`: 185 ok, 24.1 as in 29.4 item 4,
+  then stops at section 29 on missing cv2, as 28.1 records.
+- `control_node_v3.py --help` renders with the three new flags.
+- The page rendered in headless Chromium through a full cycle: snapshot,
+  scan, AMR drives to the slot, box placed, AMR docks, view returns to the
+  overview 14 s later.
+
+**NOT verified:** a real D455 reading a printed label at a real distance;
+`--twin` on an armed drive; any browser with a real GPU; the phone layout.
+
+### 29.6 Next, if the demo lands
+
+The twin's frame is fictional, and a real warehouse needs the robot's pose in
+the SITE frame, which is OFFICE_PLAN section 5 (no relocalisation exists).
+The inventory mission (28.7: QR decoder, node wiring, inventory log) can now
+use `twin_qr.QrDecoder` as its decoder rather than writing a second one.
+
+---
+
+## 30. ONE LOOK FOR EVERY PAGE, AND THE DOORS BETWEEN THEM (2026-09-30, IN PROGRESS)
+
+Pranav picked the design over two rounds of mockups (artifacts
+`BbaqvqvFNhcD5s8p2ow3f7` and `Ef6EWtXzVozW7ANhC7EcHP`): a welcome page of
+roller-shutter DOORS (round 1, D) that also plays as the transition between
+views, **Clean suite** by day, and **Night shift's colours and fonts** by
+night, which follows the device's dark setting with a moon button as a
+remembered override. His hard constraint: *"I want all the things i have
+available to stay the same from the tank map."* So the AMR map keeps every
+control, panel and view; only the palette, the Megatron name with an
+**AMR map / Warehouse twin** switch, a night button and the AMR wording
+change. Standing rule from him: user-facing copy says **AMR**, never tank.
+Code identifiers are not renamed.
+
+### 30.1 What landed
+
+- `web/theme/theme.css` and `theme.js`: ONE palette for every page, the
+  token names being the console's own so `web/style.css` kept its rules and
+  only lost its palette. Fonts are bundled under `web/theme/fonts/` (SIL OFL,
+  licences beside them), because the robot's network may have no internet.
+  Night is `:root[data-mode="night"]`; at night amber means the AMR and teal
+  means the warehouse, on every page.
+- **The map canvas is themed.** `app.js` had its cell colours in a literal
+  `COLOR` table; they now come from `--map-*` tokens through `loadPalette()`,
+  re-read on every mode change, and fall back to the pre-theme colours so a
+  page without theme.css (the node test stub) draws exactly as before.
+- **Two origins, one choice.** The map is on :8080 (the robot) and the doors
+  and twin on :8090 (`twin_server.py`), and browser storage is per origin, so
+  the night choice rides the link as `?megatron_mode=` and theme.js strips it
+  on arrival, leaving the console's `?token=` alone.
+- `twin_server.py` is the front door: `/` serves `web/home/`, the twin moved
+  to `/twin/`, `/theme/` is shared, `/api/links` reports both ports and
+  whether the console answers (`probe_console`, 401/403 counts as up and
+  locked). `control_node_v3` hands the console the twin's port
+  (`twin_page_port`, from `--twin` or 8090) so the switch links the right
+  place.
+- The twin page sits on the shared bar and tokens, and its 3D scene has day
+  and night palettes. A mode change RECOLOURS the scene in place
+  (`onPaint`) rather than rebuilding it, so the boxes, the AMR mid-drive and
+  the camera stay where they were. Lettering painted into the scene is
+  redrawn in the page's own font.
+
+### 30.2 NOT done yet
+
+- **`web/home/` (the doors page) does not exist yet**, so `/` on :8090 has
+  nothing to serve. The twin is at `/twin/` and the map at :8080 meanwhile.
+- The twin's night palette has not been looked at in a browser.
+- No drive, no armed run. Nothing here touches the control path beyond one
+  caps field.
+
+Verified: `tests/test_twin.py` **45 checks** (the two route checks moved to
+`/twin/`, plus `/twin` without the slash and `/theme/theme.css`),
+`test_frontend.py`, `test_web_console.py`, `test_gimbal_point.py` all green;
+`node --check` on twin.js, theme.js and app.js.

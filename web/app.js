@@ -60,6 +60,94 @@ const OBS_COLOR = {
   3: [255, 176, 76, 225],           // live return BELOW the band: low hazard
 };
 
+/* THE MAP PALETTE, read from theme/theme.css (--map-*) rather than typed here.
+ *
+ * The console used to paint its map in colours tuned for one dark ground, as
+ * literals scattered through the drawing code. The page now has two looks,
+ * Clean suite by day and Night shift by night (Pranav, 2026-09-29), and a
+ * white hairline that reads on navy vanishes on white. So every colour the
+ * canvas draws has a named ROLE here, and loadPalette() fills the roles from
+ * the stylesheet at start and again on every `megatron:mode` event.
+ *
+ * EVERY DEFAULT IS THE COLOUR THIS CONSOLE DREW BEFORE THEMES EXISTED. A page
+ * without theme.css, and the node harness whose stub getPropertyValue returns
+ * '', draw byte for byte what they always did.
+ *
+ * COLOR and OBS_COLOR are updated IN PLACE, never reassigned: the cell image
+ * and tests/js_harness.mjs both read them by reference. */
+const MAP_DEFAULTS = {
+  unknown: '#1e222c', free: '#303747', occupied: '#d9b489',
+  liveRgb: '120,231,255', lowcellRgb: '255,176,76',
+  ground: ['#252b39', '#1c212b', '#161a21'],
+  lineRgb: '255,255,255', textRgb: '243,245,249', routeRgb: '134,227,192',
+  accentRgb: '143,176,255', waypoint: '#ffffff', goal: '#f2a2c0', goalBad: '#ff6f6f',
+  fenceRgb: '232,184,77', amrRgb: '143,176,255', amrEdge: '#ffffff', amrNose: '#1b2437',
+  haltRgb: '255,111,111', rayNear: '238,244,255', rayFar: '143,176,255', rayDot: '#ffffff',
+  lowRgb: '232,154,107', radarBg: 'rgba(0,0,0,0.22)', radarRayRgb: '214,228,255',
+  radarLowRgb: '255,196,120', radarEdge: '#ffffff',
+};
+const MAPPAL = Object.assign({}, MAP_DEFAULTS, { ground: MAP_DEFAULTS.ground.slice() });
+
+function loadPalette() {
+  let cs = null;
+  try { cs = getComputedStyle(document.documentElement); } catch (err) { cs = null; }
+  const get = (k) => {
+    try { return cs ? String(cs.getPropertyValue(k) || '').trim() : ''; } catch (err) { return ''; }
+  };
+  const hex = (k, d) => { const v = get(k); return /^#[0-9a-f]{6}$/i.test(v) ? v : d; };
+  const trip = (k, d) => {
+    const v = get(k).replace(/\s+/g, '');
+    return /^\d{1,3},\d{1,3},\d{1,3}$/.test(v) ? v : d;
+  };
+  const any = (k, d) => get(k) || d;
+  const D = MAP_DEFAULTS;
+  MAPPAL.unknown = hex('--map-unknown', D.unknown);
+  MAPPAL.free = hex('--map-free', D.free);
+  MAPPAL.occupied = hex('--map-occupied', D.occupied);
+  MAPPAL.liveRgb = trip('--map-live-rgb', D.liveRgb);
+  MAPPAL.lowcellRgb = trip('--map-lowcell-rgb', D.lowcellRgb);
+  MAPPAL.ground = [hex('--map-ground-0', D.ground[0]), hex('--map-ground-1', D.ground[1]),
+                   hex('--map-ground-2', D.ground[2])];
+  MAPPAL.lineRgb = trip('--map-line-rgb', D.lineRgb);
+  MAPPAL.textRgb = trip('--map-text-rgb', D.textRgb);
+  MAPPAL.routeRgb = trip('--map-route-rgb', D.routeRgb);
+  MAPPAL.accentRgb = trip('--map-accent-rgb', D.accentRgb);
+  MAPPAL.waypoint = hex('--map-waypoint', D.waypoint);
+  MAPPAL.goal = hex('--map-goal', D.goal);
+  MAPPAL.goalBad = hex('--map-goal-bad', D.goalBad);
+  MAPPAL.fenceRgb = trip('--map-fence-rgb', D.fenceRgb);
+  MAPPAL.amrRgb = trip('--map-amr-rgb', D.amrRgb);
+  MAPPAL.amrEdge = hex('--map-amr-edge', D.amrEdge);
+  MAPPAL.amrNose = hex('--map-amr-nose', D.amrNose);
+  MAPPAL.haltRgb = trip('--map-halt-rgb', D.haltRgb);
+  MAPPAL.rayNear = trip('--map-ray-near-rgb', D.rayNear);
+  MAPPAL.rayFar = trip('--map-ray-far-rgb', D.rayFar);
+  MAPPAL.rayDot = hex('--map-ray-dot', D.rayDot);
+  MAPPAL.lowRgb = trip('--map-low-rgb', D.lowRgb);
+  MAPPAL.radarBg = any('--map-radar-bg', D.radarBg);
+  MAPPAL.radarRayRgb = trip('--map-radar-ray-rgb', D.radarRayRgb);
+  MAPPAL.radarLowRgb = trip('--map-radar-low-rgb', D.radarLowRgb);
+  MAPPAL.radarEdge = hex('--map-radar-edge', D.radarEdge);
+  const rgbOf = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+  const tripOf = (t) => t.split(',').map(Number);
+  COLOR.unknown = rgbOf(MAPPAL.unknown).concat(255);
+  COLOR.free = rgbOf(MAPPAL.free).concat(255);
+  COLOR.occupied = rgbOf(MAPPAL.occupied).concat(255);
+  OBS_COLOR[2] = tripOf(MAPPAL.liveRgb).concat(235);
+  OBS_COLOR[3] = tripOf(MAPPAL.lowcellRgb).concat(225);
+}
+
+/* A mode change repaints everything that baked a colour in: both cell
+ * images, the ground gradient and the GL clear colour. */
+function onPaletteChange() {
+  loadPalette();
+  if (S.map) S.map.canvas = buildMapCanvas(S.map.header, S.map.cells, 'plan');
+  if (S.obsMap) S.obsMap.canvas = buildMapCanvas(S.obsMap.header, S.obsMap.cells, 'obs');
+  ground = null;
+  glBg = null;
+  if (typeof markStale === 'function') markStale();
+}
+
 const S = {
   ws: null,
   url: '',
@@ -207,6 +295,10 @@ function onAck(msg) {
 function onHello(msg) {
   S.hello = msg;
   S.caps = msg.caps || {};
+  // WHERE THE WAREHOUSE TWIN IS SERVED, for the view switch. The robot knows
+  // it from --twin; the browser builds the address on its own hostname, since
+  // "localhost" on the robot is not the laptop the page is open on.
+  if (window.Megatron && S.caps.twin_port) window.Megatron.setPorts({ twin: S.caps.twin_port });
   const ss = S.caps.speed_scale;
   if (ss) {
     const el = $('speed');
@@ -216,7 +308,7 @@ function onHello(msg) {
   if (S.caps.wheel_max_radps) $('maxwheel').max = S.caps.wheel_max_radps;
 
   const bits = [];
-  if (S.caps.simulated) bits.push('SIMULATED TANK - nothing here moves real hardware.');
+  if (S.caps.simulated) bits.push('SIMULATED AMR - nothing here moves real hardware.');
   if (S.caps.policy === 'stub') {
     bits.push('Running the STAND-IN pilot, not the trained policy: ' +
               'no compatible checkpoint was loadable.');
@@ -1543,7 +1635,7 @@ function cloudMessage(text) {
   ctx.save();
   ctx.font = '500 15px ' + (getComputedStyle(document.body).fontFamily || 'sans-serif');
   ctx.textAlign = 'center';
-  ctx.fillStyle = 'rgba(243,245,249,0.72)';
+  ctx.fillStyle = `rgba(${MAPPAL.textRgb},0.72)`;
   ctx.fillText(text, W / 2, H / 2);
   ctx.restore();
 }
@@ -1554,7 +1646,7 @@ function drawFloorGrid(mvp) {
   const half = 8;
   const cx = Math.round(cam.tx), cy = Math.round(cam.ty);
   ctx.save();
-  ctx.strokeStyle = 'rgba(255,255,255,0.07)';
+  ctx.strokeStyle = `rgba(${MAPPAL.lineRgb},0.07)`;
   ctx.lineWidth = 1;
   ctx.beginPath();
   for (let i = -half; i <= half; i++) {
@@ -1578,14 +1670,14 @@ function drawPath3(mvp, st) {
   const pts = st.path || [];
   if (pts.length < 2) return;
   ctx.save();
-  ctx.strokeStyle = 'rgba(134,227,192,0.85)';
+  ctx.strokeStyle = `rgba(${MAPPAL.routeRgb},0.85)`;
   ctx.lineWidth = 2;
   ctx.beginPath();
   for (let i = 1; i < pts.length; i++) {
     seg3(mvp, pts[i - 1][0], pts[i - 1][1], 0.02, pts[i][0], pts[i][1], 0.02);
   }
   ctx.stroke();
-  ctx.fillStyle = 'rgba(134,227,192,0.95)';
+  ctx.fillStyle = `rgba(${MAPPAL.routeRgb},0.95)`;
   (st.waypoints || []).forEach((p) => {
     const s = project(mvp, p[0], p[1], 0.03);
     if (!s) return;
@@ -1601,15 +1693,15 @@ function drawGoal3(mvp, st) {
   const r = (st.config && st.config.arrival_radius) || 0.25;
   const ok = st.goal.reachable !== false;
   ring3(mvp, st.goal.x, st.goal.y, r,
-        ok ? 'rgba(242,162,192,0.9)' : 'rgba(255,111,111,0.9)');
+        ok ? MAPPAL.goal : MAPPAL.goalBad);
   // A second, small ring at the centre: at a shallow orbit angle the arrival
   // circle foreshortens into a line and the goal would otherwise vanish.
-  ring3(mvp, st.goal.x, st.goal.y, 0.05, ok ? '#f2a2c0' : '#ff6f6f');
+  ring3(mvp, st.goal.x, st.goal.y, 0.05, ok ? MAPPAL.goal : MAPPAL.goalBad);
 }
 
 function drawCloudPending(mvp) {
   if (!S.pending) return;
-  ring3(mvp, S.pending.x, S.pending.y, 0.22, 'rgba(143,176,255,0.95)');
+  ring3(mvp, S.pending.x, S.pending.y, 0.22, `rgba(${MAPPAL.accentRgb},0.95)`);
 }
 
 function ring3(mvp, x, y, r, stroke) {
@@ -1643,7 +1735,7 @@ function drawTank3(mvp, st) {
   const P = [at(-L, -Wd, 0), at(L, -Wd, 0), at(L, Wd, 0), at(-L, Wd, 0),
              at(-L, -Wd, Ht), at(L, -Wd, Ht), at(L, Wd, Ht), at(-L, Wd, Ht)];
   const estop = st.mode === 'ESTOP';
-  const lit = estop ? '255,111,111' : '143,176,255';
+  const lit = estop ? MAPPAL.haltRgb : MAPPAL.amrRgb;
   const EDGES = [[0, 1], [1, 2], [2, 3], [3, 0],
                  [4, 5], [5, 6], [6, 7], [7, 4],
                  [0, 4], [1, 5], [2, 6], [3, 7]];
@@ -1754,7 +1846,7 @@ function drawCrop() {
   const mvp = camMVP();
   ctx.save();
   ctx.setLineDash([5, 4]);
-  ctx.strokeStyle = 'rgba(232,154,107,0.75)';   // --low, the warm warn hue
+  ctx.strokeStyle = `rgba(${MAPPAL.lowRgb},0.75)`;   // --low, the warm warn hue
   ctx.lineWidth = 1.4;
   (S.crop.list || []).forEach((c) => {
     if (c && c.box) box3(mvp, c.box);
@@ -1767,9 +1859,9 @@ function drawCrop() {
   const w = Math.abs(r.x1 - r.x0), h = Math.abs(r.y1 - r.y0);
   ctx.save();
   // --low, not --halt: red on this page means ESTOP and nothing else.
-  ctx.fillStyle = 'rgba(232,154,107,0.14)';
+  ctx.fillStyle = `rgba(${MAPPAL.lowRgb},0.14)`;
   ctx.fillRect(x, y, w, h);
-  ctx.strokeStyle = 'rgba(232,154,107,0.95)';
+  ctx.strokeStyle = `rgba(${MAPPAL.lowRgb},0.95)`;
   ctx.lineWidth = 1.5;
   ctx.setLineDash([6, 4]);
   ctx.strokeRect(x + 0.5, y + 0.5, w, h);
@@ -1845,7 +1937,7 @@ function cropHint() {
     ? `Drag a box over what to delete. Right-drag or two fingers to move the `
       + `view, alt-drag to orbit. ${n} of ${cropMaxCuts()} crops used.`
     : 'Crop deletes part of the PICTURE only. Nothing steers on the point '
-      + 'cloud - use a geofence to bound where the tank may drive.';
+      + 'cloud - use a geofence to bound where the AMR may drive.';
 }
 
 function setCropMode(on) {
@@ -2331,9 +2423,9 @@ function groundFill() {
   if (ground && groundW === W && groundH === H) return ground;
   const g = ctx.createRadialGradient(W * 0.5, H * 0.42, 0,
                                      W * 0.5, H * 0.42, Math.hypot(W, H) * 0.62);
-  g.addColorStop(0, '#252b39');
-  g.addColorStop(0.55, '#1c212b');
-  g.addColorStop(1, '#161a21');
+  g.addColorStop(0, MAPPAL.ground[0]);
+  g.addColorStop(0.55, MAPPAL.ground[1]);
+  g.addColorStop(1, MAPPAL.ground[2]);
   ground = g; groundW = W; groundH = H;
   return g;
 }
@@ -2366,7 +2458,7 @@ function drawGrid() {
   // A one-metre graticule, so distance is readable without measuring.
   const step = view.ppm < 22 ? 5 : (view.ppm < 55 ? 2 : 1);
   ctx.save();
-  ctx.strokeStyle = 'rgba(255,255,255,0.055)';
+  ctx.strokeStyle = `rgba(${MAPPAL.lineRgb},0.055)`;
   ctx.lineWidth = 1;
   ctx.beginPath();
   const x0 = Math.floor(invX(0) / step) * step;
@@ -2388,7 +2480,7 @@ function drawFence() {
   const f = live ? liveFence() : (S.state && S.state.config && S.state.config.geofence);
   if (!f || f.type === 'none') return;
   ctx.save();
-  ctx.strokeStyle = live ? '#e8b84d' : 'rgba(232,184,77,0.6)';
+  ctx.strokeStyle = live ? `rgb(${MAPPAL.fenceRgb})` : `rgba(${MAPPAL.fenceRgb},0.6)`;
   ctx.lineWidth = 2;
   ctx.setLineDash([8, 6]);
   ctx.beginPath();
@@ -2402,7 +2494,7 @@ function drawFence() {
   ctx.stroke();
   if (live && f.type === 'polygon') {
     ctx.setLineDash([]);
-    ctx.fillStyle = '#e8b84d';
+    ctx.fillStyle = `rgb(${MAPPAL.fenceRgb})`;
     f.points.forEach((p) => {
       ctx.beginPath();
       ctx.arc(X(p[0]), Y(p[1]), 4, 0, Math.PI * 2);
@@ -2424,7 +2516,7 @@ function liveFence() {
 function drawPath(st) {
   if (!st.path || st.path.length < 2) return;
   ctx.save();
-  ctx.strokeStyle = 'rgba(134,227,192,0.95)';
+  ctx.strokeStyle = `rgba(${MAPPAL.routeRgb},0.95)`;
   ctx.lineWidth = 3;
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
@@ -2435,7 +2527,7 @@ function drawPath(st) {
 
   // The two waypoints the policy is actually chasing. Drawing them separately
   // is the fastest way to see what the tank is thinking.
-  ctx.fillStyle = '#ffffff';
+  ctx.fillStyle = MAPPAL.waypoint;
   (st.waypoints || []).forEach((p, i) => {
     ctx.beginPath();
     ctx.arc(X(p[0]), Y(p[1]), i === 0 ? 6 : 4, 0, Math.PI * 2);
@@ -2449,7 +2541,7 @@ function drawGoal(st) {
   const gx = X(st.goal.x), gy = Y(st.goal.y);
   const ok = st.goal.reachable !== false;
   ctx.save();
-  ctx.strokeStyle = ok ? '#f2a2c0' : '#ff6f6f';
+  ctx.strokeStyle = ok ? MAPPAL.goal : MAPPAL.goalBad;
   ctx.lineWidth = 2.5;
   ctx.beginPath();
   ctx.arc(gx, gy, 11, 0, Math.PI * 2);
@@ -2471,7 +2563,9 @@ function rayColor(t, a) {
   // the grid and brightness does not. Near returns are the ones that decide
   // whether the tank stops, so they come through near-white; distant ones
   // settle toward the accent. Value does the work, not hue.
-  return `rgba(${Math.round(238 - 95 * t)},${Math.round(244 - 68 * t)},255,${a})`;
+  const n = MAPPAL.rayNear.split(','), f = MAPPAL.rayFar.split(',');
+  const c = (i) => Math.round(+n[i] + (f[i] - n[i]) * t);
+  return `rgba(${c(0)},${c(1)},${c(2)},${a})`;
 }
 
 // THE ANGLE TABLE THE BACKEND ACTUALLY CAST, never a local assumption.
@@ -2554,7 +2648,7 @@ function drawRays(st) {
     if (!valid[i]) {
       // "Never looked" must not read as "clear to 3 m". This is the whole
       // reason the validity channel exists.
-      ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+      ctx.strokeStyle = `rgba(${MAPPAL.lineRgb},0.16)`;
       ctx.setLineDash([3, 5]);
     } else if (hit) {
       ctx.strokeStyle = rayColor(t, 0.8);
@@ -2574,7 +2668,7 @@ function drawRays(st) {
       ctx.beginPath();
       ctx.arc(ex, ey, 5, 0, Math.PI * 2);
       ctx.fill();
-      ctx.fillStyle = '#ffffff';
+      ctx.fillStyle = MAPPAL.rayDot;
       ctx.beginPath();
       ctx.arc(ex, ey, 2, 0, Math.PI * 2);
       ctx.fill();
@@ -2584,7 +2678,7 @@ function drawRays(st) {
     if (S.show.low && low[i] !== undefined && low[i] < lowMax - 0.05) {
       const l = low[i] * view.ppm;
       ctx.setLineDash([]);
-      ctx.strokeStyle = '#e89a6b';
+      ctx.strokeStyle = `rgb(${MAPPAL.lowRgb})`;
       ctx.lineWidth = 3;
       ctx.beginPath();
       ctx.moveTo(px + dx * (l - 4), py + dy * (l - 4));
@@ -2604,7 +2698,7 @@ function drawDeadZone(px, py) {
   const dz = S.caps.sensor_dead_zone_m || 0;
   if (!dz) return;
   ctx.save();
-  ctx.strokeStyle = 'rgba(255,255,255,0.13)';
+  ctx.strokeStyle = `rgba(${MAPPAL.lineRgb},0.13)`;
   ctx.setLineDash([2, 4]);
   ctx.lineWidth = 1;
   ctx.beginPath();
@@ -2628,9 +2722,9 @@ function drawRearSector(px, py, a, sectorDeg, r, max, isValid, hit) {
   if (!isValid) {
     // Never swept. The rear arc starts every drive like this and it is the
     // reason reversing blind is penalised in training.
-    ctx.fillStyle = 'rgba(255,255,255,0.05)';
+    ctx.fillStyle = `rgba(${MAPPAL.lineRgb},0.05)`;
     ctx.fill();
-    ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+    ctx.strokeStyle = `rgba(${MAPPAL.lineRgb},0.12)`;
     ctx.setLineDash([3, 5]);
     ctx.stroke();
   } else {
@@ -2656,7 +2750,7 @@ function drawTank(st) {
   ctx.rotate(-st.pose.yaw);            // screen y is down, so yaw negates
 
   const estop = st.mode === 'ESTOP';
-  const lit = estop ? '255,111,111' : '143,176,255';
+  const lit = estop ? MAPPAL.haltRgb : MAPPAL.amrRgb;
 
   // Footprint circle: the real ROBOT_RADIUS, so what the tank cannot fit
   // through is visible rather than remembered.
@@ -2674,15 +2768,15 @@ function drawTank(st) {
   ctx.arc(0, 0, R * 0.92, 0, Math.PI * 2);
   ctx.fill();
 
-  ctx.fillStyle = estop ? 'rgba(255,111,111,0.95)' : 'rgba(143,176,255,0.95)';
-  ctx.strokeStyle = estop ? '#ffd0d0' : '#ffffff';
+  ctx.fillStyle = `rgba(${lit},0.95)`;
+  ctx.strokeStyle = estop ? '#ffd0d0' : MAPPAL.amrEdge;
   ctx.lineWidth = 1.5;
   ctx.beginPath();
   ctx.rect(-L / 2, -Wd / 2, L, Wd);
   ctx.fill();
   ctx.stroke();
 
-  ctx.fillStyle = '#1b2437';           // nose, so heading is never ambiguous
+  ctx.fillStyle = MAPPAL.amrNose;      // nose, so heading is never ambiguous
   ctx.beginPath();
   ctx.moveTo(L / 2, 0);
   ctx.lineTo(L / 2 - Math.max(6, L * 0.28), -Wd / 2);
@@ -2697,12 +2791,12 @@ function drawPending() {
   const t = (performance.now() % 1400) / 1400;
   const px = X(S.pending.x), py = Y(S.pending.y);
   ctx.save();
-  ctx.strokeStyle = `rgba(134,227,192,${1 - t})`;
+  ctx.strokeStyle = `rgba(${MAPPAL.routeRgb},${1 - t})`;
   ctx.lineWidth = 2;
   ctx.beginPath();
   ctx.arc(px, py, 8 + t * 22, 0, Math.PI * 2);
   ctx.stroke();
-  ctx.fillStyle = '#86e3c0';
+  ctx.fillStyle = `rgb(${MAPPAL.routeRgb})`;
   ctx.beginPath();
   ctx.arc(px, py, 5, 0, Math.PI * 2);
   ctx.fill();
@@ -2722,13 +2816,13 @@ function drawRadar() {
   const st = S.state;
   const w = radar.clientWidth || 150, h = radar.clientHeight || 150;
   rctx.clearRect(0, 0, w, h);
-  rctx.fillStyle = 'rgba(0,0,0,0.22)';
+  rctx.fillStyle = MAPPAL.radarBg;
   rctx.fillRect(0, 0, w, h);
   const cx = w / 2, cy = h / 2;
   const max = S.caps.ray_max_m || 3.0;
   const scale = (Math.min(w, h) / 2 - 8) / max;
 
-  rctx.strokeStyle = 'rgba(255,255,255,0.10)';
+  rctx.strokeStyle = `rgba(${MAPPAL.lineRgb},0.10)`;
   rctx.lineWidth = 1;
   for (let r = 1; r <= Math.floor(max); r++) {
     rctx.beginPath();
@@ -2739,7 +2833,7 @@ function drawRadar() {
   // The near-field blind disc, and the arc the emergency stop is watching.
   const dz = (S.caps.sensor_dead_zone_m || 0) * scale;
   if (dz > 0) {
-    rctx.strokeStyle = 'rgba(255,255,255,0.16)';
+    rctx.strokeStyle = `rgba(${MAPPAL.lineRgb},0.16)`;
     rctx.setLineDash([2, 3]);
     rctx.beginPath();
     rctx.arc(cx, cy, dz, 0, Math.PI * 2);
@@ -2764,8 +2858,8 @@ function drawRadar() {
       const rear = i >= nFan;
       rctx.lineWidth = rear ? 5 : 1;
       rctx.strokeStyle = ok
-        ? (rear ? 'rgba(214,228,255,0.30)' : 'rgba(214,228,255,0.85)')
-        : (rear ? 'rgba(255,255,255,0.07)' : 'rgba(255,255,255,0.14)');
+        ? (rear ? `rgba(${MAPPAL.radarRayRgb},0.30)` : `rgba(${MAPPAL.radarRayRgb},0.85)`)
+        : (rear ? `rgba(${MAPPAL.lineRgb},0.07)` : `rgba(${MAPPAL.lineRgb},0.14)`);
       rctx.beginPath();
       rctx.moveTo(cx, cy);
       rctx.lineTo(cx + dx * r, cy + dy * r);
@@ -2773,7 +2867,7 @@ function drawRadar() {
       rctx.lineWidth = 1;
       // The safety arc, so it is visible WHICH rays can trigger the stop.
       if (inArc.has(i)) {
-        rctx.strokeStyle = 'rgba(255,196,120,0.5)';
+        rctx.strokeStyle = `rgba(${MAPPAL.radarLowRgb},0.5)`;
         rctx.beginPath();
         rctx.arc(cx, cy, Math.min(max, 0.999 * max) * scale,
                  Math.atan2(dy, dx) - 0.02, Math.atan2(dy, dx) + 0.02);
@@ -2781,14 +2875,14 @@ function drawRadar() {
       }
       if (S.show.low && st.ray_low && st.ray_low[i] < (S.caps.low_ray_max_m || 1.5) - 0.05) {
         const l = st.ray_low[i] * scale;
-        rctx.fillStyle = '#e89a6b';
+        rctx.fillStyle = `rgb(${MAPPAL.lowRgb})`;
         rctx.beginPath();
         rctx.arc(cx + dx * l, cy + dy * l, 2.4, 0, Math.PI * 2);
         rctx.fill();
       }
     }
   }
-  rctx.fillStyle = '#ffffff';
+  rctx.fillStyle = MAPPAL.radarEdge;
   rctx.beginPath();
   rctx.moveTo(cx, cy - 8);
   rctx.lineTo(cx - 5, cy + 5);
@@ -2914,7 +3008,7 @@ function refreshSpeedHint() {
   const f = Number($('speed').value) / 100;
   $('speed-hint').textContent =
     `About ${(vmax * f).toFixed(2)} m/s flat out. This slows the whole control ` +
-    `loop in step with the wheels, so the tank drives exactly as it was ` +
+    `loop in step with the wheels, so the AMR drives exactly as it was ` +
     `trained to, only slower.`;
 }
 
@@ -3515,7 +3609,7 @@ $('fence-clear').onclick = () => {
   S.fence = null;
   $('fence-close').hidden = true;
   send({ cmd: 'set_geofence', geofence: { type: 'none' } }, (ack) => {
-    $('fence-hint').textContent = ack.ok ? 'No fence. The tank may go anywhere it can reach.'
+    $('fence-hint').textContent = ack.ok ? 'No fence. The AMR may go anywhere it can reach.'
                                          : (ack.reason || 'refused');
   });
 };
@@ -3528,7 +3622,7 @@ function commitFence() {
   send({ cmd: 'set_geofence', geofence: f }, (ack) => {
     if (ack.ok) {
       toast('fence set', 'good');
-      $('fence-hint').textContent = 'The tank will not plan a route outside the fence.';
+      $('fence-hint').textContent = 'The AMR will not plan a route outside the fence.';
     } else {
       toast(ack.reason || 'refused', 'bad');
     }
@@ -3570,7 +3664,7 @@ $('map-load').onclick = () => {
 };
 
 $('map-clear').onclick = () => {
-  if (!window.confirm('Forget everything the tank has mapped?')) return;
+  if (!window.confirm('Forget everything the AMR has mapped?')) return;
   send({ cmd: 'clear_map' }, (ack) => {
     if (ack.ok) toast('map cleared', 'good');
   });
@@ -3792,6 +3886,10 @@ document.querySelector('.rail').dataset.show = 'map';
 try {
   if (localStorage.getItem(IMMERSIVE_KEY) === '1') setImmersive(true, false);
 } catch (e) { /* private mode: start in the full layout */ }
+
+loadPalette();
+window.addEventListener('megatron:mode', onPaletteChange);
+if (window.Megatron) window.Megatron.setPorts({ console: +location.port || (location.protocol === 'https:' ? 443 : 80) });
 
 resize();
 paintSliderOutputs();

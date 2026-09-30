@@ -1,25 +1,15 @@
-/* style.css - the tank console. One stylesheet, two shapes.
+/* style.css - the AMR console. One stylesheet, two shapes.
  *
- * DIRECTION: glass and depth.
- * Nothing here is a slab. The bar, the readouts and every control group are
- * translucent panes that float above a soft lit ground, with the blur and the
- * shadow doing the work that borders and fills used to do. Depth separates
- * things, so colour does not have to.
+ * THE PALETTE AND THE FONTS ARE NOT HERE. They live in theme/theme.css, which
+ * the doors page and the warehouse twin link too: "Clean suite" by day (bright
+ * ground, white panes, a graphite bar, one green accent) and the "Night shift"
+ * colours and fonts by night, chosen by Pranav on 2026-09-29. This file keeps
+ * every LAYOUT rule it had and styles through theme.css's tokens, whose names
+ * are the ones this file always used (--pane, --stroke, --ink, --accent...),
+ * so the restyle changed colours and fonts and moved nothing.
  *
- * That is the whole reason this palette is nearly neutral. One soft periwinkle
- * carries every interactive state; the map adds a warm sand for matter and a
- * muted mint for the route, and that is the entire hue budget. Red belongs to
- * the ESTOP and appears nowhere else, so it is never ambiguous what stops the
- * tank.
- *
- * The ground is deliberately LIFTED, not near-black. A console gets read for
- * hours; a black field with bright panes punched into it is a glare source.
- *
- * TYPE: the system sans, with tabular figures switched on for the telemetry so
- * the numbers do not jitter as they update ten times a second. No web fonts
- * anywhere: the Jetson serves this over a LAN that may have no route to the
- * internet, and a console whose type collapses when the uplink is down is a
- * console that fails exactly when it is needed.
+ * Red belongs to the ESTOP and appears nowhere else, so it is never ambiguous
+ * what stops the AMR. Warnings are amber (--warn), never red.
  *
  * Touch targets are 44 px minimum.
  *
@@ -28,47 +18,6 @@
  * Same DOM either way - the panels carry data-tab and the phone layout is what
  * makes those groups mean anything.
  */
-
-:root {
-  /* ground: lit, not black */
-  --bg:        #171b22;
-  --bg-lift:   #2a3040;
-
-  /* glass */
-  --pane:      rgba(255, 255, 255, .055);
-  --pane-hi:   rgba(255, 255, 255, .09);
-  --pane-on:   rgba(255, 255, 255, .14);
-  --stroke:    rgba(255, 255, 255, .11);
-  --stroke-hi: rgba(255, 255, 255, .19);
-  --lift:      0 10px 34px rgba(0, 0, 0, .34);
-  --lift-sm:   0 4px 14px rgba(0, 0, 0, .26);
-  --blur:      blur(26px) saturate(160%);
-
-  /* meaning - one accent, and red reserved for the stop */
-  --accent:    #8fb0ff;
-  --accent-in: #1b2437;   /* ink ON the accent */
-  --accent-wash: rgba(143, 176, 255, .16);
-  --matter:    #d9b489;   /* walls and obstacles, on the map */
-  --route:     #86e3c0;   /* where the tank intends to go */
-  --goal:      #f2a2c0;
-  --low:       #e89a6b;   /* the low channel: 33-70 mm, stops the tank dead */
-  --halt:      #ff6f6f;   /* ESTOP. Nothing else. */
-
-  /* ink */
-  --ink:       #f3f5f9;
-  --ink-dim:   rgba(243, 245, 249, .66);
-  --ink-faint: rgba(243, 245, 249, .58);
-
-  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui,
-          "Segoe UI Variable Text", "Segoe UI", Roboto, "Helvetica Neue",
-          sans-serif;
-
-  --r:    16px;
-  --r-sm: 11px;
-  --tap:  44px;
-  --safe-b: env(safe-area-inset-bottom, 0px);
-  color-scheme: dark;
-}
 
 * { box-sizing: border-box; }
 
@@ -92,7 +41,7 @@ body {
   -webkit-text-size-adjust: 100%;
   background:
     radial-gradient(1100px 720px at 18% -6%, var(--bg-lift) 0%, transparent 62%),
-    radial-gradient(900px 620px at 104% 106%, #212734 0%, transparent 58%),
+    radial-gradient(900px 620px at 104% 106%, var(--bg-lift2) 0%, transparent 58%),
     var(--bg);
   display: flex;
   flex-direction: column;
@@ -121,28 +70,25 @@ body {
   position: relative; z-index: 5; flex: none;
   display: flex; align-items: center; gap: 16px;
   height: 60px; padding: 0 16px;
-  background: var(--pane);
-  border-bottom: 1px solid var(--stroke);
+  background: var(--bar);
+  color: var(--bar-ink);
+  border-bottom: 1px solid var(--bar-line);
 }
 
-.bar-left { display: flex; align-items: center; gap: 14px; min-width: 0; }
+.bar-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
 
-.mark {
-  font-size: 13px; font-weight: 600; letter-spacing: .01em;
-  color: var(--ink-dim); white-space: nowrap;
-}
-.mark i { color: var(--ink-faint); font-style: normal; font-weight: 400; }
+.mark { white-space: nowrap; }
 
 /* Full screen. Sits in the bar because on a phone .mark and .link-text are
  * both hidden there, so the left end is otherwise empty. */
 .fsbtn {
   flex: none; display: grid; place-items: center;
   width: 34px; height: 34px;
-  background: none; border: 1px solid var(--stroke); border-radius: 10px;
-  color: var(--ink-dim); cursor: pointer;
+  background: none; border: 1px solid var(--bar-well); border-radius: 10px;
+  color: var(--bar-dim); cursor: pointer;
   transition: background .16s, color .16s;
 }
-.fsbtn:hover { color: var(--ink); background: var(--pane-hi); }
+.fsbtn:hover { color: var(--bar-ink); background: var(--bar-hi); }
 .fsbtn:active { transform: translateY(1px); }
 .fsbtn svg {
   fill: none; stroke: currentColor; stroke-width: 1.7;
@@ -152,7 +98,7 @@ body {
 .fsbtn .fs-out { display: none; }
 .fsbtn.is-on .fs-in { display: none; }
 .fsbtn.is-on .fs-out { display: inline; }
-.fsbtn.is-on { color: var(--ink); background: var(--pane-hi); }
+.fsbtn.is-on { color: var(--bar-ink); background: var(--bar-hi); }
 
 /* Same recipe as .fsbtn, but it carries a word rather than a glyph: "install"
  * has no icon anyone reads reliably, and this appears rarely enough that it
@@ -160,23 +106,23 @@ body {
 .installbtn {
   width: auto; padding: 0 12px;
   font: inherit; font-size: 13px; font-weight: 500;
-  color: var(--ink); background: var(--pane-hi);
+  color: var(--bar-ink); background: var(--bar-well);
 }
 
 .dot {
   width: 8px; height: 8px; border-radius: 50%;
-  background: var(--ink-faint); flex: none;
+  background: var(--bar-dim); flex: none;
 }
 .dot.live {
   background: var(--accent);
   box-shadow: 0 0 0 4px var(--accent-wash);
   animation: pulse 2.8s ease-in-out infinite;
 }
-.dot.stale { background: var(--matter); box-shadow: 0 0 0 4px rgba(217, 180, 137, .16); }
+.dot.stale { background: var(--warn); box-shadow: 0 0 0 4px var(--warn-wash); }
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
 
 .link-text {
-  font-size: 13px; color: var(--ink-dim);
+  font-size: 13px; color: var(--bar-dim);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 
@@ -184,33 +130,33 @@ body {
 .modes {
   display: flex; gap: 2px; margin-left: auto;
   padding: 3px;
-  background: rgba(0, 0, 0, .18);
-  border: 1px solid var(--stroke);
+  background: var(--bar-well);
+  border: 1px solid var(--bar-line);
   border-radius: 13px;
 }
 
 .mode {
   min-height: 36px; padding: 0 15px;
   background: none; border: none; border-radius: 10px;
-  color: var(--ink-dim);
-  font: inherit; font-size: 13px; font-weight: 500;
+  color: var(--bar-dim);
+  font: inherit; font-size: 13px; font-weight: 600;
   cursor: pointer;
   transition: background .16s, color .16s;
 }
-.mode:hover { color: var(--ink); background: var(--pane-hi); }
+.mode:hover { color: var(--bar-ink); background: var(--bar-hi); }
 .mode.is-on {
   color: var(--accent-in); background: var(--accent);
-  box-shadow: 0 4px 14px rgba(143, 176, 255, .28);
+  box-shadow: 0 4px 14px var(--accent-glow);
 }
 
 /* The one red thing on the page. */
 .estop {
   min-width: 96px; min-height: 40px; padding: 0 18px;
-  background: var(--halt); color: #2a0d0d;
+  background: var(--halt); color: var(--halt-ink);
   border: none; border-radius: 12px;
   font: inherit; font-size: 14px; font-weight: 700; letter-spacing: .04em;
   cursor: pointer;
-  box-shadow: 0 6px 20px rgba(255, 111, 111, .3);
+  box-shadow: 0 6px 20px var(--halt-glow);
   transition: filter .16s, transform .1s;
 }
 .estop:hover { filter: brightness(1.08); }
@@ -225,9 +171,9 @@ body {
 .banner {
   flex: none; z-index: 4;
   padding: 11px 16px;
-  background: rgba(217, 180, 137, .1);
-  border-bottom: 1px solid rgba(217, 180, 137, .2);
-  color: #e8c9a0;
+  background: var(--warn-wash);
+  border-bottom: 1px solid var(--warn-line);
+  color: var(--warn-ink);
   font-size: 13px;
 }
 
@@ -289,7 +235,7 @@ body {
   background: linear-gradient(90deg,
     rgb(46,84,158), rgb(61,184,217), rgb(107,219,148),
     rgb(242,209,112), rgb(237,140,107));
-  box-shadow: inset 0 0 0 1px rgba(255,255,255,.14);
+  box-shadow: inset 0 0 0 1px var(--stroke);
 }
 .cloud-legend .legend-note { color: var(--ink-faint); }
 .slider-chip output {
@@ -343,7 +289,7 @@ body {
   font-size: 14px; font-weight: 500; color: var(--ink-dim);
   font-variant-numeric: tabular-nums;
 }
-.cell-val.warn { color: var(--matter); }
+.cell-val.warn { color: var(--warn); }
 .cell-val.bad  { color: var(--halt); }
 
 /* ------------------------------------------------------------- overlays */
@@ -374,12 +320,14 @@ body {
 }
 .legend span { display: flex; align-items: center; gap: 6px; }
 .sw { width: 10px; height: 10px; border-radius: 3px; display: block; }
-.sw-free { background: #303747; box-shadow: inset 0 0 0 1px rgba(255,255,255,.14); }
-.sw-occ  { background: var(--matter); }
-.sw-unk  { background: #1e222c; box-shadow: inset 0 0 0 1px rgba(255,255,255,.08); }
-.sw-low  { background: var(--low); }
+/* The swatches are the map's own colours (theme.css --map-*), the same values
+ * app.js paints the cells with, so the key cannot disagree with the map. */
+.sw-free { background: var(--map-free); box-shadow: inset 0 0 0 1px var(--stroke-hi); }
+.sw-occ  { background: var(--map-occupied); }
+.sw-unk  { background: var(--map-unknown); box-shadow: inset 0 0 0 1px var(--stroke-hi); }
+.sw-low  { background: rgb(var(--map-lowcell-rgb)); }
 /* The OBSERVATION layer: live returns drawn over the planner's map. */
-.sw-live { background: #78e7ff; }
+.sw-live { background: rgb(var(--map-live-rgb)); }
 
 .scalebar {
   position: absolute; right: 18px; bottom: 18px; z-index: 3;
@@ -492,30 +440,30 @@ kbd {
   background: var(--accent); color: var(--accent-in);
   border-color: transparent; font-weight: 600;
   min-width: 82px;
-  box-shadow: 0 6px 18px rgba(143, 176, 255, .26);
+  box-shadow: 0 6px 18px var(--accent-glow);
 }
-.btn.go:hover { background: #a3beff; }
+.btn.go:hover { background: var(--accent-hi); }
 
 /* Delete is not GO. Same shape, a warm colour rather than the accent, because
  * the two confirm bars are otherwise identical and one of them destroys data.
  * NOT --halt: that token says "ESTOP. Nothing else." right where it is
  * defined, and a red that means two things means neither. */
 .btn.danger {
-  background: var(--low); color: #2a1608;
+  background: var(--low); color: var(--danger-ink);
   border-color: transparent; font-weight: 600;
   min-width: 82px;
-  box-shadow: 0 6px 18px rgba(232, 154, 107, .24);
+  box-shadow: 0 6px 18px var(--low-glow);
 }
 .btn.danger:hover { filter: brightness(1.08); }
 
 .btn.is-on {
   background: var(--accent); color: var(--accent-in); border-color: transparent;
-  box-shadow: 0 6px 18px rgba(143, 176, 255, .26);
+  box-shadow: 0 6px 18px var(--accent-glow);
 }
 
 input[type="text"], select {
   min-height: var(--tap); padding: 0 12px;
-  background: rgba(0, 0, 0, .2); color: var(--ink);
+  background: var(--well); color: var(--ink);
   border: 1px solid var(--stroke); border-radius: var(--r-sm);
   font: inherit; font-size: 14px;
 }
@@ -539,20 +487,20 @@ input[type="range"] {
   width: 100%; height: 24px; background: none; cursor: pointer;
 }
 input[type="range"]::-webkit-slider-runnable-track {
-  height: 4px; border-radius: 2px; background: rgba(255, 255, 255, .14);
+  height: 4px; border-radius: 2px; background: var(--track);
 }
 input[type="range"]::-moz-range-track {
-  height: 4px; border-radius: 2px; background: rgba(255, 255, 255, .14);
+  height: 4px; border-radius: 2px; background: var(--track);
 }
 input[type="range"]::-webkit-slider-thumb {
   -webkit-appearance: none; appearance: none;
   width: 18px; height: 18px; margin-top: -7px;
-  background: #fff; border: none; border-radius: 50%;
+  background: var(--thumb); border: 1px solid var(--stroke-hi); border-radius: 50%;
   box-shadow: var(--lift-sm);
 }
 input[type="range"]::-moz-range-thumb {
   width: 18px; height: 18px;
-  background: #fff; border: none; border-radius: 50%;
+  background: var(--thumb); border: 1px solid var(--stroke-hi); border-radius: 50%;
   box-shadow: var(--lift-sm);
 }
 
@@ -571,14 +519,14 @@ input[type="range"]::-moz-range-thumb {
   position: relative; flex: none;
   width: 136px; height: 136px;
   border-radius: 50%;
-  background: rgba(0, 0, 0, .22);
+  background: var(--well);
   border: 1px solid var(--stroke);
-  box-shadow: inset 0 2px 14px rgba(0, 0, 0, .3);
+  box-shadow: var(--well-shadow);
   touch-action: none; cursor: grab;
 }
 /* Crosshair, so the neutral point is visible before you touch it. */
 .joystick::before, .joystick::after {
-  content: ""; position: absolute; background: rgba(255, 255, 255, .1);
+  content: ""; position: absolute; background: var(--hair);
 }
 .joystick::before { left: 14%; right: 14%; top: 50%; height: 1px; }
 .joystick::after  { top: 14%; bottom: 14%; left: 50%; width: 1px; }
@@ -588,7 +536,8 @@ input[type="range"]::-moz-range-thumb {
   position: absolute; left: 50%; top: 50%;
   width: 34%; height: 34%; margin: -17% 0 0 -17%;
   border-radius: 50%;
-  background: linear-gradient(180deg, #fdfdff, #cdd8f0);
+  background: linear-gradient(180deg, var(--knob-a), var(--knob-b));
+  border: 1px solid var(--stroke-hi);
   box-shadow: var(--lift-sm);
   pointer-events: none;
 }
@@ -597,7 +546,7 @@ input[type="range"]::-moz-range-thumb {
   flex: none; width: 136px; height: 136px;
   border-radius: 50%;
   border: 1px solid var(--stroke);
-  background: rgba(0, 0, 0, .22);
+  background: var(--well);
 }
 
 /* ------------------------------------------------------------- toasts */
@@ -617,7 +566,7 @@ input[type="range"]::-moz-range-thumb {
   box-shadow: var(--lift);
   animation: rise .2s ease-out;
 }
-.toast.good { box-shadow: var(--lift), inset 0 0 0 1px rgba(134, 227, 192, .5); }
+.toast.good { box-shadow: var(--lift), inset 0 0 0 1px var(--accent-line); }
 .toast.bad  { color: var(--halt); box-shadow: var(--lift), inset 0 0 0 1px var(--halt); }
 @keyframes rise {
   from { opacity: 0; transform: translateY(8px); }
@@ -625,6 +574,11 @@ input[type="range"]::-moz-range-thumb {
 }
 
 .tabs { display: none; }
+
+/* The Views card is the phone's copy of the bar's switch and night button. */
+.panel.phone-only { display: none; }
+.panel.phone-only .btn { display: flex; align-items: center; justify-content: center; gap: 8px; text-decoration: none; }
+.panel.phone-only .btn svg { width: 16px; height: 16px; }
 
 /* ------------------------------------------------------------- immersive */
 
@@ -671,6 +625,8 @@ body.immersive .bar > *,
 body.immersive .bar-left > * { pointer-events: auto; }
 
 body.immersive .mark,
+body.immersive .mg-switch,
+body.immersive .mg-night,
 body.immersive .link-text { display: none; }
 
 /* Both of these sat on the bar's pane and now sit on the map. */
@@ -727,7 +683,8 @@ body.immersive .overlay-tr { top: var(--imm-top, 68px); }
   .tab.is-on { color: var(--ink); }
 
   .bar { height: 56px; gap: 10px; padding: 0 12px; }
-  .mark, .link-text { display: none; }
+  .mark, .link-text, .mg-switch, .mg-night { display: none; }
+  .rail[data-show="map"] .panel.phone-only { display: block; }
   .fsbtn { width: 36px; height: 36px; }
   .modes { padding: 2px; }
   .mode { padding: 0 11px; font-size: 13px; min-height: 34px; }
@@ -810,10 +767,10 @@ body.immersive .overlay-tr { top: var(--imm-top, 68px); }
            background: currentColor; opacity: .35;
            transition: opacity .12s linear; }
 .live.beat .livedot { opacity: 1; }
-.live-ok   { color: #34d17a; }
-.live-idle { color: #9aa4b2; }
-.live-warn { color: #e8b339; }
-.live-bad  { color: #ef5f5f; }
+.live-ok   { color: var(--live-ok); }
+.live-idle { color: var(--live-idle); }
+.live-warn { color: var(--live-warn); }
+.live-bad  { color: var(--live-bad); }
 .live-bad .livedot, .live-warn .livedot { opacity: 1; }
 
 /* The splat canvas shares the point cloud's slot and its z-index: the two are

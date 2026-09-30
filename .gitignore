@@ -45,3 +45,8 @@ capture_study/samples/
 capture_study/model_room2/
 capture_study/leadbins/
 capture_study/compare/
+
+# DIGITAL TWIN runtime state: what is on the demo shelves, saved by
+# twin_server.py between runs, and printed QR label sheets. Regenerable, and
+# a reset puts the shelves back to the opening stock anyway.
+twin_data/

@@ -100,6 +100,12 @@ TESTS = [
      "the gimbal on ANOTHER MACHINE: the Pi-to-Jetson wire, the latency "
      "measured on named clocks, and the deadman that parks a latched servo",
      []),
+    ("test_gimbal_point.py",
+     "the bench pointing tool over the NETWORK: it feeds the Pi's deadman "
+     "while holding, and measures only once the read-back has ARRIVED", []),
+    ("test_twin.py",
+     "the warehouse digital twin: one code one slot, the live event stream, "
+     "the QR reader on the camera thread, and --twin in the node", []),
     ("test_camera_planner.py",
      "camera evidence into the PLANNER's map: a PHANTOM gap opens and a "
      "REAL wall does not", []),

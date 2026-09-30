@@ -660,8 +660,15 @@ class CameraColourWorker:
                  capture=None,
                  poses6: Optional["Pose6Buffer"] = None,
                  floor_source: Optional[Callable[[], Optional[Sequence[float]]]] = None,
+                 frame_tap: Optional[Callable[[Any], None]] = None,
                  log: Optional[Callable[[str], None]] = None):
         self.cloud = cloud
+        # Handed EVERY frame, on this thread, before any rate gate. It is the
+        # digital twin's QR reader (twin_qr.QrFrameTap.offer), which copies at
+        # most a few frames a second and does its decoding on its own thread.
+        # None, the default, leaves this worker byte for byte what it was.
+        self.frame_tap = frame_tap
+        self.tap_errors = 0
         self.poses = poses
         # Optional and read ONLY by the recorder. None under sim_server and
         # anywhere else that has no 6 DOF estimate, and a session taken there
@@ -779,6 +786,15 @@ class CameraColourWorker:
             return
         self.frames += 1
         self.last_frame_at = time.monotonic()
+        tap = self.frame_tap
+        if tap is not None:
+            # `offer` promises never to raise. The try is here anyway, so a
+            # bug in the twin can only ever cost the twin and never the
+            # colour cloud or the recording.
+            try:
+                tap(frame)
+            except Exception:
+                self.tap_errors += 1
 
         want_record = (self.recorder is not None and self.recorder.want())
         now = time.monotonic()

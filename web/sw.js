@@ -6,9 +6,14 @@
  * CACHE_VERSION whenever the shell changes, or a phone keeps an old app.js
  * against a new snapshot schema.
  */
-const CACHE_VERSION = 'tank-console-v3-7';
+const CACHE_VERSION = 'tank-console-v3-8';
+// The theme (Clean suite by day, Night shift by night) and its bundled fonts
+// are part of the shell: without them an offline console has no type.
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'splat.js',
-               'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png'];
+               'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png',
+               'theme/theme.css', 'theme/theme.js',
+               'theme/fonts/figtree-latin.woff2', 'theme/fonts/spline-sans-mono-latin.woff2',
+               'theme/fonts/sora-latin.woff2', 'theme/fonts/azeret-mono-latin.woff2'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE_VERSION)

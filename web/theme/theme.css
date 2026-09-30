@@ -1,0 +1,278 @@
+/* theme.css - the one look shared by the doors, the AMR map and the warehouse
+ * twin. Picked by Pranav on 2026-09-29: "Clean suite" by day (bright ground,
+ * white panes, a graphite bar, one green accent) and the "Night shift" colours
+ * AND fonts by night (dark navy, amber for the AMR, teal for the warehouse).
+ *
+ * WHY ONE FILE. Three pages served by two servers used to carry three palettes
+ * (the console's dark glass, the twin's white and green, nothing for a front
+ * door). A colour typed twice drifts, and this project has paid for every
+ * copy of a constant it ever kept (CLAUDE.md 12.2). Every page links this file
+ * and styles itself from these tokens; the token NAMES are the console's own,
+ * so its stylesheet kept its rules and only lost its palette.
+ *
+ * NIGHT is `:root[data-mode="night"]`, set by theme.js before first paint from
+ * the device's dark setting, with the moon button as a remembered override.
+ *
+ * FONTS ARE BUNDLED under fonts/ (all SIL Open Font License, the licence
+ * files are beside them). The robot's network may have no route to the
+ * internet, and a console whose type collapses when the uplink is down fails
+ * exactly when it is needed.
+ *
+ * THE MAP'S COLOURS LIVE HERE TOO, as --map-*. app.js reads them at start and
+ * again on every mode change (loadPalette), and falls back to the colours it
+ * drew before themes existed, so a page without this file draws as it did.
+ * Triplets ("r,g,b") are for colours drawn at several opacities. */
+
+@font-face { font-family: "Figtree"; font-style: normal; font-weight: 300 900; font-display: swap; src: url(fonts/figtree-latin.woff2) format("woff2"); }
+@font-face { font-family: "Spline Sans Mono"; font-style: normal; font-weight: 300 700; font-display: swap; src: url(fonts/spline-sans-mono-latin.woff2) format("woff2"); }
+@font-face { font-family: "Sora"; font-style: normal; font-weight: 100 800; font-display: swap; src: url(fonts/sora-latin.woff2) format("woff2"); }
+@font-face { font-family: "Azeret Mono"; font-style: normal; font-weight: 100 900; font-display: swap; src: url(fonts/azeret-mono-latin.woff2) format("woff2"); }
+
+/* ------------------------------------------------------------ Clean suite (day) */
+:root {
+  color-scheme: light;
+  --sans: "Figtree", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Roboto, sans-serif;
+  --mono: "Spline Sans Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  /* ground and panes */
+  --bg:        #eef1f5;
+  --bg-lift:   #ffffff;
+  --bg-lift2:  #e6eaef;
+  --pane:      #ffffff;
+  --pane-hi:   #f3f5f8;
+  --pane-on:   #e4f6eb;
+  --stroke:    #e2e6ec;
+  --stroke-hi: #cfd5dd;
+  --well:      #f1f4f7;
+  --well-shadow: inset 0 1px 4px rgba(22, 34, 51, .08);
+  --hair:      rgba(23, 32, 43, .12);
+  --track:     #dde2e8;
+  --thumb:     #ffffff;
+  --knob-a:    #ffffff;
+  --knob-b:    #e6ebf1;
+  --lift:      0 8px 26px rgba(22, 34, 51, .09), 0 1px 2px rgba(22, 34, 51, .05);
+  --lift-sm:   0 2px 8px rgba(22, 34, 51, .08);
+  --blur:      none;
+
+  /* ink */
+  --ink:       #17202b;
+  --ink-dim:   #3a4553;
+  --ink-faint: #6b7684;
+
+  /* meaning: ONE accent, red only for the stop */
+  --accent:      #22b35e;
+  --accent-in:   #ffffff;
+  --accent-hi:   #1c9d52;
+  --accent-wash: rgba(34, 179, 94, .14);
+  --accent-glow: rgba(34, 179, 94, .26);
+  --accent-line: rgba(34, 179, 94, .55);
+  --info:        #2f86d6;
+  --info-wash:   #e5f0fb;
+  --matter:      #3a434e;
+  --route:       #22b35e;
+  --goal:        #1d2530;
+  --low:         #f08c3c;
+  --low-glow:    rgba(240, 140, 60, .26);
+  --danger-ink:  #3a1a05;
+  --warn:        #b7740a;
+  --warn-wash:   rgba(214, 138, 0, .10);
+  --warn-line:   rgba(214, 138, 0, .30);
+  --warn-ink:    #8a5a06;
+  --halt:        #d9493f;
+  --halt-ink:    #ffffff;
+  --halt-glow:   rgba(217, 73, 63, .28);
+  --live-ok:   #1d9a51;
+  --live-idle: #7a8592;
+  --live-warn: #c98a00;
+  --live-bad:  #d9493f;
+
+  /* the one dark surface: the bar */
+  --bar:       #1d2530;
+  --bar-ink:   #eef2f6;
+  --bar-dim:   #9aa6b4;
+  --bar-line:  #161c25;
+  --bar-well:  #2a3441;
+  --bar-hi:    #33404f;
+  --bar-thumb: #ffffff;
+  --bar-sel:   #17202b;
+
+  /* the roller shutter, on the doors and between views */
+  --door-frame: #cfd6de;
+  --slat-a:  #f6f8fa;
+  --slat-b:  #e9edf1;
+  --slat-l1: #d4dae1;
+  --slat-l2: #c5ccd4;
+  --handle-amr:  #22b35e;
+  --handle-twin: #22b35e;
+  --plate-amr:   #22b35e;
+  --plate-twin:  #22b35e;
+
+  /* the map canvas (app.js loadPalette) */
+  --map-unknown:  #e8ecf1;
+  --map-free:     #ffffff;
+  --map-occupied: #3a434e;
+  --map-live-rgb:    18, 163, 200;
+  --map-lowcell-rgb: 240, 140, 60;
+  --map-ground-0: #f6f8fa;
+  --map-ground-1: #eef1f5;
+  --map-ground-2: #e8ecf1;
+  --map-line-rgb:  23, 32, 43;
+  --map-text-rgb:  23, 32, 43;
+  --map-route-rgb: 34, 179, 94;
+  --map-accent-rgb: 34, 179, 94;
+  --map-waypoint:  #17202b;
+  --map-goal:      #1d2530;
+  --map-goal-bad:  #d9493f;
+  --map-fence-rgb: 214, 138, 0;
+  --map-amr-rgb:   29, 37, 48;
+  --map-amr-edge:  #ffffff;
+  --map-amr-nose:  #22b35e;
+  --map-halt-rgb:  217, 73, 63;
+  --map-ray-near-rgb: 13, 110, 60;
+  --map-ray-far-rgb:  96, 200, 140;
+  --map-ray-dot:   #0d6e3c;
+  --map-low-rgb:   240, 140, 60;
+  --map-radar-bg:  rgba(23, 32, 43, .04);
+  --map-radar-ray-rgb: 13, 110, 60;
+  --map-radar-low-rgb: 240, 140, 60;
+  --map-radar-edge: #1d2530;
+
+  --r:    14px;
+  --r-sm: 10px;
+  --tap:  44px;
+  --safe-b: env(safe-area-inset-bottom, 0px);
+}
+
+/* ------------------------------------------------------------ Night shift */
+:root[data-mode="night"] {
+  color-scheme: dark;
+  --sans: "Sora", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Roboto, sans-serif;
+  --mono: "Azeret Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --bg:        #0b131b;
+  --bg-lift:   #122130;
+  --bg-lift2:  #0e1a26;
+  --pane:      #111c27;
+  --pane-hi:   #16222e;
+  --pane-on:   rgba(255, 181, 71, .14);
+  --stroke:    #1e2d3b;
+  --stroke-hi: #2c4155;
+  --well:      #0d1720;
+  --well-shadow: inset 0 2px 12px rgba(0, 0, 0, .35);
+  --hair:      rgba(220, 230, 239, .10);
+  --track:     #243546;
+  --thumb:     #dce6ef;
+  --knob-a:    #fdfdff;
+  --knob-b:    #cdd8f0;
+  --lift:      0 12px 30px rgba(0, 0, 0, .45);
+  --lift-sm:   0 4px 12px rgba(0, 0, 0, .35);
+  --ink:       #dce6ef;
+  --ink-dim:   #aebdcc;
+  --ink-faint: #8aa0b3;
+  --accent:      #ffb547;
+  --accent-in:   #0b131b;
+  --accent-hi:   #ffc466;
+  --accent-wash: rgba(255, 181, 71, .14);
+  --accent-glow: rgba(255, 181, 71, .22);
+  --accent-line: rgba(255, 181, 71, .5);
+  --info:        #7fb3ff;
+  --info-wash:   rgba(127, 179, 255, .14);
+  --matter:      #7ea3bf;
+  --route:       #ffb547;
+  --goal:        #ffd28a;
+  --low:         #ff8a4c;
+  --low-glow:    rgba(255, 138, 76, .24);
+  --danger-ink:  #1f0d04;
+  --warn:        #ffb547;
+  --warn-wash:   rgba(255, 181, 71, .10);
+  --warn-line:   rgba(255, 181, 71, .28);
+  --warn-ink:    #ffd28a;
+  --halt:        #ff5a4f;
+  --halt-ink:    #0b131b;
+  --halt-glow:   rgba(255, 90, 79, .3);
+  --live-ok:   #3fd0c9;
+  --live-idle: #8aa0b3;
+  --live-warn: #ffb547;
+  --live-bad:  #ff5a4f;
+  --bar:       #0e1822;
+  --bar-ink:   #dce6ef;
+  --bar-dim:   #8aa0b3;
+  --bar-line:  #1e2d3b;
+  --bar-well:  #16222e;
+  --bar-hi:    #1c2b3a;
+  --bar-thumb: #243546;
+  --bar-sel:   #ffb547;
+  --door-frame: #1c2a38;
+  --slat-a:  #223242;
+  --slat-b:  #1a2735;
+  --slat-l1: #121c27;
+  --slat-l2: #0e1620;
+  --handle-amr:  #ffb547;
+  --handle-twin: #3fd0c9;
+  --plate-amr:   #ffb547;
+  --plate-twin:  #3fd0c9;
+  --map-unknown:  #0b131b;
+  --map-free:     #132130;
+  --map-occupied: #7ea3bf;
+  --map-live-rgb:    159, 232, 255;
+  --map-lowcell-rgb: 255, 138, 76;
+  --map-ground-0: #122130;
+  --map-ground-1: #0e1a26;
+  --map-ground-2: #0b131b;
+  --map-line-rgb:  220, 230, 239;
+  --map-text-rgb:  220, 230, 239;
+  --map-route-rgb: 255, 181, 71;
+  --map-accent-rgb: 255, 181, 71;
+  --map-waypoint:  #fff4e0;
+  --map-goal:      #ffd28a;
+  --map-goal-bad:  #ff5a4f;
+  --map-fence-rgb: 255, 214, 120;
+  --map-amr-rgb:   255, 181, 71;
+  --map-amr-edge:  #fff4e0;
+  --map-amr-nose:  #0b131b;
+  --map-halt-rgb:  255, 90, 79;
+  --map-ray-near-rgb: 255, 232, 190;
+  --map-ray-far-rgb:  255, 181, 71;
+  --map-ray-dot:   #ffffff;
+  --map-low-rgb:   255, 138, 76;
+  --map-radar-bg:  rgba(0, 0, 0, .25);
+  --map-radar-ray-rgb: 255, 214, 150;
+  --map-radar-low-rgb: 255, 196, 120;
+  --map-radar-edge: #ffffff;
+}
+/* In the warehouse, night's accent is teal: amber means the AMR, teal means
+ * the warehouse, on every page. */
+:root[data-mode="night"] body.page-twin {
+  --accent: #3fd0c9; --accent-hi: #5fdcd6; --accent-wash: rgba(63, 208, 201, .14);
+  --accent-glow: rgba(63, 208, 201, .22); --accent-line: rgba(63, 208, 201, .5); --bar-sel: #3fd0c9; --pane-on: rgba(63, 208, 201, .14);
+}
+
+/* ------------------------------------------------------------ shared pieces */
+
+/* The view switch: one control, the same on every page. */
+.mg-brand { display: flex; align-items: center; gap: 9px; height: 40px; padding: 0 10px 0 6px; border-radius: var(--r-sm);
+  color: var(--bar-ink); text-decoration: none; font: 800 16px var(--sans); letter-spacing: -.01em; white-space: nowrap; flex: none; }
+.mg-brand:hover { background: var(--bar-hi); }
+.mg-brand svg { width: 28px; height: 20px; flex: none; }
+.mg-switch { position: relative; display: flex; padding: 3px; border-radius: calc(var(--r-sm) + 3px); background: var(--bar-well); flex: none; }
+.mg-switch a { position: relative; z-index: 1; display: flex; align-items: center; height: 34px; padding: 0 15px; border-radius: var(--r-sm);
+  color: var(--bar-dim); text-decoration: none; font: 700 13.5px var(--sans); white-space: nowrap; transition: color .25s; }
+.mg-switch a:hover { color: var(--bar-ink); }
+.mg-switch a[aria-current="page"] { color: var(--bar-sel); }
+.mg-switch .mg-thumb { position: absolute; top: 3px; bottom: 3px; left: 3px; width: 0; border-radius: var(--r-sm); background: var(--bar-thumb);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, .18); transition: left .38s cubic-bezier(.3, 1.3, .5, 1), width .38s cubic-bezier(.3, 1.3, .5, 1); }
+.mg-night { display: grid; place-items: center; width: 38px; height: 38px; padding: 0; border: 0; border-radius: var(--r-sm);
+  background: var(--bar-well); color: var(--bar-ink); cursor: pointer; flex: none; }
+.mg-night:hover { background: var(--bar-hi); }
+.mg-night svg { width: 18px; height: 18px; }
+.mg-night.labelled { width: auto; gap: 8px; display: flex; align-items: center; padding: 0 14px; font: 600 13px var(--sans); }
+
+/* The roller shutter that closes over a page before it is left and rises off
+ * the next one. Drawn by theme.js; nothing else touches it. */
+.mg-shutter { position: fixed; left: 0; right: 0; top: 0; height: 100%; z-index: 9000; pointer-events: none; transform: translateY(-101%);
+  background: repeating-linear-gradient(var(--slat-a) 0 11px, var(--slat-l1) 11px 12px, var(--slat-b) 12px 21px, var(--slat-l2) 21px 23px);
+  box-shadow: 0 10px 22px rgba(0, 0, 0, .25); }
+.mg-shutter::after { content: ""; position: absolute; left: 44%; right: 44%; bottom: 14px; height: 8px; border-radius: 4px; background: var(--accent); }
+.mg-shutter.closed { transform: none; }
+.mg-shutter.closing { transition: transform .36s cubic-bezier(.5, 0, .75, 1); transform: none; }
+.mg-shutter.opening { transition: transform .62s cubic-bezier(.3, 0, .2, 1); transform: translateY(-101%); }
+@media (prefers-reduced-motion: reduce) { .mg-shutter { display: none; } .mg-switch .mg-thumb { transition: none; } }

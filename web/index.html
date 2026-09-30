@@ -1,17 +1,22 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
-<meta name="theme-color" content="#171b22">
+<meta name="theme-color" content="#1d2530">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<title>Tank Console</title>
+<title>Megatron · AMR map</title>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon-192.png">
+<!-- The shared look (web/theme): Clean suite by day, Night shift by night,
+     and the bundled fonts. theme.js runs here, in <head>, so the first paint
+     is already in the right mode. -->
+<link rel="stylesheet" href="theme/theme.css">
 <link rel="stylesheet" href="style.css">
+<script src="theme/theme.js"></script>
 </head>
 <body>
 
@@ -19,7 +24,11 @@
 
 <header class="bar" role="banner">
   <div class="bar-left">
-    <span class="mark" aria-hidden="true">Tank<i>&nbsp;/&nbsp;</i>Console</span>
+    <!-- Megatron goes back to the doors; the switch goes to the warehouse
+         twin. Both are links, so a middle-click opens a tab. theme.js sets
+         their addresses and plays the shutter. -->
+    <a class="mark mg-brand" data-mg-go="home" href="#" title="Back to the doors"><svg viewBox="0 0 30 22" aria-hidden="true"><rect x="1.5" y="13" width="27" height="7" rx="3.5" fill="currentColor"/><rect x="5" y="6.5" width="17" height="7.5" rx="1.6" fill="currentColor" opacity=".78"/><rect x="16" y="2" width="6" height="5" rx="1.2" fill="currentColor"/></svg><span>Megatron</span></a>
+    <nav class="mg-switch" aria-label="Views"><span class="mg-thumb"></span><a data-mg-go="map" href="#" aria-current="page">AMR map</a><a data-mg-go="twin" href="#">Warehouse twin</a></nav>
     <span id="link-dot" class="dot" aria-hidden="true"></span>
     <span id="link-text" class="link-text" role="status" aria-live="polite">connecting</span>
 
@@ -57,6 +66,7 @@
     <button class="mode" data-mode="EXPLORE" type="button">Explore</button>
   </nav>
 
+  <button class="mg-night" type="button" data-mg-night></button>
   <button id="estop" class="estop" type="button" aria-pressed="false">STOP</button>
 </header>
 
@@ -217,6 +227,16 @@
 
   <aside class="rail" aria-label="Controls">
 
+    <!-- Phone only. The bar has no room for the view switch and the night
+         button at 390 px, so on a phone they live here, first thing on the
+         Map tab. On a laptop the bar carries them and this card is hidden. -->
+    <section class="panel phone-only" data-tab="map">
+      <h2>Views</h2>
+      <a class="btn wide" data-mg-go="twin" href="#">Open the warehouse twin</a>
+      <a class="btn ghost wide" data-mg-go="home" href="#">Back to the doors</a>
+      <button class="btn ghost wide labelled" type="button" data-mg-night></button>
+    </section>
+
     <section class="panel" data-tab="drive">
       <h2>Manual drive</h2>
       <p class="hint" id="drive-hint">Hold the pad to drive. Let go and it stops.</p>
@@ -226,7 +246,7 @@
           <div id="joyknob" class="joyknob"></div>
         </div>
         <canvas id="radar" class="radar" width="220" height="220"
-                aria-label="What the tank sees right now, from above, nose upward."></canvas>
+                aria-label="What the AMR sees right now, from above, nose upward."></canvas>
       </div>
       <p class="hint">Laptop: hold <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> or the arrow keys. <kbd>Space</kbd> is stop.</p>
     </section>
@@ -246,7 +266,7 @@
         <input id="speed" type="range" min="20" max="100" step="5" value="100">
       </label>
       <p class="hint" id="speed-hint">
-        This slows the whole control loop in step with the wheels, so the tank
+        This slows the whole control loop in step with the wheels, so the AMR
         drives exactly as it was trained to, only slower.
       </p>
       <label class="slider">
@@ -277,7 +297,7 @@
         <button id="fence-close" class="btn" type="button" hidden>Finish area</button>
         <button id="fence-clear" class="btn ghost" type="button">Remove fence</button>
       </div>
-      <p class="hint" id="fence-hint">The tank will not plan a route outside the fence.</p>
+      <p class="hint" id="fence-hint">The AMR will not plan a route outside the fence.</p>
     </section>
 
     <section class="panel" data-tab="map">
@@ -302,7 +322,7 @@
       </div>
       <p class="hint">
         A .pcd, .ply, .npy or .xyz file <em>on the robot</em>, floor-levelled to
-        z = 0. The walls become obstacles and the room around the tank is filled in.
+        z = 0. The walls become obstacles and the room around the AMR is filled in.
       </p>
     </section>
 
@@ -329,7 +349,7 @@
         <input id="cloud-size" type="range" min="1" max="12" step="1" value="4">
       </label>
       <label class="check">
-        <input id="cloud-follow" type="checkbox" checked><span>Keep the tank centred</span>
+        <input id="cloud-follow" type="checkbox" checked><span>Keep the AMR centred</span>
       </label>
       <button id="crop-start" class="btn ghost wide" type="button">Crop the cloud</button>
       <p class="hint" id="crop-hint">-</p>
@@ -366,7 +386,7 @@
         There are two maps. The <b>planner</b> map remembers the room and is
         what the route is computed on. The <b>live</b> map forgets in seconds
         and is what the policy's rays actually read, so a new obstacle shows
-        up there about a second before it reaches the route. When the tank
+        up there about a second before it reaches the route. When the AMR
         seems to ignore something, check whether it is on the live map yet.
       </p>
       <p class="hint" id="build-hint"></p>
