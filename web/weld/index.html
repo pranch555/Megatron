@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1d2530">
+<!-- Which twin this page is. theme.js reads it before first paint, so the view
+     switch names this twin and the AMR map's switch comes back here. -->
+<meta name="megatron-twin" content="weld">
+<title>Megatron · Weld twin</title>
+<!-- The shared look (Clean suite by day, Night shift by night) and the view
+     switch. theme.js runs here, in the head, so the first paint is already in
+     the right mode. The panels are the warehouse twin's (twin.css); weld.css
+     adds only what a pass and a defect look like. -->
+<link rel="stylesheet" href="../theme/theme.css">
+<script src="../theme/theme.js"></script>
+<link rel="stylesheet" href="../twin/twin.css">
+<link rel="stylesheet" href="weld.css">
+<!-- three.js is the warehouse twin's VENDORED copy (r186, MIT). The robot's
+     network may have no route to the internet, so nothing is fetched from a CDN. -->
+<script type="importmap">
+{ "imports": { "three": "../twin/vendor/three/three.module.js",
+               "three/addons/": "../twin/vendor/three/addons/" } }
+</script>
+</head>
+<body class="page-twin page-weld">
+<div id="stage" aria-label="3D view of the weld inspection bay"></div>
+
+<header class="topbar">
+  <a class="mark mg-brand" data-mg-go="home" href="../" title="Back to the doors"><svg viewBox="0 0 30 22" aria-hidden="true"><rect x="1.5" y="13" width="27" height="7" rx="3.5" fill="currentColor"/><rect x="5" y="6.5" width="17" height="7.5" rx="1.6" fill="currentColor" opacity=".78"/><rect x="16" y="2" width="6" height="5" rx="1.2" fill="currentColor"/></svg><span>Megatron</span></a>
+  <nav class="mg-switch" aria-label="Views"><span class="mg-thumb"></span><a data-mg-go="map" href="#">AMR map</a><a data-mg-go="twin" href="./" aria-current="page">Weld twin</a></nav>
+  <div class="site" id="site">Loading</div>
+  <div class="search">
+    <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="m13 13 4.5 4.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+    <input id="search" type="search" placeholder="Find a weld, code, workpiece or defect" autocomplete="off" spellcheck="false">
+    <ul id="results" class="results" hidden></ul>
+  </div>
+  <div class="status">
+    <span class="chip" id="chip-live" title="Connection to the twin server"><i class="dot"></i><span class="txt">Connecting</span></span>
+    <span class="chip" id="chip-amr" title="Is the AMR sending heartbeats"><i class="dot"></i><span class="txt">AMR offline</span></span>
+  </div>
+  <button class="mg-night" type="button" data-mg-night></button>
+</header>
+
+<section class="kpis" aria-label="Summary">
+  <div class="kpi">
+    <div class="k-label">Inspected</div>
+    <div class="k-value" id="k-ins">-</div>
+    <div class="bar"><i id="k-ins-bar"></i></div>
+    <div class="k-sub" id="k-ins-sub">&nbsp;</div>
+  </div>
+  <div class="kpi">
+    <div class="k-label">Pass rate</div>
+    <div class="k-value green" id="k-pass">-</div>
+    <div class="k-sub" id="k-pass-sub">&nbsp;</div>
+  </div>
+  <div class="kpi">
+    <div class="k-label">Defects found</div>
+    <div class="k-value red" id="k-def">-</div>
+    <div class="k-sub" id="k-def-sub">&nbsp;</div>
+  </div>
+  <div class="kpi">
+    <div class="k-label">Last inspection</div>
+    <div class="k-value small" id="k-last">-</div>
+    <div class="k-sub" id="k-last-sub">&nbsp;</div>
+  </div>
+</section>
+
+<aside class="feed" aria-label="Live activity">
+  <div class="panel-head">
+    <span>Inspections</span>
+    <span class="live-tag"><i class="dot"></i>real time</span>
+  </div>
+  <ol id="feed-list"></ol>
+  <div class="feed-empty" id="feed-empty">Waiting for the AMR to inspect a weld.<br>Each QR tag on the floor is one weld.</div>
+</aside>
+
+<div class="legend" aria-label="Legend">
+  <div class="lg-title">Welds</div>
+  <div class="lg-row"><i class="sw ring pass"></i>Passed</div>
+  <div class="lg-row"><i class="sw ring fail"></i>Defect found</div>
+  <div class="lg-row"><i class="sw ring pending"></i>Not inspected yet</div>
+  <div class="lg-title">Zones</div>
+  <div id="lg-zones"></div>
+</div>
+
+<nav class="controls" aria-label="View">
+  <button id="btn-home" type="button" title="Back to the overview">Overview</button>
+  <button id="btn-top" type="button" title="Look straight down">Top</button>
+  <button id="btn-follow" type="button" class="on" aria-pressed="true" title="Move the view to each new inspection">Follow AMR</button>
+  <span class="sep"></span>
+  <button id="btn-sim" type="button" class="accent" title="Pretend the AMR inspected the next weld on its round">Simulate inspection</button>
+  <div class="more">
+    <button id="btn-more" type="button" aria-haspopup="true" aria-expanded="false" title="Demo options">&#8943;</button>
+    <div id="menu" class="menu" hidden>
+      <button id="btn-labels" type="button">Print weld QR tags</button>
+      <button id="btn-anim" type="button" class="on" aria-pressed="true">Animate AMR</button>
+      <button id="btn-ao" type="button" class="on" aria-pressed="true">Soft shadows</button>
+      <button id="btn-reset" type="button" class="danger">Reset demo</button>
+    </div>
+  </div>
+</nav>
+
+<div id="toasts" aria-live="polite"></div>
+
+<div id="card" class="card" hidden>
+  <button class="x" id="card-x" type="button" aria-label="Close">&times;</button>
+  <div class="c-status" id="c-status"></div>
+  <div class="c-name" id="c-name"></div>
+  <div class="c-code" id="c-code"></div>
+  <dl>
+    <dt>Location</dt><dd id="c-loc"></dd>
+    <dt>Joint</dt><dd id="c-joint"></dd>
+    <dt>Welder</dt><dd id="c-welder"></dd>
+    <dt>Inspected</dt><dd id="c-time"></dd>
+    <dt>Graded by</dt><dd id="c-by"></dd>
+  </dl>
+</div>
+
+<div id="tip" class="tip" hidden></div>
+<div id="boot" class="boot"><div class="spinner"></div><div id="boot-msg">Loading the weld bay</div></div>
+
+<script type="module" src="weld.js"></script>
+</body>
+</html>

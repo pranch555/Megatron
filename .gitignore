@@ -50,3 +50,7 @@ capture_study/compare/
 # twin_server.py between runs, and printed QR label sheets. Regenerable, and
 # a reset puts the shelves back to the opening stock anyway.
 twin_data/
+
+# Private photos of the lab, used to lay out the room twin (web/room/).
+# Never committed.
+romm images/

@@ -1,0 +1,6 @@
+/* room.css - the room twin's own few differences. Its panels are the
+   warehouse twin's (../twin/twin.css) and, because the room's job is weld
+   inspection, its pass and defect styles are the weld bay's (../weld/weld.css,
+   body.page-weld). The room's zones are small and many-worded ("Fillet
+   joints"), so the legend is a little wider. */
+.page-room .legend { min-width: 250px; }

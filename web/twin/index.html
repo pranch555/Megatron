@@ -8,6 +8,10 @@
 <!-- The shared look (Clean suite by day, Night shift by night) and the view
      switch. theme.js runs here, in the head, so the first paint is already in
      the right mode. -->
+<!-- Which twin this page is. theme.js reads it before anything paints, so
+     arriving here, even from a bookmark, makes the warehouse the chosen twin
+     and the switch can never name the other one while this one is on screen. -->
+<meta name="megatron-twin" content="warehouse">
 <link rel="stylesheet" href="../theme/theme.css">
 <script src="../theme/theme.js"></script>
 <link rel="stylesheet" href="twin.css">

@@ -5,25 +5,58 @@
 
 then open the printed URL on any laptop or phone on the same network.
 
-WHAT THIS IS. A read-mostly view of a DRAWN warehouse (`twin_layout.py`,
-`web/twin/demo_warehouse.json`) whose racks fill in live as the AMR reads QR
-codes. Each catalogue code belongs to exactly one slot. A scan arrives as one
-small POST, the server decides what it means, saves it, and pushes it to
-every open browser within a frame.
+WHAT THIS IS. Read-mostly views of three DRAWN sites that fill in live as the
+AMR reads QR codes:
+
+    the WAREHOUSE  (`twin_layout.py`, `web/twin/demo_warehouse.json`), whose
+                   racks fill as each slot's code is read
+    the WELD BAY   (`weld_layout.py`, `web/weld/demo_weld.json`), where each
+                   read of a weld's tag records an inspection, pass or defect
+    the ROOM       (`room_layout.py`, `web/room/demo_room.json`), a drawn copy
+                   of a real lab room with four taped zones of test coupons,
+                   where each read of a coupon's tag records an inspection of
+                   its weld under EXACTLY the weld bay's contract
+
+Each catalogue code belongs to exactly one slot or weld, and no code
+is in two catalogues (the server refuses to start otherwise). A scan arrives
+as one small POST, the server decides which twin it belongs to and what it
+means, saves it, and pushes it to every open browser of THAT twin within a
+frame.
 
     GET  /                  the DOORS: the welcome page (web/home/)
     GET  /twin/             the warehouse twin (web/twin/)
-    GET  /home/ /twin/ /theme/<file>
+    GET  /weld/             the weld inspection twin (web/weld/)
+    GET  /room/             the room's weld inspection twin (web/room/)
+    GET  /home/ /twin/ /weld/ /room/ /theme/<file>
                             static files, path-traversal checked; nothing else
                             under web/ is served from here
-    GET  /api/links         where the AMR map is, and whether it is up
-    GET  /api/layout        racks, slots, zones, walls: everything to draw
-    GET  /api/state         one snapshot as JSON, for curl
-    GET  /api/events        SERVER-SENT EVENTS: a snapshot, then every change
-    POST /api/scan          {"code": "SKU-10042", "source": "amr"}
-    POST /api/heartbeat     {"source": "amr", "camera": "d455", ...}
-    POST /api/simulate      scan one random catalogue code (the demo button)
-    POST /api/reset         back to the opening stock
+    GET  /api/links         where the AMR map is, whether it is up, the twins
+    GET  /labels            printable QR labels; ?twin=weld for the weld tags,
+                            ?twin=room for the room's coupon tags
+
+EVERY TWIN has the same endpoints under its own prefix: `/api/` for the
+warehouse, `/api/weld/` for the weld bay, `/api/room/` for the room.
+
+    GET  <prefix>layout     everything to draw
+    GET  <prefix>state      one snapshot, for curl
+    GET  <prefix>events     SERVER-SENT EVENTS: a snapshot, then every change
+    POST <prefix>simulate   the demo button
+    POST <prefix>reset      the opening state
+    POST /api/weld/scan     always the weld bay
+    POST /api/room/scan     always the room
+
+    POST /api/scan          {"code": "SKU-10042", "source": "amr"}. ROUTED by
+                            catalogue: a warehouse code to the warehouse, a
+                            weld bay code (WLD-300xx) to the weld bay, a room
+                            code (WLD-310xx) to the room, and a code in none
+                            of them is recorded as unknown in ALL THREE feeds.
+                            "twin": "warehouse"|"weld"|"room" in the body
+                            overrides that. A weld bay or room scan may carry
+                            "grade": "pass"|"fail" and "defect"; without them
+                            it is graded from the layout's demo condition.
+    POST /api/heartbeat     {"source": "amr", "camera": "d455", ...}. ONE AMR
+                            serves every twin, so this is shared and its `amr`
+                            event goes out on every event stream.
 
 WHY SERVER-SENT EVENTS AND NOT THE CONSOLE'S WEBSOCKET. Everything here flows
 one way, server to browser; the only inputs are POSTs from the scanner and
@@ -61,14 +94,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Deque, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 
+import room_layout
 import twin_layout
+import weld_layout
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(HERE, "web")
 # Only these folders of web/ are served from here. The AMR console's own files
 # live in web/ too and are served by the robot (webserver.py); opened from
 # this port it would reach for a websocket that is not here.
-STATIC_ROOTS = ("home", "twin", "theme")
+STATIC_ROOTS = ("home", "twin", "weld", "room", "theme")
+TWINS = ("warehouse", "weld", "room")
 DEFAULT_CONSOLE = "http://127.0.0.1:8080"
 CONSOLE_POLL_S = 2.0
 DEFAULT_STATE = os.path.join(HERE, "twin_data", "state.json")
@@ -106,6 +142,72 @@ CONFIRMED = "verified"      # the slot held stock; its tag turns green
 RESCANNED = "rescanned"     # already verified; its time is refreshed
 UNKNOWN = "unknown"         # not in the catalogue; shown, never dropped
 
+# Weld outcomes. A weld with no entry is PENDING (not inspected yet), so, as
+# with the shelves, a snapshot only lists what has actually been looked at.
+PASS = "pass"
+FAIL = "fail"
+GRADES = (PASS, FAIL)
+# Counted BESIDE pass/fail, not instead of them: a re-inspection that passes
+# adds one to `pass` and one to `reinspect`.
+REINSPECT = "reinspect"
+DEFAULT_DEFECT = "Defect"   # a FAIL posted with no defect text
+MAX_DEFECT_LEN = 64
+# The opening state: the previous shift inspected the first part of the round
+# between this many seconds ago, the start of the round longest ago.
+PREFILL_AGE_S = (1.0 * 3600.0, 6.0 * 3600.0)
+PREVIOUS_SHIFT = "previous shift"
+
+
+class CatalogueClash(ValueError):
+    """A code is in more than one catalogue. /api/scan routes by catalogue,
+    so such a code would land in whichever twin is checked first and look
+    absent from the others. Refused at start rather than resolved by an order
+    nobody chose."""
+
+
+class AmrLink:
+    """The ONE AMR every twin shows, under its own lock.
+
+    The robot does not know which twin it is serving; it heartbeats once.
+    Keeping liveness here, and having each twin's snapshot READ it, means the
+    warehouse, the weld bay and the room can never disagree about whether
+    the AMR is online, which copies updated separately eventually would.
+    """
+
+    KEEP = ("source", "camera", "fps", "frames", "decodes", "last_code",
+            "scan_hz", "decode_ms")
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.amr: Dict[str, Any] = {"online": False, "t": 0.0}
+        self._sent = 0.0
+
+    def heartbeat(self, info: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Record an AMR heartbeat. Returns an event only when it is worth
+        broadcasting: the AMR just came online, or AMR_EVENT_MIN_S passed."""
+        now = time.time()
+        with self.lock:
+            was = self.amr.get("online", False)
+            keep = {k: info[k] for k in self.KEEP if k in info}
+            self.amr = dict(keep, online=True, t=now)
+            if was and now - self._sent < AMR_EVENT_MIN_S:
+                return None
+            self._sent = now
+            return dict(self.amr)
+
+    def tick(self) -> Optional[Dict[str, Any]]:
+        """Called once a second. Emits one `amr` event when heartbeats stop."""
+        now = time.time()
+        with self.lock:
+            if self.amr.get("online") and now - self.amr.get("t", 0) > AMR_OFFLINE_S:
+                self.amr = dict(self.amr, online=False)
+                return dict(self.amr)
+        return None
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self.lock:
+            return dict(self.amr)
+
 
 class TwinState:
     """Everything that changes, under one lock, saved on every change.
@@ -114,9 +216,13 @@ class TwinState:
     rev N ignores any queued event at or below N, so subscribing before the
     snapshot is taken (which the handler does, to lose nothing) cannot apply
     an event twice.
+
+    `amr` is the shared AmrLink. A state built on its own (the tests do) gets
+    a private one, which behaves exactly as the single-twin server did.
     """
 
-    def __init__(self, layout: twin_layout.Layout, path: Optional[str]):
+    def __init__(self, layout: twin_layout.Layout, path: Optional[str],
+                 amr: Optional[AmrLink] = None):
         self.layout = layout
         self.path = path
         self.lock = threading.Lock()
@@ -124,11 +230,14 @@ class TwinState:
         self.items: Dict[str, Dict[str, Any]] = {}
         self.feed: Deque[Dict[str, Any]] = deque(maxlen=FEED_LEN)
         self.counts = {FILLED: 0, CONFIRMED: 0, RESCANNED: 0, UNKNOWN: 0}
-        self.amr: Dict[str, Any] = {"online": False, "t": 0.0}
-        self._amr_sent = 0.0
+        self.link = amr if amr is not None else AmrLink()
         if not self._load():
             self._reset_locked()
             self._save()
+
+    @property
+    def amr(self) -> Dict[str, Any]:
+        return self.link.snapshot()
 
     # -- persistence --------------------------------------------------------
 
@@ -223,29 +332,11 @@ class TwinState:
         return self.scan(self.layout.slots[sid].code, source="sim")
 
     def heartbeat(self, info: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """Record an AMR heartbeat. Returns an event only when it is worth
-        broadcasting: the AMR just came online, or AMR_EVENT_MIN_S passed."""
-        now = time.time()
-        with self.lock:
-            was = self.amr.get("online", False)
-            keep = {k: info[k] for k in ("source", "camera", "fps", "frames",
-                                         "decodes", "last_code", "scan_hz",
-                                         "decode_ms")
-                    if k in info}
-            self.amr = dict(keep, online=True, t=now)
-            if was and now - self._amr_sent < AMR_EVENT_MIN_S:
-                return None
-            self._amr_sent = now
-            return dict(self.amr)
+        """Kept for callers holding a bare TwinState: the shared link's."""
+        return self.link.heartbeat(info)
 
     def tick(self) -> Optional[Dict[str, Any]]:
-        """Called once a second. Emits one `amr` event when heartbeats stop."""
-        now = time.time()
-        with self.lock:
-            if self.amr.get("online") and now - self.amr.get("t", 0) > AMR_OFFLINE_S:
-                self.amr = dict(self.amr, online=False)
-                return dict(self.amr)
-        return None
+        return self.link.tick()
 
     def _snapshot_locked(self) -> Dict[str, Any]:
         n = len(self.layout.slots)
@@ -253,12 +344,252 @@ class TwinState:
         verified = sum(1 for v in self.items.values() if v.get("state") == VERIFIED)
         return {"rev": self.rev, "digest": self.layout.digest,
                 "items": self.items, "feed": list(self.feed),
-                "counts": dict(self.counts), "amr": dict(self.amr),
+                "counts": dict(self.counts), "amr": self.link.snapshot(),
                 "stats": {"slots": n, "filled": filled, "verified": verified}}
 
     def snapshot(self) -> Dict[str, Any]:
         with self.lock:
             return json.loads(json.dumps(self._snapshot_locked()))
+
+
+def parse_grade(grade: Any, defect: Any = None) -> Tuple[Optional[str], str]:
+    """A grade posted WITH a scan, checked. (None, "") when there is none.
+
+    Raises ValueError on anything but "pass" or "fail", so the handler can
+    answer 400 BEFORE any state changes. A scanner that sends a grade nobody
+    understands has a bug, and recording its read as a demo-graded inspection
+    would hide that bug behind a plausible result.
+    """
+    if grade is None:
+        return None, ""
+    if grade not in GRADES:
+        raise ValueError(f"grade must be 'pass' or 'fail', got {grade!r}")
+    if grade == PASS:
+        return PASS, ""
+    text = "" if defect is None else str(defect).strip()[:MAX_DEFECT_LEN]
+    return FAIL, text or DEFAULT_DEFECT
+
+
+def prefill_ages(layout: Any) -> List[float]:
+    """How long ago, in seconds, each prefilled weld was inspected in the
+    opening state, in round order. `layout` is a WeldLayout or a RoomLayout;
+    only its `raw` and `prefill` are read.
+
+    Seeded by `prefill.seed`, which neither weld_layout nor room_layout uses
+    (each prefill is simply the first part of the round), so a reset always
+    tells the same story. Sorted so the ages DECREASE along the round: the
+    round was walked in order, so its first stop was visited longest ago.
+    """
+    pf = layout.raw.get("prefill") or {}
+    rng = random.Random(int(pf.get("seed", 5)))
+    lo, hi = PREFILL_AGE_S
+    return sorted((rng.uniform(lo, hi) for _ in layout.prefill), reverse=True)
+
+
+def _weld_counts() -> Dict[str, int]:
+    return {PASS: 0, FAIL: 0, UNKNOWN: 0, REINSPECT: 0}
+
+
+class _RoundState:
+    """A ROUND of things, each visited once or more, the first part of it
+    already visited in the opening state. WeldState is the one subclass, and
+    it serves both the weld bay and the room.
+
+    The same shape and rules as TwinState: one lock, saved atomically on
+    every change, `rev` up by one per change, and a state saved against a
+    different layout is not loaded. The warehouse's TwinState is left as its
+    own class on purpose: its prefill is a seeded sample rather than the
+    start of a round, and its file handling differs in small ways (it does
+    not drop a non-dict item on load) that a shared base would change.
+
+    A subclass supplies `_ids` (the layout's id -> thing map), `_fresh_counts`,
+    `_reset_locked` and `_snapshot_locked`.
+    """
+
+    def __init__(self, layout: Any, path: Optional[str],
+                 amr: Optional[AmrLink] = None):
+        self.layout = layout
+        self.path = path
+        self.lock = threading.Lock()
+        self.rev = 0
+        self.items: Dict[str, Dict[str, Any]] = {}
+        self.feed: Deque[Dict[str, Any]] = deque(maxlen=FEED_LEN)
+        self.counts = self._fresh_counts()
+        self.link = amr if amr is not None else AmrLink()
+        if not self._load():
+            self._reset_locked()
+            self._save()
+
+    def _ids(self) -> Dict[str, Any]:
+        raise NotImplementedError
+
+    def _fresh_counts(self) -> Dict[str, int]:
+        raise NotImplementedError
+
+    def _reset_locked(self) -> None:
+        raise NotImplementedError
+
+    def _snapshot_locked(self) -> Dict[str, Any]:
+        raise NotImplementedError
+
+    # -- persistence --------------------------------------------------------
+
+    def _load(self) -> bool:
+        if not self.path or not os.path.exists(self.path):
+            return False
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            return False
+        # Ids and codes are numbered along the round, so a state saved
+        # against a different layout would mark the wrong things. Start fresh.
+        if d.get("digest") != self.layout.digest:
+            return False
+        known = self._ids()
+        self.items = {k: v for k, v in (d.get("items") or {}).items()
+                      if k in known and isinstance(v, dict)}
+        self.rev = int(d.get("rev", 0))
+        self.feed.extend(d.get("feed") or [])
+        self.counts.update(d.get("counts") or {})
+        return True
+
+    def _save(self) -> None:
+        if not self.path:
+            return
+        os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"digest": self.layout.digest, "rev": self.rev,
+                       "items": self.items, "feed": list(self.feed),
+                       "counts": self.counts}, f)
+        os.replace(tmp, self.path)
+
+    # -- changes -------------------------------------------------------------
+
+    def reset(self) -> Dict[str, Any]:
+        with self.lock:
+            self._reset_locked()
+            self._save()
+            return self._snapshot_locked()
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self.lock:
+            return json.loads(json.dumps(self._snapshot_locked()))
+
+
+class WeldState(_RoundState):
+    """Weld inspections, for the weld bay AND the room (the persistence and
+    rules are _RoundState's).
+
+    An item is one weld's LATEST inspection, plus when it was FIRST inspected
+    and how many times. A weld with no item is pending.
+
+    `layout` is a weld_layout.WeldLayout or a room_layout.RoomLayout: only
+    `welds`, `order`, `by_code`, `prefill`, `digest` and `raw` are read, and
+    each weld's `truth`, `defect`, `name`, `label()`, `zone`, `station` and
+    `type`. `twin` is the name every event carries ("weld" or "room"), so a
+    page can tell whose read it is. ONE class for both on purpose: the room's
+    contract is the weld bay's word for word, and a second copy of these rules
+    would be the first thing to drift.
+    """
+
+    def __init__(self, layout: Any, path: Optional[str],
+                 amr: Optional[AmrLink] = None, twin: str = "weld"):
+        # Set BEFORE the base class runs: it may reset, and a reset is fine,
+        # but anything it does must already know whose twin this is.
+        self.twin = twin
+        super().__init__(layout, path, amr)
+
+    def _ids(self) -> Dict[str, Any]:
+        return self.layout.welds
+
+    def _fresh_counts(self) -> Dict[str, int]:
+        return _weld_counts()
+
+    # -- changes -------------------------------------------------------------
+
+    def _reset_locked(self) -> None:
+        now = time.time()
+        self.items = {}
+        for wid, age in zip(self.layout.prefill, prefill_ages(self.layout)):
+            w = self.layout.welds[wid]
+            t = now - age
+            self.items[wid] = {"state": w.truth, "defect": w.defect, "t": t,
+                               "first": t, "source": PREVIOUS_SHIFT,
+                               "graded_by": "demo", "n": 1}
+        self.feed.clear()
+        self.counts = _weld_counts()
+        self.rev += 1
+
+    def scan(self, code: str, source: str = "amr", t: Optional[float] = None,
+             grade: Optional[str] = None, defect: Any = None) -> Dict[str, Any]:
+        """Apply one read and return the event to broadcast.
+
+        Graded from `grade` when the scanner judged the weld itself, else from
+        the demo condition. Raises ValueError on a bad grade, before anything
+        changes."""
+        grade, defect = parse_grade(grade, defect)
+        code = str(code).strip()[:MAX_CODE_LEN]
+        now = time.time() if t is None else float(t)
+        with self.lock:
+            return self._scan_locked(code, source, now, grade, defect)
+
+    def _scan_locked(self, code: str, source: str, now: float,
+                     grade: Optional[str], defect: str) -> Dict[str, Any]:
+        w = self.layout.by_code.get(code)
+        item: Optional[Dict[str, Any]] = None
+        prev: Optional[Dict[str, Any]] = None
+        if w is None:
+            result = UNKNOWN
+        else:
+            prev = self.items.get(w.id)
+            if grade is None:
+                result, text, by = w.truth, w.defect, "demo"
+            else:
+                result, text, by = grade, defect, "amr"
+            item = {"state": result, "defect": text if result == FAIL else "",
+                    "t": now, "first": prev.get("first", now) if prev else now,
+                    "source": source, "graded_by": by,
+                    "n": int(prev.get("n", 1)) + 1 if prev else 1}
+            self.items[w.id] = item
+        reinspect = prev is not None
+        self.counts[result] = self.counts.get(result, 0) + 1
+        if reinspect:
+            self.counts[REINSPECT] = self.counts.get(REINSPECT, 0) + 1
+        self.rev += 1
+        ev: Dict[str, Any] = {"rev": self.rev, "twin": self.twin, "result": result,
+                              "reinspect": reinspect, "code": code,
+                              "source": source, "t": now}
+        if w is not None and item is not None:
+            ev.update(weld=w.id, name=w.name, label=w.label(), zone=w.zone,
+                      station=w.station, type=w.type, grade=result,
+                      defect=item["defect"], graded_by=item["graded_by"],
+                      item=dict(item))
+        self.feed.appendleft(ev)
+        self._save()
+        return ev
+
+    def simulate(self, rng: random.Random) -> Dict[str, Any]:
+        """Inspect the NEXT pending weld in round order, so the demo button
+        walks the round the way an inspector would. Once every weld has been
+        looked at, re-inspect a random one."""
+        with self.lock:
+            wid = next((i for i in self.layout.order if i not in self.items), None)
+            if wid is None:
+                wid = rng.choice(self.layout.order)
+            return self._scan_locked(self.layout.welds[wid].code, "sim",
+                                     time.time(), None, "")
+
+    def _snapshot_locked(self) -> Dict[str, Any]:
+        states = [v.get("state") for v in self.items.values()]
+        return {"rev": self.rev, "digest": self.layout.digest,
+                "items": self.items, "feed": list(self.feed),
+                "counts": dict(self.counts), "amr": self.link.snapshot(),
+                "stats": {"welds": len(self.layout.welds),
+                          "inspected": len(self.items),
+                          "passed": states.count(PASS),
+                          "failed": states.count(FAIL)}}
 
 
 class Hub:
@@ -299,15 +630,83 @@ class Hub:
             return len(self.clients)
 
 
+def _beside(state_path: Optional[str], prefix: str) -> Optional[str]:
+    if not state_path:
+        return None
+    return os.path.join(os.path.dirname(state_path),
+                        prefix + os.path.basename(state_path))
+
+
+def derive_weld_state(state_path: Optional[str]) -> Optional[str]:
+    """The weld bay's state file, kept BESIDE the warehouse's: twin_data/
+    state.json gives twin_data/weld_state.json. None (in memory) stays None,
+    so a test that runs the warehouse without a file runs the weld bay
+    without one too."""
+    return _beside(state_path, "weld_")
+
+
+def derive_room_state(state_path: Optional[str]) -> Optional[str]:
+    """The room's state file, beside the warehouse's as the weld bay's is:
+    twin_data/state.json gives twin_data/room_state.json, and None stays
+    None."""
+    return _beside(state_path, "room_")
+
+
+def catalogue_clash(*layouts: Any) -> List[str]:
+    """Every code that is in more than one of the given catalogues (each a
+    layout with a `by_code` map). Should be none. Called with the warehouse
+    and the weld bay, as it always was, or with all three twins."""
+    seen: Dict[str, int] = {}
+    for lay in layouts:
+        for code in set(lay.by_code):
+            seen[code] = seen.get(code, 0) + 1
+    return sorted(c for c, n in seen.items() if n > 1)
+
+
 class TwinServer:
     def __init__(self, layout: twin_layout.Layout, state_path: Optional[str],
                  host: str = "0.0.0.0", port: int = DEFAULT_PORT,
                  token: str = "", web_dir: str = WEB_DIR, seed: int = 0,
-                 console: str = DEFAULT_CONSOLE):
+                 console: str = DEFAULT_CONSOLE, *,
+                 weld: Optional[weld_layout.WeldLayout] = None,
+                 weld_state_path: Optional[str] = "derive",
+                 room: Optional[room_layout.RoomLayout] = None,
+                 room_state_path: Optional[str] = "derive"):
+        if weld is None:
+            weld = weld_layout.load()
+        if room is None:
+            room = room_layout.load()
+        named = list(zip(TWINS, (layout, weld, room)))
+        clash = catalogue_clash(*(lay for _, lay in named))
+        if clash:
+            where = {c: [n for n, lay in named if c in lay.by_code] for c in clash[:3]}
+            eg = "; ".join(f"{c} in the {' and the '.join(ns)}" for c, ns in where.items())
+            raise CatalogueClash(
+                f"{len(clash)} code(s) are in more than one catalogue, e.g. {eg}; "
+                "/api/scan could not tell which twin they belong to. Change one "
+                "catalogue's prefix or start.")
         self.layout = layout
         self.layout_json = json.dumps(layout.to_json()).encode("utf-8")
-        self.state = TwinState(layout, state_path)
+        # ONE AMR, THREE TWINS: every state reads the same link, and each twin
+        # has its own Hub so a warehouse page never receives weld or room
+        # events.
+        self.amr = AmrLink()
+        self.state = TwinState(layout, state_path, amr=self.amr)
         self.hub = Hub()
+        if weld_state_path == "derive":
+            weld_state_path = derive_weld_state(state_path)
+        self.weld_layout = weld
+        self.weld_layout_json = json.dumps(weld.to_json()).encode("utf-8")
+        self.weld_state = WeldState(weld, weld_state_path, amr=self.amr)
+        self.weld_hub = Hub()
+        if room_state_path == "derive":
+            room_state_path = derive_room_state(state_path)
+        self.room_layout = room
+        self.room_layout_json = json.dumps(room.to_json()).encode("utf-8")
+        # The room speaks the weld bay's contract word for word, so
+        # it is the weld bay's state class under its own name and file.
+        self.room_state = WeldState(room, room_state_path, amr=self.amr, twin="room")
+        self.room_hub = Hub()
         self.host, self.port = host, int(port)
         self.token = token
         self.web_dir = os.path.realpath(web_dir)
@@ -335,10 +734,91 @@ class TwinServer:
         self.hub.publish("snapshot", self._stamp(snap))
         return snap
 
+    def do_weld_scan(self, code: str, source: str = "amr",
+                     grade: Optional[str] = None, defect: Any = None) -> Dict[str, Any]:
+        ev = self.weld_state.scan(code, source, grade=grade, defect=defect)
+        self.weld_hub.publish("scan", self._stamp(ev))
+        return ev
+
+    def do_weld_simulate(self) -> Dict[str, Any]:
+        ev = self.weld_state.simulate(self.rng)
+        self.weld_hub.publish("scan", self._stamp(ev))
+        return ev
+
+    def do_weld_reset(self) -> Dict[str, Any]:
+        snap = self.weld_state.reset()
+        self.weld_hub.publish("snapshot", self._stamp(snap))
+        return snap
+
+    # The room's actions return the event AS PUBLISHED, server_now included,
+    # because the room's contract makes the POST reply that same event plus
+    # "ok": a page that applies its own simulate reply and the copy that
+    # arrives on the stream sees one message, not two that differ.
+
+    def do_room_scan(self, code: str, source: str = "amr",
+                     grade: Optional[str] = None, defect: Any = None) -> Dict[str, Any]:
+        ev = self._stamp(self.room_state.scan(code, source, grade=grade, defect=defect))
+        self.room_hub.publish("scan", ev)
+        return ev
+
+    def do_room_simulate(self) -> Dict[str, Any]:
+        ev = self._stamp(self.room_state.simulate(self.rng))
+        self.room_hub.publish("scan", ev)
+        return ev
+
+    def do_room_reset(self) -> Dict[str, Any]:
+        snap = self.room_state.reset()
+        self.room_hub.publish("snapshot", self._stamp(snap))
+        return snap
+
+    def route(self, code: str) -> Optional[str]:
+        """Which twin a code belongs to, by catalogue, or None for none of
+        them. The order cannot matter: a code in two catalogues refuses to
+        start (CatalogueClash)."""
+        c = str(code).strip()[:MAX_CODE_LEN]
+        if c in self.layout.by_code:
+            return "warehouse"
+        if c in self.weld_layout.by_code:
+            return "weld"
+        if c in self.room_layout.by_code:
+            return "room"
+        return None
+
+    def do_routed_scan(self, code: str, source: str = "amr",
+                       twin: Optional[str] = None, grade: Optional[str] = None,
+                       defect: Any = None) -> Dict[str, Any]:
+        """What POST /api/scan does, and the reply it sends.
+
+        A code in no catalogue is recorded as unknown in EVERY twin. The
+        robot cannot say which site it is in, so a manager watching any page
+        must see that something was read and not understood; dropping it
+        from one of them is CLAUDE.md 26.1's silence that looks like working.
+        """
+        where = twin or self.route(code)
+        if where == "warehouse":
+            ev = self.do_scan(code, source)
+            return {"ok": ev["result"] != UNKNOWN, **ev, "twin": "warehouse"}
+        if where == "weld":
+            ev = self.do_weld_scan(code, source, grade, defect)
+            return {"ok": ev["result"] != UNKNOWN, **ev}
+        if where == "room":
+            ev = self.do_room_scan(code, source, grade, defect)
+            return {"ok": ev["result"] != UNKNOWN, **ev}
+        ev = self.do_scan(code, source)
+        self.do_weld_scan(code, source)
+        self.do_room_scan(code, source)
+        return {"ok": False, "result": UNKNOWN, "code": ev["code"],
+                "twins": list(TWINS)}
+
     def do_heartbeat(self, info: Dict[str, Any]) -> None:
-        ev = self.state.heartbeat(info)
+        ev = self.amr.heartbeat(info)
         if ev is not None:
-            self.hub.publish("amr", self._stamp(ev))
+            self._publish_amr(ev)
+
+    def _publish_amr(self, ev: Dict[str, Any]) -> None:
+        stamped = self._stamp(ev)
+        for hub in (self.hub, self.weld_hub, self.room_hub):
+            hub.publish("amr", stamped)
 
     @staticmethod
     def _stamp(d: Dict[str, Any]) -> Dict[str, Any]:
@@ -365,9 +845,9 @@ class TwinServer:
 
     def _ticker(self) -> None:
         while not self.stopping.wait(1.0):
-            ev = self.state.tick()
+            ev = self.amr.tick()
             if ev is not None:
-                self.hub.publish("amr", self._stamp(ev))
+                self._publish_amr(ev)
 
     def _watch_console(self) -> None:
         """Ask the robot console how the AMR is, for the doors page.
@@ -388,11 +868,12 @@ class TwinServer:
         except ValueError:
             port = None
         return {"console_port": port or 8080, "twin_port": self.port,
-                "console": dict(self.console_status)}
+                "console": dict(self.console_status), "twins": list(TWINS)}
 
     def stop(self) -> None:
         self.stopping.set()
-        self.hub.publish("_drop", {})
+        for hub in (self.hub, self.weld_hub, self.room_hub):
+            hub.publish("_drop", {})
         if self.httpd is not None:
             self.httpd.shutdown()
             self.httpd.server_close()
@@ -458,15 +939,31 @@ class _Handler(BaseHTTPRequestHandler):
             snap["viewers"] = len(self.twin.hub)
             return self._json(200, TwinServer._stamp(snap))
         if path == "/api/events":
-            return self._events()
+            return self._events(self.twin.hub, self.twin.state)
+        if path == "/api/weld/layout":
+            return self._bytes(200, self.twin.weld_layout_json, "application/json")
+        if path == "/api/weld/state":
+            snap = self.twin.weld_state.snapshot()
+            snap["viewers"] = len(self.twin.weld_hub)
+            return self._json(200, TwinServer._stamp(snap))
+        if path == "/api/weld/events":
+            return self._events(self.twin.weld_hub, self.twin.weld_state)
+        if path == "/api/room/layout":
+            return self._bytes(200, self.twin.room_layout_json, "application/json")
+        if path == "/api/room/state":
+            snap = self.twin.room_state.snapshot()
+            snap["viewers"] = len(self.twin.room_hub)
+            return self._json(200, TwinServer._stamp(snap))
+        if path == "/api/room/events":
+            return self._events(self.twin.room_hub, self.twin.room_state)
         if path == "/labels":
             return self._labels(parse_qs(u.query))
         if path in ("", "/", "/index.html"):
             return self._static("home/index.html")
-        if path == "/twin":
-            # Relative asset paths in the twin page need the trailing slash.
+        if path in ("/twin", "/weld", "/room"):
+            # Relative asset paths in a twin page need the trailing slash.
             self.send_response(301)
-            self.send_header("Location", "/twin/" + (("?" + u.query) if u.query else ""))
+            self.send_header("Location", path + "/" + (("?" + u.query) if u.query else ""))
             self.send_header("Content-Length", "0")
             self.end_headers()
             return None
@@ -490,6 +987,23 @@ class _Handler(BaseHTTPRequestHandler):
             limit = int(q.get("limit") or 0)
         except ValueError:
             limit = 0
+        if q.get("twin") == "weld":
+            # `pending` is pending in the OPENING state, as `empty` is for the
+            # warehouse: a sheet printed before the demo is the same sheet
+            # whatever has been scanned since.
+            welds = twin_qr_sheet.pick_welds(
+                self.twin.weld_layout, station=q.get("station", ""),
+                pending=q.get("pending", "") not in ("", "0"), limit=limit)
+            body = twin_qr_sheet.render_weld_html(self.twin.weld_layout, welds)
+            return self._bytes(200, body.encode("utf-8"), CONTENT_TYPES[".html"])
+        if q.get("twin") == "room":
+            # The room's welds are picked by the weld bay's rule: `pending` is
+            # pending in the OPENING state, for the same reason.
+            welds = twin_qr_sheet.pick_welds(
+                self.twin.room_layout, pending=q.get("pending", "") not in ("", "0"),
+                limit=limit)
+            body = twin_qr_sheet.render_room_html(self.twin.room_layout, welds)
+            return self._bytes(200, body.encode("utf-8"), CONTENT_TYPES[".html"])
         slots = twin_qr_sheet.pick(self.twin.layout, rack=q.get("rack", ""),
                                    empty=q.get("empty", "") not in ("", "0"),
                                    limit=limit)
@@ -506,8 +1020,7 @@ class _Handler(BaseHTTPRequestHandler):
             body = f.read()
         return self._bytes(200, body, CONTENT_TYPES.get(ext, "application/octet-stream"))
 
-    def _events(self):
-        hub, state = self.twin.hub, self.twin.state
+    def _events(self, hub: Hub, state: Any):
         # SUBSCRIBE FIRST, then snapshot. Anything that lands in between is
         # queued AND in the snapshot; the page drops it by `rev`.
         q = hub.subscribe()
@@ -531,6 +1044,12 @@ class _Handler(BaseHTTPRequestHandler):
             pass
         finally:
             hub.unsubscribe(q)
+            # The "keep-alive" header above makes BaseHTTPRequestHandler wait
+            # for a SECOND request on this socket once the stream ends. A
+            # stream has no length, so the socket can never carry one; the
+            # wait only ever ended in a ConnectionResetError traceback on
+            # the console when the browser went away.
+            self.close_connection = True
 
     def _sse(self, kind: str, data: Dict[str, Any]) -> None:
         payload = f"event: {kind}\ndata: {json.dumps(data)}\n\n".encode("utf-8")
@@ -555,12 +1074,29 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json(400, {"ok": False, "error": f"bad JSON: {e}"})
 
         tw = self.twin
-        if u.path == "/api/scan":
+        if u.path in ("/api/scan", "/api/weld/scan", "/api/room/scan"):
             code = body.get("code")
             if not isinstance(code, str) or not code.strip():
                 return self._json(400, {"ok": False, "error": "need a non-empty 'code'"})
-            ev = tw.do_scan(code, str(body.get("source", "amr"))[:32])
-            return self._json(200, {"ok": ev["result"] != UNKNOWN, **ev})
+            # Checked before anything is routed, so a bad request changes no
+            # twin. A warehouse read has no grade, but a scanner that sends
+            # one nobody understands has a bug wherever the code lands.
+            try:
+                grade, defect = parse_grade(body.get("grade"), body.get("defect"))
+            except ValueError as e:
+                return self._json(400, {"ok": False, "error": str(e)})
+            source = str(body.get("source", "amr"))[:32]
+            if u.path == "/api/weld/scan":
+                ev = tw.do_weld_scan(code, source, grade, defect)
+                return self._json(200, {"ok": ev["result"] != UNKNOWN, **ev})
+            if u.path == "/api/room/scan":
+                ev = tw.do_room_scan(code, source, grade, defect)
+                return self._json(200, {"ok": ev["result"] != UNKNOWN, **ev})
+            twin = body.get("twin")
+            if twin is not None and twin not in TWINS:
+                return self._json(400, {"ok": False,
+                                        "error": f"'twin' must be one of {list(TWINS)}"})
+            return self._json(200, tw.do_routed_scan(code, source, twin, grade, defect))
         if u.path == "/api/heartbeat":
             tw.do_heartbeat(body)
             return self._json(200, {"ok": True})
@@ -568,6 +1104,16 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, **tw.do_simulate()})
         if u.path == "/api/reset":
             snap = tw.do_reset()
+            return self._json(200, {"ok": True, "rev": snap["rev"]})
+        if u.path == "/api/weld/simulate":
+            return self._json(200, {"ok": True, **tw.do_weld_simulate()})
+        if u.path == "/api/weld/reset":
+            snap = tw.do_weld_reset()
+            return self._json(200, {"ok": True, "rev": snap["rev"]})
+        if u.path == "/api/room/simulate":
+            return self._json(200, {"ok": True, **tw.do_room_simulate()})
+        if u.path == "/api/room/reset":
+            snap = tw.do_room_reset()
             return self._json(200, {"ok": True, "rev": snap["rev"]})
         return self._json(404, {"ok": False, "error": "unknown endpoint"})
 
@@ -594,7 +1140,8 @@ class _Handler(BaseHTTPRequestHandler):
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="serve the warehouse digital twin and fill it from QR scans")
+        description="serve the warehouse, weld bay and room weld-inspection "
+                    "digital twins and fill them from QR scans")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--layout", default=twin_layout.DEFAULT_LAYOUT,
@@ -602,8 +1149,21 @@ def main() -> int:
     ap.add_argument("--state", default=DEFAULT_STATE,
                     help="where the shelf contents are saved between runs "
                          "(default twin_data/state.json)")
+    ap.add_argument("--weld-layout", default=weld_layout.DEFAULT_LAYOUT,
+                    help="the weld bay JSON (default web/weld/demo_weld.json)")
+    ap.add_argument("--weld-state", default=None,
+                    help="where the weld inspections are saved between runs "
+                         "(default: beside --state, named weld_<that name>, "
+                         "i.e. twin_data/weld_state.json)")
+    ap.add_argument("--room-layout", default=room_layout.DEFAULT_LAYOUT,
+                    help="the room JSON (default web/room/demo_room.json)")
+    ap.add_argument("--room-state", default=None,
+                    help="where the room's weld inspections are saved between runs "
+                         "(default: beside --state, named room_<that name>, "
+                         "i.e. twin_data/room_state.json)")
     ap.add_argument("--reset", action="store_true",
-                    help="start from the opening stock, discarding saved scans")
+                    help="start ALL THREE twins from their opening state, "
+                         "discarding saved scans and inspections")
     ap.add_argument("--console", default=DEFAULT_CONSOLE,
                     help="the AMR console (control_node_v3 or sim_server), as "
                          "this machine reaches it. The doors page shows whether "
@@ -615,21 +1175,40 @@ def main() -> int:
     a = ap.parse_args()
 
     layout = twin_layout.load(a.layout)
+    weld = weld_layout.load(a.weld_layout)
+    room = room_layout.load(a.room_layout)
     tw = TwinServer(layout, a.state, host=a.host, port=a.port, token=a.token,
-                    console=a.console)
+                    console=a.console, weld=weld,
+                    weld_state_path=a.weld_state or "derive",
+                    room=room, room_state_path=a.room_state or "derive")
     if a.reset:
         tw.state.reset()
+        tw.weld_state.reset()
+        tw.room_state.reset()
     tw.start()
     snap = tw.state.snapshot()["stats"]
-    print(f"\n  MEGATRON DOORS and DIGITAL TWIN   {layout.raw.get('name', '')}: {len(layout.racks)} racks, "
+    ws = tw.weld_state.snapshot()["stats"]
+    rs = tw.room_state.snapshot()["stats"]
+    print("\n  MEGATRON DOORS and DIGITAL TWINS (three twins)")
+    print(f"    warehouse  /twin/   {layout.raw.get('name', '')}: {len(layout.racks)} racks, "
           f"{snap['slots']} slots, {snap['filled']} on shelves, "
           f"{snap['verified']} verified by the AMR")
+    print(f"    weld bay   /weld/   {weld.raw.get('name', '')}: {len(weld.stations)} "
+          f"workpieces, {ws['welds']} welds, {ws['inspected']} inspected, "
+          f"{ws['failed']} with a defect")
+    print(f"    room       /room/   {room.raw.get('name', '')}: {len(room.zones)} "
+          f"zones, {rs['welds']} coupon welds, {rs['inspected']} inspected, "
+          f"{rs['failed']} with a defect")
+    print("    saved to   " + "  and  ".join(
+        s.path or "(memory only)" for s in (tw.state, tw.weld_state, tw.room_state)) + "\n")
     for url, label in tw.urls():
         print(f"    {url:32s} {label}")
     print(f"\n  scans come in on POST /api/scan. From the robot:"
           f"\n    ./run_tank.sh --camera local --twin http://localhost:{tw.port}"
           f"\n  or with no robot at all:"
-          f"\n    /mnt/ssd/tank_venv/bin/python twin_scan.py --source fake\n")
+          f"\n    /mnt/ssd/tank_venv/bin/python twin_scan.py --source fake"
+          f"\n    /mnt/ssd/tank_venv/bin/python twin_scan.py --source fake --twin weld"
+          f"\n    /mnt/ssd/tank_venv/bin/python twin_scan.py --source fake --twin room\n")
     try:
         while True:
             time.sleep(3600)

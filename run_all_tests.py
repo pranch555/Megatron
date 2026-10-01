@@ -106,6 +106,13 @@ TESTS = [
     ("test_twin.py",
      "the warehouse digital twin: one code one slot, the live event stream, "
      "the QR reader on the camera thread, and --twin in the node", []),
+    ("test_weld.py",
+     "the weld inspection twin: one code one weld, /api/scan routed by "
+     "catalogue, one AMR shown in both twins, and the page logic", []),
+    ("test_room.py",
+     "the room twin's four weld inspection zones: one code one weld, /api/scan "
+     "routed across three twins, every scan point reachable, and the page logic",
+     []),
     ("test_camera_planner.py",
      "camera evidence into the PLANNER's map: a PHANTOM gap opens and a "
      "REAL wall does not", []),

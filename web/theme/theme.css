@@ -1,7 +1,7 @@
-/* theme.css - the one look shared by the doors, the AMR map and the warehouse
- * twin. Picked by Pranav on 2026-09-29: "Clean suite" by day (bright ground,
+/* theme.css - the one look shared by the doors, the AMR map and the digital
+ * twins. Picked by Pranav on 2026-09-29: "Clean suite" by day (bright ground,
  * white panes, a graphite bar, one green accent) and the "Night shift" colours
- * AND fonts by night (dark navy, amber for the AMR, teal for the warehouse).
+ * AND fonts by night (dark navy, amber for the AMR, teal for the twins).
  *
  * WHY ONE FILE. Three pages served by two servers used to carry three palettes
  * (the console's dark glass, the twin's white and green, nothing for a front
@@ -21,7 +21,18 @@
  * THE MAP'S COLOURS LIVE HERE TOO, as --map-*. app.js reads them at start and
  * again on every mode change (loadPalette), and falls back to the colours it
  * drew before themes existed, so a page without this file draws as it did.
- * Triplets ("r,g,b") are for colours drawn at several opacities. */
+ * Triplets ("r,g,b") are for colours drawn at several opacities.
+ *
+ * THE TWIN CHOOSER (.mg-pick, .mg-menu). There are several twins (warehouse,
+ * weld, room; theme.js holds the list) and the switch shows only ONE of them:
+ * AMR map | the chosen twin. A chevron beside the twin tab opens a small menu
+ * with one row per twin that picks which twin that tab is (theme.js injects
+ * both and remembers the choice). When the twin is the page on screen, the
+ * thumb covers the tab AND the chevron, with a faint divider between them, so
+ * it reads as one split button; when the map is on screen the chevron is just
+ * a dim arrow after the label. Nothing here depends on how many twins there
+ * are, and everything is drawn from the tokens above, so day and night need no
+ * rules of their own. */
 
 @font-face { font-family: "Figtree"; font-style: normal; font-weight: 300 900; font-display: swap; src: url(fonts/figtree-latin.woff2) format("woff2"); }
 @font-face { font-family: "Spline Sans Mono"; font-style: normal; font-weight: 300 700; font-display: swap; src: url(fonts/spline-sans-mono-latin.woff2) format("woff2"); }
@@ -239,8 +250,9 @@
   --map-radar-low-rgb: 255, 196, 120;
   --map-radar-edge: #ffffff;
 }
-/* In the warehouse, night's accent is teal: amber means the AMR, teal means
- * the warehouse, on every page. */
+/* In a twin, night's accent is teal: amber means the AMR, teal means a twin,
+ * on every page. Every twin page (warehouse, weld, room) marks its body
+ * .page-twin to get it. */
 :root[data-mode="night"] body.page-twin {
   --accent: #3fd0c9; --accent-hi: #5fdcd6; --accent-wash: rgba(63, 208, 201, .14);
   --accent-glow: rgba(63, 208, 201, .22); --accent-line: rgba(63, 208, 201, .5); --bar-sel: #3fd0c9; --pane-on: rgba(63, 208, 201, .14);
@@ -265,6 +277,58 @@
 .mg-night:hover { background: var(--bar-hi); }
 .mg-night svg { width: 18px; height: 18px; }
 .mg-night.labelled { width: auto; gap: 8px; display: flex; align-items: center; padding: 0 14px; font: 600 13px var(--sans); }
+.mg-switch a:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+/* The twin chooser: a chevron after the twin tab, and the menu it opens. The
+ * label gives up some of its right padding so the label and the chevron sit
+ * together as one control. */
+.mg-switch a.mg-has-pick { padding-right: 9px; }
+.mg-pick { position: relative; z-index: 1; display: grid; place-items: center; width: 30px; height: 34px; margin: 0; padding: 0 3px 0 0;
+  border: 0; border-radius: 0 var(--r-sm) var(--r-sm) 0; background: none; color: var(--bar-dim); cursor: pointer; flex: none;
+  transition: color .25s; -webkit-tap-highlight-color: transparent; }
+.mg-pick svg { position: relative; width: 12px; height: 12px; transition: transform .2s; }
+.mg-pick::after { content: ""; position: absolute; top: 5px; bottom: 5px; left: 3px; right: 4px; border-radius: 7px;
+  background: currentColor; opacity: 0; transition: opacity .15s; }
+.mg-pick:hover { color: var(--bar-ink); }
+.mg-pick:hover::after, .mg-pick[aria-expanded="true"]::after,
+.mg-switch a.mg-has-pick[aria-current="page"]:hover + .mg-pick::after { opacity: .1; }
+.mg-pick[aria-expanded="true"] svg { transform: rotate(180deg); }
+.mg-pick:focus { outline: none; }
+.mg-pick:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* On the chosen twin's own page the chevron is part of the selected pill. */
+.mg-switch a[aria-current="page"] + .mg-pick { color: var(--bar-sel); }
+.mg-switch a[aria-current="page"] + .mg-pick::before { content: ""; position: absolute; left: 0; top: 10px; bottom: 10px; width: 1px;
+  background: currentColor; opacity: .2; }
+
+/* Fixed and appended to <body> by theme.js, so no page panel can clip it.
+ * Above every page's own layers, below the shutter (9000). 368 px wide, or
+ * the screen less 16 px a side on a phone, where a long description wraps to
+ * a second line. theme.js caps the height to the room below the bar; if the
+ * rows do not fit there they scroll inside the menu. */
+.mg-menu { position: fixed; z-index: 8000; box-sizing: border-box; width: 368px; max-width: calc(100vw - 32px); padding: 6px;
+  overflow-y: auto; overscroll-behavior: contain;
+  background: var(--pane); color: var(--ink); border: 1px solid var(--stroke); border-radius: var(--r); box-shadow: var(--lift);
+  font: 14px/1.35 var(--sans); text-align: left; transform-origin: 24px 0; animation: mg-menu-in .16s cubic-bezier(.2, .8, .3, 1); }
+.mg-menu[hidden] { display: none; }
+@keyframes mg-menu-in { from { opacity: 0; transform: translateY(-4px) scale(.98); } }
+.mg-menu-head { padding: 7px 10px 5px; color: var(--ink-faint); font: 700 11px var(--sans); letter-spacing: .08em; text-transform: uppercase; }
+.mg-menu-item { display: flex; align-items: center; gap: 12px; width: 100%; box-sizing: border-box; margin: 0; padding: 9px 10px;
+  border: 0; border-radius: var(--r-sm); background: none; color: var(--ink); font: inherit; text-align: left; cursor: pointer;
+  -webkit-tap-highlight-color: transparent; }
+.mg-menu-item + .mg-menu-item { margin-top: 2px; }
+.mg-menu-item:hover { background: var(--pane-hi); }
+.mg-menu-item:focus { outline: none; }
+.mg-menu-item:focus-visible { background: var(--pane-hi); outline: 2px solid var(--accent); outline-offset: -2px; }
+.mg-menu-icon { display: grid; place-items: center; width: 38px; height: 38px; flex: none; box-sizing: border-box;
+  border: 1px solid var(--stroke); border-radius: var(--r-sm); background: var(--pane-hi); color: var(--ink-dim); }
+.mg-menu-icon svg { width: 20px; height: 20px; }
+.mg-menu-item[aria-checked="true"] .mg-menu-icon { border-color: var(--accent-line); background: var(--accent-wash); color: var(--accent-hi); }
+.mg-menu-text { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
+.mg-menu-title { color: var(--ink); font-weight: 700; font-size: 14px; }
+.mg-menu-desc { color: var(--ink-faint); font-size: 12.5px; text-wrap: balance; }
+.mg-menu-check { display: grid; place-items: center; width: 18px; height: 18px; flex: none; color: var(--accent); visibility: hidden; }
+.mg-menu-check svg { width: 16px; height: 16px; }
+.mg-menu-item[aria-checked="true"] .mg-menu-check { visibility: visible; }
 
 /* The roller shutter that closes over a page before it is left and rises off
  * the next one. Drawn by theme.js; nothing else touches it. */
@@ -275,4 +339,7 @@
 .mg-shutter.closed { transform: none; }
 .mg-shutter.closing { transition: transform .36s cubic-bezier(.5, 0, .75, 1); transform: none; }
 .mg-shutter.opening { transition: transform .62s cubic-bezier(.3, 0, .2, 1); transform: translateY(-101%); }
-@media (prefers-reduced-motion: reduce) { .mg-shutter { display: none; } .mg-switch .mg-thumb { transition: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .mg-shutter { display: none; } .mg-switch .mg-thumb { transition: none; }
+  .mg-menu { animation: none; } .mg-pick svg { transition: none; }
+}

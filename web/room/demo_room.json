@@ -1,0 +1,729 @@
+{
+  "name": "Robotics lab",
+  "site": "Lab room 1",
+  "kind": "room",
+  "floor": {
+    "w": 5.2,
+    "d": 5.2
+  },
+  "walls": {
+    "height": 2.75,
+    "thickness": 0.14,
+    "style": "office"
+  },
+  "ui": {
+    "scale": 0.3,
+    "amr_scale": 0.36,
+    "cell": 0.08,
+    "inflate": 0.16,
+    "speed": 0.3,
+    "ao_radius": 0.22,
+    "sun_h": 7.0,
+    "fly_zoom": 2.4,
+    "zone_style": "tape",
+    "zone_label_h": 0.13,
+    "iso": [
+      1,
+      2.0,
+      1.22
+    ]
+  },
+  "doors": [
+    {
+      "wall": "east",
+      "from": 3.98,
+      "to": 4.9,
+      "height": 2.13,
+      "hatch": false,
+      "hinge": "+z",
+      "label": ""
+    }
+  ],
+  "zones": [
+    {
+      "id": "1",
+      "label": "ZONE 1",
+      "title": "Butt joints",
+      "color": "#8fc3ea",
+      "x0": 1.5,
+      "z0": 1.95,
+      "x1": 2.75,
+      "z1": 2.55,
+      "label_at": [
+        2.125,
+        2.05
+      ]
+    },
+    {
+      "id": "2",
+      "label": "ZONE 2",
+      "title": "Fillet joints",
+      "color": "#bcaeea",
+      "x0": 3.25,
+      "z0": 1.45,
+      "x1": 4.45,
+      "z1": 2.55,
+      "label_at": [
+        3.85,
+        2.42
+      ]
+    },
+    {
+      "id": "3",
+      "label": "ZONE 3",
+      "title": "Lap joints",
+      "color": "#ecca8c",
+      "x0": 3.25,
+      "z0": 3.05,
+      "x1": 4.45,
+      "z1": 3.62,
+      "label_at": [
+        3.85,
+        3.52
+      ]
+    },
+    {
+      "id": "4",
+      "label": "ZONE 4",
+      "title": "Pipe joints",
+      "color": "#c9c3a8",
+      "x0": 1.5,
+      "z0": 3.05,
+      "x1": 2.75,
+      "z1": 3.65,
+      "label_at": [
+        2.125,
+        3.14
+      ]
+    }
+  ],
+  "signs": [],
+  "furniture": [
+    {
+      "id": "desk-A1",
+      "type": "desk",
+      "style": "wood",
+      "box": [
+        0.0,
+        0.3,
+        0.72,
+        1.9
+      ],
+      "face": "+x",
+      "top": 0.74,
+      "monitors": [
+        {
+          "at": 0.62,
+          "w": 0.58,
+          "h": 0.35,
+          "screen": "blue",
+          "mount": "arm"
+        },
+        {
+          "at": 1.21,
+          "w": 0.58,
+          "h": 0.35,
+          "screen": "off",
+          "mount": "arm"
+        }
+      ],
+      "items": [
+        {
+          "type": "keyboard",
+          "at": 1.42
+        },
+        {
+          "type": "mousepad",
+          "at": 0.9
+        },
+        {
+          "type": "spray",
+          "at": 0.22
+        }
+      ]
+    },
+    {
+      "id": "desk-A2",
+      "type": "desk",
+      "style": "white",
+      "box": [
+        0.0,
+        2.1,
+        0.66,
+        3.3
+      ],
+      "face": "+x",
+      "top": 0.75,
+      "monitors": [
+        {
+          "at": 0.62,
+          "w": 0.6,
+          "h": 0.36,
+          "screen": "off",
+          "mount": "stand"
+        }
+      ],
+      "items": [
+        {
+          "type": "router",
+          "at": 1.02
+        },
+        {
+          "type": "keyboard",
+          "at": 0.62
+        },
+        {
+          "type": "box",
+          "at": 0.16
+        },
+        {
+          "type": "case",
+          "at": 1.0
+        }
+      ]
+    },
+    {
+      "id": "desk-D1",
+      "type": "desk",
+      "style": "wood",
+      "box": [
+        0.0,
+        4.48,
+        1.55,
+        5.2
+      ],
+      "face": "-z",
+      "top": 0.74,
+      "monitors": [
+        {
+          "at": 0.28,
+          "w": 0.48,
+          "h": 0.3,
+          "screen": "off",
+          "mount": "stand"
+        },
+        {
+          "at": 0.8,
+          "w": 0.48,
+          "h": 0.3,
+          "screen": "terminal",
+          "mount": "arm"
+        },
+        {
+          "at": 1.29,
+          "w": 0.48,
+          "h": 0.3,
+          "screen": "scene",
+          "mount": "arm"
+        }
+      ],
+      "items": [
+        {
+          "type": "keyboard",
+          "at": 1.0
+        },
+        {
+          "type": "mousepad",
+          "at": 0.95
+        },
+        {
+          "type": "notebook",
+          "at": 0.3
+        }
+      ]
+    },
+    {
+      "id": "cabinet-D",
+      "type": "cabinet",
+      "box": [
+        1.62,
+        4.7,
+        2.5,
+        5.2
+      ],
+      "face": "-z",
+      "height": 1.32,
+      "top": [
+        "case",
+        "bag",
+        "pens",
+        "box"
+      ]
+    },
+    {
+      "id": "desk-D2",
+      "type": "desk",
+      "style": "wood",
+      "box": [
+        2.58,
+        4.48,
+        4.0,
+        5.2
+      ],
+      "face": "-z",
+      "top": 0.74,
+      "monitors": [
+        {
+          "at": 0.3,
+          "w": 0.46,
+          "h": 0.3,
+          "screen": "off",
+          "mount": "stand"
+        },
+        {
+          "at": 0.78,
+          "w": 0.46,
+          "h": 0.3,
+          "screen": "off",
+          "mount": "arm"
+        },
+        {
+          "at": 1.22,
+          "w": 0.46,
+          "h": 0.3,
+          "screen": "off",
+          "mount": "arm"
+        }
+      ],
+      "items": [
+        {
+          "type": "mousepad",
+          "at": 0.8
+        },
+        {
+          "type": "bottle",
+          "at": 1.05
+        },
+        {
+          "type": "headphones",
+          "at": 0.62
+        }
+      ]
+    },
+    {
+      "id": "cabinet-B",
+      "type": "cabinet",
+      "box": [
+        4.22,
+        0.0,
+        5.1,
+        0.5
+      ],
+      "face": "+z",
+      "height": 1.32,
+      "top": [
+        "monitor",
+        "pc"
+      ]
+    },
+    {
+      "id": "robot-cell",
+      "type": "robot",
+      "box": [
+        2.55,
+        0.0,
+        4.05,
+        0.9
+      ],
+      "top": 0.84,
+      "arm": [
+        2.98,
+        0.4
+      ],
+      "pendant": [
+        3.72,
+        0.62
+      ],
+      "sheet": [
+        3.38,
+        0.66
+      ]
+    },
+    {
+      "id": "chair-A1",
+      "type": "chair",
+      "seat": "black",
+      "at": [
+        1.02,
+        1.15
+      ],
+      "face": "-x",
+      "box": [
+        0.74,
+        0.87,
+        1.3,
+        1.43
+      ]
+    },
+    {
+      "id": "chair-A2",
+      "type": "chair",
+      "seat": "black",
+      "at": [
+        1.02,
+        2.72
+      ],
+      "face": "-x",
+      "box": [
+        0.74,
+        2.44,
+        1.3,
+        3.0
+      ]
+    },
+    {
+      "id": "chair-D1",
+      "type": "chair",
+      "seat": "grey",
+      "at": [
+        0.8,
+        3.98
+      ],
+      "face": "+z",
+      "box": [
+        0.52,
+        3.7,
+        1.08,
+        4.26
+      ]
+    },
+    {
+      "id": "chair-D2",
+      "type": "chair",
+      "seat": "grey",
+      "at": [
+        3.5,
+        4.0
+      ],
+      "face": "+z",
+      "box": [
+        3.22,
+        3.72,
+        3.78,
+        4.28
+      ]
+    }
+  ],
+  "wall_items": [
+    {
+      "type": "pinboard",
+      "wall": "west",
+      "from": 0.4,
+      "to": 1.35,
+      "y": [
+        1.05,
+        2.15
+      ]
+    },
+    {
+      "type": "whiteboard",
+      "wall": "west",
+      "from": 1.45,
+      "to": 3.85,
+      "y": [
+        0.92,
+        2.12
+      ]
+    },
+    {
+      "type": "pinboard",
+      "wall": "west",
+      "from": 3.95,
+      "to": 4.85,
+      "y": [
+        1.05,
+        2.15
+      ],
+      "calendar": true
+    },
+    {
+      "type": "tv",
+      "wall": "north",
+      "from": 0.8,
+      "to": 2.25,
+      "y": [
+        1.55,
+        2.38
+      ]
+    },
+    {
+      "type": "tv",
+      "wall": "north",
+      "from": 2.45,
+      "to": 3.95,
+      "y": [
+        1.55,
+        2.4
+      ]
+    },
+    {
+      "type": "thermostat",
+      "wall": "north",
+      "from": 3.7,
+      "to": 3.84,
+      "y": [
+        1.3,
+        1.4
+      ]
+    },
+    {
+      "type": "glassboard",
+      "wall": "east",
+      "from": 1.15,
+      "to": 3.05,
+      "y": [
+        0.9,
+        2.05
+      ]
+    },
+    {
+      "type": "switch",
+      "wall": "east",
+      "from": 3.3,
+      "to": 3.38,
+      "y": [
+        1.15,
+        1.27
+      ]
+    },
+    {
+      "type": "outlet",
+      "wall": "east",
+      "from": 3.28,
+      "to": 3.34,
+      "y": [
+        0.28,
+        0.36
+      ]
+    },
+    {
+      "type": "sidelight",
+      "wall": "east",
+      "from": 3.62,
+      "to": 3.94,
+      "y": [
+        0.0,
+        2.13
+      ]
+    }
+  ],
+  "welds": [
+    {
+      "id": "Z1-1",
+      "zone": "1",
+      "type": "butt",
+      "at": [
+        1.73,
+        2.25
+      ],
+      "face": "+z",
+      "scan": [
+        1.73,
+        2.8
+      ]
+    },
+    {
+      "id": "Z1-2",
+      "zone": "1",
+      "type": "butt",
+      "at": [
+        2.125,
+        2.25
+      ],
+      "face": "+z",
+      "scan": [
+        2.125,
+        2.8
+      ]
+    },
+    {
+      "id": "Z1-3",
+      "zone": "1",
+      "type": "butt",
+      "at": [
+        2.52,
+        2.25
+      ],
+      "face": "+z",
+      "scan": [
+        2.52,
+        2.8
+      ]
+    },
+    {
+      "id": "Z2-1",
+      "zone": "2",
+      "type": "fillet",
+      "at": [
+        3.5,
+        2.0
+      ],
+      "face": "-z",
+      "scan": [
+        3.5,
+        1.18
+      ]
+    },
+    {
+      "id": "Z2-2",
+      "zone": "2",
+      "type": "fillet",
+      "at": [
+        3.85,
+        2.0
+      ],
+      "face": "-z",
+      "scan": [
+        3.85,
+        1.18
+      ]
+    },
+    {
+      "id": "Z2-3",
+      "zone": "2",
+      "type": "fillet",
+      "at": [
+        4.2,
+        2.0
+      ],
+      "face": "-z",
+      "scan": [
+        4.2,
+        1.18
+      ]
+    },
+    {
+      "id": "Z3-1",
+      "zone": "3",
+      "type": "lap",
+      "at": [
+        4.2,
+        3.28
+      ],
+      "face": "-z",
+      "scan": [
+        4.2,
+        2.8
+      ]
+    },
+    {
+      "id": "Z3-2",
+      "zone": "3",
+      "type": "lap",
+      "at": [
+        3.85,
+        3.28
+      ],
+      "face": "-z",
+      "scan": [
+        3.85,
+        2.8
+      ]
+    },
+    {
+      "id": "Z3-3",
+      "zone": "3",
+      "type": "lap",
+      "at": [
+        3.5,
+        3.28
+      ],
+      "face": "-z",
+      "scan": [
+        3.5,
+        2.8
+      ]
+    },
+    {
+      "id": "Z4-1",
+      "zone": "4",
+      "type": "pipe",
+      "at": [
+        2.52,
+        3.35
+      ],
+      "face": "+z",
+      "scan": [
+        2.52,
+        4.05
+      ]
+    },
+    {
+      "id": "Z4-2",
+      "zone": "4",
+      "type": "pipe",
+      "at": [
+        2.125,
+        3.35
+      ],
+      "face": "+z",
+      "scan": [
+        2.125,
+        4.05
+      ]
+    },
+    {
+      "id": "Z4-3",
+      "zone": "4",
+      "type": "pipe",
+      "at": [
+        1.73,
+        3.35
+      ],
+      "face": "+z",
+      "scan": [
+        1.73,
+        4.05
+      ]
+    }
+  ],
+  "dock": {
+    "x": 4.85,
+    "z": 2.3,
+    "heading_deg": 180
+  },
+  "prefill": {
+    "fraction": 0.25,
+    "seed": 5
+  },
+  "inspection": {
+    "method": "Visual (VT)",
+    "defect_rate": 0.25,
+    "seed": 82,
+    "defects": {
+      "butt": [
+        "Porosity",
+        "Lack of fusion",
+        "Undercut",
+        "Crack"
+      ],
+      "fillet": [
+        "Undercut",
+        "Overlap",
+        "Porosity",
+        "Excess spatter"
+      ],
+      "lap": [
+        "Undercut",
+        "Lack of fusion",
+        "Burn-through"
+      ],
+      "pipe": [
+        "Incomplete penetration",
+        "Porosity",
+        "Lack of fusion"
+      ]
+    }
+  },
+  "catalogue": {
+    "prefix": "WLD-",
+    "start": 31001,
+    "seed": 9,
+    "welders": [
+      "W-03",
+      "W-07",
+      "W-11",
+      "W-14"
+    ]
+  }
+}

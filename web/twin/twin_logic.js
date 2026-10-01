@@ -27,6 +27,10 @@ export function buildGrid(layout, cell = 0.25, inflate = 0.45) {
   for (const d of layout.decor || []) {
     if (d.type === 'pallet') boxes.push([d.x - 0.6, d.z - 0.5, d.x + 0.6, d.z + 0.5]);
   }
+  // Plain [x0, z0, x1, z1] footprints for layouts that are not racks (the
+  // weld bay's workpieces and benches). Absent on the warehouse, so its
+  // grid is unchanged.
+  for (const o of layout.obstacles || []) boxes.push([o[0], o[1], o[2], o[3]]);
   for (const [x0, z0, x1, z1] of boxes) {
     const a = Math.max(0, Math.floor((x0 - inflate) / cell));
     const b = Math.min(nx - 1, Math.floor((x1 + inflate) / cell));

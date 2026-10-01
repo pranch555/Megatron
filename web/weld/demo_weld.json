@@ -1,0 +1,66 @@
+{
+  "name": "Weld inspection bay",
+  "site": "Fabrication Shop 02",
+  "floor": {"w": 30.0, "d": 18.0},
+  "walls": {"height": 5.0, "thickness": 0.28},
+  "doors": [
+    {"wall": "north", "from": 13.4, "to": 16.6, "label": "D1"}
+  ],
+  "zones": [
+    {"id": "1", "label": "ZONE 1", "title": "Pipe spools",  "color": "#b6d6f1", "x0": 0.0,  "z0": 0.0, "x1": 10.0, "z1": 18.0, "label_at": [6.0, 17.05]},
+    {"id": "2", "label": "ZONE 2", "title": "Structural",   "color": "#d2c8f2", "x0": 10.0, "z0": 0.0, "x1": 20.0, "z1": 18.0, "label_at": [16.4, 17.05]},
+    {"id": "3", "label": "ZONE 3", "title": "Plate seams",  "color": "#f1dbab", "x0": 20.0, "z0": 0.0, "x1": 30.0, "z1": 18.0, "label_at": [24.8, 17.05]}
+  ],
+  "signs": [
+    {"wall": "north", "at": 5.0,  "text": "1"},
+    {"wall": "north", "at": 15.0, "text": "D1"},
+    {"wall": "north", "at": 25.0, "text": "3"},
+    {"wall": "west",  "at": 7.0,  "text": "WELD"}
+  ],
+  "stations": [
+    {"id": "P1", "type": "pipe",  "axis": "x", "x": 2.0,  "z": 2.6,  "length": 6.0, "joints": 3, "face": "+z"},
+    {"id": "P2", "type": "pipe",  "axis": "x", "x": 2.0,  "z": 6.6,  "length": 6.0, "joints": 3, "face": "+z"},
+    {"id": "P3", "type": "pipe",  "axis": "x", "x": 2.0,  "z": 10.6, "length": 6.0, "joints": 3, "face": "+z"},
+    {"id": "P4", "type": "pipe",  "axis": "x", "x": 2.0,  "z": 14.1, "length": 6.0, "joints": 3, "face": "-z"},
+    {"id": "B1", "type": "beam",  "axis": "z", "x": 11.6, "z": 2.6,  "length": 5.0, "stiffeners": 3, "face": "+x"},
+    {"id": "B2", "type": "beam",  "axis": "z", "x": 14.6, "z": 2.6,  "length": 5.0, "stiffeners": 3, "face": "+x"},
+    {"id": "B3", "type": "beam",  "axis": "z", "x": 17.6, "z": 2.6,  "length": 5.0, "stiffeners": 3, "face": "+x"},
+    {"id": "B4", "type": "beam",  "axis": "z", "x": 17.6, "z": 9.6,  "length": 5.0, "stiffeners": 3, "face": "+x"},
+    {"id": "B5", "type": "beam",  "axis": "z", "x": 14.6, "z": 9.6,  "length": 5.0, "stiffeners": 3, "face": "+x"},
+    {"id": "B6", "type": "beam",  "axis": "z", "x": 11.6, "z": 9.6,  "length": 5.0, "stiffeners": 3, "face": "+x"},
+    {"id": "S1", "type": "plate", "axis": "x", "x": 21.2, "z": 2.0,  "length": 3.6, "width": 1.6, "segments": 3, "face": "+z"},
+    {"id": "S2", "type": "plate", "axis": "x", "x": 25.6, "z": 2.0,  "length": 3.6, "width": 1.6, "segments": 3, "face": "+z"},
+    {"id": "S3", "type": "plate", "axis": "x", "x": 25.6, "z": 7.0,  "length": 3.6, "width": 1.6, "segments": 3, "face": "+z"},
+    {"id": "S4", "type": "plate", "axis": "x", "x": 21.2, "z": 7.0,  "length": 3.6, "width": 1.6, "segments": 3, "face": "+z"},
+    {"id": "S5", "type": "plate", "axis": "x", "x": 21.2, "z": 12.0, "length": 3.6, "width": 1.6, "segments": 3, "face": "+z"},
+    {"id": "S6", "type": "plate", "axis": "x", "x": 25.6, "z": 12.0, "length": 3.6, "width": 1.6, "segments": 3, "face": "+z"}
+  ],
+  "decor": [
+    {"type": "cylinders", "x": 0.9,  "z": 0.9,  "n": 4},
+    {"type": "cylinders", "x": 19.2, "z": 0.9,  "n": 3},
+    {"type": "cylinders", "x": 29.1, "z": 0.9,  "n": 4},
+    {"type": "bench", "x": 1.6,  "z": 16.9, "axis": "x"},
+    {"type": "bench", "x": 28.4, "z": 16.9, "axis": "x"},
+    {"type": "screen", "x0": 9.9,  "z0": 0.3, "x1": 10.1, "z1": 4.4},
+    {"type": "screen", "x0": 19.9, "z0": 0.3, "x1": 20.1, "z1": 4.4},
+    {"type": "screen", "x0": 19.9, "z0": 11.6, "x1": 20.1, "z1": 13.6}
+  ],
+  "dock": {"x": 13.0, "z": 16.3, "heading_deg": 90},
+  "prefill": {"fraction": 0.25, "seed": 5},
+  "inspection": {
+    "method": "Visual (VT)",
+    "defect_rate": 0.16,
+    "seed": 4,
+    "defects": {
+      "pipe":  ["Porosity", "Lack of fusion", "Incomplete penetration", "Undercut"],
+      "beam":  ["Undercut", "Overlap", "Excess spatter", "Porosity", "Crack"],
+      "plate": ["Crack", "Porosity", "Lack of fusion", "Undercut"]
+    }
+  },
+  "catalogue": {
+    "prefix": "WLD-",
+    "start": 30001,
+    "seed": 9,
+    "welders": ["W-03", "W-07", "W-11", "W-14", "W-21", "W-26"]
+  }
+}

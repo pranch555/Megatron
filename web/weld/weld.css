@@ -1,0 +1,57 @@
+/* weld.css - what the weld twin adds to the warehouse twin's panels
+   (../twin/twin.css). Two meanings only: a PASS is the twin's accent (green by
+   day, teal by night, theme.css body.page-twin) and a DEFECT is the theme's
+   stop red. Nothing else in the page is red, so a defect is the one thing on
+   the screen a manager's eye goes to. */
+body.page-weld {
+  --pass: var(--accent);
+  --pass-ink: var(--live-ok);
+  --pass-soft: var(--accent-wash);
+  --fail: var(--halt);
+  --fail-ink: #b93a31;
+  --fail-soft: rgba(217, 73, 63, .12);
+  --pending-ring: #aab3bd;
+}
+:root[data-mode="night"] body.page-weld {
+  --fail-ink: #ff8a80;
+  --fail-soft: rgba(255, 90, 79, .15);
+  --pending-ring: #4a6178;
+}
+
+/* KPI, feed, toast and card colours for the two outcomes */
+.page-weld .k-value.red { color: var(--fail-ink); }
+.page-weld .k-value.muted { color: var(--muted); }
+.page-weld .ic.pass { background: var(--pass-soft); color: var(--pass-ink); }
+.page-weld .ic.fail { background: var(--fail-soft); color: var(--fail); }
+.page-weld .f-word.pass { color: var(--pass-ink); }
+.page-weld .f-word.fail { color: var(--fail-ink); }
+.page-weld .f-meta .def { color: var(--fail-ink); font-weight: 600; }
+.page-weld #feed-list li.fail-row { box-shadow: inset 3px 0 0 var(--fail); }
+.page-weld .c-status.pass { background: var(--pass-soft); color: var(--pass-ink); }
+.page-weld .c-status.fail { background: var(--fail-soft); color: var(--fail-ink); }
+.page-weld .c-status.pending { background: var(--pane); color: var(--muted); border: 1px solid var(--line); }
+.page-weld .card dd .note { color: var(--muted); font-size: 12px; }
+.page-weld .results .r-loc .bad { color: var(--fail-ink); font-weight: 600; }
+.page-weld .results .r-loc .ok { color: var(--pass-ink); }
+
+/* Legend: the three marker rings, as drawn on the floor */
+.page-weld .sw.ring { width: 16px; height: 12px; border-radius: 4px; background: transparent; border: 2.5px solid var(--pending-ring); }
+.page-weld .sw.ring.pass { border-color: var(--pass); }
+.page-weld .sw.ring.fail { border-color: var(--fail); background: var(--fail-soft); }
+
+/* Legend: each zone with its own progress, "how far has the round got here" */
+.page-weld .legend { min-width: 230px; }
+.page-weld .lg-zone { display: grid; grid-template-columns: 14px 1fr auto; column-gap: 8px; row-gap: 3px; align-items: center; margin: 6px 0; }
+.page-weld .lg-zone .z-name { white-space: nowrap; }
+.page-weld .lg-zone .z-name b { font-weight: 700; color: var(--ink); }
+.page-weld .lg-zone .z-count { font: 600 11.5px var(--mono); color: var(--muted); white-space: nowrap; }
+.page-weld .lg-zone .z-count .bad { color: var(--fail-ink); }
+.page-weld .lg-zone .z-bar { grid-column: 2 / 4; height: 4px; background: var(--well); border-radius: 2px; overflow: hidden; display: flex; }
+.page-weld .lg-zone .z-bar i { display: block; height: 100%; transition: width .6s ease; }
+.page-weld .lg-zone .z-bar .p { background: var(--pass); }
+.page-weld .lg-zone .z-bar .f { background: var(--fail); }
+
+.page-weld .tip .st { margin-left: 8px; font-weight: 700; }
+.page-weld .tip .st.pass { color: #9fe8c4; }
+.page-weld .tip .st.fail { color: #ffb0a8; }
+.page-weld .tip .st.pending { color: #c9d3dd; }

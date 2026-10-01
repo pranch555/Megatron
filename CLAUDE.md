@@ -7407,3 +7407,170 @@ Verified: `tests/test_twin.py` **45 checks** (the two route checks moved to
 `/twin/`, plus `/twin` without the slash and `/theme/theme.css`),
 `test_frontend.py`, `test_web_console.py`, `test_gimbal_point.py` all green;
 `node --check` on twin.js, theme.js and app.js.
+
+---
+
+## 31. THE WELD INSPECTION TWIN, AND ONE TWIN TAB WITH A CHOOSER (2026-09-30)
+
+Pranav: *"now i want to make one similar that is a digital twin for welding.
+So the AMR will have lets say 3 zones and in the zones there will be welds
+present on the floor that the AMR has to go to and scan the welds for
+inspection... i dont want to see both the wharehouse and the weld digital twin
+so there should be an option to choose between them."*
+
+**Built, tested, rendered and driven in real Chrome on the Mac. NOT run on
+the tank.**
+
+### 31.1 What it is
+
+A drawn fabrication bay, `web/weld/demo_weld.json` expanded by
+`weld_layout.py`: 3 zones (pipe spools, structural beams, plate seams), 16
+workpieces on the floor, **48 welds, one QR code each** (`WLD-30001..30048`).
+The AMR drives to a weld, reads the tag on the floor beside it, and that weld
+is recorded as **PASS** (green ring and pin) or **DEFECT** (red ring, red bead,
+red pin, a breathing halo, the defect type). A second read is a RE-CHECK.
+Unknown codes are shown, never dropped. The opening state is "the previous
+shift finished zone 1": 12 inspected, 2 defects found, 7 more waiting.
+
+**THE GRADE IS DEMO DATA.** The AMR only reads the tag. Each weld has a fixed
+seeded condition (`inspection.defect_rate` 0.16), and a scan with no grade of
+its own is graded from it. A scanner that does judge welds POSTs
+`{"code", "grade": "pass"|"fail", "defect"}` and that wins. The card says which
+("Graded by: Demo data" or "AMR inspection"). `/api/weld/layout` never sends
+the condition, so the page cannot show which welds will fail.
+
+### 31.2 One server, two twins, the robot unchanged
+
+`twin_server.py` serves both: warehouse at `/twin/` + `/api/...` exactly as
+before, weld at `/weld/` + `/api/weld/{layout,state,events,scan,simulate,reset}`.
+**The robot still POSTs only `/api/scan {"code"}`** and the server ROUTES it by
+catalogue: a `SKU-` code to the warehouse, a `WLD-` code to the weld twin,
+anything else recorded as unknown in BOTH feeds. A code in both catalogues
+refuses to start (`CatalogueClash`). ONE AMR liveness shared by both twins.
+Weld state saves to `twin_data/weld_state.json`. "Simulate inspection" walks
+the round in order (`layout.order`), so repeated clicks tour the bay
+methodically. `twin_scan.py --source fake --twin weld` does the same through
+the real POST path. Labels: `/labels?twin=weld&pending=1&limit=24`.
+
+### 31.3 The chooser
+
+The switch stays `AMR map | <chosen twin>`. A chevron on the twin tab opens a
+menu (Warehouse twin / Weld twin); on a twin page, clicking the current tab
+opens it too. The choice is remembered in `megatron-twin` and rides every link
+as `?megatron_twin=` (same mechanism as the night mode, because the console on
+:8080 and the twins on :8090 are different origins). A twin page declares
+itself with `<meta name="megatron-twin">`, so a bookmark sets the choice.
+
+### 31.4 twin_kit.js, and a bug it fixed
+
+The hall, camera, pretend AMR, effects, chips, toasts, controls, search,
+picking, event stream and boot moved out of `twin.js` into
+`web/twin/twin_kit.js`; `twin.js` (racks) and `web/weld/weld.js` (welds) are
+only what is on the floor and what a read means. The warehouse renders the
+same before and after the move, MEASURED: 16% of pixels differ between them,
+and 16% differ between two renders of the SAME page (ambient-occlusion speckle
+inside the racks), so the move added nothing. A single-pair pixel diff here is
+not a test; it needs the same-page control beside it.
+
+**The moon button never recoloured the 3D scene.** 30.1 says a mode change
+"RECOLOURS the scene in place (onPaint)"; the painters existed but nothing
+listened for `megatron:mode`. The kit does now, for both twins, and repaints
+again once the night font has loaded.
+
+### 31.5 Found on the way
+
+- **A welding screen sealed an aisle**: 6 welds (S3, S4) had no route from
+  the dock and the pretend AMR would have driven through plates. Caught by
+  `tests/js_weld.mjs` route check; the screen is shorter now.
+- Every closed event stream printed a `ConnectionResetError` traceback on the
+  server console (the warehouse too). The stream now closes its connection.
+
+### 31.6 Verified, and what is not
+
+- `tests/test_weld.py` **66 checks** (49 server/state/HTTP + 17 page-logic
+  under node via `tests/js_weld.mjs`), registered in `run_all_tests.py`.
+  `tests/test_twin.py` still 45/45, `test_frontend` 153, `test_web_console` 150.
+- Real Chrome (playwright, headless): weld page live at 60 fps, three
+  simulated inspections walked B1-1 pass, B1-2 defect (Crack), B1-3 pass;
+  search, card, night mode, and switching warehouse to weld and back.
+
+**NOT verified:** a printed weld tag read by the D455; `--twin` on an armed
+drive; the console's phone layout has no chevron (its button goes to the
+chosen twin, whose own bar has one).
+
+---
+
+## 32. THE ROOM TWIN: THE LAB, DRAWN FROM PHOTOS (2026-09-30)
+
+Pranav: *"can you make a digital twin of the room im in based on images?... i
+want it to look like how the wharehouse and weld looks like nothing else. i
+dont have measurements but i have images... Its a square room."*
+
+A third twin at `/room/`, chosen from the same top-bar chooser (now Warehouse,
+Weld, Room; theme.js keeps the twins in ONE table, so a fourth is one row).
+
+**THE LAYOUT IS AN ESTIMATE FROM 13 PHOTOS, NOT A SURVEY.**
+`web/room/demo_room.json` sizes the room at 5.2 x 5.2 m from things of known
+size (a 0.9 x 2.1 m office door, 0.9 m lateral files, 0.74 m desk tops) and
+from which wall each thing stands on. Expect furniture within roughly 10-30
+cm of reality. Two tape measurements (wall to wall, both ways) would fix the
+scale. The photos are in `romm images/` at the repo root: PRIVATE, untracked,
+and not to be committed.
+
+The walls, so a photo can be matched to the scene (the camera looks from the
+south-east, so north and west stand):
+
+```
+  west   whiteboard between two pinboards; wood standing desk + white desk
+  north  two TVs; UR arm on its black extrusion table; filing cabinet in
+         the NE corner (the photos' white work table was removed on request)
+  east   oak door with a frosted sidelight; glass whiteboard
+  south  two wood standing desks (3 monitors each) with a filing cabinet
+```
+
+**ITS LIVE JOB IS WELD INSPECTION, in four taped zones.** Pranav, the same
+day: *"divide the space in the center of the room into 4 zones for weld
+inspection. the AMR is supposed to go to each of those zones and inspect the
+welds made."* This REPLACED a first version whose job was an asset check (10
+QR-tagged desks and cabinets); nothing of that remains. The middle of the
+floor is a 2 x 2 grid of taped zones with 0.5 m aisles for the AMR, each
+holding three welded test pieces (coupons), 12 welds, `WLD-31001..31012`:
+
+```
+  zone 1 butt joints    zone 2 fillet (T) joints
+  zone 4 pipe joints    zone 3 lap joints          (round order 1, 2, 3, 4)
+```
+
+It speaks the weld bay's contract exactly (pass / defect, demo grading,
+re-inspection), served at `/api/room/...` by the same `WeldState`, and the
+page draws inspections with `web/weld/weld_view.js`, now shared by the weld
+bay and the room (rings, tags, pins, defect halos, KPIs, feed, card, search).
+The zones are where Pranav asked for them; the real floor has no tape yet.
+Zone rectangles are OBSTACLES for the pretend AMR: it drives the aisles and
+never over a coupon.
+
+**The robot table was turned 90 degrees and pushed flat against the TV
+wall** on request ("so it does not protrude much"), freeing the middle.
+
+**A steeper camera for the room** (`ui.iso`, 52 degrees down instead of
+35): at the halls' angle the desk row along the near wall hid zone 4 behind
+its monitors. The azimuth is unchanged, so the same walls stand.
+
+**THE KIT LEARNED SCALE.** A 28 m hall and a 5 m room fill the same screen,
+but lettering, the dock, the pretend AMR, its speed, the scan beam and the
+route grid are sized in metres. A layout's optional `ui` block scales them
+(`twin_kit.js`, "SCALE"); a layout without one draws exactly as before. Also
+new in the kit: `walls.style: "office"` (no cladding ribs, a skirting strip),
+door `height` and `hatch: false`, and `mountOnWall(name, obj)` so a TV or a
+board folds away with its wall.
+
+Also in the kit: `ui.zone_style: "tape"` (a see-through fill inside a
+yellow and black taped edge, for zones marked on a carpet) and
+`ui.zone_label_h`.
+
+**Verified:** rendered and driven in real Chrome (overview, an orbit to the
+door wall, the robot cell, a simulated round across zones 2 and 3 with a
+defect, night mode); the weld bay re-checked after `weld_view.js` was split
+out of it. Routes to all 12 scan points checked under node
+(`tests/js_room.mjs`). **NOT verified:** a printed weld tag read by the D455;
+real dimensions.

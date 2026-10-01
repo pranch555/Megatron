@@ -24,9 +24,11 @@
 
 <header class="bar" role="banner">
   <div class="bar-left">
-    <!-- Megatron goes back to the doors; the switch goes to the warehouse
-         twin. Both are links, so a middle-click opens a tab. theme.js sets
-         their addresses and plays the shutter. -->
+    <!-- Megatron goes back to the doors; the switch goes to the CHOSEN
+         digital twin, warehouse or weld. theme.js names that tab after the
+         choice, adds the chevron beside it that changes the choice, sets
+         every address and plays the shutter. All of them are links, so a
+         middle-click opens a tab. -->
     <a class="mark mg-brand" data-mg-go="home" href="#" title="Back to the doors"><svg viewBox="0 0 30 22" aria-hidden="true"><rect x="1.5" y="13" width="27" height="7" rx="3.5" fill="currentColor"/><rect x="5" y="6.5" width="17" height="7.5" rx="1.6" fill="currentColor" opacity=".78"/><rect x="16" y="2" width="6" height="5" rx="1.2" fill="currentColor"/></svg><span>Megatron</span></a>
     <nav class="mg-switch" aria-label="Views"><span class="mg-thumb"></span><a data-mg-go="map" href="#" aria-current="page">AMR map</a><a data-mg-go="twin" href="#">Warehouse twin</a></nav>
     <span id="link-dot" class="dot" aria-hidden="true"></span>
@@ -232,7 +234,10 @@
          Map tab. On a laptop the bar carries them and this card is hidden. -->
     <section class="panel phone-only" data-tab="map">
       <h2>Views</h2>
-      <a class="btn wide" data-mg-go="twin" href="#">Open the warehouse twin</a>
+      <!-- theme.js writes the chosen twin's name into data-mg-twin-name. The
+           outer span keeps the label ONE flex item, or the button's gap opens
+           a hole between "Open the" and the name. -->
+      <a class="btn wide" data-mg-go="twin" href="#"><span>Open the <span data-mg-twin-name>warehouse twin</span></span></a>
       <a class="btn ghost wide" data-mg-go="home" href="#">Back to the doors</a>
       <button class="btn ghost wide labelled" type="button" data-mg-night></button>
     </section>
