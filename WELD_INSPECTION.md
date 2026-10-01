@@ -29,8 +29,17 @@ The AMR drives to a zone, goes round each weld, and captures sharp images of
 it. A model on the DGX inspects the images (an API later, not now). The model
 does not care about viewing angle; it needs a good quality image.
 
-The workpieces today: a **flat metal plate with a weld on it**, and a
-**T-shaped piece with welds around it** (fillet welds both sides of the stem).
+The workpieces today, sizes from Pranav 2026-10-01:
+
+```
+   piece 1   flat plate        14.5 x 13 cm           below the LiDAR band
+   piece 2   T, welds around   38 long x 10 wide x 12 tall cm   IN the band
+   piece 3   flat plate        1 ft x 1 ft (30.5 cm)  below the LiDAR band
+```
+
+The LiDAR band is 0.07 to 0.35 m (section 5), so the T is an obstacle the
+planner and safety layer see, and the two plates are not. Seam layout on
+pieces 1 and 3 is not recorded yet.
 
 ## 2. Decided
 
@@ -39,7 +48,10 @@ The workpieces today: a **flat metal plate with a weld on it**, and a
 | zones | **taught**, not discovered: an operator records each zone once | 2026-10-01 |
 | zone tag | **a printed tag at every zone**; it gives the zone's exact pose and its identity | 2026-10-01 |
 | capture | a scripted procedure at each zone, then the next zone | 2026-10-01 |
-| camera | on the gimbal where the D455 was; **fixed focus** | 2026-10-01 |
+| camera | FLIR Blackfly S on the gimbal where the D455 was, Jetson USB (3) | 2026-10-01 |
+| lens | Fujinon 25 mm; **OK to refocus** (3b) | 2026-10-01 |
+| image | the model needs **no blur**, so full sharpness; any angle | 2026-10-01 |
+| driver | **Aravis** from apt via `setup_blackfly.sh`; Spinnaker needs a Teledyne login | 2026-10-01 |
 | driving | `model_3000`, unchanged, through ordinary `goto`; it has no gimbal in its contract and the best hardware record (7 of 7, CLAUDE.md 23) | proposed |
 | discovery by the Pi AI camera | later, as another way to fill the zone list | deferred |
 
@@ -65,9 +77,12 @@ Wiring: camera on the Jetson by USB; only the gimbal and the Pi AI camera
 `/dev/video*` and OpenCV's `VideoCapture` cannot open it. Three things are
 missing, all needing sudo:
 
-- a driver: FLIR's **Spinnaker SDK + PySpin** (Ubuntu 22.04 ARM64, Python
-  3.10 to match `tank_venv`), recommended; or Aravis from apt (0.8.20 is
-  available) as the no-account fallback
+- a driver: **Aravis 0.8** from Ubuntu's repositories. FLIR's Spinnaker
+  SDK + PySpin would also work, but Teledyne puts it behind a login (checked
+  2026-10-01: only the two programmer guide PDFs are public). `python3-gi`
+  3.42.1 is already installed and `tank_venv` has
+  `include-system-site-packages = true`, so `import gi` already works there
+  and only the Aravis typelib is missing (`Namespace Aravis not available`)
 - **access**: the device node is `crw-rw-r-- root root`, so a udev rule for
   vendor `1e10`
 - **USB buffer**: `usbfs_memory_mb` is **16**; FLIR asks for 1000 for a
@@ -115,9 +130,23 @@ depth by softening every image. What follows:
    few frames a couple of cm apart, keeping the sharpest. That is a scripted
    straight move outside the policy, like `stall_watch`'s back-off. Open
    design question: a new node command, or MANUAL `drive`.
-2. **Unless the model is happy with coarser detail.** At ~0.26 mm per pixel
-   effective, f/11 gives ~39 cm, and the arrival tolerance nearly fits on
-   its own. Ask the DGX model's owner what detail it needs, or test it.
+2. **Answered: the model needs NO BLUR, so the left column applies.** The
+   lever is distance, because depth of field grows with its square. At f/8,
+   c = 2 px (`H` = 14256 mm):
+
+   ```
+      focus at   sharp from - to     depth   frame         mm per pixel
+       0.8 m     0.76 - 0.85 m        9 cm   21 x 18 cm      0.09
+       1.0 m     0.93 - 1.08 m       14 cm   27 x 22 cm      0.11
+       1.2 m     1.11 - 1.31 m       20 cm   32 x 27 cm      0.13
+       1.5 m     1.36 - 1.68 m       32 cm   40 x 34 cm      0.16
+   ```
+
+   **Proposed working distance: 1.2 m, focused there, f/8**, to be confirmed
+   on the bench. 0.13 mm per pixel is still far finer than a weld bead, the
+   frame takes piece 1 and a piece 3 seam whole, and 20 cm of depth turns
+   item 1's fine positioning into a coarse correction plus a short focus
+   bracket. The T's 38 cm seams want a small pan, or 1.42 m to fit one frame.
 3. **View each seam side-on.** From 0.41 m looking at a floor point 0.8 m
    away (30.5 deg down, half VFOV 6.4 deg, slant `h / sin`), the frame's top
    edge is at ~1.00 m and its bottom edge at ~0.68 m. With ~9 cm of depth
@@ -128,9 +157,9 @@ depth by softening every image. What follows:
    inside f/8's depth, so one stop covers ~0.64 m of seam
    (`2 x 0.8 x tan 15 + 0.215`).
 5. **Zone tag about 12 cm, read from 1.2 to 2 m during the approach.** There
-   it fits the frame (0.40 m wide at 1.5 m), and with focus at 0.8 m and f/8
-   the blur is 17 px at 1.5 m and 22 px at 2 m
-   (`b = (f^2/N) |d - s| / (d (s - f))`) against tag cells of 55 to 73 px.
+   it fits the frame (0.40 m wide at 1.5 m). Blur, `b = (f^2/N) |d - s| /
+   (d (s - f))` at f/8, against tag cells of 55 to 73 px: focused at 0.8 m it
+   is 17 px at 1.5 m and 22 px at 2 m; focused at 1.2 m it is 5 px and 10 px.
 
 It draws up to 896 mA against USB 3's 900 mA: keep it on a port on the
 Jetson itself, never a passive hub. The camera body and a C-mount lens sit
@@ -201,11 +230,12 @@ end to end in `sim_server.py` before the AMR moves.
 ## 6. Open, in order
 
 1. ~~Identify the camera and lens~~ DONE: FLIR Blackfly S BFS-U3-50S4C with
-   a Fujinon HF25SA-1 (3, 3b). Still to do: install Spinnaker + PySpin, the
-   udev rule and the USB buffer.
-2. Find where the lens is focused now and at what f-stop (the rings are
-   taped); ask whose setting it is. Ask the DGX model's owner what detail
-   it needs, which decides the aperture (3b item 2).
+   a Fujinon HF25SA-1 (3, 3b). Still to do, needs Pranav's sudo:
+   `sudo bash /mnt/ssd/Megatron-weld/setup_blackfly.sh` (Aravis, udev rule,
+   USB buffer). Then a first frame.
+2. Find where the lens is focused now, then refocus it to the working
+   distance (OK'd by Pranav) and lock it. Record where the seams are on
+   pieces 1 and 3.
 3. Calibrate its intrinsics with a printed checkerboard.
 4. Measure its sharp distance band, and its height and tilt zero on the
    gimbal.
