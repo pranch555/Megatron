@@ -43,21 +43,59 @@ The workpieces today: a **flat metal plate with a weld on it**, and a
 | driving | `model_3000`, unchanged, through ordinary `goto`; it has no gimbal in its contract and the best hardware record (7 of 7, CLAUDE.md 23) | proposed |
 | discovery by the Pi AI camera | later, as another way to fill the zone list | deferred |
 
-## 3. The camera is not identified yet
+## 3. The camera: a FLIR Blackfly S BFS-U3-50S4C, on the Jetson's USB 3
 
-Checked from the Jetson on 2026-10-01:
+Identified 2026-10-01 from its own USB descriptor, after a reseat (the first
+two looks found no USB event at all: a plug not seated, not a dead camera):
 
-- **nothing on USB**: `lsusb` lists only the hubs, an Ethernet adapter and
-  Bluetooth, and there is no `/dev/video*`
-- **nothing on the ribbon (CSI) ports**: the Jetson boots an IMX219 overlay
-  (`tegra234-p3767-camera-p3768-imx219-dual.dtbo`, set up in June), and the
-  kernel's probe found no sensor on either port (`error -121`)
-- so it is presumably plugged into the **Pi**, which has the gimbal. The
-  Jetson has **no SSH key for the Pi** (`Host key verification failed`), so
-  it cannot be read from here. Pi Tailscale address: `100.127.194.60`.
+```
+   Bus 002 Device 004: ID 1e10:4000 Point Grey Research, Inc. Blackfly S BFS-U3-50S4C
+   iManufacturer FLIR   bcdUSB 3.10   MaxPower 896 mA   on usb 2-1.4, SuperSpeed
+```
 
-What decides the software: USB or ribbon, which machine, the resolution and
-field of view, and above all **the distance band it is sharp in**.
+Published spec for this model (Edmund Optics listing, checked, NOT from
+memory - memory said IMX264, which is the 50S5): Sony **IMX547**, 5.0 MP,
+**2448 x 2048**, **2.74 um** pixels, 1/1.8", **global shutter**, 72 fps,
+8/10/12 bit, colour, **C-mount lens**. Sensor area 6.71 x 5.61 mm.
+
+Wiring: camera on the Jetson by USB; only the gimbal and the Pi AI camera
+(IMX500) are on the Pi.
+
+**It is a USB3 Vision (GenICam) camera, not a webcam**, so there is no
+`/dev/video*` and OpenCV's `VideoCapture` cannot open it. Three things are
+missing, all needing sudo:
+
+- a driver: FLIR's **Spinnaker SDK + PySpin** (Ubuntu 22.04 ARM64, Python
+  3.10 to match `tank_venv`), recommended; or Aravis from apt (0.8.20 is
+  available) as the no-account fallback
+- **access**: the device node is `crw-rw-r-- root root`, so a udev rule for
+  vendor `1e10`
+- **USB buffer**: `usbfs_memory_mb` is **16**; FLIR asks for 1000 for a
+  camera this size
+
+**"Fixed focus" is probably a fixed FOCAL LENGTH C-mount lens**, which
+normally has a focus ring and an iris, each with a lock screw. If so, the
+sharp distance is ours to set: focus at the chosen standoff and lock it.
+The AMR is stopped for every capture and the shutter is global, so a long
+exposure costs nothing and a small aperture (deeper sharp band) is
+affordable. Example, 12 mm lens at f/8 focused at 0.8 m, 2-pixel blur
+limit: sharp from about 0.64 to 1.06 m. **Read the lens markings** (focal
+length, max aperture) before planning any distance.
+
+Field of view on this sensor, by focal length:
+
+```
+   lens    horizontal FOV   frame width at 0.8 m   mm per pixel there
+    8 mm        45.5 deg          0.67 m                0.27
+   12 mm        31.2 deg          0.45 m                0.18
+   16 mm        23.7 deg          0.34 m                0.14
+   25 mm        15.3 deg          0.21 m                0.09
+```
+
+It draws up to 896 mA against USB 3's 900 mA: keep it on a port on the
+Jetson itself, never a passive hub. The camera body and a C-mount lens sit
+differently on the gimbal than the D455 did, so the 0.4064 m height and the
+tilt zero must be re-measured.
 
 ## 4. The plan
 
@@ -123,7 +161,7 @@ end to end in `sim_server.py` before the AMR moves.
 
 ## 6. Open, in order
 
-1. Identify the camera (3).
+1. ~~Identify the camera~~ DONE: FLIR Blackfly S BFS-U3-50S4C (3). Read the lens markings; install Spinnaker + PySpin, the udev rule and the USB buffer.
 2. Calibrate its intrinsics with a printed checkerboard.
 3. Measure its sharp distance band, and its height and tilt zero on the
    gimbal.
