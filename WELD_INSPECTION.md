@@ -73,24 +73,64 @@ missing, all needing sudo:
 - **USB buffer**: `usbfs_memory_mb` is **16**; FLIR asks for 1000 for a
   camera this size
 
-**"Fixed focus" is probably a fixed FOCAL LENGTH C-mount lens**, which
-normally has a focus ring and an iris, each with a lock screw. If so, the
-sharp distance is ours to set: focus at the chosen standoff and lock it.
-The AMR is stopped for every capture and the shutter is global, so a long
-exposure costs nothing and a small aperture (deeper sharp band) is
-affordable. Example, 12 mm lens at f/8 focused at 0.8 m, 2-pixel blur
-limit: sharp from about 0.64 to 1.06 m. **Read the lens markings** (focal
-length, max aperture) before planning any distance.
+### 3b. The lens: Fujinon HF25SA-1, 25 mm, f/1.4 to f/22
 
-Field of view on this sensor, by focal length:
+From Pranav's photo, 2026-10-01; spec checked against distributor listings:
+minimum object distance 100 mm, 2/3" format (so it covers this 1/1.8"
+sensor), **manual focus and manual iris, each with a locking screw**.
+
+**It is fixed FOCAL LENGTH, not fixed focus.** Both rings are held with
+masking tape, so someone set them on purpose. Find out whose setting it is
+before moving it.
+
+On this sensor, f = 25 mm = 9124 px:
 
 ```
-   lens    horizontal FOV   frame width at 0.8 m   mm per pixel there
-    8 mm        45.5 deg          0.67 m                0.27
-   12 mm        31.2 deg          0.45 m                0.18
-   16 mm        23.7 deg          0.34 m                0.14
-   25 mm        15.3 deg          0.21 m                0.09
+   field of view    15.3 x 12.8 deg    2 atan(6.708/50), 2 atan(5.612/50)
+   frame at 0.6 m   161 x 135 mm       0.066 mm per pixel
+   frame at 0.8 m   215 x 180 mm       0.088 mm per pixel
+   frame at 1.0 m   268 x 224 mm       0.110 mm per pixel
 ```
+
+A telephoto view: detail to spare and a small frame. Aiming has to be good
+to a few cm (1 deg at 0.8 m is 14 mm; the frame's half-height is 90 mm).
+
+**Depth of field is the binding constraint.** Focused at 0.8 m, thin lens,
+`H = f^2 / (N c)`, near `= sH/(H+s)`, far `= sH/(H-s)`:
+
+```
+              c = 2 px (5.5 um), full sharpness    c = 6 px (16 um), ~0.26 mm/px
+   f/5.6        0.77 - 0.83 m     6 cm                0.72 - 0.91 m    19 cm
+   f/8          0.76 - 0.85 m     9 cm                0.69 - 0.96 m    28 cm
+   f/11         0.74 - 0.87 m    12 cm                0.65 - 1.04 m    39 cm
+```
+
+Diffraction caps the left column: the Airy disk is `2.44 x 0.55 um x N`,
+10.7 um at f/8, about 4 of these 2.74 um pixels, so stopping past ~f/8 buys
+depth by softening every image. What follows:
+
+1. **The 0.25 m arrival tolerance is bigger than the sharp zone** at full
+   sharpness. So the capture needs a fine-positioning step: distance from the
+   tag, a short straight creep on the encoders to the focus distance, then a
+   few frames a couple of cm apart, keeping the sharpest. That is a scripted
+   straight move outside the policy, like `stall_watch`'s back-off. Open
+   design question: a new node command, or MANUAL `drive`.
+2. **Unless the model is happy with coarser detail.** At ~0.26 mm per pixel
+   effective, f/11 gives ~39 cm, and the arrival tolerance nearly fits on
+   its own. Ask the DGX model's owner what detail it needs, or test it.
+3. **View each seam side-on.** From 0.41 m looking at a floor point 0.8 m
+   away (30.5 deg down, half VFOV 6.4 deg, slant `h / sin`), the frame's top
+   edge is at ~1.00 m and its bottom edge at ~0.68 m. With ~9 cm of depth
+   only about 30% of the image height is sharp, and a seam running ACROSS
+   the image stays in that band.
+4. **About 21 cm of seam per frame at 0.8 m.** Panning +/-15 deg from one
+   spot pushes the seam only 2.8 cm further away (`0.8 / cos 15 = 0.828`),
+   inside f/8's depth, so one stop covers ~0.64 m of seam
+   (`2 x 0.8 x tan 15 + 0.215`).
+5. **Zone tag about 12 cm, read from 1.2 to 2 m during the approach.** There
+   it fits the frame (0.40 m wide at 1.5 m), and with focus at 0.8 m and f/8
+   the blur is 17 px at 1.5 m and 22 px at 2 m
+   (`b = (f^2/N) |d - s| / (d (s - f))`) against tag cells of 55 to 73 px.
 
 It draws up to 896 mA against USB 3's 900 mA: keep it on a port on the
 Jetson itself, never a passive hub. The camera body and a C-mount lens sit
@@ -148,24 +188,28 @@ end to end in `sim_server.py` before the AMR moves.
 - **Looking down:** the D455 lens sat at 0.4064 m and the gimbal commands at
   most 30 degrees down, so the frame centre meets the floor about
   0.4064 / tan(30) = 0.70 m ahead of the lens. Re-measure for the new camera.
-- **The fixed focus is the deciding number.** If its sharp band starts beyond
-  roughly 0.6 m of slant range the plan works as written. If it is a close-up
-  lens sharp only well inside that, the AMR cannot safely get there and the
-  fix is the lens or the camera, not software.
+- **The focus is adjustable and the depth of field is shallow** (3b). Pick
+  the standoff first, then focus the lens there and lock it.
 - **Tags on a small upright stand, not flat on the floor.** From a 0.41 m
   camera a floor tag 2 m away is seen at 11.5 degrees and foreshortened to
-  20% of its height. An AprilTag 36h11 about 15 cm across, at a fixed corner
-  of each zone, facing the approach.
+  20% of its height. An AprilTag 36h11 about 12 cm across (sized for the
+  25 mm lens, 3b item 5), at a fixed corner of each zone, facing the
+  approach.
 - **FAST-LIO has died about 10 minutes into long drives** (CLAUDE.md 28.5).
   The mission pauses on `watchdog_odom` and early runs stay short.
 
 ## 6. Open, in order
 
-1. ~~Identify the camera~~ DONE: FLIR Blackfly S BFS-U3-50S4C (3). Read the lens markings; install Spinnaker + PySpin, the udev rule and the USB buffer.
-2. Calibrate its intrinsics with a printed checkerboard.
-3. Measure its sharp distance band, and its height and tilt zero on the
+1. ~~Identify the camera and lens~~ DONE: FLIR Blackfly S BFS-U3-50S4C with
+   a Fujinon HF25SA-1 (3, 3b). Still to do: install Spinnaker + PySpin, the
+   udev rule and the USB buffer.
+2. Find where the lens is focused now and at what f-stop (the rings are
+   taped); ask whose setting it is. Ask the DGX model's owner what detail
+   it needs, which decides the aperture (3b item 2).
+3. Calibrate its intrinsics with a printed checkerboard.
+4. Measure its sharp distance band, and its height and tilt zero on the
    gimbal.
-4. Build phase 1: taught zones, mission runner, capture, run folder.
-5. Phase 2: tag refinement and labels. Phase 3: image quality gate.
+5. Build phase 1: taught zones, mission runner, capture, run folder.
+6. Phase 2: tag refinement and labels. Phase 3: image quality gate.
    Phase 4: discovery. Later: the DGX uploader. Optionally feed results to
    the room twin's `/api/room/scan`, which already speaks pass / defect.
