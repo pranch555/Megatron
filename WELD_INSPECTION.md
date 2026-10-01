@@ -88,6 +88,40 @@ missing, all needing sudo:
 - **USB buffer**: `usbfs_memory_mb` is **16**; FLIR asks for 1000 for a
   camera this size
 
+### 3a. First frames, 2026-10-01
+
+After `setup_blackfly.sh` (usbfs 1000, node `root plugdev rw-rw-r--`):
+
+- The camera reports itself as **Blackfly S BFS-U3-50S4C, serial 26315372,
+  firmware 2104.0.351.0**, sensor 2472 x 2064 with a 2448 x 2048 image,
+  USB link 500 MB/s, 35 C. It powers up in Continuous with trigger OFF.
+- **Aravis must run in ASYNC USB mode on this Jetson.** In the default SYNC
+  mode the 52-byte leader arrives and the first 1 MB payload transfer never
+  completes (every pop a timeout, `n_transferred_bytes` 52). In ASYNC the
+  same stream delivers **31 of 31 complete frames** at 2448 x 2048 BGR8.
+  Both tools set it; anything new that opens the camera must too.
+- Aravis 0.8.20 has no `ArvDevice.get_feature_value_as_string`; read
+  features through `dev.get_feature(name).get_value_as_string()`. Ubuntu's
+  `aravis-tools` ships only `arv-viewer-0.8`, no `arv-tool`.
+- First frame: the ceiling (tiles and a vent, ~2.4 m), crisp at 1:1, so the
+  lens is focused FAR today. Auto exposure stopped at **15 ms and made up
+  the rest with 17.9 dB of gain**, so the image is noisy in room light.
+  Colour reads purple (mean B 86, G 77, R 86): check white balance against
+  a white sheet before trusting colour.
+- The gimbal read (`gimbal_point.py --read`, which commands nothing)
+  **tilt 68.7 deg UP, past its calibrated 65 deg limit**: the camera has
+  tipped back with the servo relaxed. `--pan 0 --tilt 0` holds it level.
+
+Tools, both on this branch:
+
+```
+   blackfly_probe.py   identity, formats, one auto-exposed frame, sharpness grid
+   focus_assist.py     live centre sharpness with exposure frozen, to set focus
+```
+
+`focus_assist.py` smoke-tested on the ceiling: 73 readings in 10 s, steady to
+about 1% on a still scene (186.8 / 184.3), best frame saved on exit.
+
 ### 3b. The lens: Fujinon HF25SA-1, 25 mm, f/1.4 to f/22
 
 From Pranav's photo, 2026-10-01; spec checked against distributor listings:
@@ -229,13 +263,12 @@ end to end in `sim_server.py` before the AMR moves.
 
 ## 6. Open, in order
 
-1. ~~Identify the camera and lens~~ DONE: FLIR Blackfly S BFS-U3-50S4C with
-   a Fujinon HF25SA-1 (3, 3b). Still to do, needs Pranav's sudo:
-   `sudo bash /mnt/ssd/Megatron-weld/setup_blackfly.sh` (Aravis, udev rule,
-   USB buffer). Then a first frame.
-2. Find where the lens is focused now, then refocus it to the working
-   distance (OK'd by Pranav) and lock it. Record where the seams are on
-   pieces 1 and 3.
+1. ~~Identify the camera and lens, install a driver, take a frame~~ DONE
+   (3, 3a, 3b).
+2. Refocus to the working distance with `focus_assist.py` (iris to f/8
+   first, text page 1.2 m from the lens front, turn to the peak, lock).
+   OK'd by Pranav. Then check white balance on a white sheet. Record
+   where the seams are on pieces 1 and 3.
 3. Calibrate its intrinsics with a printed checkerboard.
 4. Measure its sharp distance band, and its height and tilt zero on the
    gimbal.
