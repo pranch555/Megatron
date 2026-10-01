@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1d2530">
+<title>Megatron</title>
+<!-- THE DOORS: the welcome page, served by twin_server.py at / (Pranav's pick,
+     2026-09-29: round 1 D's roller-shutter doors, in the Clean suite / Night
+     shift theme). Door 01 is the AMR map on the robot's port, door 02 is the
+     CHOSEN digital twin on this one, and "Choose twin" picks which twin that
+     is without leaving the page. Paths are absolute because this page is
+     served at both / and /home/. theme.js runs in the head so the first paint
+     is already in the right mode. -->
+<link rel="stylesheet" href="/theme/theme.css">
+<script src="/theme/theme.js"></script>
+<link rel="stylesheet" href="/home/home.css">
+</head>
+<body class="page-home">
+<main class="dl">
+  <header class="dl-head">
+    <div class="eye"><svg viewBox="0 0 30 22" aria-hidden="true"><rect x="1.5" y="13" width="27" height="7" rx="3.5" fill="currentColor"/><rect x="5" y="6.5" width="17" height="7.5" rx="1.6" fill="currentColor" opacity=".78"/><rect x="16" y="2" width="6" height="5" rx="1.2" fill="currentColor"/></svg><span>Megatron</span><span class="sep" aria-hidden="true">·</span><span id="clock"></span></div>
+    <h1><span id="greet">Hello</span>. Pick a door.</h1>
+  </header>
+
+  <div class="dl-doors">
+    <section class="door d1 checking" id="door-1" aria-labelledby="map-title">
+      <div class="door-top">
+        <span class="num" aria-hidden="true">01</span>
+        <span class="chip" id="map-chip" role="status"><i class="dot"></i><span class="txt">Checking</span></span>
+      </div>
+      <a class="door-hit" id="door-map" href="#" data-door="map" aria-describedby="map-sub">
+        <span class="frame"><canvas id="cv-map" aria-hidden="true"></canvas><span class="shutter"><span class="note" id="map-note"></span></span></span>
+        <span class="plate"><span class="plate-text"><b id="map-title">AMR map</b><small id="map-sub">Looking for the AMR</small></span><em>Open</em></span>
+      </a>
+    </section>
+
+    <section class="door d2" id="door-2" aria-labelledby="twin-title">
+      <div class="door-top">
+        <span class="num" aria-hidden="true">02</span>
+        <button class="pick" id="pick" type="button" aria-haspopup="menu" aria-controls="mg-twin-menu" aria-expanded="false">Choose twin<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.6 6 7.6 9 4.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      </div>
+      <a class="door-hit" id="door-twin" href="#" data-door="twin" aria-describedby="twin-sub">
+        <span class="frame"><canvas id="cv-twin" aria-hidden="true"></canvas><span class="shutter"><span class="note" id="twin-note"></span></span></span>
+        <span class="plate"><span class="plate-text"><b id="twin-title">Digital twin</b><small id="twin-sub">Loading</small></span><em>Open</em></span>
+      </a>
+    </section>
+  </div>
+
+  <footer class="dl-foot">
+    <label class="rem" for="rem"><input type="checkbox" id="rem"> Open my last view next time</label>
+    <button class="mg-night labelled" type="button" data-mg-night></button>
+  </footer>
+</main>
+<script type="module" src="/home/home.js"></script>
+</body>
+</html>

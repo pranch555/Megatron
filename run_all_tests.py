@@ -113,6 +113,9 @@ TESTS = [
      "the room twin's four weld inspection zones: one code one weld, /api/scan "
      "routed across three twins, every scan point reachable, and the page logic",
      []),
+    ("test_home.py",
+     "the DOORS at /: the AMR's live fan relayed with angles from sensor_fan, "
+     "the console probe live, locked and offline, and the page logic", []),
     ("test_camera_planner.py",
      "camera evidence into the PLANNER's map: a PHANTOM gap opens and a "
      "REAL wall does not", []),

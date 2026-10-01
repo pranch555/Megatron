@@ -106,7 +106,10 @@ WEB_DIR = os.path.join(HERE, "web")
 STATIC_ROOTS = ("home", "twin", "weld", "room", "theme")
 TWINS = ("warehouse", "weld", "room")
 DEFAULT_CONSOLE = "http://127.0.0.1:8080"
-CONSOLE_POLL_S = 2.0
+# 1 s, not the 2 s it was: the doors page now draws the AMR's live ray fan from
+# this probe (`radar`), and a fan that jumps every 2 s reads as a stall. One
+# GET of a ~3 kB snapshot a second costs the console nothing it would notice.
+CONSOLE_POLL_S = 1.0
 DEFAULT_STATE = os.path.join(HERE, "twin_data", "state.json")
 DEFAULT_PORT = 8090
 
@@ -868,7 +871,8 @@ class TwinServer:
         except ValueError:
             port = None
         return {"console_port": port or 8080, "twin_port": self.port,
-                "console": dict(self.console_status), "twins": list(TWINS)}
+                "console": dict(self.console_status), "twins": list(TWINS),
+                "fan": fan_geometry()}
 
     def stop(self) -> None:
         self.stopping.set()
@@ -910,8 +914,58 @@ def probe_console(base: str, timeout: float = 1.0) -> Dict[str, Any]:
     mv = snap.get("battery_mv")
     out.update(up=True, mode=str(snap.get("mode") or ""), phase=str(snap.get("phase") or ""),
                safety=str(safety.get("state") or "") if isinstance(safety, dict) else "",
-               battery_v=round(mv / 1000.0, 2) if isinstance(mv, (int, float)) and mv > 0 else None)
+               battery_v=round(mv / 1000.0, 2) if isinstance(mv, (int, float)) and mv > 0 else None,
+               radar=_radar(snap))
     return out
+
+
+def _radar(snap: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """What the AMR sees right now, for the doors page's AMR door: the ranges
+    of its ray fan, which of them are live, and how fast it is moving.
+
+    The console's own numbers, rounded to the millimetre and nothing else. The
+    ray DIRECTIONS are not here: they are fixed by sensor_fan and go out once
+    in /api/links as `fan`, the same way the console sends them once in its
+    caps rather than with every state. Anything malformed gives None, and the
+    page then draws the door without a fan rather than a wrong one."""
+    try:
+        rays = [round(float(r), 3) for r in snap.get("rays") or []]
+        valid = snap.get("ray_valid") or []
+        vel = snap.get("vel") or {}
+        if not rays:
+            return None
+        return {"rays": rays,
+                "valid": [1 if (i < len(valid) and valid[i]) else 0 for i in range(len(rays))],
+                "v": round(float(vel.get("v") or 0.0), 3),
+                "w": round(float(vel.get("w") or 0.0), 3)}
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+_FAN: Optional[Dict[str, Any]] = None
+
+
+def fan_geometry() -> Optional[Dict[str, Any]]:
+    """The ray directions the console's rays are cast along, from
+    `sensor_fan`, which is the ONE definition of them (CLAUDE.md 13.2). Derived
+    here rather than typed into the page, because a viewer with its own copy of
+    the angles draws a fan that looks normal and points somewhere the robot
+    never looked (CLAUDE.md 13.7 item 4). sensor_fan imports only `math`, so
+    this server stays standard library only; a tree without it gives None and
+    the door draws no fan."""
+    global _FAN
+    if _FAN is None:
+        try:
+            import math
+            import sensor_fan as F
+            _FAN = {"angles_deg": [round(math.degrees(a), 3) for a in F.all_angles_rad()],
+                    "n_fan": int(F.N_FAN), "n_rear": int(F.N_REAR),
+                    "rear_sector_deg": round(float(F.REAR_SPAN_DEG) / int(F.N_REAR), 3),
+                    "sensor_forward_offset_m": float(F.SENSOR_FORWARD_OFFSET_M),
+                    "dead_zone_m": float(F.SENSOR_DEAD_ZONE_M)}
+        except Exception:                       # noqa: BLE001
+            return None
+    return _FAN
 
 
 class _Handler(BaseHTTPRequestHandler):

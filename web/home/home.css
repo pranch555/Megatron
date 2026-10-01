@@ -1,0 +1,118 @@
+/* home.css - the doors. Every colour is a theme.css token, so day and night
+ * need no rules of their own beyond what the tokens already say: amber is the
+ * AMR (--handle-amr, --plate-amr) and teal the twins at night, green both by
+ * day. The shapes are round 2's mockup (artifact Ef6EWtXzVozW7ANhC7EcHP). */
+
+html, body { height: 100%; }
+body.page-home { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.4 var(--sans); -webkit-font-smoothing: antialiased; }
+.page-home [hidden] { display: none !important; }
+
+.dl { box-sizing: border-box; min-height: 100vh; min-height: 100dvh; display: grid; grid-template-rows: auto minmax(0, 1fr) auto;
+  padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) 0 env(safe-area-inset-left, 0px); }
+
+/* ------------------------------------------------------------ the greeting */
+.dl-head { text-align: center; padding: 28px 20px 4px; }
+.eye { display: inline-flex; align-items: center; gap: 8px; color: var(--ink-faint); font: 500 11.5px var(--mono); letter-spacing: .16em; text-transform: uppercase; }
+.eye svg { width: 22px; height: 16px; color: var(--ink); }
+.eye .sep { opacity: .6; }
+.dl-head h1 { margin: 10px 0 0; font: 800 40px/1.05 var(--sans); letter-spacing: -.03em; text-wrap: balance; }
+:root[data-mode="night"] .dl-head h1 { font-weight: 700; letter-spacing: -.02em; }
+
+/* ------------------------------------------------------------ the doors */
+.dl-doors { box-sizing: border-box; width: 100%; max-width: 1360px; margin: 0 auto; min-height: 0;
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 46px; padding: 20px 64px 0; }
+.door { display: grid; grid-template-rows: auto minmax(0, 1fr); grid-template-columns: minmax(0, 1fr); min-height: 0; min-width: 0; }
+.door-top { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; margin: 0 2px 10px 4px; min-height: 48px; }
+.num { font: 800 54px/.9 var(--sans); letter-spacing: -.02em; color: var(--ink); }
+:root[data-mode="night"] .num { font-weight: 700; }
+
+.door-hit { display: grid; grid-template-rows: minmax(0, 1fr) auto; grid-template-columns: minmax(0, 1fr); min-width: 0; min-height: 320px; color: inherit; text-decoration: none;
+  border-radius: 12px; -webkit-tap-highlight-color: transparent; }
+.door-hit:focus { outline: none; }
+.door-hit:focus-visible { outline: 3px solid var(--accent); outline-offset: 5px; }
+
+.frame { position: relative; display: block; overflow: hidden; min-height: 0; background: var(--bg);
+  border: 12px solid var(--door-frame); border-bottom: 0; border-radius: 10px 10px 0 0;
+  box-shadow: inset 0 0 0 1px var(--hair), 0 0 0 1px var(--hair); }
+.frame canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+
+/* The shutter rests a third open, so the floor behind it shows; a hover lifts
+ * it to three quarters, and opening the door rolls it all the way up before
+ * the page shutter (theme.js) comes down. */
+.shutter { position: absolute; left: 0; right: 0; top: 0; height: 100%; transform: translateY(-36%);
+  transition: transform .5s cubic-bezier(.5, 0, .2, 1);
+  background: repeating-linear-gradient(var(--slat-a) 0 11px, var(--slat-l1) 11px 12px, var(--slat-b) 12px 21px, var(--slat-l2) 21px 23px);
+  box-shadow: 0 8px 14px rgba(0, 0, 0, .22); }
+.shutter::after { content: ""; position: absolute; left: 42%; right: 42%; bottom: 9px; height: 7px; border-radius: 4px; background: var(--handle-amr); }
+.d2 .shutter::after { background: var(--handle-twin); }
+.door-hit:hover .shutter, .door-hit:focus-visible .shutter { transform: translateY(-76%); }
+.door.open .shutter { transform: translateY(-103%); transition-duration: .42s; }
+/* Nothing to see behind the AMR door when the AMR is not running: the shutter
+ * stays down and says so, and a hover only lifts it a little. */
+.door.offline .shutter { transform: translateY(0); }
+.door.offline .door-hit:hover .shutter, .door.offline .door-hit:focus-visible .shutter { transform: translateY(-14%); }
+/* Choosing another twin rolls door 02 down while its contents change. */
+.door.swapping .shutter, .door.swapping .door-hit:hover .shutter { transform: translateY(0); transition-duration: .28s; }
+.note { position: absolute; left: 0; right: 0; bottom: 28px; text-align: center; color: var(--ink-faint);
+  font: 600 12px var(--mono); letter-spacing: .12em; text-transform: uppercase; opacity: 0; transition: opacity .2s; }
+.door.offline .note, .door.swapping .note { opacity: 1; }
+
+.plate { display: flex; align-items: center; gap: 12px; padding: 13px 16px 14px; background: var(--pane); color: var(--ink);
+  border-top: 4px solid var(--plate-amr); border-radius: 0 0 10px 10px; box-shadow: var(--lift); }
+.d2 .plate { border-top-color: var(--plate-twin); }
+.plate-text { flex: 1; min-width: 0; }
+.plate b { display: block; font: 800 22px/1.1 var(--sans); letter-spacing: -.03em; }
+:root[data-mode="night"] .plate b { font-weight: 700; letter-spacing: -.02em; }
+.plate small { display: block; margin-top: 3px; color: var(--ink-faint); font: 500 12px var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.plate em { flex: none; display: flex; align-items: center; height: 38px; padding: 0 16px; border-radius: var(--r-sm);
+  background: var(--ink); color: var(--pane); font-style: normal; font-weight: 700; transition: background .2s, color .2s; }
+.door-hit:hover .plate em, .door-hit:focus-visible .plate em { background: var(--accent); color: var(--accent-in); }
+.d1 .door-hit:hover .plate em { background: var(--handle-amr); }
+.d2 .door-hit:hover .plate em { background: var(--handle-twin); }
+:root[data-mode="night"] .door-hit:hover .plate em { color: var(--accent-in); }
+
+/* ------------------------------------------------------------ the chip and the chooser */
+.chip, .pick { display: inline-flex; align-items: center; gap: 7px; height: 32px; padding: 0 12px; box-sizing: border-box;
+  border: 1px solid var(--stroke); border-radius: 999px; background: var(--pane); color: var(--ink-dim);
+  font: 700 12.5px var(--sans); white-space: nowrap; box-shadow: var(--lift-sm); }
+.chip .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--live-idle); flex: none; }
+.door.live .chip .dot { background: var(--live-ok); box-shadow: 0 0 0 3px var(--accent-wash); animation: hm-pulse 2s ease-in-out infinite; }
+.door.locked .chip .dot, .door.checking .chip .dot { background: var(--live-warn); }
+.door.stopped .chip .dot { background: var(--live-bad); }
+@keyframes hm-pulse { 50% { box-shadow: 0 0 0 5px transparent; } }
+.pick { cursor: pointer; padding-right: 10px; -webkit-tap-highlight-color: transparent; }
+.pick svg { width: 12px; height: 12px; transition: transform .2s; }
+.pick:hover { background: var(--pane-hi); color: var(--ink); }
+.pick[aria-expanded="true"] { border-color: var(--accent-line); color: var(--ink); }
+.pick[aria-expanded="true"] svg { transform: rotate(180deg); }
+.pick:focus { outline: none; }
+.pick:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* ------------------------------------------------------------ the footer */
+.dl-foot { display: flex; justify-content: center; align-items: center; flex-wrap: wrap; gap: 10px 18px; padding: 20px 16px calc(20px + var(--safe-b)); }
+.rem { display: flex; align-items: center; gap: 8px; color: var(--ink-faint); font-size: 13px; cursor: pointer; }
+.rem input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+.page-home .mg-night { height: 36px; border: 1px solid var(--stroke); border-radius: 999px; background: var(--pane); color: var(--ink-dim); box-shadow: var(--lift-sm); }
+.page-home .mg-night:hover { background: var(--pane-hi); color: var(--ink); }
+.page-home .mg-night:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* ------------------------------------------------------------ phones */
+@media (max-width: 760px) {
+  .dl-head { padding-top: 18px; }
+  .dl-head h1 { font-size: 27px; }
+  .dl-doors { grid-template-columns: minmax(0, 1fr); gap: 18px; padding: 10px 16px 0; }
+  .door-top { min-height: 0; margin-bottom: 8px; }
+  .num { font-size: 30px; }
+  .door-hit { min-height: 0; grid-template-rows: 190px auto; }
+  .frame { border-width: 8px; }
+  .plate b { font-size: 18px; }
+  .plate em { height: 34px; padding: 0 12px; }
+}
+@media (max-height: 640px) and (min-width: 761px) {
+  .dl-head { padding-top: 14px; } .dl-head h1 { font-size: 30px; }
+  .num { font-size: 38px; } .door-hit { min-height: 240px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .shutter, .pick svg { transition: none; }
+  .door.live .chip .dot { animation: none; }
+}

@@ -7397,9 +7397,10 @@ Code identifiers are not renamed.
 
 ### 30.2 NOT done yet
 
-- **`web/home/` (the doors page) does not exist yet**, so `/` on :8090 has
-  nothing to serve. The twin is at `/twin/` and the map at :8080 meanwhile.
-- The twin's night palette has not been looked at in a browser.
+- ~~**`web/home/` (the doors page) does not exist yet**, so `/` on :8090 has
+  nothing to serve.~~ **CLOSED 2026-10-01, see section 33.**
+- ~~The twin's night palette has not been looked at in a browser.~~ Seen in
+  headless Chromium 2026-10-01 (section 33).
 - No drive, no armed run. Nothing here touches the control path beyond one
   caps field.
 
@@ -7574,3 +7575,131 @@ defect, night mode); the weld bay re-checked after `weld_view.js` was split
 out of it. Routes to all 12 scan points checked under node
 (`tests/js_room.mjs`). **NOT verified:** a printed weld tag read by the D455;
 real dimensions.
+
+---
+
+## 33. THE DOORS, AND THE WHOLE FRONTEND UP (2026-10-01)
+
+Pranav: *"can you bring up the entire frontend, not just one page but the
+whole thing"*. Two servers were started, and the one page that was still
+missing, the doors at `/` (30.2), was built. **Nothing here touches the
+control path. Not driven, not run against the real robot.**
+
+### 33.1 How to bring the whole frontend up
+
+```
+cd /mnt/ssd/Megatron
+/mnt/ssd/tank_venv/bin/python sim_server.py     # the AMR map on :8080, a SIMULATED AMR
+/mnt/ssd/tank_venv/bin/python twin_server.py    # the doors at / and every twin on :8090
+```
+
+Open `http://<jetson>:8090/`. Both print every address they listen on
+(27.6g); on the LAN that is `http://192.168.94.77:8090/`. `sim_server.py`
+runs the real console, controller and policy against a fake AMR in a
+synthetic room and touches no hardware. On the robot, `run_tank.sh` serves the
+same console on :8080 instead, and the doors find it the same way.
+
+As started 2026-10-01: both detached (`setsid nohup`), `sim_server` loaded
+`model_3400` through `deployed_ckpt_path()` and printed the "gimbal is not
+reporting a position" warning, which is expected with no gimbal board.
+
+### 33.2 The doors page (`web/home/`)
+
+Round 2's design (artifact Ef6EWtXzVozW7ANhC7EcHP): a greeting, two
+roller-shutter doors resting a third open, a name plate under each, and a
+footer with "Open my last view next time" and the night button. **What is
+behind each door is real, not a sample:**
+
+- **01 AMR map** draws the AMR's live ray fan, heading up: the console's own
+  ranges paired with `sensor_fan`'s own angles, fan rays as lines, the 13 rear
+  sectors as WEDGES (15.7), the 0.36 m dead zone, the speed in the corner. The
+  plate says the console's mode, battery and safety. Offline, the shutter
+  stays down and says "AMR offline".
+- **02 the chosen twin** draws that twin's real layout as a small isometric
+  model with its live state on it, re-read every 3 s. "Choose twin" opens
+  theme.js's own menu (31.3) and changes door 02 in place: the shutter rolls
+  down, the new twin loads behind it, it rolls back up.
+- **"Open my last view"** jumps on a fresh visit only. Arriving through any
+  Megatron link (the brand button on every page) always shows the doors, and
+  the AMR map is only jumped to once the console has ANSWERED, so a robot that
+  is off can never trap the doors behind a dead redirect.
+
+`home_logic.js` holds every decision with no DOM in it (status wording, the
+scene built from a layout, the iso fit, the fan pairing); `home.js` only
+fetches, draws and wires. The page is served at both `/` and `/home/`, so it
+asks for its files by ABSOLUTE path.
+
+### 33.3 What changed outside `web/home/`
+
+- **`twin_server.py`.** `probe_console` now also returns `radar` (the rays to
+  the millimetre, which are live, v and w), and `/api/links` carries `fan`: the
+  ray directions, fan and rear counts, rear sector width, sensor offset and
+  dead zone, all DERIVED from `sensor_fan` (which imports only `math`, so the
+  server stays standard library only). A viewer with its own copy of the
+  angles draws a fan that looks right and points somewhere the robot never
+  looked (13.7 item 4). `CONSOLE_POLL_S` 2.0 -> **1.0**: a fan that jumps
+  every 2 s reads as a stall, and one GET of a ~3 kB snapshot a second costs
+  the console nothing measurable.
+- **`web/theme/theme.js`**, four small hooks, every existing page unchanged:
+  the twin menu now hangs off whatever button opened it (below it, or above
+  it when more of the list fits there; right edges lined up near the screen
+  edge); choosing a twin dispatches a CANCELABLE `megatron:choose`, which the
+  doors cancel to stay put; `aria-expanded` and the outside-press close now
+  apply to anything with `aria-controls="mg-twin-menu"`, not only the bar's
+  chevron; and `window.Megatron` gained `twins()` (the TWINS table without
+  icons) and `arrived` (reached through a Megatron link).
+
+### 33.4 Found on the way
+
+1. **A guard nobody could see fail.** `fanRays` refuses a ray list whose
+   length differs from the angle list. Removing that test left the suite
+   green: a SHORT list is already caught by the NaN check, so the length test
+   only matters for a LONG one, and nothing tested a long one. The harness now
+   does (n + 1 rays), and with the guard removed it fails. 22.10 defect 5's
+   rule, met on the way in.
+2. **The room's taped zones are obstacles in its layout**, for the pretend
+   AMR's routing, so the first model drew them as 0.9 m blocks. And a
+   cabinet's `top` is the LIST of what stands on it, not a height. Both are
+   pinned by `tests/js_home.mjs`.
+3. **On a phone, door 02 was wider than door 01**: its plate's one-line
+   status set a min-content width the grid honoured. `minmax(0, 1fr)` on the
+   door's inner grid.
+4. **`pkill -f "python twin_server.py"` killed the shell running it**, because
+   the pattern matched its own command line. Kill servers by PID.
+5. **SIX OPEN TWIN TABS HANG THE SEVENTH :8090 PAGE, and this predates the
+   doors.** Every twin page holds one Server-Sent Events stream, and browsers
+   allow six HTTP/1.1 connections per host. Measured in headless Chromium:
+   five held streams and a new doors page loads normally; six and it never
+   runs a script. The doors page holds no stream (it polls), and eight doors
+   tabs at once load fine. A manager with six twin tabs open in one browser
+   will see the next one hang. **Not fixed here.** The cheap fix is for a twin
+   page to close its stream while hidden and reopen it when shown; the real
+   one is HTTP/2, which the standard library server does not speak.
+6. **Two Claude sessions ran this same request in parallel** and both ran
+   `run_all_tests.py` into ONE log file. The interleaved file ended "38
+   passed, 2 failed" written over "39 passed, 1 failed", which read as a new
+   failure. A solo rerun to a fresh file settled it. Give every run its own
+   log, and check `ps` for a second run before reading one.
+
+### 33.5 Verified, and what is not
+
+- `tests/test_home.py` **34 checks** (registered in `run_all_tests.py`): the
+  page at `/` and `/home/`, the fan geometry against `sensor_fan` (dead ahead
+  is ray 24), the probe live, locked, malformed and offline against a fake
+  console, the relay through a running server, every twin API the page uses,
+  and the page logic under node against the three real layouts
+  (`tests/js_home.mjs`). Mutation tested twice (33.4 items 1 and 2).
+- `run_all_tests.py`, run alone: **39 passed, 1 failed, 3 skipped**. The
+  failure is `test_camera_planner.py`'s fold timing, 482 ms against 200 ms,
+  exactly 28.8 and untouched by this.
+- Headless Chromium over DevTools, no script errors: day and night; every twin
+  behind door 02 with the shutters rolled up; the AMR offline (a second twin
+  server pointed at a dead console); the chooser on desktop and on a 390 px
+  phone with no horizontal scroll; door 01 opening the console on :8080 and its
+  switch linking back; door 02 opening the twin; the brand button back to the
+  doors; and all five "Open my last view" cases (map, twin, arrived by link,
+  brand with the option on, map with the AMR offline).
+
+**NOT verified:** a real phone or a browser with a real GPU; the doors against
+`run_tank.sh` on the armed robot (the probe reads the same `/api/state`, but
+that has not been watched); the six-tab limit (item 5) is open.

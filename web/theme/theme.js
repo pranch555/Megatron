@@ -297,23 +297,36 @@
   // and 16 px clear of the bottom: on a screen too short for every row (a
   // phone on its side) the list scrolls inside the menu instead of running off
   // the page.
+  //   Opened from a button that is NOT in a switch (the doors page's "Choose
+  // twin"), it hangs off that button instead: below it when every row fits
+  // there, otherwise above it when more of the list fits above, which is the
+  // usual case for a button near the bottom of the screen.
   function placeMenu() {
     if (!isOpen()) return;
     var vw = document.documentElement.clientWidth || window.innerWidth;
     var vh = document.documentElement.clientHeight || window.innerHeight;
     var w = menu.offsetWidth, top = 64, left = (vw - w) / 2;    // the width is theme.css's
-    var sw = opener && opener.offsetParent && opener.closest ? opener.closest('.mg-switch') : null;
+    var room = null;
+    var live = opener && opener.offsetParent && opener.closest;
+    var sw = live ? opener.closest('.mg-switch') : null;
     if (sw) {
       var tab = sw.querySelector('[data-mg-go="twin"]') || opener;
       top = sw.getBoundingClientRect().bottom + 8;
       left = tab.getBoundingClientRect().left;
+    } else if (live) {
+      var r = opener.getBoundingClientRect();
+      menu.style.maxHeight = '';
+      var need = menu.scrollHeight, below = vh - r.bottom - 8 - 16, above = r.top - 8 - 16;
+      left = r.left + w > vw - 16 ? r.right - w : r.left;     // a button near the right edge: line up the right edges
+      if (need <= below || below >= above) top = r.bottom + 8;
+      else { room = Math.max(120, above); top = r.top - 8 - Math.min(need, room); }
     }
-    left = Math.round(Math.max(16, Math.min(left, vw - 16 - w))); top = Math.round(top);
+    left = Math.round(Math.max(16, Math.min(left, vw - 16 - w))); top = Math.round(Math.max(16, top));
     menu.style.left = left + 'px'; menu.style.top = top + 'px';
-    menu.style.maxHeight = Math.max(120, vh - top - 16) + 'px';
+    menu.style.maxHeight = (room !== null ? room : Math.max(120, vh - top - 16)) + 'px';
   }
   function setExpanded() {
-    var ps = document.querySelectorAll('.mg-pick');
+    var ps = document.querySelectorAll('[aria-controls="' + MENU_ID + '"]');
     for (var i = 0; i < ps.length; i++) ps[i].setAttribute('aria-expanded', String(isOpen() && ps[i] === opener));
   }
   // openTwinMenu() with no argument uses the first chevron on screen; with none
@@ -343,10 +356,21 @@
   function toggleMenu(from) {
     if (isOpen() && (!from || from === opener)) closeTwinMenu(true); else openTwinMenu(from);
   }
+  // Picking a twin opens it, except on the page that IS that twin, and on a
+  // page that says otherwise: `megatron:choose` is cancelable, and the doors
+  // page cancels it so that a pick changes which twin its second door shows
+  // instead of leaving the doors.
   function choose(t) {
     if (!isTwin(t)) return;
     setTwin(t);
-    if (t === pageTwin) { closeTwinMenu(true); return; }
+    var stay = t === pageTwin;
+    if (!stay) {
+      try {
+        var ev = new CustomEvent('megatron:choose', { cancelable: true, detail: { twin: t } });
+        stay = !window.dispatchEvent(ev);
+      } catch (e) { /* old browser: open it */ }
+    }
+    if (stay) { closeTwinMenu(true); return; }
     closeTwinMenu(false);
     go(t);
   }
@@ -376,8 +400,10 @@
     if (!isOpen()) return;
     var t = e.target;
     if (menu.contains(t)) return;
-    // The chevron and the current twin tab toggle the menu on their own click.
-    if (t.closest && (t.closest('.mg-pick') || t.closest('.mg-switch [data-mg-go="twin"][aria-current="page"]'))) return;
+    // The chevron, any other button that controls the menu, and the current
+    // twin tab toggle the menu on their own click.
+    if (t.closest && (t.closest('.mg-pick') || t.closest('[aria-controls="' + MENU_ID + '"]') ||
+        t.closest('.mg-switch [data-mg-go="twin"][aria-current="page"]'))) return;
     closeTwinMenu(false);
   }
 
@@ -443,8 +469,21 @@
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ready); else ready();
 
+  // twins() is the TWINS table without the icons, for a page that lists or
+  // names them (the doors). arrived says this page was reached through a
+  // Megatron link (the shutter), as opposed to typed, bookmarked or reloaded.
+  function twins() {
+    var out = [];
+    for (var i = 0; i < TWINS.length; i++) {
+      var t = TWINS[i];
+      out.push({ id: t.id, path: t.path, label: t.label, lower: t.lower, description: t.description });
+    }
+    return out;
+  }
+
   window.Megatron = {
     mode: mode, toggle: toggle, apply: apply, url: url, go: go, setPorts: setPorts, ports: ports, placeThumbs: placeThumbs,
-    twin: twin, setTwin: setTwin, openTwinMenu: openTwinMenu, closeTwinMenu: closeTwinMenu
+    twin: twin, setTwin: setTwin, openTwinMenu: openTwinMenu, closeTwinMenu: closeTwinMenu,
+    twins: twins, arrived: arrivedByShutter
   };
 })();
