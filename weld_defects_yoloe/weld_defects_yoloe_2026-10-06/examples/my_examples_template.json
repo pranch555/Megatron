@@ -1,0 +1,68 @@
+{
+ "_about": "A template for make_classes.py: boxes round examples of each defect, in the photo's own pixels. These few came from this package's own result on booth_plate_3.jpg; real use wants many more, from your photos.",
+ "refs": [
+  {
+   "image": "input/booth_plate_3.jpg",
+   "boxes": [
+    [
+     818,
+     560,
+     848,
+     588
+    ],
+    [
+     807,
+     556,
+     850,
+     589
+    ],
+    [
+     766,
+     352,
+     786,
+     369
+    ],
+    [
+     1037,
+     166,
+     1126,
+     239
+    ],
+    [
+     1060,
+     169,
+     1121,
+     227
+    ],
+    [
+     850,
+     740,
+     974,
+     848
+    ],
+    [
+     0,
+     329,
+     60,
+     465
+    ],
+    [
+     851,
+     740,
+     976,
+     846
+    ]
+   ],
+   "labels": [
+    "spatter",
+    "spatter",
+    "spatter",
+    "porosity",
+    "porosity",
+    "porosity",
+    "slag",
+    "slag"
+   ]
+  }
+ ]
+}

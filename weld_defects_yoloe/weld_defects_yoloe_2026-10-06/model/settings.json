@@ -1,0 +1,19 @@
+{
+ "_about": "The inspection booth's own defect settings (WeldInsight yoloe/configs/local.yaml, 6 Oct 2026).",
+ "classes": [
+  "spatter",
+  "porosity",
+  "slag"
+ ],
+ "imgsz": 1600,
+ "work_long_side": 1600,
+ "conf": 0.12,
+ "class_conf": {
+  "porosity": 0.1,
+  "spatter": 0.12,
+  "slag": 0.12
+ },
+ "iou": 0.6,
+ "max_det": 300,
+ "min_area_px_full_res": 12.0
+}

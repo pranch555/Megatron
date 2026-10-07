@@ -1,0 +1,5 @@
+# Install PyTorch first, for your machine (GPU or CPU): https://pytorch.org/get-started/locally/
+# Tested with torch 2.7.0 + CUDA on Windows 11, Python 3.10.
+ultralytics==8.4.138
+opencv-python>=4.9,<5
+numpy>=1.23,<2
