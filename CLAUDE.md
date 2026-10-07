@@ -7598,6 +7598,8 @@ Open `http://<jetson>:8090/`. Both print every address they listen on
 runs the real console, controller and policy against a fake AMR in a
 synthetic room and touches no hardware. On the robot, `run_tank.sh` serves the
 same console on :8080 instead, and the doors find it the same way.
+**Since 2026-10-06 `run_tank.sh` also starts `twin_server.py` itself**
+(section 34), so on the robot one command brings up everything.
 
 As started 2026-10-01: both detached (`setsid nohup`), `sim_server` loaded
 `model_3400` through `deployed_ckpt_path()` and printed the "gimbal is not
@@ -7703,3 +7705,57 @@ asks for its files by ABSOLUTE path.
 **NOT verified:** a real phone or a browser with a real GPU; the doors against
 `run_tank.sh` on the armed robot (the probe reads the same `/api/state`, but
 that has not been watched); the six-tab limit (item 5) is open.
+
+---
+
+## 34. `run_tank.sh` STARTS THE WHOLE FRONTEND (2026-10-06)
+
+Pranav: *"when i run the start script with drive it only starts up the 2d
+AMR map and the cloud map. It should launch everything in the frontend and
+backend as well."* It started the LiDAR, FAST-LIO and `control_node_v3`
+(whose console on :8080 IS the AMR map and the cloud view) and never the
+doors page or the twins, which are a separate server, `twin_server.py` on
+:8090 (33.1).
+
+**Now step 0/3 starts `twin_server.py`**, before the LiDAR because it needs
+nothing from the AMR (the doors page is up while the L2 spins up), with
+`--console http://127.0.0.1:$PORT` so a `--port` change follows. Its log is
+`logs/twin_<stamp>.log`. Rules:
+
+- **a twin server already answering on :8090 is REUSED and left running on
+  exit**; one started here stops with Ctrl-C with the rest. Decided by
+  asking the PORT (`/api/links` answers 200), never by process name.
+- **a failure is a warning, never a stop**: the AMR does not depend on it.
+  Port held by something else: skipped and said. Not up within 15 s: its log
+  tail is shown and the AMR carries on.
+- `--no-twin` leaves it out. The banner now names the doors
+  (`http://<ip>:8090/`) first and the AMR map second.
+
+**A PRE-EXISTING BUG THE TEST FOUND: a stop during startup did not stop the
+script.** `trap cleanup INT TERM EXIT` runs cleanup and then bash RESUMES
+where it was, so Ctrl-C while waiting for the LiDAR stopped everything and
+then kept waiting, up to 180 s, before dying. It never showed in normal use
+because the last step is the foreground control node, whose own exit ends
+the script. Now `trap 'cleanup; exit 130' INT TERM` plus `trap cleanup EXIT`.
+Measured: stopped mid-startup, the script exits in 2 s (the cleanup's own
+`sleep 2`) with code 130.
+
+**And a fragility it did NOT fix, worth knowing:** preflight's "already
+running" checks are `pgrep -f unitree_lidar_ros2 / fastlio_mapping /
+control_node_v3`, which match ANY process whose command line mentions those
+names, a shell included. It refused twice during this test because the test
+command itself contained them. Harmless for an operator at a terminal; a
+Claude session that launches `run_tank.sh` must not mention those names
+anywhere in the same command line. Matching the real executables
+(`lib/unitree_lidar_ros2/unitree_lidar_ros2_node`, `pgrep -x
+fastlio_mapping`) would fix it; not done here.
+
+**Verified on the Jetson**, LiDAR link down so with `--skip-checks` (motors
+disabled), from a script file: twins started by the script answered on `/`,
+`/twin/`, `/weld/`, `/room/` and `/api/links` 2 s after start and were
+stopped by the cleanup (port 8090 dead afterwards); a hand-started twin
+server was reused and survived the script's exit; no process left over.
+`verify_fixlists` 21.1 (the CKPT literal) is untouched. **NOT exercised:**
+the new banner (it prints only after `/Odometry` is live, which needs the
+LiDAR), and an armed `--drive` run.
+

@@ -20,13 +20,24 @@
 #   2. FAST-LIO2                      publishes /Odometry + /cloud_registered
 #   3. control_node_v3.py             the policy, the map and the web console
 #
+# and, first and alongside them, the rest of the frontend:
+#
+#   0. twin_server.py on :8090        the doors page at /, the warehouse,
+#                                     weld and room twins (CLAUDE.md 29-33)
+#
+# The twins need nothing from the AMR, so they come up before the LiDAR and
+# the doors page is there to open while the LiDAR is still spinning up.
+# --no-twin leaves them out. One that is already running is reused, not
+# replaced, and is left running on exit; one started here stops with Ctrl-C.
+#
 # START ORDER IS NOT COSMETIC. Started into silence FAST-LIO stalls at
 # "Node init finished" forever, never reaches "IMU Initial Done", and never
 # recovers when data appears later. It has to be restarted. So this script
 # refuses to start FAST-LIO until the LiDAR topics are actually live, and
 # refuses to start the control node until /Odometry actually carries a message.
 #
-# Ctrl-C once shuts all three down in reverse order.
+# Ctrl-C once shuts all of it down in reverse order (twins last, and only
+# if this script started them).
 
 set -uo pipefail
 
@@ -99,6 +110,8 @@ FASTLIO_CFG=unilidar_l2.yaml
 FASTLIO_WS=/mnt/ssd/tank_ros_ws
 BLIND_MAX=0.15
 PORT=8080
+# twin_server.py: the doors page and the three twins (CLAUDE.md 33.1).
+TWIN_PORT=8090
 
 STAMP=$(date +%Y-%m-%d_%H-%M-%S)
 LOG_DIR="$TANK_HOME/logs"
@@ -109,6 +122,7 @@ DRIVE=0
 RESTART=0
 USE_RVIZ=0
 SKIP_CHECKS=0
+START_TWIN=1
 PASSTHRU=()
 
 # ---------------------------------------------------------------- args
@@ -118,10 +132,18 @@ while [ $# -gt 0 ]; do
         --restart)     RESTART=1; shift ;;
         --rviz)        USE_RVIZ=1; shift ;;
         --skip-checks) SKIP_CHECKS=1; shift ;;
+        --no-twin)     START_TWIN=0; shift ;;
         --checkpoint)  CKPT="$2"; shift 2 ;;
         --port)        PORT="$2"; PASSTHRU+=(--port "$2"); shift 2 ;;
         -h|--help)
-            sed -n '3,30p' "$0" | sed 's/^# \{0,1\}//'
+            # The whole header comment, however long it grows: from line 3
+            # to the first line that is not a comment. A fixed '3,30p' cut
+            # it mid-sentence once the twins paragraph was added.
+            sed -n '3,/^[^#]/p' "$0" | grep '^#' | sed 's/^# \{0,1\}//'
+            echo
+            echo "--no-twin   do not start twin_server.py (the doors page and the"
+            echo "            twins on :$TWIN_PORT). By default it starts first, or an"
+            echo "            already running one is reused."
             echo
             echo "Anything not listed above is forwarded to control_node_v3.py,"
             echo "for example --speed 0.5, --token secret, --map lab, --scan,\n--vel-source model."
@@ -161,6 +183,7 @@ die() { red "FAILED: $*"; exit 1; }
 # ---------------------------------------------------------------- cleanup
 LIDAR_PID=""
 FASTLIO_PID=""
+TWIN_PID=""
 
 cleanup() {
     trap - INT TERM EXIT
@@ -168,7 +191,7 @@ cleanup() {
     step "shutting down"
     # Reverse order, and kill the whole process GROUP: ros2 launch spawns
     # children that outlive the launcher if you only signal the launcher.
-    for entry in "FAST-LIO:$FASTLIO_PID" "LiDAR:$LIDAR_PID"; do
+    for entry in "FAST-LIO:$FASTLIO_PID" "LiDAR:$LIDAR_PID" "twins:$TWIN_PID"; do
         name=${entry%%:*}
         pid=${entry#*:}
         if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
@@ -177,12 +200,18 @@ cleanup() {
         fi
     done
     sleep 2
-    for pid in "$FASTLIO_PID" "$LIDAR_PID"; do
+    for pid in "$FASTLIO_PID" "$LIDAR_PID" "$TWIN_PID"; do
         [ -n "$pid" ] && kill -KILL -"$pid" 2>/dev/null
     done
     grn "  all stopped. logs in $LOG_DIR"
 }
-trap cleanup INT TERM EXIT
+# A signal must END the script, not just tidy up. With a bare
+# `trap cleanup INT TERM`, bash runs cleanup and then RESUMES where it was:
+# Ctrl-C while waiting for the LiDAR stopped everything and then kept
+# waiting, up to 180 s, before dying (found 2026-10-06). Only the final,
+# foreground control node hid it, because its own exit ends the script.
+trap 'cleanup; exit 130' INT TERM
+trap cleanup EXIT
 
 # ---------------------------------------------------------------- helpers
 # Wait until a topic exists AND has at least one publisher. Topic presence
@@ -385,6 +414,55 @@ set -u
 cd "$TANK_HOME" || die "no $TANK_HOME"
 grn "  ros2       : humble, workspace sourced"
 
+# ---------------------------------------------------------------- 0. twins
+# The rest of the frontend. It reads the console's /api/state to show the
+# AMR behind door 01, so it is told the console's port; everything else it
+# serves on its own. Started before the LiDAR on purpose: it depends on
+# nothing here, and a failure is a WARNING, never a reason to stop the AMR.
+TWIN_NOTE="not started (--no-twin)"
+TWIN_OK=0
+if [ "$START_TWIN" -eq 1 ]; then
+    step "0/3  the doors and the twins (twin_server.py, :$TWIN_PORT)"
+    # Asked of the PORT, never of process names: `pgrep -f twin_server.py`
+    # also matches any shell or editor whose command line mentions the file,
+    # which is exactly what tripped this script's own test on 2026-10-06.
+    twin_up() {
+        [ "$(curl -s -m 1 -o /dev/null -w '%{http_code}' \
+              "http://127.0.0.1:$TWIN_PORT/api/links" 2>/dev/null)" = "200" ]
+    }
+    if twin_up; then
+        held_by=$(ss -ltnpH "sport = :$TWIN_PORT" 2>/dev/null \
+                  | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)
+        TWIN_NOTE="already running (pid ${held_by:-?}), reused; left running on exit"
+        TWIN_OK=1
+        grn "  $TWIN_NOTE"
+    elif ss -ltn 2>/dev/null | grep -q ":$TWIN_PORT "; then
+        TWIN_NOTE="NOT started: port $TWIN_PORT is held by something that is not twin_server.py"
+        ylw "  $TWIN_NOTE"
+    else
+        TWIN_LOG="$LOG_DIR/twin_$STAMP.log"
+        setsid "$VENV_PY" twin_server.py --port "$TWIN_PORT" \
+            --console "http://127.0.0.1:$PORT" >"$TWIN_LOG" 2>&1 &
+        TWIN_PID=$!
+        start=$SECONDS
+        until twin_up || ! kill -0 "$TWIN_PID" 2>/dev/null \
+              || [ $((SECONDS - start)) -ge 15 ]; do
+            sleep 0.5
+        done
+        if twin_up; then
+            TWIN_NOTE="up, pid $TWIN_PID, log $TWIN_LOG"
+            TWIN_OK=1
+            grn "  $TWIN_NOTE"
+        else
+            show_tail "$TWIN_LOG"
+            kill -TERM -"$TWIN_PID" 2>/dev/null
+            TWIN_PID=""
+            TWIN_NOTE="FAILED to start, see $TWIN_LOG (the AMR is not affected)"
+            ylw "  $TWIN_NOTE"
+        fi
+    fi
+fi
+
 # ---------------------------------------------------------------- 1. LiDAR
 step "1/3  Unitree L2 driver"
 if [ "$USE_RVIZ" -eq 1 ]; then
@@ -472,7 +550,13 @@ IP=$(hostname -I | tr ' ' '\n' | grep -v '^192\.168\.123\.' \
      | grep -v '^169\.254\.' | grep -v '^$' | head -1)
 [ -n "$IP" ] || IP=$(hostname -I | awk '{print $1}')
 echo
-grn "  OPEN THIS:  http://$IP:$PORT/"
+if [ "$TWIN_OK" -eq 1 ]; then
+    grn "  OPEN THIS:  http://$IP:$TWIN_PORT/      the doors: AMR map and twins"
+    echo "              http://$IP:$PORT/      the AMR map directly"
+else
+    grn "  OPEN THIS:  http://$IP:$PORT/"
+    ylw "  twins: $TWIN_NOTE"
+fi
 echo
 
 # Foreground, so Ctrl-C lands here and the trap tears the other two down.
