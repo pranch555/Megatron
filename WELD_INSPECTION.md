@@ -57,6 +57,7 @@ pieces 1 and 3 is not recorded yet.
 | lens | Fujinon 25 mm; **OK to refocus** (3b) | 2026-10-01 |
 | image | the model needs **no blur**, so full sharpness; any angle | 2026-10-01 |
 | driver | **Aravis** from apt via `setup_blackfly.sh`; Spinnaker needs a Teledyne login | 2026-10-01 |
+| the D455 instead | **tried and REJECTED** (Pranav: "it's terrible and can't be used at all"). On the gimbal at its 30 deg stop a centred weld is 52.4 cm from the AMR's side at 1.14 mm/px across and 2.2 along the floor (the Blackfly: 0.079), the beads only stripes, and the marker frame's 2 cm markers unreadable (18 x 9 px). Its branch `weld-d455` was deleted. **Stay on the Blackfly; the autofocus lens replaces the Fujinon, and then only the lens numbers (`weld_orbit.LENS_F_MM`, the focus) and the circle change** | 2026-10-07 |
 | driving | `model_3000`, unchanged, through ordinary `goto`; it has no gimbal in its contract and the best hardware record (7 of 7, CLAUDE.md 23) | proposed |
 | discovery by the Pi AI camera | later, as another way to fill the zone list | deferred |
 

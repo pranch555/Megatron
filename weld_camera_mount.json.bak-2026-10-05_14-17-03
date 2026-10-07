@@ -1,0 +1,20 @@
+{
+  "base_x_m": -0.096,
+  "base_y_m": 0.0,
+  "base_z_m": 0.4064,
+  "lever_x_m": 0.0,
+  "lever_y_m": 0.0,
+  "lever_z_m": 0.0,
+  "pan_zero_deg": -0.483,
+  "tilt_zero_deg": 3.2087,
+  "calibrated": false,
+  "method": "taught: the operator's own aim at a weld at a taped distance (lens_view.py Record this aim)",
+  "measured": "2026-10-05_12-36-20",
+  "residual_px": 0.0,
+  "target": [
+    0.0,
+    -0.5953,
+    0.0
+  ],
+  "notes": "exact at the recorded distance; the camera height and lever are tape, so other distances inherit their error. A marker boresight overwrites this."
+}

@@ -1,0 +1,36 @@
+{
+  "recorded": "2026-10-05_12-36-20",
+  "distance": 50.0,
+  "unit": "cm",
+  "measured_from": "side",
+  "weld_side": "right",
+  "radius_m": 0.5953,
+  "lens_to_weld_m": 0.7271,
+  "pan_deg": -80.352,
+  "tilt_deg": 30.769,
+  "angle_source": "measured read-back",
+  "held_target": [
+    -80.0,
+    30.0
+  ],
+  "weld_px": [
+    1224.0,
+    1024.0
+  ],
+  "pan_zero_deg": -0.483,
+  "tilt_zero_deg": 3.2087,
+  "residual_px": 0.0,
+  "exposure_us": 100028.0,
+  "gain_db": 17.9,
+  "auto_exposure": true,
+  "sharpness": 391.5,
+  "picture": "/mnt/ssd/weld_captures/aim_2026-10-05_12-36-20.jpg",
+  "mount_file": "/mnt/ssd/Megatron-weld/weld_camera_mount.json",
+  "closest_radius_m": 0.6508,
+  "exposure_warning": "Exposure 100.0 ms smears the weld up to 40 px while driving (under 1 px wants about 2 ms): turn the light on and set the exposure by hand before a driving run, or use stop-and-shoot (--pause-s). Auto exposure was ON.",
+  "warning": "The gimbal is AT its stop in this recording (30.8 deg measured). The orbit will hold it there at THIS circle (0.595 m) and only this one. If the AMR drifts inside the circle the weld drops low in the picture and the stop cannot follow; shots wait until it is centred again. For margin: a 0.651 m circle (focus 0.773 m), or pitch the camera down about 2.3 deg on its bracket and record again.",
+  "previous_mount": "no /mnt/ssd/Megatron-weld/weld_camera_mount.json: TAPE geometry and ZERO pan/tilt offsets. Run --mode boresight first or the weld may sit off centre by the unmeasured zero (the D455's tilt zero was 4.6 deg).",
+  "run_args": "--mode track",
+  "zone_side_m": 0.145,
+  "edited": "2026-10-05: run_args, warning and zone_side_m (13 x 14.5 cm plate, said by Pranav) rewritten when the recording became the run's defaults; every measured value is as recorded."
+}
