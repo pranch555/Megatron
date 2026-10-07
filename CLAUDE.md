@@ -1,8 +1,9 @@
 # CLAUDE.md - Tank Robot RL Project Handoff
 
 > **THIS IS THE `weld-inspection` BRANCH (worktree `/mnt/ssd/Megatron-weld`).
-> READ `WELD_INSPECTION.md` FIRST.** Weld work is committed here and nowhere
-> else, and it is logged in that file, not in this one.
+> READ `HANDOFF_WELD_ORBIT.md` FIRST (2026-10-06, the current state and the
+> next steps), then `WELD_INSPECTION.md`.** Weld work is committed here and
+> nowhere else, and it is logged in that file, not in this one.
 
 Autonomous tracked tank: LiDAR navigation via hierarchical RL trained in Isaac Lab,
 deploying to a Jetson Orin Nano.

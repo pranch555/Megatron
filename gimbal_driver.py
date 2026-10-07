@@ -133,6 +133,22 @@ CMD_GIMBAL_CTRL_STOP = 135       # {"T":135}
 CMD_GIMBAL_STEADY = 137          # {"T":137,"s":0,"y":0}  0 off, 1 on
 CMD_FEEDBACK_FLOW_INTERVAL = 142  # {"T":142,"cmd":0} extra ms between frames
 FEEDBACK_BASE_INFO = 1001        # the "T" the board puts on its own replies
+
+# THE LIGHT on the gimbal (Pranav, 2026-10-05: "there is a flashlight that is
+# on the gimbal that can be turned on and off from pi"). json_cmd.h's
+# CMD_LED_CTRL, two PWM outputs at 0-255:
+#     {"T":132,"IO4":255,"IO5":255}
+# Waveshare's own app (waveshareteam/ugv_rpi base_ctrl.py lights_ctrl) sends
+# IO4 as the "base" light and IO5 as the "head" light, the one on the
+# pan-tilt. SOURCED FROM THAT APP, NOT CHECKED ON THIS BOARD, so the default
+# lights BOTH outputs: whichever one the lamp is wired to comes on, and on
+# this robot the other drives nothing (the wheels are on the Hiwonder board).
+# The firmware reads both keys on every T:132 and a missing key reads as 0,
+# so both are always sent. `--light-channels IO5` narrows it once a bench
+# has shown which output the lamp is on.
+CMD_LED_CTRL = 132
+LIGHT_MAX = 255
+LIGHT_CHANNELS = ("IO4", "IO5")
 MODULE_TYPE_GIMBAL = 2           # ugv_advance.h baseInfoFeedback() case 2
 
 # ugv_advance.h baseInfoFeedback(): "pan" and "tilt" are added to the feedback
@@ -562,6 +578,11 @@ class SerialGimbal:
         self.stop_confirmed: Optional[bool] = None
         self.stop_reason = ""
         self.notes: list = []       # one line per thing detected once
+        # The light's last COMMANDED level, None until one is sent. The board
+        # never reports the LED, so this is what was asked for and nothing
+        # more; the camera's own brightness is the only proof it is lit.
+        self.light: Optional[int] = None
+        self.light_writes = 0
 
         self._buf = b""
         self._pan: Optional[float] = None
@@ -943,6 +964,38 @@ class SerialGimbal:
             return self.set_target(pan, tilt, confirm=confirm)
         except Exception:                            # noqa: BLE001
             return False
+
+    # -- the light ----------------------------------------------------------
+
+    def set_light(self, level: int, channels: Optional[Tuple[str, ...]] = None
+                  ) -> bool:
+        """Set the gimbal light, 0 (off) to LIGHT_MAX. Never raises.
+
+        Written twice back to back: the board gives no read-back for the LED,
+        so a dropped line cannot be detected and retried the way a target is.
+        The caller re-sends every couple of seconds while a run is lit, which
+        also brings the lamp back after a board reset. Channels not named are
+        sent as 0.
+        """
+        try:
+            lv = max(0, min(LIGHT_MAX, int(round(float(level)))))
+        except (TypeError, ValueError):
+            return False
+        chans = tuple(channels) if channels else LIGHT_CHANNELS
+        bad = [c for c in chans if c not in LIGHT_CHANNELS]
+        if bad:
+            self.notes.append(f"set_light: unknown channel(s) {bad}, "
+                              f"this board has {LIGHT_CHANNELS}")
+            return False
+        msg: Dict[str, Any] = {"T": CMD_LED_CTRL}
+        for c in LIGHT_CHANNELS:
+            msg[c] = lv if c in chans else 0
+        ok = self._send(msg)
+        ok = self._send(msg) or ok
+        self.light_writes += 1
+        if ok:
+            self.light = lv
+        return ok
 
     # -- reporting ----------------------------------------------------------
 

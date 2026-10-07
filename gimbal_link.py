@@ -194,7 +194,15 @@ STATE_HWM = 16
 # becoming a replay buffer.
 CMD_HWM = 4
 
-COMMAND_KINDS = ("target", "park")
+# "light" (2026-10-05) sets the lamp on the gimbal, gimbal_driver.CMD_LED_CTRL.
+# A server older than this refuses it as malformed, which the client can see:
+# the state frame never carries the `light_seq` it is waiting for.
+COMMAND_KINDS = ("target", "park", "light")
+
+# Repeats of one light command, all under one sequence number. Three, not
+# STOP_WRITES' five: a light that misses is retried by the caller's next
+# periodic re-send two seconds later, where a missed park has no next time.
+LIGHT_WRITES = 3
 
 # The fields a state frame must carry to be worth reading. Checked on decode
 # so a truncated or half-written frame is refused HERE, once, rather than
@@ -652,6 +660,7 @@ class NetworkGimbal:
         self._seq = 0                                  # our command counter
         self._ack_seen = -1
         self._park_seq: Optional[int] = None
+        self._light_seq: Optional[int] = None
         self._target: Optional[Tuple[float, float]] = None
         self.notes: List[str] = []
 
@@ -1016,6 +1025,43 @@ class NetworkGimbal:
             return False
         except Exception:                             # noqa: BLE001
             return False
+
+    def set_light(self, level: int, channels: Optional[Sequence[str]] = None
+                  ) -> bool:
+        """Ask the server to set the gimbal light, 0 (off) to 255. Never waits.
+
+        Written `LIGHT_WRITES` times under ONE sequence number, because a PUB
+        socket drops rather than queues and the server applies a sequence
+        number once. Whether it landed is `light_state()`: the server quotes
+        back the sequence it applied and the level it sent to the board.
+        """
+        try:
+            lv = max(0, min(GD.LIGHT_MAX, int(round(float(level)))))
+        except (TypeError, ValueError):
+            return False
+        self._seq += 1
+        self._light_seq = self._seq
+        cmd: Dict[str, Any] = {"v": WIRE_VERSION, "seq": self._seq,
+                               "t_cmd_ns": self._now_ns(), "kind": "light",
+                               "level": lv}
+        if channels:
+            cmd["channels"] = [str(c) for c in channels]
+        ok = False
+        for _ in range(LIGHT_WRITES):
+            ok = self._send(cmd) or ok
+        return ok
+
+    def light_state(self) -> Tuple[Optional[int], bool]:
+        """(level the SERVER last sent to the board, whether that was OUR
+        newest request). (None, False) until a server that speaks `light`
+        has answered."""
+        self.pump()
+        st = self._state or {}
+        lv = st.get("light")
+        seq = st.get("light_seq")
+        mine = (self._light_seq is not None and seq is not None
+                and int(seq) == int(self._light_seq))
+        return (None if lv is None else int(lv)), bool(mine)
 
     def confirm_deadline_s(self, pan_left_deg: float = 0.0,
                            tilt_down_deg: float = 0.0) -> float:

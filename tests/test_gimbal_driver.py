@@ -89,6 +89,9 @@ class FakeBoard:
         self.applied = 0         # commands the board actually acted on
         self.commands = []       # every command the board PARSED
         self._next_fb = 0.0
+        # json_cmd.h CMD_LED_CTRL: both PWM outputs, a missing key reads 0
+        self.io4 = 0
+        self.io5 = 0
 
     # -- the pyserial surface ----------------------------------------------
 
@@ -157,6 +160,10 @@ class FakeBoard:
                 self.tx, self.ty = self.x, self.y  # halt where it is
             self.applied += 1
         elif t in (GD.CMD_BASE_FEEDBACK, GD.CMD_BASE_FEEDBACK_FLOW):
+            self.applied += 1
+        elif t == GD.CMD_LED_CTRL:
+            self.io4 = int(msg.get("IO4", 0))
+            self.io5 = int(msg.get("IO5", 0))
             self.applied += 1
 
     def _tick(self, dt: float) -> None:

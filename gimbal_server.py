@@ -132,6 +132,14 @@ class GimbalServer:
         self.deadman = False         # currently parked for silence
         self.parked: Optional[bool] = None
         self.park_seq: Optional[int] = None
+        # The lamp on the gimbal: the level last SENT to the board and the
+        # client sequence number that asked for it, both quoted back on every
+        # frame so the client can tell "my request landed" from "an old one
+        # did". None until anything has been asked.
+        self.light: Optional[int] = None
+        self.light_seq: Optional[int] = None
+        self.lights = 0              # light commands served
+        self.light_unsupported = 0   # asked, and this driver has no lamp
 
         self._ack_seq: Optional[int] = None
         self._ack_t_cmd_ns: Optional[int] = None
@@ -206,6 +214,9 @@ class GimbalServer:
             self._last_cmd_t = t_rx
             if c.get("kind") == "park":
                 self._do_park(c)
+                continue
+            if c.get("kind") == "light":
+                self._do_light(c)
                 continue
             if newest is not None:
                 self.stale_cmds += 1
@@ -282,6 +293,31 @@ class GimbalServer:
         except Exception:                             # noqa: BLE001
             self.parked = False
 
+    def _do_light(self, cmd: Dict[str, Any]) -> None:
+        """Set the lamp, ONCE per sequence number (the client repeats it).
+
+        A light command re-arms the deadman like any other command: it is the
+        client talking. It does not move the servo.
+        """
+        self._rearm()
+        seq = int(cmd.get("seq", 0))
+        if seq == self.light_seq:
+            return
+        self._set_light(int(cmd.get("level", 0)), cmd.get("channels"))
+        self.light_seq = seq
+
+    def _set_light(self, level: int, channels=None) -> None:
+        fn = getattr(self.driver, "set_light", None)
+        if not callable(fn):
+            self.light_unsupported += 1
+            return
+        try:
+            if fn(level, tuple(channels) if channels else None):
+                self.light = int(level)
+                self.lights += 1
+        except Exception as e:                        # noqa: BLE001
+            self.log(f"gimbal-server: set_light: {type(e).__name__}: {e}")
+
     def _rearm(self) -> None:
         if self.deadman:
             self.log("gimbal-server: commands are back, deadman cleared")
@@ -305,6 +341,10 @@ class GimbalServer:
             return
         self.deadman = True
         self.deadman_parks += 1
+        # The lamp goes off with the client. A program that died with the
+        # light on would otherwise leave it lit until someone noticed.
+        if self.light:
+            self._set_light(0)
         self.log(f"gimbal-server: NO COMMAND FOR {self.deadman_s:.1f} s - "
                  f"PARKING. The board holds its last target forever, so "
                  f"silence must not leave the camera latched.")
@@ -371,6 +411,8 @@ class GimbalServer:
             "park_seq": self.park_seq,
             "park_repeats": self.park_repeats,
             "park_deadline_s": self._park_deadline(),
+            "light": self.light,
+            "light_seq": self.light_seq,
             "feedback_period_s": self.feedback_period_s,
             "pub_period_s": self.pub_period_s,
             "stale_s": float(getattr(self.driver, "stale_s", 0.0)),
@@ -461,6 +503,8 @@ class GimbalServer:
         this only catches a different driver - and a shutdown path that
         raises is worse than one that fails (CLAUDE.md 16.12).
         """
+        if self.light:
+            self._set_light(0)
         try:
             self.parked = bool(self.driver.park())
         except Exception:                             # noqa: BLE001
@@ -489,7 +533,7 @@ class GimbalServer:
         return (f"gimbal-server: {ang}; pub {self.seq} cmds {self.commands} "
                 f"stale_cmds {self.stale_cmds} parks {self.parks} "
                 f"park_repeats {self.park_repeats} "
-                f"deadman {self.deadman_parks} | board frames "
+                f"deadman {self.deadman_parks} light {self.light} | board frames "
                 f"{c.get('frames', 0)} retries {c.get('retries', 0)} "
                 f"failures {c.get('failures', 0)} errors {c.get('errors', 0)} "
                 f"read_failures {c.get('read_failures', 0)} "

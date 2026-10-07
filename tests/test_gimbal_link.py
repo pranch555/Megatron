@@ -845,6 +845,58 @@ def main() -> int:                                            # noqa: C901
           closed_ok,
           "CLAUDE.md 16.12: a stop that throws is worse than one that fails")
 
+    # -- 9b. THE LIGHT ON THE GIMBAL (2026-10-05) ----------------------------
+    rig = Rig()
+    rig.settle(5)
+    b = rig.bench.board
+    sent = rig.cli.set_light(255)
+    rig.settle(3)
+    lv, mine = rig.cli.light_state()
+    check("set_light crosses the wire and lights BOTH outputs by default "
+          "(which one the lamp is on is unconfirmed on this board)",
+          sent and b.io4 == 255 and b.io5 == 255 and lv == 255 and mine,
+          f"IO4 {b.io4} IO5 {b.io5}, server reports {lv}, ours {mine}")
+    n_led = sum(1 for c in b.commands if c.get("T") == GD.CMD_LED_CTRL)
+    check("the client's repeats are served ONCE (one sequence number), not "
+          "once per copy", rig.srv.lights == 1, f"served {rig.srv.lights}, "
+          f"board saw {n_led} T:132 lines (the driver writes each twice)")
+    rig.cli.set_light(120, channels=["IO5"])
+    rig.settle(3)
+    check("a named channel gets the level and the other is sent 0, because "
+          "the firmware reads a missing key as 0 anyway",
+          b.io5 == 120 and b.io4 == 0, f"IO4 {b.io4} IO5 {b.io5}")
+    check("a level outside 0-255 is clamped by the client, not refused",
+          rig.cli.set_light(999) and (rig.settle(3) or b.io5 == 255),
+          f"IO5 {b.io5}")
+    # The deadman turns the lamp OFF along with parking the servo.
+    for _ in range(int(GL.DEADMAN_S / 0.05) + 10):
+        rig.bench.sleep(0.05)
+        rig.srv.tick(timeout_ms=0)
+    check("a client that goes SILENT has its lamp switched off by the "
+          "server's deadman, as well as the servo parked",
+          rig.srv.deadman and b.io4 == 0 and b.io5 == 0 and rig.srv.light == 0,
+          f"deadman {rig.srv.deadman}, IO4 {b.io4} IO5 {b.io5}")
+    rig.cli.set_light(200)
+    rig.settle(3)
+    rig.srv._shutdown()
+    check("and a server shutting down turns it off too",
+          b.io4 == 0 and b.io5 == 0, f"IO4 {b.io4} IO5 {b.io5}")
+    old_kinds = GL.COMMAND_KINDS
+    try:
+        GL.COMMAND_KINDS = ("target", "park")           # an older server
+        rig2 = Rig()
+        rig2.settle(5)
+        rig2.cli.set_light(255)
+        rig2.settle(5)
+        lv2, mine2 = rig2.cli.light_state()
+        check("an OLDER server that does not know `light` refuses it, and the "
+              "client can SEE that (no light_seq comes back): the runner "
+              "prints a warning instead of believing the lamp is on",
+              not mine2 and rig2.bench.board.io5 == 0,
+              f"level {lv2}, confirmed {mine2}")
+    finally:
+        GL.COMMAND_KINDS = old_kinds
+
     # -- 10. THE REAL TRANSPORT. SKIPS LOUDLY. -----------------------------
     #
     # CLAUDE.md 27.6c: `zmq.TCP_NODELAY` shipped in camera_link and passed 70

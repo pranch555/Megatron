@@ -1,0 +1,442 @@
+"""weld_orbit: the camera stays locked on the weld while the AMR drives round it.
+
+    cd /mnt/ssd/Megatron-weld
+    /mnt/ssd/tank_venv/bin/python tests/test_weld_orbit.py
+
+Closed loop against `weld_orbit_sim`: the TRAINING plant (whole-count wheel
+quantisation, stiction, coast, optionally randomised yaw gain / tau / pull),
+the node's 10 Hz snapshot carrying a pose 0.24 s old, and a gimbal with the
+measured 0.17 s lag, 0.98 deg backlash and 0.088 deg read noise. Every check
+of the lock is scored against the TRUE camera on the TRUE pose, never against
+what the mission believes.
+
+NOT TESTED HERE, and it is the biggest unknown: track vibration. The sim's
+chassis is rigid. The smear bounds below are the floor, not the forecast.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+
+import numpy as np                                            # noqa: E402
+
+import gimbal as GB                                           # noqa: E402
+GB.load_calibration()
+import colour_fusion as CF                                    # noqa: E402
+import weld_orbit as W                                        # noqa: E402
+import weld_orbit_sim as WS                                   # noqa: E402
+
+fails = []
+n_checks = [0]
+
+
+def check(name, ok, detail=""):
+    n_checks[0] += 1
+    print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"  ({detail})" if detail else ""))
+    if not ok:
+        fails.append(name)
+
+
+MOUNT = CF.CameraMount()
+
+
+def orbit(seed, randomise=True, direction=+1, focus=1.2, lag=0.24,
+          pause=0.0, start_off=(0.15, -0.10, 15.0), mount=MOUNT,
+          true_mount=None, on_tick=None, t_max=400.0, cfg_kw=None,
+          start_radial=None):
+    geo = W.OrbitGeometry.solve((0.3, -0.2), 0.0, focus, mount, direction)
+    cfg = W.MissionConfig(pause_s=pause, **(cfg_kw or {}))
+    mis = W.OrbitMission(geo, mount, cfg)
+    rng = np.random.default_rng(seed)
+    th = rng.uniform(-math.pi, math.pi)
+    st = geo.tangent_pose(th)
+    if start_radial is not None:          # straight OUT from the circle
+        st = (st[0] + start_radial * math.cos(th),
+              st[1] + start_radial * math.sin(th), st[2])
+    else:
+        st = (st[0] + start_off[0], st[1] + start_off[1],
+              st[2] + math.radians(start_off[2]))
+    amr = WS.SimAMR(st, seed=seed, randomise=randomise, pose_lag_s=lag)
+    gim = WS.SimGimbal(seed=seed)
+    res = WS.run_closed_loop(mis, amr, gim, true_mount or mount, t_max=t_max,
+                             on_tick=on_tick)
+    res["geo"], res["mis"], res["amr"], res["start"] = geo, mis, amr, st
+    shots = res["shots"]
+    orb = [r for r in res["trace"] if r["phase"] == W.ORBIT]
+    res["stations"] = len({s["station"] for s in shots})
+    res["max_er"] = max((abs(r["e_r"]) for r in orb), default=float("nan"))
+    sp = np.array([s["img_speed_pxs"] for s in shots]) if shots else np.array([0.0])
+    res["sp95"], res["spmax"] = float(np.percentile(sp, 95)), float(sp.max())
+    res["aim_max"] = max((s["aim_true_deg"] for s in shots), default=float("nan"))
+    res["slant"] = (min((s["slant_true"] for s in shots), default=float("nan")),
+                    max((s["slant_true"] for s in shots), default=float("nan")))
+    return res
+
+
+# ==========================================================================
+print("== 1. the lock's kinematics: the axis goes THROUGH the weld ==")
+rng = np.random.default_rng(7)
+worst_aim = worst_px = 0.0
+for _ in range(300):
+    m = CF.CameraMount(base_x_m=rng.uniform(-0.15, 0.05), base_y_m=rng.uniform(-0.03, 0.03),
+                       base_z_m=rng.uniform(0.3, 0.55), lever_x_m=rng.uniform(-0.05, 0.08),
+                       lever_y_m=rng.uniform(-0.04, 0.04), lever_z_m=rng.uniform(-0.04, 0.04),
+                       pan_zero_deg=rng.uniform(-5, 5), tilt_zero_deg=rng.uniform(-5, 5))
+    pose = (rng.uniform(-3, 3), rng.uniform(-3, 3), rng.uniform(-math.pi, math.pi))
+    ang = rng.uniform(-math.pi, math.pi)
+    d = rng.uniform(0.8, 2.0)
+    tgt = (pose[0] + d * math.cos(ang), pose[1] + d * math.sin(ang), rng.uniform(0.0, 0.2))
+    p, t, _l, _s = W.look_at(pose, tgt, m)
+    worst_aim = max(worst_aim, W.aim_error_deg(pose, tgt, m, p, t))
+    u, v, _ = W.project(pose, tgt, m, p, t)
+    worst_px = max(worst_px, math.hypot(u - W.CX_PX, v - W.CY_PX))
+check("300 random mounts (levers to 8 cm, zeros to 5 deg), poses and welds: the "
+      "optical axis passes through the weld", worst_aim < 1e-5,
+      f"worst {worst_aim:.2e} deg")
+check("... and the weld projects to the image centre", worst_px < 1e-3,
+      f"worst {worst_px:.2e} px")
+
+pose = (0.0, 0.0, 0.0)
+p, t, _l, _s = W.look_at(pose, (0.0, 1.0, 0.0), MOUNT)
+check("a weld on the AMR's LEFT needs a POSITIVE pan (pan is left-positive)", p > 60.0,
+      f"pan {p:+.1f}")
+check("a weld on the floor below the lens needs a POSITIVE tilt (down-positive)",
+      0.0 < t < 30.0, f"tilt {t:+.1f}")
+u, v, _ = W.project(pose, (0.0, 1.0, 0.0), MOUNT, p + 1.0, t)
+check("pan the camera 1 deg further LEFT and the weld moves RIGHT in the image",
+      u > W.CX_PX + 100, f"u {u - W.CX_PX:+.0f} px, expected ~+{W.F_PX * math.radians(1):.0f}")
+u, v, _ = W.project(pose, (0.0, 1.0, 0.0), MOUNT, p, t - 1.0)
+check("tilt the camera 1 deg UP and the weld moves DOWN in the image",
+      v > W.CY_PX + 100, f"v {v - W.CY_PX:+.0f} px")
+mz = CF.CameraMount(pan_zero_deg=3.0, tilt_zero_deg=-2.0)
+p2, t2, _l, _s = W.look_at(pose, (0.0, 1.0, 0.0), mz)
+check("the zeros are SUBTRACTED from the command: a +3 deg pan zero commands 3 deg less",
+      abs((p - p2) - 3.0) < 1e-6 and abs((t - t2) + 2.0) < 1e-6,
+      f"pan {p:.3f} -> {p2:.3f}, tilt {t:.3f} -> {t2:.3f}")
+
+# ==========================================================================
+print("\n== 2. optics: the lens numbers WELD_INSPECTION.md 3b works from ==")
+near, far = W.dof_band(1.2, 8.0)
+check("f/8 at 1.2 m is sharp 1.11-1.31 m (WELD_INSPECTION.md 3b table)",
+      abs(near - 1.107) < 0.005 and abs(far - 1.310) < 0.005, f"{near:.3f}-{far:.3f}")
+check("1 deg/s for 15 ms smears 2.4 px at 9124 px of focal length",
+      abs(W.blur_px(1.0, 0.015) - 2.39) < 0.02, f"{W.blur_px(1.0, 0.015):.3f} px")
+check("half field of view 7.6 x 6.4 deg", abs(W.HALF_HFOV_DEG - 7.64) < 0.02
+      and abs(W.HALF_VFOV_DEG - 6.40) < 0.02,
+      f"{W.HALF_HFOV_DEG:.2f} x {W.HALF_VFOV_DEG:.2f}")
+
+# ==========================================================================
+print("\n== 3. the orbit's geometry, and its refusals ==")
+geo = W.OrbitGeometry.solve((0.0, 0.0), 0.0, 1.2, MOUNT, +1)
+_p, _t, _l, slant = W.look_at(geo.tangent_pose(1.0), geo.weld, MOUNT)
+check("on the solved circle the lens is AT the focus distance, at any azimuth",
+      abs(slant - 1.2) < 1e-3, f"slant {slant:.4f} m at R {geo.radius_m:.4f}")
+check("1.2 m of focus is a 1.125 m chassis circle (the table in the docstring)",
+      abs(geo.radius_m - 1.125) < 0.002, f"R {geo.radius_m:.4f}")
+pans = [W.look_at(geo.tangent_pose(th), geo.weld, MOUNT)[0]
+        for th in np.linspace(-math.pi, math.pi, 13)]
+check("ON THE CIRCLE THE PAN IS CONSTANT: the lock only ever trims",
+      max(pans) - min(pans) < 1e-6, f"pan {min(pans):.4f}-{max(pans):.4f} round the whole lap")
+try:
+    W.OrbitGeometry.solve((0.0, 0.0), 0.0, 0.75, MOUNT, +1)
+    check("a focus too close for the 30 deg tilt stop is refused", False)
+except W.OrbitError as exc:
+    check("a focus too close for the 30 deg tilt stop is refused, NAMING the tilt",
+          "tilt" in str(exc), str(exc)[:70])
+try:
+    W.OrbitGeometry.solve((0.0, 0.0), 0.0, 1.0, MOUNT, +1, zone_side_m=1.6)
+    check("a zone too big for the circle is refused", False)
+except W.OrbitError as exc:
+    check("a zone too big for the circle is refused, NAMING the zone", "zone" in str(exc),
+          str(exc)[:70])
+gcw = W.OrbitGeometry.solve((0.0, 0.0), 0.0, 1.2, MOUNT, -1)
+check("clockwise keeps the weld on the RIGHT: pan negative", gcw.pan_nom_deg < -60,
+      f"pan {gcw.pan_nom_deg:+.1f}")
+check("the default speed puts the orbit's yaw on a WHOLE board count",
+      abs(W.orbit_speed_for_counts(geo, 2) / geo.radius_m / W.YAW_PER_COUNT - 2.0) < 1e-9)
+
+# ==========================================================================
+print("\n== 4. the stations ==")
+for d in (+1, -1):
+    st = W.Stations(10.0, d, math.radians(170.0))
+    th = math.radians(170.0)
+    got = []
+    for _ in range(400):
+        th += d * math.radians(1.0)
+        st.update(W.wrap(th))
+        k = st.owed()
+        if k is not None:
+            st.take(k)
+            got.append(k)
+        if st.complete():
+            break
+    check(f"{'CCW' if d > 0 else 'CW'} across +-180: all 36 stations, in order, once",
+          got == list(range(36)), f"{len(got)} taken")
+st = W.Stations(10.0, +1, 0.0)
+th = 0.0
+for _ in range(370):
+    th += math.radians(1.0)
+    st.update(W.wrap(th))
+    k = st.owed()
+    if k is not None and k != 5:
+        st.take(k)
+check("a station whose window passes untaken is MISSED, and only it",
+      st.missed == [5] and len(st.done) == 35, f"missed {st.missed}")
+for _ in range(60):
+    th += math.radians(1.0)
+    st.update(W.wrap(th))
+    k = st.owed()
+    if k is not None:
+        st.take(k)
+check("the second lap takes ONLY the missed station", st.complete() and st.missed == [],
+      f"done {len(st.done)}")
+
+# ==========================================================================
+print("\n== 5. closed loop, nominal: a full lap with the lock on ==")
+r = orbit(1, randomise=False)
+check("acquire -> enter -> orbit -> DONE", r["phase"] == W.DONE, r["reason"])
+check("36 of 36 stations", r["stations"] == 36, f"{r['stations']}")
+tol = r["geo"].dist_tol_m()
+check("the circle holds inside the lens's sharp band", r["max_er"] < tol,
+      f"max radial {r['max_er'] * 100:.1f} cm vs {tol * 100:.1f}")
+check("every frame's TRUE slant is inside f/8's sharp band",
+      r["geo"].near_m < r["slant"][0] and r["slant"][1] < r["geo"].far_m,
+      f"{r['slant'][0]:.3f}-{r['slant'][1]:.3f} in {r['geo'].near_m:.3f}-{r['geo'].far_m:.3f}")
+check("the TRUE aim stays under 1.5 deg at every shot (frame half-height 6.4)",
+      r["aim_max"] < 1.5, f"worst {r['aim_max']:.2f} deg")
+check("the weld is in the picture in every frame",
+      all(s["in_frame"] for s in r["shots"]), f"{len(r['shots'])} frames")
+check(f"weld image speed at the shot: p95 under {W.SIM_SHOT_SPEED_P95_PXS:.0f} px/s "
+      f"(the plan printout's bound)", r["sp95"] <= W.SIM_SHOT_SPEED_P95_PXS,
+      f"p95 {r['sp95']:.0f}")
+check(f"... and the worst shot under {W.SIM_SHOT_SPEED_MAX_PXS:.0f} px/s",
+      r["spmax"] <= W.SIM_SHOT_SPEED_MAX_PXS, f"worst {r['spmax']:.0f}")
+honest = [e for e in r["events"] if e[0] == W.ABORT]
+check("an honest lap never aborts (a guard that false-alarms gets ignored, 16.12)",
+      not honest)
+
+# ==========================================================================
+print("\n== 6. robustness: randomised plant, both directions, wrong lag guess ==")
+cases = [(2, {}), (3, {}), (4, {}), (5, {"direction": -1}), (6, {"focus": 1.0}),
+         (7, {"lag": 0.13})]
+for seed, kw in cases:
+    r = orbit(seed, **kw)
+    yg = r["amr"].params["yaw_gain"]
+    ok = (r["phase"] == W.DONE and r["stations"] == 36
+          and r["max_er"] < r["geo"].dist_tol_m() and r["aim_max"] < 1.5
+          and r["spmax"] <= W.SIM_SHOT_SPEED_MAX_PXS)
+    check(f"seed {seed} {kw or ''}: done, 36/36, inside the band, aim < 1.5, smear bound",
+          ok, f"{r['phase']} {r['stations']} er {r['max_er'] * 100:.1f} cm aim "
+              f"{r['aim_max']:.2f} speed {r['spmax']:.0f} yaw_gain {yg:.3f} {r['reason']}")
+
+# ==========================================================================
+print("\n== 7. stop-and-shoot (--pause-s): the fallback for dim light ==")
+r = orbit(8, pause=0.6)
+check("done with 36 of 36", r["phase"] == W.DONE and r["stations"] == 36, r["reason"])
+check(f"standing still: worst weld image speed under {W.SIM_PAUSE_SPEED_MAX_PXS:.0f} px/s",
+      r["spmax"] <= W.SIM_PAUSE_SPEED_MAX_PXS, f"worst {r['spmax']:.1f}")
+check("the drive command was ZERO at every shot",
+      all(abs(s["v_cmd"]) < 1e-9 for s in r["shots"]))
+
+# ==========================================================================
+print("\n== 8. the guards, which must FIRE (and section 5 shows they stay quiet) ==")
+
+
+def at_progress(deg, fn):
+    def tick(amr, gim, mis, out):
+        if mis.phase == W.ORBIT and mis.stations.progress >= deg:
+            fn(amr, gim)
+    return tick
+
+
+r = orbit(11, on_tick=at_progress(90.0, lambda a, g: setattr(a, "mode", "ESTOP")))
+check("ESTOP mid-lap: ABORT, naming MANUAL", r["phase"] == W.ABORT
+      and "MANUAL" in r["reason"], r["reason"][:60])
+r = orbit(12, on_tick=at_progress(90.0, lambda a, g: setattr(g, "alive", False)))
+check("the gimbal goes silent mid-lap: ABORT, naming the gimbal",
+      r["phase"] == W.ABORT and "gimbal" in r["reason"], r["reason"][:60])
+r = orbit(13, start_radial=0.9)
+moved = math.hypot(r["amr"].true_pose()[0] - r["start"][0],
+                   r["amr"].true_pose()[1] - r["start"][1])
+check("started 0.9 m off the circle: refused BEFORE moving, with a start point",
+      r["phase"] == W.ABORT and "off the circle" in r["reason"] and moved < 0.01,
+      f"moved {moved * 100:.1f} cm; {r['reason'][:60]}")
+r = orbit(14, on_tick=at_progress(90.0, lambda a, g: setattr(a, "blocked", True)))
+check("the safety layer strips forward motion: ABORT on no progress, not a spin forever",
+      r["phase"] == W.ABORT and "progress" in r["reason"], r["reason"][:60])
+r = orbit(15, on_tick=at_progress(90.0, lambda a, g: setattr(a, "halt", "watchdog_odom")))
+check("the LiDAR goes silent mid-lap (2026-10-05: its network link dropped, "
+      "the pose froze, the node zeroed the wheels): ABORT naming the LiDAR "
+      "cable, not 'blocked?'", r["phase"] == W.ABORT and "LiDAR" in r["reason"]
+      and "blocked?" not in r["reason"], r["reason"][:70])
+check("... and a healthy or unknown safety state explains nothing",
+      W.safety_why("ok") == "" and W.safety_why(None) == ""
+      and W.safety_why("blocked") == "")
+
+# ==========================================================================
+print("\n== 9. the gimbal deadband is load bearing ==")
+# Measured over six randomised seeds on 2026-10-02: the worst shot averaged
+# 1914 px/s with the lock chasing every hundredth of a degree and 273 px/s
+# with the deadband and quiet window, a 7x drop, ranging 1.5x to 15x per
+# run. ONE seed is a draw (seed 1 nominal gave only 1.4x), so this compares
+# the SUM over three. "off" also switches off the 0.25 s smoothing of the
+# wanted angle (2026-10-05), which is part of the same lock.
+saved = (W.GIMBAL_DEADBAND_DEG, W.GIMBAL_QUIET_S, W.GIMBAL_WANT_TAU_S)
+worst = {}
+for label, (db, q, tau) in (("off", (0.0, 0.0, 0.0)), ("on", saved)):
+    W.GIMBAL_DEADBAND_DEG, W.GIMBAL_QUIET_S, W.GIMBAL_WANT_TAU_S = db, q, tau
+    worst[label] = [orbit(sd)["spmax"] for sd in (1, 2, 3)]
+W.GIMBAL_DEADBAND_DEG, W.GIMBAL_QUIET_S, W.GIMBAL_WANT_TAU_S = saved
+ratio = sum(worst["off"]) / max(1e-9, sum(worst["on"]))
+check("chasing every hundredth of a degree smears the worst shots far more "
+      "(the servo bursts at up to 280 deg/s); over three seeds, > 3x",
+      ratio > 3.0, f"worst per seed off {[round(x) for x in worst['off']]} vs on "
+                   f"{[round(x) for x in worst['on']]} px/s, {ratio:.1f}x")
+
+# ==========================================================================
+print("\n== 10. lock only: the operator drives, the session never does ==")
+
+
+class OperatorAndTrack:
+    """A stand-in operator driving the circle, plus the TrackSession."""
+
+    def __init__(self, geo):
+        self.geo = geo
+        self.weld = geo.weld
+        self.ctl = W.OrbitController(geo)
+        self.trk = W.TrackSession(geo.weld, MOUNT, geo.focus_m)
+        self.phase = W.ORBIT
+        self.reason = ""
+        self.drive_from_track = 0
+
+    def capture_result(self, k, ok):
+        self.trk.capture_result(k, ok)
+
+    def step(self, obs):
+        out = self.trk.step(obs)
+        if out.drive is not None:
+            self.drive_from_track += 1
+        if obs.pose is not None:
+            now = W.predict(obs.pose, obs.v, obs.w, 0.29 + obs.t - obs.pose_rx_t)
+            v, w, _e, _p = self.ctl.command(now, 0.10)
+            out.drive = (v, w)
+        st = self.trk.stations
+        if st is not None and (st.complete() or abs(st.progress) > 400):
+            self.phase = W.DONE
+        return out
+
+
+geo = W.OrbitGeometry.solve((0.3, -0.2), 0.0, 1.2, MOUNT, +1)
+op = OperatorAndTrack(geo)
+st0 = geo.tangent_pose(0.3)
+amr = WS.SimAMR(st0, seed=21, randomise=True)
+gim = WS.SimGimbal(seed=21)
+r = WS.run_closed_loop(op, amr, gim, MOUNT, t_max=200)
+nst = len({s["station"] for s in r["shots"]})
+check("the session commanded the wheels ZERO times", op.drive_from_track == 0)
+check("the lock and the stations work while someone else drives: >= 34 of 36",
+      nst >= 34, f"{nst} stations")
+check("... with the weld in every frame",
+      all(s["in_frame"] for s in r["shots"]), f"{len(r['shots'])} frames")
+
+# ==========================================================================
+print("\n== 11. the camera module (no camera needed) ==")
+import blackfly as BF                                         # noqa: E402
+import cv2                                                    # noqa: E402
+clock = [100.0]
+cam = BF.FakeCamera(clock=lambda: clock[0], shape=(64, 96))
+for _ in range(30):
+    clock[0] += 0.02
+    cam.tick()
+got = cam.frames_after(100.25, 3, timeout_s=0.0)
+check("frames_after returns the first n frames AT or after the time asked",
+      len(got) == 3 and got[0].t_mono >= 100.25 and got[0].t_mono < 100.35,
+      f"{[round(f.t_mono, 2) for f in got]}")
+rng = np.random.default_rng(3)
+bay = rng.integers(0, 256, (48, 64), dtype=np.uint8)
+fr = BF.Frame(bay, "BayerRG8", 0.0, 0.0, 1, 0, 2000.0, 12.0)
+with tempfile.TemporaryDirectory() as td:
+    n = BF.save_raw(fr, os.path.join(td, "x.pgm"))
+    back = cv2.imread(os.path.join(td, "x.pgm"), cv2.IMREAD_UNCHANGED)
+check("a raw frame survives the disk BIT FOR BIT", back is not None
+      and np.array_equal(back, bay), f"{n} bytes")
+rggb = np.zeros((32, 32), np.uint8)
+rggb[0::2, 0::2] = 240          # R at (0,0): GenICam BayerRG
+bgr = BF.to_bgr(BF.Frame(rggb, "BayerRG8", 0, 0, 1, 0, 0, 0))
+check("BayerRG8 (red at 0,0) develops RED, not blue - the OpenCV name is offset",
+      bgr[8:24, 8:24, 2].mean() > 150 and bgr[8:24, 8:24, 0].mean() < 30,
+      f"B {bgr[..., 0].mean():.0f} R {bgr[..., 2].mean():.0f}")
+
+# ==========================================================================
+print("\n== 12. boresight: the zeros come back from one marker ==")
+import weld_orbit_run as R                                    # noqa: E402
+true = CF.CameraMount(pan_zero_deg=1.7, tilt_zero_deg=4.6)
+pose = (0.2, -0.1, 0.4)
+tgt = W.predict(pose, 1.2, 0.0, 1.0)[:2] + (0.0,)
+p, t, _l, _s = W.look_at(pose, tgt, MOUNT)        # aimed with zeros assumed 0
+u, v, _ = W.project(pose, tgt, true, p, t)        # where the REAL camera sees it
+pz, tz, res = R.solve_zeros(pose, tgt, MOUNT, p, t, u, v)
+check("a camera 1.7 / 4.6 deg off puts the marker off centre, and solve_zeros "
+      "recovers both", abs(pz - 1.7) < 1e-3 and abs(tz - 4.6) < 1e-3,
+      f"marker at {u - W.CX_PX:+.0f}/{v - W.CY_PX:+.0f} px -> {pz:.4f} / {tz:.4f}, "
+      f"residual {res:.4f} px")
+with tempfile.TemporaryDirectory() as td:
+    pth = os.path.join(td, "m.json")
+    with open(pth, "w") as f:
+        f.write('{"tilt_zeroo_deg": 4.0}')
+    try:
+        R.load_weld_mount(pth)
+        check("a misspelt key in the mount file is refused", False)
+    except ValueError:
+        check("a misspelt key in the mount file is refused, not ignored", True)
+    m, note = R.load_weld_mount(os.path.join(td, "absent.json"))
+    check("no mount file: tape defaults, and a warning that SAYS the zeros are "
+          "unmeasured", m.tilt_zero_deg == 0.0 and "boresight" in note)
+
+# ==========================================================================
+print("\n== 14. before Start, the image lock WAITS for the operator ==")
+# 2026-10-06: the run aborted 8 s after launch with "could not lock onto the
+# weld", before anyone had placed the AMR or clicked. The automatic lock had
+# found a blank patch, so nothing reset the acquire clock while it waited for
+# Start. The clock now runs only after Start.
+
+
+def acquire_with(go_after_s, total_s):
+    geo = W.OrbitGeometry.solve((0.3, -0.2), 0.0, 1.2, MOUNT, +1)
+    mis = W.OrbitMission(geo, MOUNT, W.MissionConfig(vision=True))
+    pose = geo.tangent_pose(0.3)
+    gim, t = None, 100.0
+    while t < 100.0 + total_s and mis.phase != W.ABORT:
+        o = W.Obs(t=t, pose=pose, pose_rx_t=t, gimbal=gim, gimbal_rx_t=t,
+                  vision=None, vision_note="nothing to track at the lock point",
+                  go=t >= 100.0 + go_after_s)
+        out = mis.step(o)
+        gim = out.gimbal or gim             # the gimbal arrives where told
+        t += 0.05
+    return mis, t - 100.0
+
+
+mis, ran = acquire_with(go_after_s=1e9, total_s=60.0)
+check("no lock and no Start for 60 s: still waiting in ACQUIRE, not aborted",
+      mis.phase == W.ACQUIRE, f"phase {mis.phase} after {ran:.0f} s; "
+      f"{getattr(mis, 'reason', '')[:50]}")
+mis, ran = acquire_with(go_after_s=30.0, total_s=60.0)
+check("... and once Start is given with still no lock, it aborts after the "
+      "8 s acquire timeout, naming the lock", mis.phase == W.ABORT
+      and "lock" in mis.reason and 37.5 < ran < 40.0,
+      f"aborted {ran - 30.0:.1f} s after Start: {mis.reason[:60]}")
+
+# ==========================================================================
+print(f"\n{n_checks[0] - len(fails)} of {n_checks[0]} checks passed")
+if fails:
+    print("FAILED:")
+    for f in fails:
+        print(f"  {f}")
+    sys.exit(1)
+print("ALL CHECKS PASSED")

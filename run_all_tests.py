@@ -113,6 +113,18 @@ TESTS = [
      "the room twin's four weld inspection zones: one code one weld, /api/scan "
      "routed across three twins, every scan point reachable, and the page logic",
      []),
+    ("test_weld_orbit.py",
+     "the weld orbit: the camera locked on the weld while the AMR drives a "
+     "circle round it, closed loop against the training plant and the "
+     "measured gimbal, scored on the TRUE camera", []),
+    ("test_weld_base.py",
+     "weld_base, the AMR with the LiDAR OFF: the node's wheel v/w integrated "
+     "into a pose (a lap closes on itself), the 0.30 s deadman, speed caps, "
+     "MANUAL only, a latched ESTOP, the HTTP surface weld_orbit_run uses", []),
+    ("test_weld_lock.py",
+     "the weld IMAGE lock at 50 cm: frames rendered through the TRUE camera, "
+     "the weld kept centred and the circle re-centred through a wrong tape "
+     "and wrong zeros, the AMR stopping when the weld is lost", []),
     ("test_home.py",
      "the DOORS at /: the AMR's live fan relayed with angles from sensor_fan, "
      "the console probe live, locked and offline, and the page logic", []),
