@@ -20,13 +20,13 @@ import sys
 import time
 
 from motor_bridge import (
-from motor_bridge import battery_state
     DEFAULT_ADDRESS,
     DEFAULT_BUS,
     MOTOR_TYPE_JGB37_520,
     HiwonderEMM,
     open_smbus,
 )
+from motor_bridge import battery_state
 from motor_id import fmt, wait_quiet
 
 SPIN_SPEED = 30         # board units, gentle but well above stiction

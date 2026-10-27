@@ -54,3 +54,10 @@ twin_data/
 # Private photos of the lab, used to lay out the room twin (web/room/).
 # Never committed.
 romm images/
+
+# WELD CAPTURES. The weld camera's raw frames and live-view saves, about
+# 120 MB a lap (24 raw 5 MB frames). The real folder lives here so it shows
+# in the project; /mnt/ssd/weld_captures is a link to it, so the weld tools'
+# paths are unchanged. Never committed: each lap goes to the DGX instead,
+# checksummed there (weld_send.py on the weld-inspection branch).
+weld_captures/

@@ -1117,3 +1117,28 @@ length, which is the office case. Re-measure it before rung 5's gate.
 5. Whether the low channel is ever coming back. It gates the mount work
    (22.7 item 3) and an office floor has more cable and more clutter than a
    corridor.
+
+## 13. ASKED 2026-10-13: AN OFFICE TWIN MEASURED BY THE LIDAR
+
+Pranav: *"Can i make a digital twin of the whole office and use the lidar
+data to make an accurate measured office space... Instead of measuring
+everything in the office i want to use the lidar."* Answered, nothing built
+yet. The answer, so it is not re-derived:
+
+- **Yes, with one tape measurement.** The L2 reads **6.5 to 7% long**
+  (`TANK_SPEC.md`: a 4.31 m tape span read 4.58 m), so an uncorrected map is
+  7% too big. One long wall-to-wall span on tape sets a single scale for the
+  whole map; two or three more check it.
+- **The pipeline is mostly here.** Survey drive with the console's cloud and
+  map saved (section 4), loop-closing re-optimisation on the DGX for a whole
+  floor (5.4 phase 2), then the NEW piece: cloud to twin layout (level, slice
+  at desk to head height, fit walls, find door gaps, furniture as boxes,
+  written as the room twin's JSON format, `web/room/demo_room.json`).
+- **Live position in the twin across sessions still rests on a fixed start**,
+  because there is no relocalisation (5.1); 1 deg of start heading error is
+  17 cm at 10 m (5.2). For the lab room this is built: CLAUDE.md 36 anchors
+  the room twin's AMR at the tape-measured start, 37 sends goals from it.
+- **Blockers on the day:** the LiDAR's link (`enP8p1s0`) had no carrier, and
+  FAST-LIO has died on three long drives after about 10 minutes, so survey in
+  short drives. Office size decides whether 5.4 phase 2 and the 80 m map cap
+  (2, 5.3) matter; not yet known.

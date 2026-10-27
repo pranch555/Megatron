@@ -3,6 +3,13 @@
 Autonomous tracked tank: LiDAR navigation via hierarchical RL trained in Isaac Lab,
 deploying to a Jetson Orin Nano.
 
+> **2026-10-15: THE D455 CAMERA IS REMOVED AND THE DEPLOYED POLICY IS
+> `model_4000` AGAIN, NOT `model_3400`.** Everything below about the camera
+> and the gimbal describes hardware that is no longer on the AMR. Sections 38
+> and 39 are the lag work now in progress (phase 1, no retrain); 39 names the
+> loop stall (the 10 Hz publish waits on the cloud map's lock) and corrects
+> two of 38.1's readings.
+>
 > **READ `HANDOFF_GIMBAL.md` FIRST (2026-09-07).** It is newer than every
 > section of this file and it supersedes them on the gimbal, the camera in the
 > driving loop, the self mask, the box mission and the hand signals. It also
@@ -7260,6 +7267,8 @@ rejected, never dropped.
 **Nothing in it can drive the tank.** It is a separate process on a separate
 port with no route to `tank_api.CommandQueue`, which is the reason it is not
 a page on the operator console.
+**Superseded 2026-10-13 (section 37):** the room twin can now send the AMR
+`goto` and `cancel`, and nothing else; `--view-only` restores this.
 
 **The AMR drawn in the twin is a STAND-IN.** The warehouse is fictional, so
 there is no real pose to put it at; it drives to the slot just read so a
@@ -7519,7 +7528,9 @@ scale. The photos are in `romm images/` at the repo root: PRIVATE, untracked,
 and not to be committed.
 
 The walls, so a photo can be matched to the scene (the camera looks from the
-south-east, so north and west stand):
+south-east, so north and west stand). **The north and west walls below are
+SUPERSEDED by section 35 (2026-10-13): the furniture was re-laid from seven
+new photos.**
 
 ```
   west   whiteboard between two pinboards; wood standing desk + white desk
@@ -7759,3 +7770,833 @@ server was reused and survived the script's exit; no process left over.
 the new banner (it prints only after `/Odometry` is live, which needs the
 LiDAR), and an armed `--drive` run.
 
+---
+
+## 35. THE ROOM TWIN RE-LAID FROM NEW PHOTOS, TABLES KEPT CLEAR (2026-10-13)
+
+Pranav sent seven new photos of the lab: *"This is the room layout and I want
+this in the room twin. Make sure to not include the dirty things on the
+tables keep it clear for the 3 tables not desks they can have a mouse
+keyboard and monitor. Keep the robot arm on the table how it is and the
+conveyor belt where it is but don't add anything else on them."*
+
+**The room changed since section 32's photos.** The arm now stands on a
+white table, not the black extrusion table; a conveyor belt runs along the
+front of that table; the table under the TVs and the one under the
+whiteboard are grey-topped white tables. Re-laid in
+`web/room/demo_room.json` (still an estimate from photos, same 10-30 cm
+caveat as 32):
+
+```
+  north  table-TV, grey top, bare          x 1.75-2.95  z 0.00-0.80
+         robot-cell, white table + arm     x 2.95-4.15  z 0.00-0.72, arm (3.27, 0.40)
+         conveyor, belt top 0.80 m         x 3.00-4.80  z 0.76-1.22, motor at the west end
+         cabinet-B, now 1.0 m, 2 drawers   x 4.22-5.10  z 0.00-0.50, a monitor on top
+  west   desk-A1 (wood), monitors doc + terminal, mat, keyboard, mouse
+         table-W (was desk-A2), grey top, bare, same footprint z 2.10-3.30
+  south  desk-D1, desk-D2: monitors (D2's east one is portrait), mat,
+         keyboard, mouse. cabinet-D: nothing on top
+```
+
+**Kept clear, as asked.** Nothing from the real tables is drawn (the AMR, a
+carton, a laptop, steel offcuts, the camera rig over the belt, the tripod).
+The arm's table holds only the arm, which is now drawn white with grey joint
+bands and a black gripper as in the photos (was UR silver and blue); the
+teach pendant, paper sheets and Oreo box are gone. Desks hold monitors, a
+desk mat, a keyboard and a mouse only; the spray, router, notebook, bottle,
+headphones and cabinet clutter are gone, and the code that drew them was
+deleted with them (no layout names them any more).
+
+**Zone 2 had to move: the conveyor took its aisle.** Zone 2's welds are
+inspected from the north, from scan points at z 1.18, which is now inside
+the conveyor. Zone 2 is now z 1.85-2.55 (was 1.45-2.55), its welds at
+z 2.15 (was 2.00) and its scan points at z 1.55: 0.33 m from the conveyor
+and 0.30 m from the zone, against `SCAN_CLEAR_M` 0.25. The other three
+zones did not move. `room_layout.py` refused nothing; the page's own route
+grid (`tests/js_room.mjs`) finds every scan-to-scan and dock leg clear.
+
+**Doors-page thumbnail.** `web/home/home_logic.js` now draws `table`
+(grey or white top on legs) and `conveyor` (steel frame, black belt), puts
+the arm block at the arm's own position rather than the table centre, and
+stands a cabinet at its `height`. New tones `desk-grey` and `belt` in
+`home.js`; the arm tone went from UR blue to light grey.
+
+**Saved room state resets once.** The layout digest changed, so the twin
+server starts the room from its opening state next time it starts (by
+design, 31/32: a saved state from another layout would grade the wrong
+welds). **The twin server already running on :8090 (started 11:37) still
+serves the OLD room until it is restarted.**
+
+**Verified:** `tests/test_room.py` all pass (three refusal checks updated:
+the dock case names `table-W`, the near-scan case names the `conveyor`, the
+zone-over-furniture case stretches zone 2 to z0 0.50 so it lands on
+`robot-cell`), `test_home.py` 34/34, `test_weld.py`, `test_twin.py`,
+`test_frontend.py`, `test_web_console.py` all pass. Rendered in headless
+Chromium over DevTools from a private twin server on :8097, day and night,
+no page errors: the three tables bare, the arm on its table over the belt,
+desks with screens, keyboard and mouse only. **NOT verified:** a real GPU
+browser; the furniture positions against a tape measure.
+
+
+**Follow-up the same day: chairs only at the brown desks.** Pranav, from a
+screenshot: *"remove the chair on the white table and only keep the chairs
+on teh brown tables."* `chair-A2` (at `table-W`, the bare white table on the
+west wall) is deleted from `demo_room.json`. Three chairs remain: `chair-A1`
+at `desk-A1`, `chair-D1` at `desk-D1`, `chair-D2` at `desk-D2`, all wood
+desks. Nothing referenced `chair-A2` by name. The doors-page thumbnail draws
+chairs from the layout, so it follows on its own. The room's layout digest
+is the hash of the whole file, so a saved room state resets ONCE more on the
+next twin-server start. `test_room.py`, `test_home.py` 34/34 and
+`test_weld.py` pass; rendered in headless Chromium from a private server on
+:8097, no page errors, the white table with no chair. (No twin server
+was running on :8090 by the end of this session.)
+
+**The AMR starts where it really starts: 220 cm from the TV wall, 67 cm
+from the door wall** (Pranav's tape, 2026-10-13). TV wall = north (z 0),
+door wall = east (x 5.2), so `dock` is now x **4.53**, z **2.20** (was
+4.85, 2.30). Read as the distance to the AMR's CENTRE, because `dock` is
+where the twin draws the AMR's centre; if the tape went to the nearest
+edge instead, the centre is about 0.15 m further in. `heading_deg` 180
+(facing west, into the room) is unchanged and was not measured.
+
+**All four zones moved 0.20 m west to make room for it**, welds, scan
+points and labels with them; z unchanged. The measured start was 0.08 m
+from zone 2's east edge against `SCAN_CLEAR_M` 0.25, and the zones are a
+drawing (no tape on the real floor) while the start is a measurement.
+Now zones 1/4 x 1.30-2.55 and 2/3 x 3.05-4.25, the dock 0.28 m from
+zone 2, and the 0.5 m aisle between the columns kept. The block is also
+more central than before (offset east 0.18 m, was 0.38). Rejected:
+shrinking zones 2 and 3 (crowds the coupons) and moving only 2 and 3
+(the middle aisle would drop to 0.30 m, under two route inflations).
+`test_room.py` check 19's coupon-outside-zone probe moved by the same
+0.20 m (x 1.60 -> 1.40), since 1.60 is now inside zone 1. All 80 room
+checks pass, including every route from the new dock (js_room [71]-[74]);
+`test_home` 34/34, `test_weld`, `test_twin`, `test_flowchart` pass.
+Rendered overview and top view from a private :8097 server, no page
+errors, the AMR level with zone 2's middle and clear of its tape. Layout
+digest changed again, so the saved room state resets once.
+
+---
+
+## 36. THE ROOM TWIN'S AMR IS THE REAL ONE (2026-10-13)
+
+Pranav: *"when the AMR moves the AMR in the room twin should also move
+exactly like that so it will look like the AMR is driving in the twin room
+and will be easier for the user to know what room and where it is located
+at."* Built, tested end to end against a stand-in console, rendered in
+headless Chromium. **NOT run on the robot.**
+
+### 36.1 How the pose gets there
+
+```
+control_node_v3 snapshot: pose (chassis, FAST-LIO frame) + odom_origin
+   -> webserver /ws?maps=0&readonly=1      state only, commands refused
+   -> twin_server.stream_console           10 Hz, one connection
+   -> twin_server.room_pose                room x, z, yaw, anchored at `dock`
+   -> SSE `pose` on /api/room/events only  and `room_pose` in /api/links
+   -> twin_kit.js live AMR                 and the doors page's room door
+```
+
+**THE ANCHOR.** FAST-LIO's frame starts where the LiDAR was when FAST-LIO
+started, and the node turns the sensor pose into the chassis by subtracting
+the 5.75 cm offset and adding the -5.33 deg mount yaw, so at the start spot
+it publishes (-0.0575, +0.0091, -5.33 deg), not zero.
+`control_node_v3.odom_origin(source)` publishes exactly that pose in every
+snapshot (`snap["odom_origin"]`), from the same `off`/`yaw_off` the source
+applies. `room_pose` takes the pose relative to it, turns it by the dock's
+heading, and adds the dock. Anchoring at zero instead puts a metre of driving
+**10.4 cm** sideways (measured, test group 2).
+
+**HOW TO USE IT: put the AMR on its start spot BEFORE `./run_tank.sh`,
+facing the dock's heading.** The dock is the tape-measured start (35, follow-up:
+x 4.53, z 2.20). **`heading_deg` 180 (facing west, toward zone 2) has NOT been
+measured**; if the AMR really starts facing another way, every drive is drawn
+rotated by the difference, so set `dock.heading_deg` to match. FAST-LIO
+restarted somewhere else moves the anchor with it; restart the stack with the
+AMR back on the dock.
+
+### 36.2 Why a stream and not a faster poll
+
+`webserver._Handler.log_message` prints every HTTP request in the operator's
+terminal, so the twin server's old 1 Hz `/api/state` probe already printed a
+line a second there, and 10 Hz polling would print ten. `/ws?maps=0` sends
+state frames only (the console otherwise pushes the map and colour cloud to
+every client, with per-client cloud deltas); `?readonly=1` makes the robot
+refuse every command on that connection with an ack, before the queue. Two
+lines per connection on the robot's terminal, measured. The HTTP probe stays
+as the fallback (`stream` in `/api/links`' console status says which:
+`live`, `no-ws`, `down`, `locked`...); an HTTP-only console still moves the
+AMR once a probe without flapping to lost.
+
+**Found on the way:** the console's websocket write loop slept `min(next_state,
+next_map) - now`, and `next_map` never advances when no maps are sent, so with
+no `map_source` it was a busy loop. Fixed for both cases.
+
+### 36.3 What the page does
+
+- From the first pose a page sees, the AMR is the robot's: the stand-in is
+  off, reads land at once with the scan beam drawn from the robot when the
+  target is in reach, and nothing else moves it. It eases toward each pose
+  over ~0.12 s and jumps rather than slides past 1 m.
+- **Stale** after 3 s with no pose (`LIVE_STALE_S`; 10 a second expected), or
+  at once when the robot reports `watchdog_odom` or `diverged`, or when the
+  server loses the console. The AMR stays where it was last seen, its ring
+  dims, and the chip says **AMR position lost** with the reason. It never goes
+  back to pretending; a reload does.
+- The chip reads **AMR live** with the robot's mode in its tooltip. A page
+  opened mid-drive is handed the last pose right after its snapshot.
+- The doors page's room door draws the AMR where it is (eased between its
+  1 Hz polls) instead of parked at the dock, and its plate says "AMR live" or
+  "AMR position lost".
+- `amr_scale` 0.36 -> **0.305**: the AMR is now drawn at its real 1 ft length.
+- **sim_server is never drawn in the room.** Its source has no LiDAR
+  calibration, so `odom_origin` is None and the twin moves nothing;
+  `/api/links` says `room_pose_note: "unanchored"`.
+
+### 36.4 Verified, and what is not
+
+- `tests/test_room_live.py` **18 checks**, registered in `run_all_tests.py`:
+  the conversion over 3 frames x 4 docks x 6 motions; the anchor through the
+  REAL `Ros2SourceV2._odom` with the real calibration files; the stream flags
+  on a real `TankServer` (zero `map_source` calls, a command refused); the
+  twin following a real console (10.0 poses/s, room stream only, 2 printed
+  lines, late joiner, distrusted pose, console loss said once, unanchored
+  console drawn nowhere); the HTTP-only fallback. **Mutation tested**: a
+  flipped room axis, the read-only refusal removed, the maps flag ignored and
+  a zero anchor each fail it.
+- `tests/js_home.mjs` 3 new checks (37/37 in `test_home.py`); `test_twin`,
+  `test_weld`, `test_room`, `test_web_console`, `test_frontend`,
+  `test_flowchart` pass; `test_cloud_map` passes ALONE (its sub-millisecond
+  check failed while the software-rendering browser held the CPU, 29.4 item 4);
+  `verify_fixlists` via `gpu_python.sh`, run alone, 186 ok and 0 FAIL, then
+  stops at section 29 on `zstandard` missing from the GPU venv, as before.
+- Headless Chromium against a stand-in console (`webserver.TankServer`
+  publishing a scripted drive with the real calibration's origin): the AMR
+  started on the dock, turned left into the aisle south of zone 2, right, and
+  stopped at x 2.78, z 2.80 facing west, exactly the script's 1.75 m forward
+  and 0.60 m left; mid right-turn it was drawn between south and west; after
+  the console stopped the chip read "AMR position lost". With full shadows
+  SwiftShader drew under 1 frame a second and the page fell behind the
+  stream; `?lite=1&ao=0` kept up (5.6 fps, every pose fresh).
+
+**NOT verified:** a drive on the real AMR; the dock's heading; how far
+FAST-LIO drift moves the drawn AMR over a long drive (nothing re-anchors it).
+
+---
+
+## 37. TAP THE ROOM TWIN AND THE AMR DRIVES THERE (2026-10-13)
+
+Pranav: *"i want to be able to click on the room twin and have the AMR drive
+there. It should act like a goal and like the AMR map."* Built, tested end
+to end against stand-in consoles, driven in headless Chromium. **NOT run on
+the robot.** This REVERSES 29.1's "nothing on :8090 can drive the tank", on
+his request, as narrowly as it could be done.
+
+### 37.1 What it does
+
+The AMR map's own flow (`web/app.js` proposeGoal), so the two screens behave
+alike:
+
+```
+tap the room's floor   -> amber pin, bar: "Drive to this spot · 2.46 m away"
+                          (+ "on a table in the drawing; the AMR's own map
+                          decides" when the tap lands on drawn furniture/zone)
+Go                     -> the ROBOT answers: "Driving 2.5 m", "moved clear of
+                          a wall", or "Can't go there: <its reason>"
+while driving          -> green pin + route ribbon from the robot's OWN goal
+                          and path, bar "1.6 m to go by its route" + Stop
+arrival                -> robot clears its goal, note "arrived": "Arrived"
+Stop / Esc             -> the robot's cancel / drop the pending tap
+```
+
+The pin and route are drawn from the robot's state, not the tap, so a goal
+set on the AMR map shows on the twin too.
+
+### 37.2 The path, and what can and cannot get through
+
+```
+room page  POST /api/room/goal {x, z}   twin_server.do_room_goal
+           POST /api/room/stop          twin_server.do_room_stop
+   -> room_to_odom (exact inverse of odom_to_room, round trip 2e-15 m)
+   -> console POST /api/cmd?wait=1 {"cmd": "goto", x, y}   (or "cancel")
+   -> the robot's queue, arbiter, planner and safety layer, unchanged
+   <- the robot's Ack, its accepted goal turned back into the room
+```
+
+- **Only `goto` and `cancel`** (`twin_server.TWIN_COMMANDS`), only from the
+  room twin. No estop, manual drive, mode or map commands.
+- **Only on a live position**: refused (409) with no pose, a pose over 3 s
+  old, or one the robot distrusts (`watchdog_odom`, `diverged`). A goal is
+  turned into the robot's frame through the anchor, so a tap on a page
+  drawing a lost AMR was aimed at a picture. Stop needs no pose.
+- **Off the floor or not numbers**: refused (400) before anything is sent.
+- **`twin_server.py --view-only`** (`run_tank.sh --twin-view-only`): both
+  refused (403); the page says the screen only watches.
+- **The robot's map decides reachability**, not the drawing (furniture is
+  estimated from photos, the zones have no tape yet).
+- `run_tank.sh --token X` now also hands X to the twin server
+  (`--console-token`), or it could neither follow nor drive a locked console.
+
+**`webserver.py` `POST /api/cmd?wait=1`** returns the control loop's ack
+(it waits on the same reply closure as the WebSocket), or 504 after
+`CMD_WAIT_S` 3 s. Without `?wait=1` it is the old fire-and-forget 202. An
+older console answering 202 makes the twin say the goal was SENT, never that
+the robot took it.
+
+### 37.3 Found on the way
+
+- **The chip's mode words never matched**: 36 keyed them lowercase and the
+  robot sends `AUTO`/`IDLE`. Fixed.
+- **`test_room.py` and `test_weld.py` followed the machine's own console**
+  (the default :8080). With Pranav's live robot running there, its real pose
+  appeared on the test's room stream and two checks failed. Their server
+  helper now passes `console=""`. Nothing in any suite sends a command to
+  :8080; every drive test uses its own stand-in console.
+- **A live session ran on old code during this work.** `run_tank.sh` was
+  started at 18:23:48; `twin_server.py`'s goal code and `webserver.py`'s
+  `?wait=1` landed after, so that session's twin server has no goal endpoint
+  (a tap answers "unknown endpoint") and its node has the old `/api/cmd`.
+  **Restart `run_tank.sh` fully** (Ctrl-C, run again) before using it; do not
+  restart only the twin server against a node from before 18:25.
+
+### 37.4 Verified, and what is not
+
+- `tests/test_room_live.py` **33 checks** (15 new): the goal reaches the
+  robot as 1 m along its own heading to the millimetre, its ack verbatim, a
+  nudged goal drawn where the robot put it, a refusal and its reason, the goal
+  and route back on the stream, Stop as cancel; and nothing reaches the robot
+  off the floor, on a lost or distrusted pose, from a view-only server, for
+  any other command, or to a locked console without its token; a loop that
+  never answers is a 502 after 3.0 s; an older 202 console is "sent".
+  **Mutation tested**: dropping the command whitelist or the freshness check
+  each fails it.
+- `test_room` 80/80, `test_weld`, `test_twin`, `test_home` 37/37,
+  `test_web_console`, `test_frontend`, `test_flowchart` pass.
+- Headless Chromium against a stand-in console that drives to its goal (the
+  real `TankServer`, `CommandQueue` and `Ack`): tap at (2.80, 3.95) -> bar
+  "2.46 m away" -> Go -> the robot received goto (1.8276, 1.5908), matching
+  the hand calculation (1.73 m forward, 1.75 m left, turned by -5.33 deg);
+  "Driving 2.5 m", route drawn, "1.6 m to go", arrived 0.247 m from the tap,
+  bar gone; a second goal stopped with Stop (robot got `cancel`), a third
+  arrived with the "Arrived" toast.
+
+**NOT verified:** a goal on the real AMR; that the robot's planner accepts
+spots the drawing shows as free (its map, not the drawing, decides); a phone.
+
+---
+
+## 38. THE LAG, AND model_4000 AGAIN (2026-10-15)
+
+Pranav: *"the biggest problem i have is the lag ... the model thinks that it
+moved before it actually did and sometimes overshoots it by a lot."* The
+answer was asked for first, with no code changed; then a plan was agreed:
+**stay on FAST-LIO (no Point-LIO), do the fixes that need no retrain first,
+one per drive, and only then the training changes.** Phase 2 (sim latencies
+matched to the robot, action history or a recurrent policy, lighter command
+EMA, 25 Hz decisions) is deliberately NOT being prepared in parallel.
+
+### 38.1 THE CONTROL LOOP STALLS AGAIN, the August shape
+
+`analyse_drive.py` on the AUTO steps of the two newest drives with autonomy
+(model_3400 in both):
+
+```
+                              09-09 19:28     10-13 18:24     section 23
+   AUTO loop rate               23.1 Hz         31.4 Hz         51.2 Hz
+   AUTO time in steps > 80 ms     70%             55%            (12.2% latched)
+   steps over 40 ms of work      25.8%           20.5%            0.2%
+   `pub` stage p95             129.4 ms         90.6 ms
+   route rebuild p95 / max    248 / 309 ms    184 / 249 ms    22-27 ms (22.12)
+   overshoot, clean map           -          median 78, p90 129 (14 crossings)
+```
+
+At 2 rad/s every 100 ms stall is 11.5 deg on a latched command nobody chose,
+and the simulator has no stalls. This is the fault whose fix took the AMR from
+0 of 2 goals to 7 of 7 in section 23, back through a different stage.
+
+**What `pub` is.** The timer covers `_publish`, `_refresh_map_cache` and the
+1 Hz cloud/camera log events. The slow steps come at about 5.5/s, matching
+`MAP_CACHE_HZ` 5 and not the 10 Hz snapshot; they happen in AUTO, MANUAL and
+IDLE alike while the map is changing (10-13: 17.5%, 16.4%, 5.5% of steps over
+40 ms) and vanish once it stops (the AMR sat in ESTOP from minute 8 for ~2.8 h:
+0.0%). 10-13 had the camera, gimbal and twin flag all OFF, so none of those is
+required for it.
+
+**The work itself is small.** Measured on the Jetson, quiet: `encode_rle` on
+`maps/room.npz` (320 x 400, 2553 runs) 2.8 ms; synthetic 300 x 300 at 15%
+speckle, 23013 runs, 18.9 ms. The pure-Python loop costs ~0.8 us per run.
+Two unrelated stages running 8-10x slower on the robot than standalone (this
+and the route rebuild) reads as the CONTROL THREAD BEING STARVED by other work
+in the same process, not one slow function. **A hypothesis, not yet tested.**
+
+**Prime suspect: the 3-D cloud map**, display only, nothing steers on it.
+`fold` 74 -> 142 ms per scan as it grows to 157k voxels, and 562 scans
+dropped by minute 7.5 of 10-13. But 10-07 (MANUAL only) carried the same cloud
+load with 0.1% of steps over 40 ms, so something else also differed; the most
+likely is a browser with the console open, which the drive log does not
+record (the node's stdout is not saved). **The test needs no code:**
+`--no-cloud` exists and `run_tank.sh` passes it through. If the stalls go,
+the cloud map is the cause; if not, drive once with no console page open.
+
+### 38.2 FAST-LIO does work on its only thread that nobody reads
+
+`FAST_LIO_ROS2` spins one node on one thread (`rclcpp::spin`). With
+`map_en: true` a 1 Hz timer on that thread appends the current scan to
+`pcl_wait_pub`, which is never cleared, and `toROSMsg`-copies the WHOLE cloud
+every second (`laserMapping.cpp` `publish_map`). Its cost grows for the whole
+drive and the next scan and `/Odometry` wait behind it. Nothing in this repo
+subscribes to `/Laser_map`, `/path` or `/cloud_registered_body`. Planned:
+`map_en`, `path_en`, `scan_bodyframe_pub_en` false in BOTH the `src` and
+`install` copies of `unilidar_l2.yaml`; keep `scan_publish_en` and
+`dense_publish_en`. **Read from the source, not measured**; check with
+`ros2 topic delay /Odometry` over 15 minutes, before and after. It may also
+be behind FAST-LIO dying ~10 minutes into long drives (21.7 item 3, 28.5);
+that is a guess. (The per-scan PCD save block is commented out in this
+source; `pcd_save_en` only writes at shutdown.)
+
+Two facts from the L2 driver (`lidar_headless.launch.py`), both useful later:
+`use_system_timestamp: True`, so `/Odometry`'s `header.stamp` (FAST-LIO's
+`lidar_end_time`) is on the Jetson's clock and the pose's true age is
+measurable per message; and `cloud_scan_num: 18` per cloud message.
+`time_offset_lidar_to_imu` is 0.0 with `time_sync_en: false` and no record
+here says it was ever calibrated.
+
+### 38.3 Point-LIO, considered and not adopted
+
+Same lab as FAST-LIO; it fuses every point at its own time and treats the IMU
+as a measurement. Its "4k-8kHz" odometry (README) is still emitted when a
+whole cloud message is processed (`sync_packages` waits for
+`last_timestamp_imu >= lidar_end_time`), so it is time resolution, not
+freshness, and the L2 already gives FAST-LIO small batches (odom 39-41 Hz,
+arrival age median 14 ms on 10-13). What it could fix is estimator lag in
+transients (16.1: FAST-LIO 7-8 cm short while accelerating, ~218 ms). Costs:
+Unitree's L2 version is ROS 1 Noetic; it has a `gravity_align` switch that
+would double-correct the 29.5 deg mount tilt the node already removes (11.3);
+every FAST-LIO calibration would need re-verifying; it publishes no twist
+either. Pranav: stay on FAST-LIO. If ever revisited: an offline bag A/B.
+
+### 38.4 THE CAMERA IS GONE, AND model_4000 DRIVES AGAIN
+
+Pranav removed the Intel D455 on 2026-10-15. `model_3400` (263 inputs, 4
+actions) trained with a live camera channel and two gimbal outputs, so on a
+camera-less AMR those inputs never fire and the aim outputs go nowhere.
+`model_3000` and `model_4000` are both 258 inputs, 2 actions, no camera. On
+every drive log of each whose loop ran at 43.5 to 50 Hz:
+
+```
+                          model_3000              model_4000
+   drives, distance       8, 207 m                3, 66 m
+   goals reached          40 of 70 (57%)          13 of 22 (59%)
+   rotation per metre     123 deg/m               117 deg/m
+   overshoot, median      18-56 deg (6 drives),   5, 12, 21 deg
+                          1 deg on a 7th
+   best drive             7/7, ovs 34/68          6/7, ovs 5/24 (09-03 17:49)
+```
+
+Goals are understated for both (goals cancelled, estop and diverged
+latches). `model_4000`'s two bad drives (09-03 21:24, 1 of 4; 09-04 12:45,
+0 of 5) ran with the loop at 31 and 21 Hz, the second with the camera live.
+Small samples on different days: "at least as good", not a measured win.
+`model_4000` has still never been graded frozen in sim.
+
+**Applied:** `tank_api.DEPLOYED_CKPT` and `run_tank.sh`'s `CKPT` are
+`checkpoints/2026-08-30_15-40-11/model_4000.pt`, each with the reason beside
+it; the `POSE_LEAD_S` rationale names it (verify_fixlists 22.9). The
+`model_3400` text in both files is kept as the record of 09-09 to 10-15.
+Sim-tool usage examples (`play_v2`, `play_v2_deadband`, `view_v2`,
+`profile_sim_step`, `gpu_python.sh`, `train_v2 --resume_ckpt`) still show
+`model_3400` as an example path, deliberately: they are about passing a
+checkpoint, and which one phase 2 resumes from is not decided.
+
+**Verified:** `bash -n run_tank.sh`; `py_compile`; the node's own startup
+sequence (`checkpoint_gimbal_mode` -> `configure_gimbal` -> `bind_runtime` ->
+`TankPolicyV3`) loads it as contract `off`, OBS_DIM 258, N_ACT 2, the policy
+aiming no camera; `verify_fixlists` via `gpu_python.sh` 186 ok, 0 FAIL,
+including all five 21.1 checks and both 22.9, stopping at section 29 on the
+missing `zstandard` exactly as in 36.4. 32.2 sits past that stop and was
+checked by hand: the file has 258 inputs and the node infers `off` with
+"258" in its reason. **NOT driven.** Read line 2 of the next drive log for
+the checkpoint before anything else (18.1).
+
+### 38.5 Phase 1, in order
+
+1. One baseline drive on `model_4000`, then the same goals with `--no-cloud`
+   (38.1). Grade both with `analyse_drive.py` sections 3 and 6.
+2. FAST-LIO yaml (38.2).
+3. Fix the loop stall at its measured cause; target under 1% of steps over
+   40 ms and ~50 Hz in AUTO. Plus `nvpmodel -m 0`, `jetson_clocks`, RT
+   priority for the control process.
+4. `ros2 topic delay /Odometry` to split FAST-LIO's ~126 ms into processing
+   and filter lag; check the LiDAR-IMU time offset.
+5. `--pose-lead` 0.24 against 0.13 on the open-floor 180 (the led pose was
+   5-84 ms in the FUTURE in August, 22.9/23.5).
+6. The L2 IMU gyro for obs 14 and for bringing the heading up to date from
+   `header.stamp` (code, behind a flag).
+
+---
+
+## 39. PHASE 1 STARTED: THE STALL HAS A NAME (2026-10-15, later)
+
+Pranav: *"start phase 1 for the lag work."* Before the baseline drive, the
+38.1 stall was taken apart on the bench and in the existing logs. **Nothing
+here has been driven, and no control-path code has changed yet.**
+
+### 39.1 THE PUBLISH STAGE WAITS ON THE CLOUD MAP'S LOCK
+
+`_publish` (10 Hz) and the 1 Hz `cloud` log event both call
+`_cloud_health()`, which calls `CloudMap.stats()`, which takes
+`CloudMap._lock`. The cloud worker holds that same lock across
+`_observe_locked + _reissue_locked + _compact_locked`, the bulk of every
+fold, and a fold costs 74-152 ms on the robot by minute 6. So the control
+thread sits in `stats()` until the worker lets go. Not CPU starvation and
+not the GIL: a plain lock wait on a display-only map.
+
+**From the logs**, per 1 s window between `cloud` events, the mean `pub`
+cost against the worker's busy time (fold ms x scans folded per second):
+
+```
+                          corr(busy, pub)   corr(fold alone, pub)
+   drive 2026-10-13 18:24      +0.79              -0.43
+   drive 2026-09-09 19:28      +0.88              -0.30
+```
+
+Busy time predicts it and fold time alone does not, which is what a lock
+wait predicts: the chance of arriving while the lock is held is the
+fraction of time it is held. Where the worker stopped folding (FAST-LIO
+silent, 39.4) `pub` fell to 0.3 ms.
+
+**On the bench** (scratch script, synthetic 5.2 m room, 20 000-point scans
+at 10 Hz into a real `CloudMap`, a 50 Hz stand-in loop calling the same
+`stats()` at 10 Hz, fold 61 ms):
+
+```
+                         stats() p50   p95     max     steps over 20 ms
+   blocking (today)        0.07 ms    40.5    50.5        5.25%
+   try-lock, else cached   0.05 ms     0.1     0.13       1.0%   (all route rebuild)
+```
+
+A first bench run showed NO wait, because its scan and its publish ran on
+the same 100 ms clock and the publish always landed before the worker took
+the lock. Jittering the scan period by +/-10 ms, as a real LiDAR drifts
+against a 10 Hz timer, brought it back. A bench with two timers on one clock
+can hide a lock wait completely.
+
+### 39.2 `analyse_drive.py` SECTION 6 NEVER SHOWED THE PUBLISH STAGE (FIXED)
+
+It took the stage names from the FIRST timed record, and the node fills
+`log` and `pub` only after writing a step, so the first record never has
+them. Every section 6 table ever printed left `pub` out and counted it as
+"unaccounted". 38.1's "10-07 carried the same cloud load with 0.1% of steps
+over 40 ms" came from that: with the fix, **10-07 has 10.9% of steps over
+40 ms, `pub` 84% of their work, `pub` p95 54 ms.** 10-07 was not an
+exception; it had the same stall, milder because its fold was smaller.
+Now the union of every record's stages. Note `log` and `pub` in a record
+are the PREVIOUS iteration's.
+
+### 39.3 THE ROUTE REBUILD IS ITS OWN COST, NOT STARVATION (hypothesis killed)
+
+38.1 read the 184-249 ms rebuild against 22.12's 22-27 ms as the control
+thread being starved. Measured alone on this Jetson, no cloud worker, no
+robot, on `maps/room.npz`: **196 ms**. With the cloud worker folding beside
+it: 193-196 ms. Starvation adds nothing measurable.
+
+The cost is `wavefront.wavefront`, min-plus relaxation over the whole plan
+grid: 163 of the 175 ms, 158 iterations x eight shifted copies of a
+200 x 160 grid (the map is 16 x 20 m at 5 cm, planned at 0.1 m, and
+`through_unknown` makes all of it reachable). 22.12's 22-27 ms were on 8
+and 16 m maps; work grows with cells x iterations, so it grows faster than
+the map. It runs every `FIELD_REBUILD_S` (2 s) on the control thread, which
+is the whole of the remaining 1% of slow steps on the bench.
+
+scipy cannot replace it here: the system scipy 1.8 refuses numpy 2.2.6.
+
+### 39.4 FAST-LIO, read from its source before anything is changed
+
+- **`map_en: true` feeds `map_save`.** `publish_map` appends the current
+  scan to `pcl_wait_pub` once a second and re-serialises all of it;
+  `save_to_pcd` (the `map_save` service, to `map_file_path`
+  `/home/jetson1/scan_output.pcd`) writes that same buffer. Turning
+  `map_en` off empties any map saved that way. The file there is dated
+  2026-06-27. Nothing in this repo calls the service or reads the file.
+- **`pcd_save_en` saves nothing per scan**: its per-scan block is
+  commented out, so `pcl_wait_save` stays empty (38.2 had this right).
+- **In 10-13 FAST-LIO went silent at t = 404 s of the drive log** (the
+  last odom; `oage` 253.7 s at t = 658) and the cloud worker's scan
+  counter froze at 3992 at the same moment, while the process printed no
+  error and was not reported dead. Its log holds 4930 cloud conversions,
+  about 8 minutes of scans. The operator's ESTOP was at 399 s, 5 s
+  earlier. `map_en`'s buffer at that point is about 420 scans; whether it
+  is the cause is NOT measured. Recording FAST-LIO's memory over a drive
+  would settle it.
+
+### 39.5 The power mode in 38.5 item 3 names the wrong mode
+
+`/etc/nvpmodel.conf` here is `nvpmodel_p3767_0003_super.conf`. Mode 0 is
+**15W** (CPU max 1.498 GHz), the CURRENT mode 1 is 25W (CPU max
+**1.344 GHz**, the lowest CPU cap of the three), mode 2 is MAXN_SUPER (CPU
+uncapped, 1.728 GHz on this part). The governor is `schedutil`. 38.5's
+`nvpmodel -m 0` would lower total power while raising the CPU clock 11%;
+MAXN_SUPER raises it 29%. Which one, and whether the supply allows it, is
+Pranav's call (asked).
+
+### 39.6 DECIDED, AND THE LOOP FIX IS WRITTEN (not driven)
+
+Pranav, 2026-10-15, four answers:
+
+- **Drive order:** (1) baseline on `model_4000` with the OLD loop, (2) the
+  loop fix, (3) the FAST-LIO yaml, each its own drive. No `--no-cloud`
+  drive: the bench already explains the stall. Both loop fixes share drive
+  2 because `tms` times each stage, so the log separates them.
+- **Route rebuild:** background thread, with a switch that runs it inline.
+- **FAST-LIO:** `/Laser_map` and `scan_output.pcd` are not used, so
+  `map_en`, `path_en` and `scan_bodyframe_pub_en` go off in both copies.
+  **NOT APPLIED YET, on purpose:** it is drive 3, and editing it now would
+  put it under drives 1 and 2.
+- **Power mode:** stays at 25W until the loop fix is measured.
+
+**What changed** (`cloud_map.py`, `world_planner.py`, `control_node_v3.py`):
+
+1. `CloudMap.stats(block=False)` takes the lock only if it is free, and
+   otherwise returns the last answer (at most one fold old) with fresh
+   `scans_dropped` and `stale: True`. `_cloud_health()` uses it.
+2. The route REFRESH (every `FIELD_REBUILD_S`, or when the map pads under
+   the field) runs on a one-thread `ThreadPoolExecutor`. The control thread
+   builds the field copy and the key (about 3 ms; `build_route` gained
+   `key=`, so the worker never reads the live map) and keeps descending the
+   old field until the new one lands. The new field is stamped with the
+   time its map was copied. `wp.same_goal` decides whether a field is for
+   the current goal whatever the map did.
+3. A NEW goal still builds inline, so the console's "Can't go there"
+   answer is unchanged. `goto` now SEEDS the cache with the field it built:
+   before, the first replan after a goto built the same field again, two
+   ~200 ms blocks per goal.
+4. A goal that `build_route` refuses (off the map, inside an obstacle,
+   outside the fence) is retried on the worker, not inline every 5th step.
+5. `--blocking-loop` restores the old refresh, the old goto and the
+   blocking read byte for byte. Printed in the banner (`LOOP      :`),
+   logged as `blocking_loop` in the `config` event. EXPLORE still rebuilds
+   inline on every call (its goal moves to a new frontier each time); not
+   used in phase 1.
+6. Each background build writes a `route` event: `ms`, `lag_ms`, `ok`,
+   `reason`. The build is no longer in `tms`.
+
+**Measured on the bench, this Jetson, `maps/room.npz`** (scratch
+`bench_gil.py`; per-step work = a descent, a 258 x 128 matmul, some
+python):
+
+```
+                      step work p95   p99    max     steps > 20 ms   build
+   no build              3.01 ms     3.16    39.7       0.07%          -
+   build inline          2.94        5.07   195.0       1.0%       167-191 ms
+   build on the worker   3.34        3.96     9.2       0.0%       186-284 ms
+```
+
+The worker build runs ~50% longer because it shares the GIL with the loop,
+which only means it lands later; the loop pays 0.3 ms at p95.
+
+**Tests:** `tests/test_plan_cache.py` groups 6 to 9 (12 new checks) drive
+the real `TankController` with a wavefront slowed to 300 ms: one build per
+goto against two with `--blocking-loop`; a due refresh returns in 4 ms
+while the old field keeps driving, and the landed field gives the same plan
+a fresh inline build gives; `--blocking-loop` takes 387 ms; a build for an
+old goal is discarded; an obstacle that clears gets its route from the
+worker. `tests/test_cloud_map.py::test_stats_never_blocks_the_loop` (4
+checks, both directions). **Mutation tested:** refresh forced inline (6
+checks fail), goto seed removed (3), stale-goal guard removed (2), failure
+forgotten (1), stats always blocking (3).
+
+**Suites after the change:** `run_all_tests.py` 40 passed, 1 failed, the
+failure `test_camera_planner.py`'s fold timing (436.7 ms against 200),
+which is 28.8 and untouched by this. `verify_fixlists.py` via
+`gpu_python.sh`, run alone: 186 ok, 0 FAIL, then stops at section 29 on
+`zstandard` missing from the GPU venv, as in 36.4 and 38.4.
+`tests/test_flowchart.py` passes after `tools/flowchart.py`.
+
+**NOT driven.** The commands for the three drives are in 39.7.
+
+### 39.7 THE THREE DRIVES
+
+Same room, same goals each time, open floor where possible. Read line 2 of
+each log for the checkpoint and `blocking_loop` before anything else.
+
+```
+1. baseline   cd /mnt/ssd/Megatron && ./run_tank.sh --drive --blocking-loop
+2. loop fix   cd /mnt/ssd/Megatron && ./run_tank.sh --drive
+3. FAST-LIO   edit both unilidar_l2.yaml copies (39.6), then as drive 2
+```
+
+Grade each with `analyse_drive.py` sections 3 and 6 on the AUTO steps
+(39.2's fix means `pub` now shows). Drive 2 should read under 1% of steps
+over 40 ms of accounted work and about 50 Hz in AUTO; if not, section 6
+names the stage.
+
+### 39.8 DRIVES 1 AND 2 TAKEN; THE FAST-LIO YAML EDITED FOR DRIVE 3 (2026-10-19)
+
+Pranav ran drives 1 and 2 of 39.7. Line 2 of each log checked before
+anything else:
+
+```
+   drive_v3_2026-10-19_11-18-14   model_4000   blocking_loop true    (baseline)
+   drive_v3_2026-10-19_11-22-06   model_4000   blocking_loop false   (loop fix)
+```
+
+**Not analysed yet**; all three are to be compared together after drive 3.
+
+**The yaml change, applied to BOTH copies** (outside this repo,
+`/mnt/ssd/tank_ros_ws/src/FAST_LIO_ROS2/config/unilidar_l2.yaml` and
+`/mnt/ssd/tank_ros_ws/install/fast_lio/share/fast_lio/config/unilidar_l2.yaml`,
+both last changed 2026-08-23 for `blind`, 19.2):
+
+```
+   path_en                true -> false     /path, nothing reads it
+   map_en                 true -> false     /Laser_map, the growing 1 Hz copy (38.2, 39.4)
+   scan_bodyframe_pub_en  true -> false     /cloud_registered_body, nothing reads it
+   scan_publish_en        true, unchanged   /cloud_registered, the node's cloud
+   dense_publish_en       true, unchanged
+   blind                  0.10, unchanged   run_tank.sh's 19.2 check still passes
+```
+
+Exactly those three lines changed (diff against a copy taken first); the two
+copies are byte-identical and both parse as YAML. FAST-LIO was not running,
+so the change takes effect at the next `run_tank.sh`. To undo, set the
+three back to `true` in both copies. The cost, accepted by Pranav 2026-10-15
+(39.6): FAST-LIO's `map_save` service writes `pcl_wait_pub`, which only
+`map_en` fills, so it now saves an empty map; nothing in this repo uses it.
+
+**What drive 3 can and cannot show.** FAST-LIO stops re-serialising a map
+that grows by one scan a second on its only thread. Whether that changes
+`/Odometry` timing, or FAST-LIO going silent 7-10 minutes in (39.4), is read
+from the source, NOT measured; drive 3 is that measurement. Drive 3 is the
+same command as drive 2: `cd /mnt/ssd/Megatron && ./run_tank.sh --drive`.
+
+### 39.9 THE THREE DRIVES, READ (2026-10-19)
+
+All three on `model_4000`, line 2 checked. **The goals were clicked on the
+map, not the scripted ones**, so each drive went to different places and the
+driving outcomes are confounded; the LOOP numbers are not, because they are
+a mechanical consequence of the code and do not depend on where it drove.
+
+```
+                                 drive 1          drive 2         drive 3
+                                 11-18-14         11-22-06        11-29-49
+                                 OLD loop         loop fix        + FAST-LIO yaml
+   loop rate in AUTO             29.6-31.6 Hz     50.4-50.5 Hz    50.3-50.7 Hz
+   AUTO steps over 40 ms         23%              1.0-1.2%        1.2-1.5%
+   AUTO time in steps > 80 ms    51-61%           1%              0-1%
+   `pub` stage p95 (all steps)   76.6 ms          5.1 ms          5.8 ms
+   route refresh                 inline, p95 160  worker, 311 ms  worker, 381 ms
+                                                  lands ~0.4 s    lands ~0.4 s
+   overshoot, clean map          median 36 deg    18              14
+                                 p90 124          53              54
+   rotation per metre, per leg   386, 122         82, 99          79, 111, 91, 95
+   goals                         0 of 2           2 of 2          2 of 4 clean, one
+                                 (cancelled,      (26 s, 18 s)    stopped 0.34 m short
+                                 taken over)                      when the next goal
+                                                                  was sent, one after
+                                                                  a manual nudge
+```
+
+**The loop fix does what it was built to do, measured on the robot**:
+50 Hz in AUTO and the board latched on one command 1% of the time against
+51-61%. Section 6 of `analyse_drive.py` (with 39.2's fix) reads 14.7% of
+all steps over 40 ms on drive 1 and 0.5% / 0.9% on drives 2 and 3.
+
+**Drive 1's failure is NOT cleanly the loop's**, for two measured reasons:
+
+1. **A harder start.** Its legs began with the forward fan reading
+   0.42-0.45 m (something directly ahead, goal 3.4 m beyond it); drives 2
+   and 3 began at 0.82-0.85 m. It drove into `blocked`, pivoted, and spun
+   full circles at 1.1-1.7 rad/s; two escapes timed out.
+2. **Its pose was wrong.** One-second windows where the pose moved more
+   than the encoders allow (20.20's net-versus-path test):
+
+   ```
+                          pose > wheels + 5 cm     heading > wheels + 10 deg
+      drive 1             33 of 210 (worst 31 cm)  27 (worst 89 deg)
+      drive 2              3 of  99 (worst  8 cm)   0 (worst  9 deg)
+      drive 3              7 of 166 (worst 13 cm)   4 (worst 16 deg)
+   ```
+
+   At 138.7-143.8 s the wheels read 0 while the heading went 62 -> 0 deg,
+   and at 148.9-150.2 s the pose advanced 0.4 m with the wheels stopped;
+   three `diverged` latches followed at 159 s. FAST-LIO is a separate
+   process and the node's loop cannot move its output, so unless the AMR
+   was moved by hand this is the estimator, and it alone can wedge a drive.
+   Asked.
+
+**The FAST-LIO yaml shows nothing measurable in a 2.8-minute drive**:
+pose updates 12.0/s and odom arrival age median 38 ms in both drives 2 and
+3. Expected: what `map_en` cost grows with the length of the drive (39.4),
+so its test is a drive over 10 minutes, not this one. Kept.
+
+**The 1% of slow steps that remain** are a scan arriving (`poll` ~17 ms:
+the cloud conversion and floor fit on the control thread) on the same step
+as a policy decision (`policy` ~10 ms). Neither is new: decisions cost
+10.2 ms on drive 1 too, and 4-9 ms on every drive since 2026-08-24 (a
+background build adds ~3 ms). A 258-to-2 network should take well under a
+millisecond, so the 10 ms is worth a look later (torch runs 6 intra-op
+threads here); it is under 40 ms and nowhere near the old 150-300 ms
+stalls.
+
+### 39.10 THE LONG RUN FOR THE FAST-LIO CHANGE (2026-10-19 afternoon)
+
+`drive_v3_2026-10-19_14-45-50` (model_4000, new loop, yaml from 39.8),
+8.4 minutes of drive log and about 8.7 of FAST-LIO uptime: goals for 1.5
+minutes, MANUAL/parked about 3 minutes, goals again. Recorded alongside:
+`logs/fastlio_mem_2026-10-19_14-45-39.log` (FAST-LIO memory once a minute)
+and a bag, `/mnt/ssd/bags/l2_2026-10-19_14-45-46` (1.0 GB, 508 s,
+`/unilidar/cloud` and `/Odometry` 6091 each, `/unilidar/imu` 128129), which
+is also the recording for an offline Point-LIO comparison.
+
+**FAST-LIO, measured from the bag, so the node's loop is not in it**
+(latency = bag receive time minus the `/Odometry` stamp, which is
+`lidar_end_time` on the Jetson's clock, 38.2):
+
+```
+   minute   msgs/s   latency p50  p95  max    gap p99  max    memory
+     0       12.0          29     41   66       102   125     142 MB
+     1-3     12.0        24-29  33-40  52-59    99-101 107-112  150-154 MB
+     4-7     12.0        29-30  37-42  56-65   100-102 107-125  154 MB, flat
+```
+
+Steady for the whole run, memory flat from minute 3, and it ran past the
+~7 minutes at which it went silent on 10-13. It did NOT reach the ~10
+minutes of 09-09, so the silence question is answered for 7 minutes and
+open past that. There is no bag from a run with `map_en` on, so this is an
+"after" with no matching "before": 10-13's node-side numbers do degrade
+from minute 4 (position updates 12 -> 8.4 a second, gaps to 576 ms, pose
+running ahead of the wheels 0 -> 17 windows a minute) before going silent,
+but they came through the old stalling loop and cannot be split from it.
+
+**A NEW FACT: FAST-LIO takes about 28 ms per scan, not ~126.** Median 28 ms
+from the end of a scan to its pose being published, flat over 8 minutes;
+the L2's cloud itself arrives 85 ms after its header stamp (the scan's own
+duration plus transport). 23.4's ~126 ms "FAST-LIO internal lag" came from
+cross-correlating pose yaw rate against the ENCODER rate, which is itself a
+150 ms window (17.3), so it was never a processing time. Two consequences:
+`POSE_LEAD_S` 0.24 is built on that figure and very likely over-leads
+(23.5 already measured the led pose 5-84 ms in the future), which makes the
+pose-lead A/B (38.5 item 5) the next test; and for Point-LIO, faster
+processing is not the gain to look for, only less trailing of real motion.
+
+**Node side: one stall per NEW goal, 0.23-0.46 s.** All five loop steps over
+200 ms land on a `goto` (t 55.8, 75.9, 355.6, 385.5, 432.9). That is the one
+route build 39.6 deliberately left inline so the console can answer
+"Can't go there", and it has grown with the map: the AMR drove out to
+x 8, y -5. Fix candidate: answer `goto` after the worker builds the route.
+
+**The home goal: circled ~100 s without arriving** (t 116-178, then taken
+over). The route kept ending 0.3-0.4 m from where the clicked goal had been
+placed: waypoint 0 flipped between (-0.35, -0.25), with the geodesic at
+0.1-0.2 m, and points beyond a close obstacle (min ray 0.12-0.25 m,
+`blocked`), while arrival is judged against `self.goal`, set once at goto.
+So the AMR reached the end of its route, never came within 0.25 m of the
+arrival point, the geodesic stopped falling, and `stall_watch` fired five
+times. NOT caused by 39.6: the old loop rebuilt the route for `self.goal` the
+same way and judged arrival the same way. Fix candidate: judge arrival
+against where the route actually ends (`plan.goal_xy`) when the goal sits
+in or beside an obstacle. Advice meanwhile: keep goals about 0.5 m clear of
+furniture; the start spot is beside something (drive 1 began 0.42 m from it).
+
+Goals over the run: 7 sent, 3 arrived (one after an escape), 2 replaced
+before arriving, 1 stalled 0.28 m short, and the home goal above.

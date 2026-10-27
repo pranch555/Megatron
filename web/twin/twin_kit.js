@@ -607,10 +607,11 @@ export function beam(from, to) {
 }
 
 /* ================================================================ the AMR */
-/* The pretend AMR. A STAND-IN: the twins are fictional, so there is no real
- * pose to put it at. It drives to the target of each read so the viewer can
- * see where it happened. `hooks.target(job)` names the target of a read and
- * `hooks.apply(job)` puts the read into the scene when the AMR gets there. */
+/* The pretend AMR. A STAND-IN: the warehouse and the weld bay are fictional,
+ * so there is no real pose to put it at. It drives to the target of each read
+ * so the viewer can see where it happened. `hooks.target(job)` names the
+ * target of a read and `hooks.apply(job)` puts the read into the scene when
+ * the AMR gets there. The room twin is the exception: see "the live AMR". */
 export const amr = { g: null, head: null, ring: null, x: 0, z: 0, yaw: 0, path: null, seg: 1, speed: 1.6,
   job: null, queue: [], phase: 'idle', t: 0, idleSince: 0, doneAt: 0, applied: false,
   atDock: true, homed: true };
@@ -664,8 +665,272 @@ function buildAMR() {
 function headingTo(dx, dz) { return Math.atan2(-dz, dx); }
 function angDiff(a, b) { let d = a - b; while (d > Math.PI) d -= 2 * Math.PI; while (d < -Math.PI) d += 2 * Math.PI; return d; }
 
+/* ================================================================ the live AMR */
+/* The REAL AMR. Only the room twin's stream carries `pose` events: the room is
+ * a drawn copy of a real lab and the AMR really is in it, at room coordinates
+ * twin_server.room_pose has already worked out. From the first pose this page
+ * sees, the AMR on screen is the robot's and the stand-in is off for good:
+ * reads land at once, where the robot is, and nothing moves it but the robot.
+ *
+ * A pose older than LIVE_STALE_S, or one the robot itself distrusts (`ok`
+ * false: its estimator went quiet or diverged, or the server lost the robot),
+ * leaves the AMR where it was last seen and the chip says so. It never goes
+ * back to pretending: an AMR that drove off on its own after the real one
+ * stopped reporting would be the silence that looks like working (CLAUDE.md
+ * 26.1). Reload the page to get the stand-in back. */
+const LIVE_STALE_S = 3;          // poses arrive at 10 Hz; three seconds is a lost robot
+const LIVE_TAU_S = 0.12;         // drawn AMR closes on the newest pose over ~one state period
+const LIVE_JUMP_M = 1.0;         // further than this in one pose is a re-anchor: jump, don't slide
+const live = { on: false, x: 0, z: 0, yaw: 0, ok: false, why: '', mode: '', v: 0, rx: -1e9, n: 0,
+  goal: null, route: [], note: '', canDrive: false };
+function onPose(p) {
+  const x = Number(p.x), z = Number(p.z), yaw = Number(p.yaw);
+  if (!Number.isFinite(x) || !Number.isFinite(z) || !Number.isFinite(yaw)) return;
+  const first = !live.on;
+  const hadGoal = live.goal;
+  Object.assign(live, { on: true, x, z, yaw, ok: !!p.ok, why: String(p.why || ''),
+    mode: String(p.mode || ''), v: Number(p.v) || 0, rx: clock(), n: live.n + 1,
+    goal: validGoal(p.goal), route: Array.isArray(p.route) ? p.route : [],
+    note: String(p.note || ''), canDrive: !!p.can_drive });
+  // The robot clears its goal and says "arrived" when it gets there (its own
+  // arrival radius); any other way a goal goes away is a stop.
+  if (hadGoal && !live.goal && p.ok) {
+    if (live.note === 'arrived') toast({ kind: 'verified', t1: 'Arrived', t2: 'The AMR reached the spot.' });
+  }
+  if (goals) renderGoalUI();
+  if (first) {
+    // Whatever the stand-in was on its way to do is put into the scene now,
+    // and the AMR appears where the robot is rather than sliding there.
+    if (amr.job && !amr.job.home && !amr.applied) hooks.apply(amr.job);
+    flushQueue(); dropQueue();
+    amr.job = null; amr.phase = 'live';
+    amr.x = x; amr.z = z; amr.yaw = yaw;
+  }
+}
+/* What the chip and a test read: is the AMR on screen the robot, and is it
+ * current. */
+export function liveAMR() {
+  const age = clock() - live.rx;
+  return { on: live.on, fresh: live.on && live.ok && age < LIVE_STALE_S, age, ok: live.ok,
+    why: live.why, mode: live.mode, v: live.v, x: live.x, z: live.z, yaw: live.yaw, n: live.n };
+}
+function updateLiveAMR(dt) {
+  const k = 1 - Math.exp(-dt / LIVE_TAU_S);
+  if (Math.hypot(live.x - amr.x, live.z - amr.z) > LIVE_JUMP_M) {
+    amr.x = live.x; amr.z = live.z; amr.yaw = live.yaw;
+  } else {
+    amr.x += (live.x - amr.x) * k; amr.z += (live.z - amr.z) * k;
+    amr.yaw += angDiff(live.yaw, amr.yaw) * k;
+  }
+  amr.phase = 'live';
+  amr.head.rotation.y += angDiff(0, amr.head.rotation.y) * Math.min(1, dt * 7);
+  amr.g.position.set(amr.x, 0, amr.z);
+  amr.g.rotation.y = amr.yaw;
+  const fresh = liveAMR().fresh, moving = fresh && Math.abs(live.v) > 0.02;
+  const rs = (1 + (moving ? 0.08 * Math.sin(clock() * 6) : 0)) * (amr.ring.userData.base || 1);
+  amr.ring.position.set(amr.x, 0.015, amr.z);
+  amr.ring.scale.set(rs, rs, rs);
+  amr.ring.material.opacity = fresh ? 0.55 : 0.12;
+}
+/* A read while the real AMR is on screen: it happened where the robot is, so
+ * it lands now, with the scan beam drawn from the robot when the target is
+ * within reach of it. */
+function readNow(ev) {
+  const s = hooks.target(ev);
+  if (s && amr.head && Math.hypot(s.x - amr.x, s.z - amr.z) < 3.2 * uiScale()) {
+    const from = new THREE.Vector3(); amr.head.getWorldPosition(from);
+    beam(from, new THREE.Vector3(s.x, s.y + s.sy / 2, s.z));
+  }
+  hooks.apply(ev);
+}
+
+/* ================================================================ goals */
+/* Send the REAL AMR to a spot: the room twin only (spec.goals). The AMR map's
+ * flow, on purpose, so the two screens behave alike: tap the floor, a bar says
+ * how far that is, Go sends it, and the ROBOT answers, with the route length
+ * or with why it will not go; its planner, on its own map, is the judge, not
+ * this drawing. While it drives the bar says how far is left and offers Stop.
+ * The goal pin and route drawn come from the robot's own state, so a goal set
+ * on the AMR map shows here too. Only `goto` and `cancel` can be sent, and the
+ * twin server refuses both when the AMR's position is not live
+ * (twin_server.do_room_goal). */
+let goals = null;                 // spec.goals: { goal, stop } POST paths
+const goalUI = { pending: null, sending: false, refused: '', sentAt: -1e9, hintAt: -1e9, routeKey: '' };
+const marks = { pending: null, goal: null, route: null };
+const floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+function validGoal(g) {
+  if (!g || !Number.isFinite(Number(g.x)) || !Number.isFinite(Number(g.z))) return null;
+  return { x: Number(g.x), z: Number(g.z), geodesic_m: Number.isFinite(Number(g.geodesic_m)) && g.geodesic_m !== null ? Number(g.geodesic_m) : null };
+}
+async function postJSON(path, body) {
+  try {
+    const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(TOKEN ? { 'X-Twin-Token': TOKEN } : {}) },
+      body: JSON.stringify(body) });
+    const j = await r.json().catch(() => ({}));
+    return { ...j, ok: r.ok && j.ok !== false };
+  } catch (e) {
+    return { ok: false, reason: 'the twin server is not answering' };
+  }
+}
+/* A pin: a ring on the floor, a pole and a flag, sized to the AMR. */
+function pin(key, opacity) {
+  const a = ui().amr_scale ?? 1, g = new THREE.Group();
+  const m = mat(key, { transparent: true, opacity, depthWrite: false }, THREE.MeshBasicMaterial);
+  const ring = new THREE.Mesh(new THREE.RingGeometry(0.55 * a, 0.68 * a, 48), m);
+  ring.rotation.x = -Math.PI / 2; ring.position.y = 0.012;
+  const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.025 * a, 0.025 * a, 1.5 * a, 8), m);
+  pole.position.y = 0.75 * a;
+  const flag = new THREE.Mesh(new THREE.BoxGeometry(0.42 * a, 0.26 * a, 0.02 * a), m);
+  flag.position.set(0.21 * a, 1.36 * a, 0);
+  g.add(ring, pole, flag);
+  g.visible = false;
+  fx.add(g);
+  return g;
+}
+/* The route as a flat ribbon on the floor: a WebGL line is one pixel wide
+ * whatever it is asked for, which is invisible at the overview's zoom. */
+function ribbon(points, width) {
+  const pos = [], idx = [];
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i], q = points[Math.min(i + 1, points.length - 1)], o = points[Math.max(i - 1, 0)];
+    let dx = q[0] - o[0], dz = q[1] - o[1];
+    const n = Math.hypot(dx, dz) || 1; dx /= n; dz /= n;
+    pos.push(p[0] - dz * width / 2, 0.014, p[1] + dx * width / 2, p[0] + dz * width / 2, 0.014, p[1] - dx * width / 2);
+    if (i) { const k = 2 * i; idx.push(k - 2, k - 1, k, k - 1, k + 1, k); }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setIndex(idx);
+  return geo;
+}
+function buildGoalMarks() {
+  marks.pending = pin('amber', 0.85);
+  marks.goal = pin('accent', 0.95);
+  marks.route = new THREE.Mesh(new THREE.BufferGeometry(),
+    mat('accent', { transparent: true, opacity: 0.55, depthWrite: false, side: THREE.DoubleSide }, THREE.MeshBasicMaterial));
+  marks.route.visible = false;
+  fx.add(marks.route);
+}
+function updateGoalMarks() {
+  if (!marks.goal) return;
+  const p = goalUI.pending, g = live.on ? live.goal : null, fresh = liveAMR().fresh;
+  marks.pending.visible = !!p;
+  if (p) marks.pending.position.set(p.x, 0, p.z);
+  marks.goal.visible = !!g;
+  if (g) marks.goal.position.set(g.x, 0, g.z);
+  for (const o of marks.goal.children) o.material.opacity = fresh ? 0.95 : 0.35;
+  const route = g && live.route.length > 1 ? live.route : [];
+  const key = route.length ? JSON.stringify(route) : '';
+  if (key !== goalUI.routeKey) {
+    goalUI.routeKey = key;
+    marks.route.geometry.dispose();
+    marks.route.geometry = route.length ? ribbon(route, 0.18 * (ui().amr_scale ?? 1)) : new THREE.BufferGeometry();
+  }
+  marks.route.visible = route.length > 1;
+  marks.route.material.opacity = fresh ? 0.55 : 0.2;
+}
+/* What the drawing has at a spot, said in the bar so nobody is surprised when
+ * the robot nudges or refuses a goal there. The drawing is an estimate from
+ * photos; the robot's map decides. */
+function drawnAt(x, z) {
+  for (const z0 of layout.zones || []) {
+    if (x >= z0.x0 && x <= z0.x1 && z >= z0.z0 && z <= z0.z1) return (z0.label || 'a zone').toLowerCase();
+  }
+  for (const f of layout.furniture || []) {
+    const b = f.box;
+    if (b && x >= b[0] && x <= b[2] && z >= b[1] && z <= b[3]) return { desk: 'a desk', table: 'a table', robot: 'the robot arm\'s table',
+      cabinet: 'a cabinet', conveyor: 'the conveyor', chair: 'a chair' }[f.type] || 'furniture';
+  }
+  return '';
+}
+function goalHint(t1, t2) {
+  if (clock() - goalUI.hintAt < 8) return;
+  goalUI.hintAt = clock();
+  toast({ kind: 'info', t1, t2 });
+}
+function floorTap(ray) {
+  const p = new THREE.Vector3();
+  if (!ray.ray.intersectPlane(floorPlane, p)) return;
+  if (p.x < 0 || p.z < 0 || p.x > layout.floor.w || p.z > layout.floor.d) return;
+  const lv = liveAMR();
+  if (!lv.on) { goalHint('The AMR is not connected', 'Tapping the floor sends the AMR there once it is running in this room.'); return; }
+  if (!lv.fresh) { goalHint('The AMR\'s position is lost', 'It cannot be sent anywhere until it is live again.'); return; }
+  if (!live.canDrive) { goalHint('This screen only watches', 'The twin server was started with --view-only.'); return; }
+  goalUI.pending = { x: p.x, z: p.z, on: drawnAt(p.x, p.z) };
+  goalUI.refused = '';
+  renderGoalUI();
+}
+async function sendGoal() {
+  const p = goalUI.pending;
+  if (!p || goalUI.sending) return;
+  goalUI.sending = true; goalUI.refused = ''; renderGoalUI();
+  const r = await postJSON(goals.goal, { x: Math.round(p.x * 1000) / 1000, z: Math.round(p.z * 1000) / 1000 });
+  goalUI.sending = false;
+  if (r.ok) {
+    if (goalUI.pending === p) goalUI.pending = null;
+    goalUI.sentAt = clock();
+    if (r.queued) toast({ kind: 'info', t1: 'Sent to the AMR', t2: 'This AMR console does not say whether it took the spot; its route appears here if it did.' });
+    else toast({ kind: 'verified', t1: Number.isFinite(r.geodesic_m) ? `Driving ${r.geodesic_m.toFixed(1)} m` : 'Driving',
+      t2: r.nudged ? 'The goal was moved clear of a wall.' : 'The AMR is on its way.' });
+  } else {
+    // CONTROL_API.md: goto MUST be able to say no, and the operator must be
+    // told why. The reason is the robot's, or the twin server's.
+    goalUI.refused = r.reason || r.error || 'refused';
+  }
+  renderGoalUI();
+}
+async function sendStop() {
+  goalUI.pending = null;
+  const r = await postJSON(goals.stop, {});
+  if (r.ok) toast({ kind: 'info', t1: 'Stopped', t2: 'The AMR is no longer driving to the spot.' });
+  else toast({ kind: 'unknown', t1: 'The AMR did not stop', t2: esc(r.reason || r.error || 'no answer') });
+  renderGoalUI();
+}
+function goalBar() {
+  let bar = $('goalbar');
+  if (bar) return bar;
+  bar = document.createElement('div');
+  bar.id = 'goalbar'; bar.className = 'goalbar'; bar.hidden = true;
+  bar.setAttribute('role', 'status');
+  bar.innerHTML = '<div class="gb-text"><div class="gb-title"></div><div class="gb-sub"></div></div>'
+    + '<button type="button" class="gb-cancel">Cancel</button><button type="button" class="gb-go">Go</button>'
+    + '<button type="button" class="gb-stop">Stop</button>';
+  document.body.appendChild(bar);
+  bar.querySelector('.gb-cancel').addEventListener('click', () => { goalUI.pending = null; goalUI.refused = ''; renderGoalUI(); });
+  bar.querySelector('.gb-go').addEventListener('click', sendGoal);
+  bar.querySelector('.gb-stop').addEventListener('click', sendStop);
+  return bar;
+}
+function renderGoalUI() {
+  if (!goals) return;
+  const bar = goalBar(), p = goalUI.pending, g = live.on ? live.goal : null;
+  const set = (title, sub, show, bad = false) => {
+    bar.querySelector('.gb-title').textContent = title;
+    bar.querySelector('.gb-sub').textContent = sub;
+    for (const k of ['cancel', 'go', 'stop']) bar.querySelector('.gb-' + k).hidden = !show.includes(k);
+    bar.classList.toggle('bad', bad);
+    bar.hidden = false;
+  };
+  if (p) {
+    const away = live.on ? Math.hypot(p.x - live.x, p.z - live.z) : NaN;
+    if (goalUI.refused) set('Can\'t go there', goalUI.refused, ['cancel', 'go'], true);
+    else set(goalUI.sending ? 'Asking the AMR...' : 'Drive to this spot',
+      (Number.isFinite(away) ? `${away.toFixed(2)} m away in a straight line` : '')
+      + (p.on ? ` · on ${p.on} in the drawing; the AMR's own map decides` : ''), ['cancel', 'go']);
+    bar.querySelector('.gb-go').disabled = goalUI.sending;
+  } else if (g && live.mode.toUpperCase() === 'AUTO') {
+    set('Driving to the spot', g.geodesic_m !== null ? `${g.geodesic_m.toFixed(1)} m to go by its route` : 'planning the route', ['stop']);
+  } else if (clock() - goalUI.sentAt < 2) {
+    set('Driving to the spot', 'starting', ['stop']);
+  } else {
+    bar.hidden = true;
+  }
+  document.body.classList.toggle('has-goalbar', !bar.hidden);
+}
+
 /* Hand a read to the AMR. With "Animate AMR" off it is applied at once. */
 export function enqueue(ev) {
+  if (live.on) { readNow(ev); return; }
   if (!view.animateAMR) { hooks.apply(ev); return; }
   showIncoming(hooks.target(ev));
   amr.queue.push(ev);
@@ -700,6 +965,7 @@ function startJob(job) {
 
 function updateAMR(dt) {
   if (!amr.g) return;
+  if (live.on) { updateLiveAMR(dt); return; }
   const now = clock();
   if (amr.phase === 'idle') {
     if (amr.queue.length) startJob(amr.queue.shift());
@@ -800,6 +1066,7 @@ function tick(now) {
   runTweens();
   updateWalls(dt);
   updateAMR(dt);
+  if (goals) updateGoalMarks();
   if (pageFrame) pageFrame(dt, now);
   debugTick();
   for (const l of outlines.values()) l.material.opacity = 0.45 + 0.45 * Math.sin(now / 160);
@@ -850,6 +1117,17 @@ function renderChips() {
   live.querySelector('.txt').textContent = connected ? 'Live' : 'Reconnecting';
   document.querySelector('.live-tag').classList.toggle('on', connected);
   const am = model.amr || {};
+  const lv = liveAMR();
+  if (lv.on) {
+    const how = { auto: 'driving itself', explore: 'exploring', manual: 'driven by hand', idle: 'idle', estop: 'stopped (e-stop)' }[lv.mode.toLowerCase()] || lv.mode.toLowerCase() || '';
+    a.className = 'chip ' + (lv.fresh ? 'ok' : 'warn');
+    a.querySelector('.txt').textContent = lv.fresh ? 'AMR live' : 'AMR position lost';
+    a.title = lv.fresh
+      ? `Where the AMR really is, from its LiDAR, about 10 times a second${how ? '; ' + how : ''}.`
+        + (am.online ? ` Camera ${am.camera || '?'}, ${am.decodes ?? 0} codes read.` : '')
+      : `Last seen here ${L.fmtAgo(lv.age)}. ${lv.why || 'No position from the AMR.'}`;
+    return;
+  }
   if (am.online) {
     const sim = am.camera === 'fake';
     a.className = 'chip ok';
@@ -894,6 +1172,7 @@ function wireControls(api, labels, resetText) {
     if (e.key === '/') { $('search').focus(); e.preventDefault(); }
     if (e.key === 's' || e.key === 'S') post(api + '/simulate');
     if (e.key === 'h' || e.key === 'H') home(900);
+    if (e.key === 'Escape' && goals && goalUI.pending) { goalUI.pending = null; goalUI.refused = ''; renderGoalUI(); }
   });
 }
 
@@ -945,7 +1224,9 @@ function wirePicking({ pick, tip, select, deselect }) {
     down = null;
     if (moved > 5) return;
     const id = cast(e);
-    if (id) select(id, false); else deselect();
+    if (id) { select(id, false); return; }
+    deselect();
+    if (goals) floorTap(ray);
   });
   window.addEventListener('pointermove', e => {
     const el = $('tip');
@@ -976,6 +1257,8 @@ function connect(path, on) {
   es.addEventListener('scan', e => { const ev = JSON.parse(e.data); L.touch(model, ev, Date.now() / 1000); on.scan(ev); });
   es.addEventListener('amr', e => { const d = JSON.parse(e.data); L.touch(model, d, Date.now() / 1000); model.amr = d; renderChips(); });
   es.addEventListener('ping', e => { L.touch(model, JSON.parse(e.data), Date.now() / 1000); });
+  // Only the room twin's stream carries these (twin_server.room_pose).
+  es.addEventListener('pose', e => { const p = JSON.parse(e.data); L.touch(model, p, Date.now() / 1000); onPose(p); });
   es.onerror = () => renderChips();
 }
 
@@ -998,7 +1281,8 @@ function debugTick() {
     el.style.cssText = 'position:fixed;left:240px;bottom:12px;z-index:30;margin:0;padding:8px 10px;background:rgba(23,32,43,.9);color:#cfe;font:11px/1.35 monospace;border-radius:8px;pointer-events:none';
     document.body.appendChild(el); }
   el.textContent = `stage ${document.documentElement.dataset.twin || '-'}  rev ${model.rev}  feed ${model.feed.length}  ${debugExtra()}\n`
-    + `fps ${fps.toFixed(1)}  ao ${view.useAO}  amr ${amr.phase} q${amr.queue.length}  es ${es ? es.readyState : '-'}\n`
+    + `fps ${fps.toFixed(1)}  ao ${view.useAO}  amr ${amr.phase} q${amr.queue.length}  es ${es ? es.readyState : '-'}`
+    + (live.on ? `  live ${liveAMR().fresh ? 'fresh' : 'stale'} n${live.n} ${live.x.toFixed(2)},${live.z.toFixed(2)}` : '') + '\n'
     + `err ${lastError || 'none'}`;
 }
 
@@ -1021,7 +1305,9 @@ function debugTick() {
  *   tickUI()    once a second: KPIs, the open card
  *   frame(dt, now)  every frame, for the page's own animation
  *   debug()     extra text for the ?debug=1 line
- *   expose      extra read-only handles for a test harness (window.__twin) */
+ *   expose      extra read-only handles for a test harness (window.__twin)
+ *   goals       optional {goal, stop}: POST paths that send the REAL AMR to a
+ *               tapped spot and stop it. The room twin only (see "goals"). */
 export async function start(spec) {
   try {
     const r = await fetch(spec.layoutUrl);
@@ -1040,7 +1326,10 @@ export async function start(spec) {
   Object.assign(hooks, { target: spec.target, apply: spec.apply, zoom: ui().fly_zoom ?? spec.flyZoom ?? 1.9 });
   pageFrame = spec.frame || null;
   if (spec.debug) debugExtra = spec.debug;
-  if (DEBUG) window.__twin = { model, amr, frames: () => frames, fps: () => fps, err: () => lastError,
+  if (DEBUG) window.__twin = { model, amr, live: liveAMR, goalUI, liveGoal: () => live.goal,
+    // Where a floor point is on screen, so a test can tap an exact spot.
+    screenOf: (x, z) => { const v = new THREE.Vector3(x, 0, z).project(camera), r = renderer.domElement.getBoundingClientRect();
+      return [r.left + (v.x + 1) / 2 * r.width, r.top + (1 - v.y) / 2 * r.height]; }, frames: () => frames, fps: () => fps, err: () => lastError,
     zoom: () => camera && camera.zoom, ...(spec.expose || {}) };
 
   initRenderer();
@@ -1055,6 +1344,7 @@ export async function start(spec) {
   sun.shadow.camera.updateProjectionMatrix();
 
   buildFloor(spec.zoneRow); buildWalls(); spec.build(); buildDock(); buildAMR();
+  if (spec.goals) { goals = spec.goals; buildGoalMarks(); }
   sizeAll();
   home(0);
   window.addEventListener('resize', sizeAll);
@@ -1068,6 +1358,7 @@ export async function start(spec) {
     for (const el of document.querySelectorAll('.f-time')) el.textContent = L.fmtAgo(nowS() - Number(el.dataset.t));
     spec.tickUI();
     renderChips();
+    if (goals) renderGoalUI();
   }, 1000);
   requestAnimationFrame(tick);
   // Lettering is painted into canvases in the page's font. If the font had

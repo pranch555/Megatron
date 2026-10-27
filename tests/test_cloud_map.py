@@ -636,6 +636,61 @@ def _raises(fn, name):
     check(name, False, "no refusal")
 
 
+def test_stats_never_blocks_the_loop():
+    """`stats(block=False)` must return while the worker holds the lock.
+
+    The control thread reads stats() at 10 Hz for the state snapshot and at
+    1 Hz for the drive log, and the worker holds `_lock` for most of every
+    fold - 74-152 ms on the robot once a room is mapped. A blocking read
+    waited out the rest of the fold: the publish stage ran p95 90.6 ms in
+    AUTO on drive_v3_2026-10-13_18-24-02 (CLAUDE.md 39.1). Both directions:
+    the non-blocking read must not wait, and it must still be FRESH whenever
+    the lock is free, or the console's liveness chip would freeze.
+    """
+    import threading
+    cm = CloudMap(res=0.1, min_hits=1)
+    cm.add(_grid((0.0, 0.0, 0.3), (0.2, 0.0, 0.3)))
+    fresh = cm.stats(block=False)
+    check("with the lock free, a non-blocking read is fresh",
+          fresh["stale"] is False and fresh["voxels"] == 2, str(fresh))
+
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold():
+        with cm._lock:
+            held.set()
+            release.wait(2.0)
+
+    th = threading.Thread(target=hold, daemon=True)
+    th.start()
+    held.wait(1.0)
+    t0 = time.perf_counter()
+    got = cm.stats(block=False)
+    waited = (time.perf_counter() - t0) * 1e3
+    check("while the worker holds the lock it returns at once",
+          waited < 20.0, f"waited {waited:.1f} ms")
+    check("with the last answer, marked stale",
+          got["stale"] is True and got["voxels"] == 2, str(got))
+
+    out = {}
+
+    def blocking_read():
+        t = time.perf_counter()
+        out["st"] = cm.stats()
+        out["ms"] = (time.perf_counter() - t) * 1e3
+
+    rd = threading.Thread(target=blocking_read, daemon=True)
+    rd.start()
+    time.sleep(0.15)
+    release.set()
+    rd.join(2.0)
+    th.join(2.0)
+    check("and the default read still waits for a fresh answer",
+          out.get("ms", 0.0) >= 100.0 and out["st"]["stale"] is False,
+          f"waited {out.get('ms', 0.0):.0f} ms")
+
+
 def test_liveness_is_observable():
     """The freeze must be visible on a channel that KEEPS TRANSMITTING.
 
@@ -1414,6 +1469,7 @@ def main() -> int:
     test_cuts()
     test_cut_validation()
     test_liveness_is_observable()
+    test_stats_never_blocks_the_loop()
     test_sensor_origin()
     test_empty_room()
     test_view_gated()

@@ -20,15 +20,24 @@
  *
  * THE FOUR WALLS, so the photos can be matched to the scene. The camera looks
  * from the south-east, so the north and west walls stand and the east and
- * south walls fold down out of the way:
- *   west   the big whiteboard between two pinboards; a wood standing desk
- *          and a white desk under it
- *   north  the two TVs; the UR arm on its black extrusion table, turned to
- *          lie flat along the wall; a filing cabinet in the north-east corner.
- *          The photos also have a white work table beside the robot; it was
- *          removed from the twin on request, so buildTable has no caller today
+ * south walls fold down out of the way. Re-laid 2026-10-13 from a second set
+ * of seven photos:
+ *   west   the big whiteboard between two pinboards; a wood standing desk at
+ *          the north end and a grey-topped table under the whiteboard
+ *   north  the two TVs over a grey-topped table; the robot arm on a white
+ *          table beside it, with the conveyor belt along its front; a low
+ *          filing cabinet with a monitor in the north-east corner
  *   east   the door with its frosted sidelight, and the glass whiteboard
  *   south  two wood standing desks with a black filing cabinet between them
+ *
+ * KEPT CLEAR ON PURPOSE (Pranav, 2026-10-13: "not include the dirty things on
+ * the tables ... keep it clear for the 3 tables ... desks ... can have a
+ * mouse keyboard and monitor ... the conveyor belt where it is but don't add
+ * anything else on them"). The real tables carry an AMR, cartons, a laptop,
+ * steel offcuts and a camera rig; none of it is drawn. The three tables are
+ * bare, the arm's table holds only the arm, the conveyor carries nothing,
+ * the desks hold monitors, a keyboard and a mouse, and the cabinet tops are
+ * empty but for the north-east one's monitor.
  *
  * Everything shared with the other twins (hall, camera, pretend AMR, chips,
  * stream) is ../twin/twin_kit.js; what an inspected weld looks like and how
@@ -45,22 +54,20 @@ import { weldView } from '../weld/weld_view.js';
  * blue-grey by night, the same trick the warehouse uses for its boxes. */
 definePalette({
   doorFrame: 0x3b2326, skirt: 0x4d5560, wall: 0xf7f8f8,
-  tint: 0xffffff, woodTint: 0xffffff, deskBlack: 0x1f2329, deskWhite: 0xf2f2ef,
+  tint: 0xffffff, woodTint: 0xffffff, deskBlack: 0x1f2329, deskWhite: 0xf2f2ef, tableGrey: 0xb4bab4,
   bezel: 0x15181c, chairBlack: 0x24282e, chairGrey: 0x9da2a8, cabinet: 0x1b1e23, cabinetFace: 0x272b31,
-  alu: 0xc3c9d0, urSilver: 0xd5dae0, urBlue: 0x86b8e6, urBand: 0x2a2e33, paper: 0xffffff, pink: 0xff7aae,
-  kraft: 0xc9a06a, boardFrame: 0x2f2b2c, pinFrame: 0x6b4226, fabric: 0xb3bac1, beige: 0xe8dcc0,
-  bagGreen: 0x3a9c54, caseBlack: 0x202428, plastic: 0xf4f4f4, router: 0x1f6fb4, spray: 0x6b4fbf,
-  oreo: 0x1f4fb0, estop: 0xd23b2f, estopRing: 0xf2c230, steel: 0xc9ced4,
+  alu: 0xc3c9d0, armWhite: 0xf0f1f2, armBand: 0xbfc5cc, belt: 0x1c1f23, paper: 0xffffff,
+  boardFrame: 0x2f2b2c, pinFrame: 0x6b4226, fabric: 0xb3bac1, beige: 0xe8dcc0,
+  plastic: 0xf4f4f4, steel: 0xc9ced4,
   plate: 0xb9c1ca, plateDark: 0xa2abb5, heat: 0x8c86a6, vblock: 0x3a424c,
   pass: 0x22b35e, fail: 0xd9493f, failBead: 0xe0574c, bead: 0x56606b, pending: 0xc3cbd4, qrTag: 0xffffff,
 }, {
   doorFrame: 0x241a1d, skirt: 0x2c4155, wall: 0x1b2a39,
-  tint: 0x8796a6, woodTint: 0x8a8d96, deskBlack: 0x0f151c, deskWhite: 0x6a7a8c,
+  tint: 0x8796a6, woodTint: 0x8a8d96, deskBlack: 0x0f151c, deskWhite: 0x6a7a8c, tableGrey: 0x4a5866,
   bezel: 0x0a0f14, chairBlack: 0x121a23, chairGrey: 0x4a5868, cabinet: 0x0e141b, cabinetFace: 0x16202a,
-  alu: 0x6f8090, urSilver: 0x8a9bac, urBlue: 0x4f7fa8, urBand: 0x0e141b, paper: 0x9aa8b6, pink: 0x9a4a6a,
-  kraft: 0x7a6447, boardFrame: 0x16202a, pinFrame: 0x4a3423, fabric: 0x4b5a6a, beige: 0x6f6a5e,
-  bagGreen: 0x237a35, caseBlack: 0x10161d, plastic: 0x8090a0, router: 0x1d4c78, spray: 0x4a3a80,
-  oreo: 0x1d3c78, estop: 0xb03a30, estopRing: 0xa08a30, steel: 0x7f90a1,
+  alu: 0x6f8090, armWhite: 0x9aa8b6, armBand: 0x5d6e80, belt: 0x0b1016, paper: 0x9aa8b6,
+  boardFrame: 0x16202a, pinFrame: 0x4a3423, fabric: 0x4b5a6a, beige: 0x6f6a5e,
+  plastic: 0x8090a0, steel: 0x7f90a1,
   plate: 0x5a7189, plateDark: 0x4d6680, heat: 0x7d7aa8, vblock: 0x16222e,
   pass: 0x3fd0c9, fail: 0xff5a4f, failBead: 0xff6b5e, bead: 0x9fb3c6, pending: 0x7f97ad, qrTag: 0xb9c6d3,
 });
@@ -263,6 +270,22 @@ function screenTexture(kind) {
       const rnd = seeded(9);
       for (let i = 0; i < 70; i++) { g.fillStyle = cols[i % 5]; g.fillRect(90 + rnd() * 70, 50 + rnd() * 70, 4 + rnd() * 8, 4 + rnd() * 8); }
       g.fillStyle = '#b07a3a'; g.fillRect(40, 60, 30, 40);
+    } else if (kind === 'doc') {
+      // a white document page in a browser, as on the north-west desk
+      g.fillStyle = '#f4f5f7'; g.fillRect(0, 0, w, h);
+      g.fillStyle = '#dfe3e8'; g.fillRect(0, 0, w, 12); g.fillRect(0, 12, 34, h - 12);
+      g.fillStyle = '#ffffff'; g.fillRect(50, 20, w - 100, h - 20);
+      const rnd = seeded(7);
+      for (let y = 30; y < h - 8; y += 7) { g.fillStyle = 'rgba(70,80,95,0.55)'; g.fillRect(58, y, 40 + rnd() * (w - 180), 2.5); }
+    } else if (kind === 'code') {
+      // a dark code editor, as on the south desks
+      g.fillStyle = '#1e1f24'; g.fillRect(0, 0, w, h);
+      g.fillStyle = '#2b2d33'; g.fillRect(0, 0, w, 10); g.fillRect(0, 10, 46, h - 10);
+      const rnd = seeded(13), ink = ['#c6c8ce', '#7fb2f0', '#c792ea', '#9ece6a', '#e0af68'];
+      for (let y = 18; y < h - 6; y += 6) {
+        let x = 54 + Math.floor(rnd() * 3) * 10;
+        while (x < w - 30 && rnd() < 0.8) { const l = 8 + rnd() * 34; g.fillStyle = ink[Math.floor(rnd() * ink.length)]; g.fillRect(x, y, l, 2.5); x += l + 5; }
+      }
     } else {
       const gr = g.createLinearGradient(0, 0, w, h); gr.addColorStop(0, '#20272f'); gr.addColorStop(0.5, '#151a20'); gr.addColorStop(1, '#0e1216');
       g.fillStyle = gr; g.fillRect(0, 0, w, h);
@@ -285,36 +308,28 @@ function materials() {
     wood: mat('woodTint', { map: woodTexture(), roughness: 0.55 }),
     deskBlack: std('deskBlack', { roughness: 0.45, metalness: 0.3 }),
     deskWhite: std('deskWhite', { roughness: 0.55 }),
+    tableGrey: std('tableGrey', { roughness: 0.7 }),
     bezel: std('bezel', { roughness: 0.35, metalness: 0.2 }),
     chairBlack: std('chairBlack', { roughness: 0.75 }),
     chairGrey: std('chairGrey', { roughness: 0.9 }),
     cabinet: std('cabinet', { roughness: 0.4, metalness: 0.35 }),
     cabinetFace: std('cabinetFace', { roughness: 0.35, metalness: 0.4 }),
     alu: std('alu', { roughness: 0.35, metalness: 0.7 }),
-    urSilver: std('urSilver', { roughness: 0.3, metalness: 0.65 }),
-    urBlue: std('urBlue', { roughness: 0.45 }),
-    urBand: std('urBand', { roughness: 0.6 }),
+    armWhite: std('armWhite', { roughness: 0.35 }),
+    armBand: std('armBand', { roughness: 0.45, metalness: 0.2 }),
+    belt: std('belt', { roughness: 0.85 }),
     paper: std('paper', { roughness: 0.95 }),
-    pink: std('pink', { roughness: 0.95 }),
-    kraft: std('kraft', { roughness: 0.9 }),
     boardFrame: std('boardFrame', { roughness: 0.5 }),
     pinFrame: mat('woodTint', { map: woodTexture(256, 64, '#6b4226', '#4a2c18', 7), roughness: 0.6 }),
     fabric: std('fabric', { roughness: 1 }),
     beige: std('beige', { roughness: 0.6 }),
-    bagGreen: std('bagGreen', { roughness: 0.5 }),
-    caseBlack: std('caseBlack', { roughness: 0.7 }),
     plastic: std('plastic', { roughness: 0.5 }),
-    router: std('router', { roughness: 0.4, metalness: 0.2 }),
-    spray: std('spray', { roughness: 0.3, metalness: 0.4 }),
-    oreo: std('oreo', { roughness: 0.6 }),
-    estop: std('estop', { roughness: 0.4 }),
-    estopRing: std('estopRing', { roughness: 0.5 }),
     steel: std('steel', { roughness: 0.25, metalness: 0.8 }),
     door: mat('woodTint', { map: oakDoorTexture(), roughness: 0.55 }),
     blinds: mat('tint', { map: blindsTexture(), roughness: 0.9 }),
   };
   M.screens = {};
-  for (const k of ['blue', 'terminal', 'scene', 'off']) {
+  for (const k of ['blue', 'terminal', 'scene', 'doc', 'code', 'off']) {
     M.screens[k] = k === 'off' ? mat('tint', { map: screenTexture(k), roughness: 0.2, metalness: 0.1 })
       : mat('tint', { map: screenTexture(k) }, THREE.MeshBasicMaterial);
   }
@@ -342,25 +357,15 @@ function monitor(g, x, y, z, w, h, screen, mount, top, backZ) {
   }
 }
 
+/* What a desk may hold: a desk mat, a keyboard and a mouse (2026-10-13: "they
+ * can have a mouse keyboard and monitor"). The keyboard and mouse sit 3 mm up,
+ * on the mat's surface, so they read the same with or without one. */
 function deskItem(g, it, x, top, F) {
-  const m = materials(), front = F.depth / 2;
+  const m = materials(), front = F.depth / 2, mat3 = 0.003;
   switch (it.type) {
-    case 'keyboard': g.add(at(box(0.44, 0.022, 0.14, m.bezel, 0.006), x, top + 0.011, front - 0.2)); break;
-    case 'mousepad': g.add(at(box(Math.min(0.85, F.len * 0.55), 0.003, 0.36, m.deskBlack), x, top + 0.0015, front - 0.25)); break;
-    case 'router': {
-      g.add(at(box(0.2, 0.045, 0.14, m.router, 0.01), x, top + 0.023, -front + 0.2));
-      for (const s of [-0.07, 0.07]) g.add(at(cyl(0.006, 0.2, m.bezel, 8), x + s, top + 0.14, -front + 0.15));
-      break;
-    }
-    case 'spray': g.add(at(cyl(0.032, 0.22, m.spray, 16), x, top + 0.11, -front + 0.2)); break;
-    case 'notebook': g.add(at(box(0.22, 0.02, 0.3, m.paper, 0.004), x, top + 0.01, front - 0.3)); break;
-    case 'bottle': {
-      const b = at(cyl(0.035, 0.2, new THREE.MeshStandardMaterial({ color: 0xe6f2fb, transparent: true, opacity: 0.55, roughness: 0.1 }), 16), x, top + 0.1, front - 0.32);
-      g.add(b, at(cyl(0.017, 0.025, m.router, 10), x, top + 0.212, front - 0.32)); break;
-    }
-    case 'headphones': g.add(at(box(0.2, 0.06, 0.18, m.caseBlack, 0.06), x, top + 0.03, front - 0.38)); break;
-    case 'box': g.add(at(box(0.22, 0.09, 0.16, m.kraft, 0.005), x, top + 0.045, -front + 0.18)); break;
-    case 'case': g.add(at(box(0.32, 0.1, 0.18, m.caseBlack, 0.02), x, top + 0.05, front - 0.35)); break;
+    case 'mousepad': g.add(at(box(Math.min(0.85, F.len * 0.55), mat3, 0.36, m.deskBlack), x, top + mat3 / 2, front - 0.25)); break;
+    case 'keyboard': g.add(at(box(0.44, 0.022, 0.14, it.light ? m.plastic : m.bezel, 0.006), x, top + mat3 + 0.011, front - 0.2)); break;
+    case 'mouse': g.add(at(box(0.065, 0.03, 0.11, m.bezel, 0.014), x, top + mat3 + 0.015, front - 0.2)); break;
   }
 }
 
@@ -419,27 +424,19 @@ function buildChair(f) {
   scene.add(shadow(g));
 }
 
+/* A cabinet top holds nothing but a monitor (the north-east one, in the
+ * photos); everything else that stands on the real cabinets is left off. */
 function cabinetTop(g, item, x, top, F) {
-  const m = materials();
-  switch (item) {
-    case 'case': g.add(at(box(0.42, 0.24, 0.3, m.caseBlack, 0.03), x, top + 0.12, -0.05)); break;
-    case 'bag': g.add(at(box(0.36, 0.2, 0.3, m.bagGreen, 0.08), x, top + 0.1, 0.06)); break;
-    case 'pens': {
-      g.add(at(cyl(0.045, 0.12, m.bezel, 14), x, top + 0.06, 0.1));
-      for (let i = 0; i < 5; i++) g.add(at(cyl(0.004, 0.16, i % 2 ? m.estopRing : m.router, 6), x - 0.02 + i * 0.01, top + 0.14, 0.1));
-      break;
-    }
-    case 'box': g.add(at(box(0.12, 0.22, 0.1, m.kraft, 0.004), x, top + 0.11, -0.1)); break;
-    case 'monitor': monitor(g, x, top + 0.13 + 0.17, -0.05, 0.52, 0.32, 'off', 'stand', top, -F.depth / 2); break;
-    case 'pc': g.add(at(box(0.3, 0.09, 0.28, m.caseBlack, 0.01), x, top + 0.045, 0.08)); break;
-  }
+  if (item === 'monitor') monitor(g, x, top + 0.13 + 0.17, -0.05, 0.52, 0.32, 'off', 'stand', top, -F.depth / 2);
 }
 
+/* A black lateral file. `drawers` is how many fronts it shows: the south one
+ * is a tall three-drawer, the north-east one a waist-high two-drawer. */
 function buildCabinet(f) {
-  const F = frameOf(f), m = materials(), g = new THREE.Group(), H = f.height || 1.32;
+  const F = frameOf(f), m = materials(), g = new THREE.Group(), H = f.height || 1.32, n = f.drawers || 3;
   g.add(at(box(F.len, H, F.depth, m.cabinet, 0.008), 0, H / 2, 0));
-  const dh = (H - 0.06) / 3;
-  for (let i = 0; i < 3; i++) {
+  const dh = (H - 0.06) / n;
+  for (let i = 0; i < n; i++) {
     const y = 0.04 + dh * (i + 0.5);
     g.add(at(box(F.len - 0.04, dh - 0.03, 0.014, m.cabinetFace, 0.004), 0, y, F.depth / 2 + 0.006));
     g.add(at(box(F.len * 0.62, 0.018, 0.012, m.cabinet), 0, y + dh / 2 - 0.05, F.depth / 2 + 0.015));
@@ -450,101 +447,94 @@ function buildCabinet(f) {
   stand(g, F);
 }
 
-function buildTable(f) {
-  const F = frameOf(f), m = materials(), g = new THREE.Group(), top = f.top || 0.76;
+/* The white four-leg table of the photos, top at `top`. `style: "grey"` is
+ * the grey-topped kind (a grey panel inside a white rim), as under the TVs
+ * and under the whiteboard; anything else is plain white, as under the arm. */
+function tableFrame(g, F, top, style) {
+  const m = materials();
   g.add(at(box(F.len, 0.035, F.depth, m.deskWhite, 0.012), 0, top - 0.018, 0));
+  if (style === 'grey') g.add(at(box(F.len - 0.07, 0.004, F.depth - 0.07, m.tableGrey, 0.002), 0, top + 0.001, 0));
   for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
     g.add(at(box(0.05, top - 0.03, 0.05, m.deskWhite, 0.008), sx * (F.len / 2 - 0.04), (top - 0.03) / 2, sz * (F.depth / 2 - 0.04)));
   }
   g.add(at(box(F.len - 0.1, 0.08, 0.02, m.deskWhite), 0, top - 0.07, F.depth / 2 - 0.035));
-  // the clutter on it, at absolute room positions (the photos' robot hands,
-  // a carton, a carrier bag and a tray of parts)
-  const loc = p => [p[0] - F.cx, p[1] - F.cz];
-  for (const it of f.items || []) {
-    const [x, z] = loc(it.at);
-    if (it.type === 'carton') {
-      g.add(at(box(0.4, 0.26, 0.3, m.kraft, 0.01), x, top + 0.13, z));
-      const flap = at(box(0.4, 0.008, 0.15, m.kraft), x, top + 0.29, z - 0.18); flap.rotation.x = -0.9; g.add(flap);
-    } else if (it.type === 'hands') {
-      for (let i = 0; i < 3; i++) {
-        g.add(at(box(0.08, 0.09, 0.16, m.plastic, 0.02), x - 0.12 + i * 0.12, top + 0.045, z));
-        for (let k = 0; k < 3; k++) g.add(at(box(0.016, 0.014, 0.1, m.plastic, 0.006), x - 0.145 + i * 0.12 + k * 0.025, top + 0.1, z + 0.09));
-        g.add(at(box(0.06, 0.07, 0.06, m.bezel, 0.01), x - 0.12 + i * 0.12, top + 0.125, z - 0.04));
-      }
-    } else if (it.type === 'bag') {
-      g.add(at(box(0.28, 0.2, 0.18, m.plastic, 0.08), x, top + 0.1, z));
-      g.add(at(box(0.1, 0.06, 0.005, m.estop), x, top + 0.12, z + 0.092));
-    } else if (it.type === 'tray') {
-      g.add(at(box(0.36, 0.07, 0.22, m.plastic, 0.01), x, top + 0.035, z));
-      g.add(at(box(0.14, 0.06, 0.1, m.router, 0.01), x - 0.08, top + 0.08, z));
-    }
-  }
+  g.add(at(box(F.len - 0.1, 0.08, 0.02, m.deskWhite), 0, top - 0.07, -F.depth / 2 + 0.035));
+}
+
+/* A table, bare: the three tables are kept clear on request. */
+function buildTable(f) {
+  const F = frameOf(f), g = new THREE.Group();
+  tableFrame(g, F, f.top || 0.75, f.style);
   stand(g, F);
 }
 
-/* The UR arm on its extrusion table. Approximate UR5e proportions: links of
- * about 0.42 and 0.39 m, silver tubes, light-blue joint caps, posed as in the
- * photos with the upper arm up and the gripper hanging forward and down. */
+/* The robot arm on its white table, the arm and nothing else. White links
+ * with grey joint bands and a black gripper, as in the photos, posed as they
+ * show it: upper arm up, forearm reaching forward (+z) and down over the
+ * conveyor. Links of about 0.43 and 0.39 m. */
 function buildRobot(f) {
-  const F = frameOf({ ...f, face: '+z' }), m = materials(), g = new THREE.Group(), top = f.top || 0.84;
-  const W = F.len, Dp = F.depth;
-  g.add(at(box(W, 0.04, Dp, m.deskBlack, 0.006), 0, top - 0.02, 0));
-  for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
-    const x = sx * (W / 2 - 0.03), z = sz * (Dp / 2 - 0.03);
-    g.add(at(box(0.045, top - 0.1, 0.045, m.alu), x, (top - 0.1) / 2 + 0.06, z));
-    g.add(at(new THREE.Mesh(new THREE.SphereGeometry(0.03, 10, 8), m.deskBlack), x, 0.03, z));
-  }
-  for (const y of [top - 0.065, 0.2]) {
-    g.add(at(box(W - 0.06, 0.045, 0.045, m.alu), 0, y, Dp / 2 - 0.03), at(box(W - 0.06, 0.045, 0.045, m.alu), 0, y, -Dp / 2 + 0.03));
-    g.add(at(box(0.045, 0.045, Dp - 0.06, m.alu), W / 2 - 0.03, y, 0), at(box(0.045, 0.045, Dp - 0.06, m.alu), -W / 2 + 0.03, y, 0));
-  }
-  g.add(at(box(W - 0.12, 0.012, Dp - 0.12, m.deskBlack), 0, 0.23, 0));
+  const F = frameOf({ ...f, face: '+z' }), m = materials(), g = new THREE.Group(), top = f.top || 0.75;
+  tableFrame(g, F, top, f.style);
   const [ax, az] = [f.arm[0] - F.cx, f.arm[1] - F.cz];
-  // white paper under the arm, the pink sheet, and the Oreo box beside it
-  g.add(at(box(0.5, 0.002, 0.42, m.paper), ax + 0.05, top + 0.001, az + 0.04));
-  const sh = f.sheet || [F.cx, F.cz];
-  g.add(at(box(0.3, 0.003, 0.22, m.pink), sh[0] - F.cx, top + 0.003, sh[1] - F.cz));
-  g.add(at(box(0.08, 0.13, 0.14, m.oreo, 0.006), ax + 0.3, top + 0.065, az - 0.18));
 
   const arm = new THREE.Group();
   arm.position.set(ax, top, az);
-  const jc = (r, len, p, axis) => {           // a joint housing with blue end caps
+  const jc = (r, len, p, axis) => {           // a joint housing with grey end bands
     const j = new THREE.Group();
-    j.add(cyl(r, len, m.urSilver, 28));
-    for (const s of [-1, 1]) j.add(at(cyl(r * 1.01, 0.018, m.urBlue, 28), 0, s * (len / 2 - 0.006), 0));
-    j.add(at(cyl(r * 1.02, 0.012, m.urBand, 28), 0, 0, 0));
+    j.add(cyl(r, len, m.armWhite, 28));
+    for (const s of [-1, 1]) j.add(at(cyl(r * 1.01, 0.018, m.armBand, 28), 0, s * (len / 2 - 0.006), 0));
     if (axis === 'x') j.rotation.z = Math.PI / 2;
     if (axis === 'z') j.rotation.x = Math.PI / 2;
     j.position.set(...p);
     return j;
   };
-  arm.add(at(cyl(0.085, 0.02, m.urSilver, 32), 0, 0.01, 0));
+  arm.add(at(cyl(0.085, 0.02, m.armBand, 32), 0, 0.01, 0));
   arm.add(jc(0.07, 0.12, [0, 0.08, 0], 'y'));
   const S = [0.02, 0.17, 0], E = [0.12, 0.6, 0], Wr = [0.12, 0.52, 0.34];
   arm.add(jc(0.065, 0.16, S, 'x'));
-  arm.add(cylBetween([0.1, S[1], 0], [0.1, E[1], 0], 0.047, m.urSilver));
+  arm.add(cylBetween([0.1, S[1], 0], [0.1, E[1], 0], 0.047, m.armWhite));
   arm.add(jc(0.058, 0.15, E, 'x'));
-  arm.add(cylBetween([0.04, E[1], 0], [0.04, Wr[1] + 0.02, Wr[2]], 0.04, m.urSilver));
+  arm.add(cylBetween([0.04, E[1], 0], [0.04, Wr[1] + 0.02, Wr[2]], 0.04, m.armWhite));
   arm.add(jc(0.045, 0.11, [0.06, Wr[1], Wr[2]], 'x'));
   arm.add(jc(0.045, 0.1, [0.1, Wr[1] - 0.06, Wr[2]], 'y'));
   arm.add(jc(0.042, 0.09, [0.1, Wr[1] - 0.12, Wr[2] + 0.04], 'z'));
   const grip = new THREE.Group();
   grip.position.set(0.1, Wr[1] - 0.2, Wr[2] + 0.06);
-  grip.add(at(box(0.08, 0.1, 0.07, m.urBlue, 0.012), 0, 0, 0));
-  grip.add(at(box(0.09, 0.03, 0.08, m.urBand, 0.008), 0, 0.06, 0));
+  grip.add(at(box(0.08, 0.1, 0.07, m.bezel, 0.012), 0, 0, 0));
+  grip.add(at(box(0.09, 0.03, 0.08, m.armBand, 0.008), 0, 0.06, 0));
   for (const s of [-1, 1]) grip.add(at(box(0.016, 0.08, 0.035, m.alu, 0.004), s * 0.026, -0.09, 0));
   arm.add(grip);
   g.add(arm);
+  stand(g, F);
+}
 
-  // the teach pendant, with its e-stop
-  const [px, pz] = [f.pendant[0] - F.cx, f.pendant[1] - F.cz];
-  const pend = new THREE.Group();
-  pend.add(at(box(0.34, 0.04, 0.25, m.bezel, 0.03), 0, 0.02, 0));
-  const scr = new THREE.Mesh(new THREE.PlaneGeometry(0.22, 0.15), materials().screens.off);
-  scr.rotation.x = -Math.PI / 2; scr.position.set(0.02, 0.0405, 0.0); pend.add(scr);
-  pend.add(at(cyl(0.026, 0.012, m.estopRing, 18), -0.13, 0.046, -0.08), at(cyl(0.018, 0.022, m.estop, 18), -0.13, 0.058, -0.08));
-  pend.position.set(px, top, pz); pend.rotation.y = 0.18;
-  g.add(pend);
+/* The conveyor belt in front of the arm's table: a black belt between two
+ * stainless side channels, wrapped over a roller at each end, on stainless
+ * legs with a rail low down each side, and the drive motor hanging under the
+ * `motor` end ("-x" or "+x") on the room side. Nothing rides on it. */
+function buildConveyor(f) {
+  const F = frameOf({ ...f, face: '+z' }), m = materials(), g = new THREE.Group(), top = f.top || 0.8;
+  const L = F.len, D = F.depth, R = 0.036, side = D / 2 - 0.015;
+  g.add(at(box(L - 2 * R, 0.02, D - 0.07, m.belt), 0, top - 0.01, 0));
+  for (const e of [-1, 1]) {
+    const x = e * (L / 2 - R);
+    g.add(at(cyl(R, D - 0.07, m.belt, 24).rotateX(Math.PI / 2), x, top - R, 0));
+    for (const s of [-1, 1]) g.add(at(cyl(0.018, 0.012, m.steel, 16).rotateX(Math.PI / 2), x, top - R, s * (side + 0.021)));
+  }
+  for (const s of [-1, 1]) g.add(at(box(L, 0.085, 0.03, m.steel, 0.004), 0, top - 0.03, s * side));
+  const legX = L > 1.5 ? [-(L / 2 - 0.12), 0, L / 2 - 0.12] : [-(L / 2 - 0.12), L / 2 - 0.12];
+  for (const x of legX) {
+    for (const s of [-1, 1]) {
+      const z = s * (D / 2 - 0.035);
+      g.add(at(box(0.04, top - 0.11, 0.04, m.steel, 0.004), x, (top - 0.11) / 2 + 0.035, z));
+      g.add(at(cyl(0.028, 0.03, m.bezel, 16), x, 0.015, z));
+    }
+    g.add(at(box(0.035, 0.035, D - 0.07, m.steel, 0.004), x, 0.17, 0));
+  }
+  for (const s of [-1, 1]) g.add(at(box(L - 0.24, 0.035, 0.035, m.steel, 0.004), 0, 0.17, s * (D / 2 - 0.035)));
+  const mx = (f.motor === '+x' ? 1 : -1) * (L / 2 - R), mz = D / 2 + 0.06;
+  g.add(at(box(0.11, 0.11, 0.09, m.bezel, 0.01), mx, top - R, mz));
+  g.add(at(cyl(0.042, 0.2, m.bezel, 20), mx, top - R - 0.15, mz));
   stand(g, F);
 }
 
@@ -637,6 +627,7 @@ function buildFurniture() {
     else if (f.type === 'cabinet') buildCabinet(f);
     else if (f.type === 'table') buildTable(f);
     else if (f.type === 'robot') buildRobot(f);
+    else if (f.type === 'conveyor') buildConveyor(f);
   }
 }
 
@@ -738,6 +729,9 @@ start({
     document.title = `${lay.name} · Room Twin`;
   },
   build() { buildCarpet(); buildFurniture(); buildWallItems(); buildCoupons(); V.buildMarkers(); },
+  // The room is the real lab, so a tap on its floor can send the real AMR there
+  // (twin_server POST /api/room/goal and /api/room/stop).
+  goals: { goal: '/api/room/goal', stop: '/api/room/stop' },
   ...V.spec,
   search: { ...V.spec.search, none: 'No weld, code, zone or defect matches' },
 });

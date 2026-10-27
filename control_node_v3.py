@@ -36,11 +36,13 @@ callable from a test with a fake source and a fake actuator, which is how
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import os
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import (TYPE_CHECKING, Any, Callable, Dict, List, Optional,
                     Tuple)
 
@@ -373,7 +375,9 @@ def checkpoint_gimbal_mode(path: str,
 # So the original justification for this constant - "the sim has no lag, so
 # leading moves the robot toward the training distribution" - was true for
 # model_1999 and EXPIRED the moment model_3000 was trained. DEFAULT_CKPT is
-# model_3400. Measured on drive_v3_2026-08-24_01-45-18 with the lead live,
+# model_4000 again since 2026-10-15 (the camera was removed, so model_3400's
+# camera and gimbal contract no longer fits the AMR); it trained with the
+# same lag. Measured on drive_v3_2026-08-24_01-45-18 with the lead live,
 # the pose reaching the policy is 13-15 ms old against a trained band of 40
 # to 400: the robot is now OVER-LED relative to training, not under-led.
 #
@@ -501,6 +505,16 @@ _SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 # the controller
 # ---------------------------------------------------------------------------
 
+def _build_route_job(goal, field, fence, through, key):
+    """The worker thread's whole job: the expensive half of a route, on a
+    field and key built on the control thread. Never reads the live map.
+    Returns (RouteField or None, reason, milliseconds)."""
+    t0 = time.perf_counter()
+    rf, reason = wp.build_route(None, goal, field=field, geofence=fence,
+                                through_unknown=through, key=key)
+    return rf, reason, (time.perf_counter() - t0) * 1e3
+
+
 class TankController:
     """The 50 Hz loop. Source-agnostic and actuator-agnostic on purpose.
 
@@ -524,7 +538,8 @@ class TankController:
                  cloud_map: Optional[CloudMap] = None,
                  camera: Optional[Any] = None,
                  gimbal: Optional[Any] = None,
-                 log: Optional[Callable[[str], None]] = None):
+                 log: Optional[Callable[[str], None]] = None,
+                 blocking_loop: bool = False):
         # The four names from `tank_runtime_v3` this class uses - N_ALL,
         # LOOKAHEADS_M, cmd_to_wheels and the policy type - are bound here
         # rather than at module import, so that `main()` gets to choose the
@@ -535,6 +550,8 @@ class TankController:
         # is a dict lookup after the first call.
         bind_runtime()
         self.src = source
+        # Fixed for the life of the source: see odom_origin().
+        self._odom_origin = odom_origin(source)
         self.act = actuator
         self.policy = policy
         self.cfg = config or RuntimeConfig()
@@ -569,6 +586,18 @@ class TankController:
         # the cached geodesic field, and when it was built. See _replan.
         self._route = None
         self._route_t = -1e9
+        # THE 2026-10-15 LOOP FIX, and the one switch that takes it out.
+        # False: the route REFRESH runs on a worker thread and the cloud
+        # stats read never waits (CLAUDE.md 39.6). True: both run on this
+        # thread, blocking, exactly as before - for the baseline drive and
+        # any later A/B. Logged in the drive log's config event.
+        self.blocking_loop = bool(blocking_loop)
+        # A goal the last build said is unroutable: (key, reason, when). The
+        # retry goes to the worker instead of blocking every 5th step.
+        self._route_fail = None
+        # The one route build in flight: (future, key, submitted_at).
+        self._route_job = None
+        self._route_pool = None
         self.grid = OccupancyGridV2(z_min=BAND_Z_MIN, z_max=BAND_Z_MAX,
                                     low_enabled=self.low_channel)
         # THE LIDAR'S OWN MAP, FOR A HUMAN, AND FOR NOTHING ELSE. The grid
@@ -1124,6 +1153,8 @@ class TankController:
                 self.log("actuator refused to stop cleanly")
             if self.logger:
                 self.logger.event("stopped", reason=reason, steps=self.step)
+            if self._route_pool is not None:
+                self._route_pool.shutdown(wait=False, cancel_futures=True)
         return reason
 
     def _i2c_health(self):
@@ -1204,7 +1235,10 @@ class TankController:
         c = getattr(self, "cloud", None)
         if c is None:
             return None
-        st = c.stats()
+        # NEVER WAIT FOR THE WORKER: this runs on the control thread at
+        # 10 Hz and the worker holds the lock for most of a 74-152 ms fold.
+        # See CloudMap.stats and CLAUDE.md 39.1.
+        st = c.stats(block=getattr(self, "blocking_loop", False))
         return {"vox": st["voxels"], "drop": st["dropped"],
                 "scans": st["scans"], "sdrop": st["scans_dropped"],
                 "cuts": st["cuts"], "full": bool(st["full"]),
@@ -1379,6 +1413,12 @@ class TankController:
         key = wp.route_key(self.world, self.goal, self.cfg.geofence,
                            c["plan_through_unknown"])
         now = self._clock()
+        if not self.blocking_loop and mode != MODE_EXPLORE:
+            self._replan_background(robot_xy, key, c, now)
+            return
+        # THE PRE-2026-10-15 PATH, kept byte for byte: --blocking-loop, and
+        # EXPLORE, whose goal moves to a new frontier on every call so there
+        # is no field to keep using while another is built.
         stale = (self._route is None or self._route.key != key
                  or (now - self._route_t) >= FIELD_REBUILD_S)
         if stale:
@@ -1394,6 +1434,116 @@ class TankController:
                 return
             self._route, self._route_t = rf, now
         self.plan = wp.route_from(self._route, robot_xy, LOOKAHEADS_M)
+
+    def _replan_background(self, robot_xy, key, c, now) -> None:
+        """_replan with the field REFRESH on a worker thread.
+
+        THE REFRESH WAS THE LAST STALL ON THE CONTROL THREAD. Measured
+        2026-10-15 on maps/room.npz (16 x 20 m), alone on this Jetson with
+        nothing else running: build_route 196 ms, 163 ms of it the min-plus
+        wavefront over a 200 x 160 plan grid, and it grows faster than the
+        map does. Every FIELD_REBUILD_S that was 196 ms of wheels latched on
+        one command; on drive_v3_2026-10-13_18-24-02 the rebuild ran p95
+        184 ms, max 249 (CLAUDE.md 38.1, 39.3).
+
+        So, for a goal this node already has an answer for, the refresh is
+        handed to `_route_pool` and the descent keeps running on the field it
+        has - which is what happens for the 2 s between refreshes anyway.
+        The new field is used from the first replan after it lands, stamped
+        with the time its map was copied, so FIELD_REBUILD_S still measures
+        how old the MAP under the route is.
+
+        A goal with NO answer yet (a new one that did not come through
+        `goto`, or a changed geofence or through-unknown flag) is built here,
+        inline, exactly as before: there is no field to keep using, and the
+        caller needs the answer now. `goto` seeds the cache itself, so a goal
+        set from the console costs one build, not the two it used to.
+
+        A goal the last build called UNROUTABLE (off the map, inside an
+        obstacle, outside the fence) stays unroutable until a retry says
+        otherwise, and the retry goes to the worker as soon as it is free.
+        Those refusals happen before the wavefront, so the old inline retry
+        every 5th step was cheap while it kept failing - and cost a full
+        build on the control thread the moment the goal became reachable
+        again. That build is the one the worker now takes.
+        """
+        fence = self.cfg.geofence
+        through = c["plan_through_unknown"]
+        self._collect_route(key)
+        rf, fail = self._route, self._route_fail
+        usable = rf is not None and wp.same_goal(rf.key, key)
+        failed = fail is not None and wp.same_goal(fail[0], key)
+        if not usable and not failed:
+            try:
+                rf, reason = wp.build_route(self.world, self.goal,
+                                            geofence=fence,
+                                            through_unknown=through)
+            except ValueError:
+                return
+            self._set_route(rf, reason, key, now)
+        elif (failed or rf.key != key
+              or (now - self._route_t) >= FIELD_REBUILD_S):
+            # unroutable, or the map moved under the field, or it is due
+            self._request_route(key, fence, through, now)
+        if self._route is not None and wp.same_goal(self._route.key, key):
+            self.plan = wp.route_from(self._route, robot_xy, LOOKAHEADS_M)
+        elif self._route_fail is not None:
+            self.plan = wp.Plan(reason=self._route_fail[1])
+
+    def _set_route(self, rf, reason: str, key, t: float) -> None:
+        """Install a build's answer. A failure clears the field, exactly as
+        the inline path does, so the tank stops rather than following a
+        route to a goal it has just been told it cannot reach."""
+        if rf is not None:
+            self._route, self._route_t, self._route_fail = rf, t, None
+        else:
+            self._route, self._route_fail = None, (key, reason, t)
+
+    def _request_route(self, key, fence, through, now) -> None:
+        """Hand one route build to the worker. A no-op while one is in
+        flight. The FIELD is built here (about 3 ms) because it reads the
+        live map; the worker gets that copy and the key and never touches
+        `self.world`, which this thread keeps changing."""
+        if self._route_job is not None:
+            return
+        try:
+            field = wp.build_field(self.world, geofence=fence,
+                                   through_unknown=through)
+        except ValueError:
+            return
+        if self._route_pool is None:
+            self._route_pool = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="route")
+        fut = self._route_pool.submit(_build_route_job, self.goal, field,
+                                      fence, through, key)
+        self._route_job = (fut, key, now)
+
+    def _collect_route(self, key) -> None:
+        """Install a finished background build, if there is one and it is
+        still for the goal being driven to."""
+        job = self._route_job
+        if job is None or not job[0].done():
+            return
+        self._route_job = None
+        fut, jkey, t_sub = job
+        try:
+            rf, reason, ms = fut.result()
+        except Exception as exc:                       # noqa: BLE001
+            # The inline path returns on ValueError and keeps its field; a
+            # worker that raised gets the same treatment, and is retried at
+            # the next refresh.
+            self.log(f"route build failed on the worker: {exc!r}")
+            return
+        if not wp.same_goal(jkey, key):
+            return                  # built for a goal that has since changed
+        self._set_route(rf, reason, jkey, t_sub)
+        if self.logger:
+            # ONE EVENT PER BACKGROUND BUILD, about one every 2 s. The build
+            # no longer shows in `tms`, so this is where its cost and how
+            # late it landed are recorded.
+            self.logger.event("route", ms=round(ms, 1),
+                              lag_ms=round((self._clock() - t_sub) * 1e3, 1),
+                              ok=rf is not None, reason=reason)
 
     # -- who drives the wheels ----------------------------------------------
 
@@ -1649,6 +1799,9 @@ class TankController:
         # pointing somewhere the robot never looked and looked entirely
         # normal doing it).
         snap["gimbal"] = self._gimbal_health()
+        # WHERE THIS FRAME STARTED, so a viewer can put `pose` into a real
+        # room (twin_server.room_pose). Constant, and about 60 bytes.
+        snap["odom_origin"] = self._odom_origin
         self.snapshots.publish(snap)
 
     def _publish_boot(self, note: str) -> None:
@@ -1804,10 +1957,20 @@ class TankController:
             return Ack(False, "goto", reason="no localisation yet")
         gx, gy = float(cmd["x"]), float(cmd["y"])
         c = self.cfg.snapshot()
-        plan = wp.plan_to(self.world, self.src.pose[:2], (gx, gy),
-                          geofence=self.cfg.geofence,
-                          through_unknown=c["plan_through_unknown"],
-                          lookaheads=LOOKAHEADS_M)
+        rf = None
+        if self.blocking_loop:
+            plan = wp.plan_to(self.world, self.src.pose[:2], (gx, gy),
+                              geofence=self.cfg.geofence,
+                              through_unknown=c["plan_through_unknown"],
+                              lookaheads=LOOKAHEADS_M)
+        else:
+            # plan_to IS build_route + route_from; split here only to keep
+            # the field, so the next replan does not build it a second time.
+            rf, reason = wp.build_route(
+                self.world, (gx, gy), geofence=self.cfg.geofence,
+                through_unknown=c["plan_through_unknown"])
+            plan = (wp.Plan(reason=reason) if rf is None else
+                    wp.route_from(rf, self.src.pose[:2], LOOKAHEADS_M))
         if not plan.ok:
             # This is the refusal CONTROL_API.md insists on. The UI shows the
             # reason; nothing moves.
@@ -1815,6 +1978,20 @@ class TankController:
                        data={"x": gx, "y": gy})
         self.goal = plan.goal_xy
         self.plan = plan
+        if rf is not None:
+            # SEED THE ROUTE CACHE with the field just built. Before, the
+            # first replan after a goto found no field for `self.goal` and
+            # built the same one again on the control thread (two ~200 ms
+            # builds per goal on a 16 x 20 m map). Keyed on `self.goal`,
+            # the snapped and possibly nudged goal the replan will look it
+            # up by, and `nudged=False` because a rebuild for that goal is
+            # never nudged - so every plan after this one is what the old
+            # second build would have produced.
+            self._route = dataclasses.replace(
+                rf, nudged=False,
+                key=wp.route_key(self.world, self.goal, self.cfg.geofence,
+                                 c["plan_through_unknown"]))
+            self._route_t, self._route_fail = self._clock(), None
         self.explore_status["active"] = False
         ack = self.arbiter.set_mode(MODE_AUTO)
         if not ack.ok:
@@ -3227,6 +3404,33 @@ def twin_page_port(a) -> int:
     return int(port or 8090)
 
 
+def odom_origin(source) -> Optional[Dict[str, float]]:
+    """The chassis pose this node publishes for the instant FAST-LIO started,
+    in the published frame, or None for a source that is not FAST-LIO.
+
+    FAST-LIO starts its world frame on the SENSOR: position 0, orientation
+    identity. `Ros2SourceV2._odom` turns that into the CHASSIS by subtracting
+    the LiDAR offset and adding the mount yaw, so at that instant it
+    publishes (-px, -py, yaw_off), not (0, 0, 0). Here (0.0575 m, -5.33 deg)
+    that is 5.8 cm and 5.3 deg away from zero. A viewer that anchors the
+    published pose to where the AMR physically started (the room twin's dock)
+    needs exactly this pose, or every metre driven lands 9 cm sideways.
+
+    Read off the same `off` and `yaw_off` the source applies, never retyped,
+    so the two cannot drift. A source without them (sim_server's) gets None:
+    its frame is a synthetic room, and anchoring it to a real one would draw
+    a simulated AMR driving through real furniture."""
+    off = getattr(source, "off", None)
+    yaw_off = getattr(source, "yaw_off", None)
+    if off is None or yaw_off is None:
+        return None
+    try:
+        px, py = float(off[0]), float(off[1])
+        return {"x": round(-px, 4), "y": round(-py, 4), "yaw": round(float(yaw_off), 6)}
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
 def build_twin_tap(a, log):
     """The QR reader that fills the digital twin, or None. Never raises.
 
@@ -3612,6 +3816,12 @@ def main() -> int:
                          "exists purely to be looked at, so it is the first "
                          "thing to turn off if the `cloudm` stage in the "
                          "`tms` table ever costs more than it is worth.")
+    ap.add_argument("--blocking-loop", action="store_true",
+                    help="run the route refresh and the cloud-map stats read "
+                         "ON the control thread, blocking, exactly as before "
+                         "2026-10-15. For the baseline drive and A/B runs "
+                         "only: they stalled the 50 Hz loop for up to 250 ms "
+                         "(CLAUDE.md 39).")
     ap.add_argument("--cloud-voxel", type=float, default=CLOUD_VOXEL_M,
                     help=f"point-cloud voxel size in metres (default "
                          f"{CLOUD_VOXEL_M}). Halving it QUADRUPLES the voxel "
@@ -3879,7 +4089,15 @@ def main() -> int:
                          camera=camera, gimbal=gimbal,
                          logger=logger, vel_from_wheels=not a.pose_velocity,
                          pose_lead_s=a.pose_lead,
-                         scan_on_start=a.scan, log=log)
+                         scan_on_start=a.scan, log=log,
+                         blocking_loop=a.blocking_loop)
+    if ctl.blocking_loop:
+        log("LOOP      : BLOCKING (--blocking-loop) - the route refresh and "
+            "the cloud stats run on the control thread, as before")
+        log("            2026-10-15. Baseline and A/B only (CLAUDE.md 39).")
+    else:
+        log("LOOP      : route refresh on a worker thread, cloud stats never "
+            "wait. --blocking-loop restores the old loop.")
     if ctl.pose_lead_s > 0.0:
         log(f"POSE LEAD : {ctl.pose_lead_s:.3f} s - the policy and the "
             f"planner steer on a pose predicted forward by the measured")
@@ -3991,6 +4209,10 @@ def main() -> int:
                                                    else float(a.floor_z)),
                  vel_from_wheels=ctl.vel_from_wheels,
                  vel_source=a.vel_source, pose_lead_s=ctl.pose_lead_s,
+                 # WHICH LOOP this drive ran: the 2026-10-15 fix, or the old
+                 # blocking one for a baseline. Two drives that differ only
+                 # in this are otherwise the same log (CLAUDE.md 39.6).
+                 blocking_loop=ctl.blocking_loop,
                  # WHICH observation contract this drive ran under. A log
                  # that cannot say whether 50 of its 258 input dims were
                  # live cannot be used to judge the driving - the same

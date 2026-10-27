@@ -185,11 +185,33 @@ button { font: inherit; color: inherit; }
 .boot.bad .spinner { display: none; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
+/* ------------------------------------------------------------- goal bar */
+/* The room twin's "drive to this spot" bar (twin_kit.js, goals). It sits above
+ * the controls; the toasts move up out of its way while it shows. */
+.goalbar { position: fixed; bottom: 64px; left: 50%; transform: translateX(calc(-50% - 170px)); display: flex; align-items: center; gap: 8px;
+  min-width: 330px; max-width: 480px; padding: 8px 8px 8px 14px; background: var(--panel-solid); border: 1px solid var(--line);
+  border-radius: 13px; box-shadow: var(--shadow); z-index: 6; }
+.goalbar .gb-text { flex: 1; min-width: 0; }
+.goalbar .gb-title { font-weight: 700; font-size: 14px; color: var(--ink); }
+.goalbar .gb-sub { font-size: 12.5px; color: var(--muted); }
+.goalbar.bad { border-color: var(--red); }
+.goalbar.bad .gb-title { color: var(--red); }
+.goalbar button { height: 34px; padding: 0 14px; border: 0; border-radius: 9px; font-weight: 700; font-size: 13px; cursor: pointer;
+  background: var(--well); color: var(--ink); white-space: nowrap; }
+.goalbar button:hover { background: var(--pane-hi); }
+.goalbar .gb-go { background: var(--green); color: var(--accent-in); }
+.goalbar .gb-go:hover { background: var(--accent-hi); }
+.goalbar .gb-stop { background: var(--red); color: #fff; }
+.goalbar .gb-stop:hover { filter: brightness(1.08); background: var(--red); }
+.goalbar button:disabled { opacity: .5; cursor: default; }
+body.has-goalbar #toasts { bottom: 128px; }
+
 /* ------------------------------------------------------------- narrow */
 @media (max-width: 1180px) {
   .kpis { grid-template-columns: repeat(2, 150px); }
   .controls { transform: translateX(-50%); left: calc(50% - 170px); }
   #toasts { transform: translateX(-50%); left: calc(50% - 170px); }
+  .goalbar { transform: translateX(-50%); left: calc(50% - 170px); }
 }
 @media (max-width: 820px) {
   .topbar { height: auto; flex-wrap: wrap; padding: 8px; gap: 8px; }
@@ -205,4 +227,6 @@ button { font: inherit; color: inherit; }
   #toasts { transform: translateX(-50%); bottom: calc(30vh + 70px); }
   .toast { min-width: 0; max-width: calc(100vw - 24px); }
   .card { right: 12px; left: 12px; width: auto; bottom: calc(30vh + 72px); }
+  .goalbar { left: 12px; right: 12px; transform: none; min-width: 0; max-width: none; bottom: calc(30vh + 70px); }
+  body.has-goalbar #toasts { bottom: calc(30vh + 134px); }
 }

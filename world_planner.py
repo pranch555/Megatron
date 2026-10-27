@@ -190,13 +190,36 @@ def route_key(world: WorldMap, goal_xy, geofence, through_unknown: bool
             round(ox, 6), round(oy, 6), shape, fence, bool(through_unknown))
 
 
+def same_goal(key_a: Optional[tuple], key_b: Optional[tuple]) -> bool:
+    """Whether two route keys are for the same goal, geofence and
+    through-unknown flag, whatever the map did in between.
+
+    A field whose MAP part is stale (the world padded or recentred under it)
+    is still a correct route to the right place: `route_from` converts
+    through the field's own spec, so it indexes its own cells. It is only a
+    route to the WRONG place when this returns False. Written beside
+    `route_key` so the two cannot drift: indices 0, 1, 5, 6 are the goal x,
+    goal y, fence and flag of the tuple built just above.
+    """
+    if key_a is None or key_b is None:
+        return False
+    return (key_a[0], key_a[1], key_a[5], key_a[6]) == \
+        (key_b[0], key_b[1], key_b[5], key_b[6])
+
+
 def build_route(world: WorldMap, goal_xy, *,
                 footprint_m: float = FOOTPRINT_RADIUS_M, geofence=None,
                 through_unknown: bool = True,
-                field: Optional[PlanField] = None
+                field: Optional[PlanField] = None,
+                key: Optional[tuple] = None
                 ) -> Tuple[Optional[RouteField], str]:
     """The EXPENSIVE half: inflate the map and flood the geodesic from the
-    goal. Returns (None, reason) for every way a goal can be unroutable."""
+    goal. Returns (None, reason) for every way a goal can be unroutable.
+
+    Given BOTH `field` and `key`, `world` is never read, which is what lets
+    the control node run this on another thread while the map keeps
+    changing: it builds the field and the key on the control thread (about
+    3 ms) and hands only those over (CLAUDE.md 39.6)."""
     if field is None:
         field = build_field(world, footprint_m=footprint_m, geofence=geofence,
                             through_unknown=through_unknown)
@@ -221,10 +244,10 @@ def build_route(world: WorldMap, goal_xy, *,
     goal_cell_xy = spec.cell_to_world(gix, giy)
 
     dist = wf.distance_field_m(field.blocked, spec, [goal_cell_xy])
+    if key is None:
+        key = route_key(world, goal_xy, geofence, through_unknown)
     return RouteField(field=field, dist=dist, goal_cell_xy=goal_cell_xy,
-                      nudged=nudged,
-                      key=route_key(world, goal_xy, geofence,
-                                    through_unknown)), ""
+                      nudged=nudged, key=key), ""
 
 
 def route_from(rf: RouteField, robot_xy,

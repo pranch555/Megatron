@@ -6,11 +6,9 @@ On the dev machine (Windows, plain python with torch):
 On the Jetson, after copying the tree over:
     python3 ~/Megatron/run_all_tests.py
 
-Nothing here needs Isaac Sim to be running, but test_runtime.py and
-test_integration.py DO need C:/tank_rl on the same machine (they compare
-against the simulator's own obstacle_math.py) and the checkpoints under
-C:/IsaacLab/logs. They are skipped automatically when those are absent, which
-is the normal situation on the Jetson.
+Nothing here needs Isaac Sim. The three v1 suites that needed C:/tank_rl
+(test_runtime, test_integration, test_ray_extractor) and the test of the
+retired 4-motor calibrator were removed on 2026-10-13 (decision.md 19.2).
 """
 
 from __future__ import annotations
@@ -24,15 +22,6 @@ TESTS = [
     ("test_motor_bridge.py", "motor board register map and unit conversion", []),
     ("test_safety.py", "safety layer and step logger", []),
     ("test_notebook.py", "Tank_Train.ipynb parses, and its scripts exist", []),
-    ("test_calibrate.py", "calibration procedure against a simulated board", []),
-    ("test_ray_extractor.py", "occupancy grid vs the simulator's raycaster",
-     ["C:/tank_rl/obstacle_math.py"]),
-    ("test_runtime.py", "policy runtime vs the simulator, closed loop",
-     ["C:/tank_rl/obstacle_math.py",
-      "C:/IsaacLab/logs/tank_velocity/2026-08-05_23-21-45/model_2200.pt"]),
-    ("test_integration.py", "full stack driving a simulated robot",
-     ["C:/tank_rl/obstacle_math.py",
-      "C:/IsaacLab/logs/tank_velocity/2026-08-05_23-21-45/model_2200.pt"]),
     ("test_wavefront.py", "planner: wavefront, descent, waypoints, frontiers", []),
     ("test_waypoint_bearing.py",
      "waypoint GENERATOR bearing accuracy, empty-room golden scene", []),
@@ -113,6 +102,10 @@ TESTS = [
      "the room twin's four weld inspection zones: one code one weld, /api/scan "
      "routed across three twins, every scan point reachable, and the page logic",
      []),
+    ("test_room_live.py",
+     "the room twin's AMR is the REAL one: its pose anchored at the dock "
+     "through the node's odom_origin, from a state-only read-only stream "
+     "that prints nothing per frame on the robot", []),
     ("test_home.py",
      "the DOORS at /: the AMR's live fan relayed with angles from sensor_fan, "
      "the console probe live, locked and offline, and the page logic", []),
@@ -128,6 +121,9 @@ TESTS = [
     ("test_gesture_mission.py",
      "FOLLOW, SCAN_AND_STORE and POINT_TO_GO as GOAL SOURCES - the standoff "
      "the tank never closes inside, and STOP from any state", []),
+    ("test_flowchart.py",
+     "FLOWCHART.md is current, every .py parses, every file has a subsystem, "
+     "and the prose names only files that exist", []),
     ("test_box_range_study.py",
      "detection range OFFLINE on a recording: the two near limits, the "
      "standoff, and the right to say NO VERDICT", []),

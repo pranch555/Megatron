@@ -153,6 +153,35 @@ async function main() {
     const sc = H.sceneOf(L.room, rm), cab = sc.prims.filter(p => p.tone === 'cabinet');
     return { ok: cab.length > 0 && cab.every(p => p.y1 > 0.5 && p.y1 < 2.5), detail: cab.map(p => p.y1).join(',') };
   });
+
+  // THE ROOM'S REAL AMR (twin_server.room_pose, relayed in /api/links).
+  await run('the live AMR is the ROOM\'s only, fresh by the twin page\'s own 3 s rule, and refuses junk', () => {
+    const p = { x: 3.1, z: 2.2, yaw: 3.0, ok: true, age_s: 0.4 };
+    const a = H.roomLive({ room_pose: p }, 'room'), w = H.roomLive({ room_pose: p }, 'weld'), wh = H.roomLive({ room_pose: p }, 'warehouse');
+    const stale = H.roomLive({ room_pose: { ...p, age_s: 3.5 } }, 'room'), bad = H.roomLive({ room_pose: { ...p, ok: false } }, 'room');
+    const junk = [null, {}, { room_pose: null }, { room_pose: { ...p, x: 'far' } }, { room_pose: { ...p, yaw: NaN } }].map(l => H.roomLive(l, 'room'));
+    return { ok: a && a.fresh && a.x === 3.1 && w === null && wh === null && stale && !stale.fresh && bad && !bad.fresh
+      && junk.every(j => j === null) && H.LIVE_STALE_S === 3,
+      detail: `room ${JSON.stringify(a)}, weld ${w}, stale fresh=${stale && stale.fresh}, distrusted fresh=${bad && bad.fresh}, junk ${junk}` };
+  });
+  await run('the live AMR\'s footprint faces its heading: front pair ahead, the right length and width', () => {
+    const out = [];
+    for (const yaw of [0, Math.PI / 2, Math.PI, -2.2]) {
+      const c = H.amrFootprint(1, 2, yaw, 0.4, 0.2);
+      const mid = (i, j) => [(c[i][0] + c[j][0]) / 2, (c[i][1] + c[j][1]) / 2];
+      const f = mid(0, 1), r = mid(2, 3), d = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+      const fwd = [Math.cos(yaw), -Math.sin(yaw)];           // twin convention: north is -z
+      const along = (f[0] - r[0]) * fwd[0] + (f[1] - r[1]) * fwd[1];
+      if (Math.abs(along - 0.4) > 1e-9 || Math.abs(d(c[0], c[1]) - 0.2) > 1e-9 || Math.abs(d(mid(0, 2), [1, 2])) > 1e-9) out.push(yaw);
+    }
+    const north = H.amrFootprint(0, 0, Math.PI / 2, 0.4, 0.2);
+    return { ok: !out.length && north[0][1] < 0 && north[1][1] < 0, detail: `wrong at yaw ${out}; facing north the front is at z ${north[0][1]}, ${north[1][1]}` };
+  });
+  await run('the room door\'s plate says live or lost when the real AMR is drawn, and the scanner otherwise', () => {
+    const st = { stats: { welds: 12, inspected: 3, failed: 1 }, amr: { online: true } };
+    const on = H.twinLine('room', st, { fresh: true }), lost = H.twinLine('room', st, { fresh: false }), none = H.twinLine('room', st);
+    return { ok: on.endsWith(' · AMR live') && lost.endsWith(' · AMR position lost') && none.endsWith(' · AMR scanning'), detail: `${on} | ${lost} | ${none}` };
+  });
 }
 
 main().catch(e => check('the harness ran to the end', false, String(e && e.stack || e)))

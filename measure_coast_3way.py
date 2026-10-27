@@ -66,8 +66,8 @@ import time
 import numpy as np
 
 from motor_bridge import (MOTOR_TYPE_JGB37_520, REG_SPEED, HiwonderEMM,
-from motor_bridge import battery_state
                           load_config, open_smbus)
+from motor_bridge import battery_state
 
 SAMPLE_HZ = 100.0
 SPIN_UPS_S = (1.2, 2.0, 2.8)     # cycled over runs; see the module docstring

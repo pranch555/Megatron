@@ -6,7 +6,7 @@ Two layers:
                  the tank: channels are 0..3 in board order.
   MotorBridge  - the robot-level view. Converts the policy's (wl, wr) in rad/s
                  into per-channel board units and back, using the measured
-                 values in tank_hw_config.json produced by motor_calibrate.py.
+                 values in tank_hw_config.json produced by calibrate_2motor.py.
 
 Board facts (from the handoff / PX4 hiwonder_emm driver register map):
   I2C address 0x34, bus speed 400 kHz.
@@ -24,7 +24,7 @@ calibration script; the control loop must never touch it.
 
 UNIT CAUTION: the board's 0x33 speed unit is believed to be encoder pulses per
 10 ms, but nothing here depends on that. MotorBridge uses `counts_per_radps`,
-a single measured linear scale from motor_calibrate.py step 5, so any linear
+a single measured linear scale from calibrate_2motor.py step 4, so any linear
 unit works. If the board turns out to be non-linear near the top of its range,
 calibration step 5 will show it as a bent curve.
 
@@ -326,12 +326,12 @@ class MotorBridge:
         if cpr <= 0.0:
             raise ValueError(
                 "counts_per_rev is not set in tank_hw_config.json. "
-                "Run motor_calibrate.py (step 4) before driving."
+                "Run calibrate_2motor.py (step 3) before driving."
             )
         if cprs <= 0.0:
             raise ValueError(
                 "counts_per_radps is not set in tank_hw_config.json. "
-                "Run motor_calibrate.py (step 5) before driving."
+                "Run calibrate_2motor.py (step 4) before driving."
             )
         self.counts_per_rev = cpr
         self.counts_per_radps = cprs

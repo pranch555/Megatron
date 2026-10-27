@@ -8,9 +8,24 @@ server-side directly, on top of `http.server`.
 
     GET  /                 the console (web/index.html)
     GET  /<file>           anything else under web/, path-traversal checked
-    GET  /ws               the WebSocket upgrade
+    GET  /ws               the WebSocket upgrade. Two optional flags:
+                           ?maps=0      state frames only, no map or cloud.
+                                        For a viewer that wants the pose and
+                                        not the megabytes (twin_server's room
+                                        twin), so it costs the robot one
+                                        snapshot serialisation per tick and
+                                        none of the cloud's per-client deltas.
+                           ?readonly=1  every command on this connection is
+                                        refused with an ack, so a viewer that
+                                        must not drive the AMR CANNOT, whatever
+                                        its own code does.
     GET  /api/state        one snapshot as JSON, for curl and for debugging
-    POST /api/cmd          one command as JSON, for curl and for debugging
+    POST /api/cmd          one command as JSON, for curl and for debugging.
+                           Fire-and-forget (202 "queued") unless ?wait=1,
+                           which holds the request until the control loop
+                           ACKS it and returns that ack (200), or 504 after
+                           CMD_WAIT_S. The room twin's "drive there" uses it,
+                           because a goal the robot refuses has to say why.
 
 WHAT GOES DOWN THE SOCKET
 
@@ -87,6 +102,11 @@ MAX_CLIENT_FRAME = 1 << 20        # 1 MB. Nothing a UI sends is near this.
 STATE_HZ = 10.0
 MAP_HZ = 2.0
 PING_EVERY_S = 15.0
+# POST /api/cmd?wait=1: how long to hold the request for the loop's ack. The
+# loop drains commands every 20 ms step; a goto plans a route first, which
+# measured 22-27 ms on the robot's maps (CLAUDE.md 22.12). Three seconds is
+# a loop that has stopped, not a slow one.
+CMD_WAIT_S = 3.0
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 
@@ -486,7 +506,9 @@ class _TankHandler(BaseHTTPRequestHandler):
         if path == "/ws":
             if not self.tank.authorised(q, self.headers):
                 return self._json(403, {"ok": False, "reason": "bad token"})
-            return self._websocket()
+            return self._websocket(
+                maps=(q.get("maps") or ["1"])[0] != "0",
+                readonly=(q.get("readonly") or ["0"])[0] == "1")
 
         if path == "/api/state":
             if not self.tank.authorised(q, self.headers):
@@ -512,6 +534,25 @@ class _TankHandler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeDecodeError) as exc:
             return self._json(400, {"ok": False, "reason": f"bad JSON: {exc}"})
 
+        if not isinstance(cmd, dict) or "cmd" not in cmd:
+            return self._json(400, {"ok": False, "reason": "expected {\"cmd\": ...}"})
+        if (q.get("wait") or ["0"])[0] == "1":
+            # The loop answers through the reply closure, exactly as it does on
+            # the WebSocket, and this thread waits for it. The loop drains its
+            # queue every step (50 Hz), so an ack normally lands in tens of ms;
+            # CMD_WAIT_S only bounds a loop that is not running.
+            answered = threading.Event()
+            box: Dict[str, Any] = {}
+
+            def reply(ack):
+                box["ack"] = ack
+                answered.set()
+                return True
+            self.tank.commands.push(cmd, reply)
+            if not answered.wait(CMD_WAIT_S):
+                return self._json(504, {"ok": False, "cmd": cmd.get("cmd"),
+                                        "reason": "the control loop did not answer"})
+            return self._json(200, box["ack"])
         # REST is fire-and-forget: the loop's ack has nowhere to go, so say
         # "queued", not "ok", and never imply the command has been acted on.
         self.tank.commands.push(cmd, None)
@@ -556,7 +597,7 @@ class _TankHandler(BaseHTTPRequestHandler):
 
     # -- the upgrade --------------------------------------------------------
 
-    def _websocket(self):
+    def _websocket(self, maps: bool = True, readonly: bool = False):
         key = self.headers.get("Sec-WebSocket-Key")
         upgrade = (self.headers.get("Upgrade") or "").lower()
         if not key or upgrade != "websocket":
@@ -573,14 +614,18 @@ class _TankHandler(BaseHTTPRequestHandler):
         conn = WSConnection(self.connection, self.rfile, self.wfile)
         tank = self.tank
         tank._add(conn)
-        tank.log(f"client connected from {self.client_address[0]} "
+        kind = ("" if maps and not readonly else
+                " (" + ", ".join(x for x in (("" if maps else "state only"),
+                                             ("read-only" if readonly else ""))
+                                 if x) + ")")
+        tank.log(f"client connected from {self.client_address[0]}{kind} "
                  f"({tank.n_clients} now)")
 
-        reader = threading.Thread(target=self._read_loop, args=(conn,),
+        reader = threading.Thread(target=self._read_loop, args=(conn, readonly),
                                   name="tank-ws-rx", daemon=True)
         reader.start()
         try:
-            self._write_loop(conn)
+            self._write_loop(conn, maps)
         finally:
             conn.open = False
             try:
@@ -592,7 +637,7 @@ class _TankHandler(BaseHTTPRequestHandler):
 
     # -- reading commands ---------------------------------------------------
 
-    def _read_loop(self, conn: WSConnection):
+    def _read_loop(self, conn: WSConnection, readonly: bool = False):
         tank = self.tank
         buf = bytearray()
         buf_op = None
@@ -631,6 +676,13 @@ class _TankHandler(BaseHTTPRequestHandler):
                     conn.send_json({"type": "ack", "ok": False,
                                     "reason": "expected {\"cmd\": ...}"})
                     continue
+                if readonly:
+                    # Refused HERE, before the queue, so nothing a read-only
+                    # viewer sends can reach the arbiter.
+                    conn.send_json({"type": "ack", "ok": False, "cmd": cmd.get("cmd"),
+                                    "id": cmd.get("id"),
+                                    "reason": "read-only connection"})
+                    continue
                 # The reply closure is what makes acks work: the loop hands its
                 # answer back here, on this socket, without knowing what a
                 # socket is.
@@ -647,7 +699,7 @@ class _TankHandler(BaseHTTPRequestHandler):
 
     # -- pushing state ------------------------------------------------------
 
-    def _write_loop(self, conn: WSConnection):
+    def _write_loop(self, conn: WSConnection, maps: bool = True):
         tank = self.tank
         state_dt = 1.0 / STATE_HZ
         map_dt = 1.0 / MAP_HZ
@@ -678,7 +730,7 @@ class _TankHandler(BaseHTTPRequestHandler):
                     next_state = max(now, next_state + state_dt)
                     if not conn.send_json(tank.snapshots.read()):
                         break
-                if tank.map_source is not None and now >= next_map:
+                if maps and tank.map_source is not None and now >= next_map:
                     next_map = max(now, next_map + map_dt)
                     got = (tank.map_source(sent_map_rev)
                            if tank._map_wants_cursor else tank.map_source())
@@ -701,7 +753,12 @@ class _TankHandler(BaseHTTPRequestHandler):
                     next_ping = now + PING_EVERY_S
                     if not conn.ping():
                         break
-                time.sleep(min(0.02, max(0.0, min(next_state, next_map) - time.monotonic())))
+                # Without maps (a state-only client, or no map_source at all)
+                # `next_map` never advances, and counting it here would make
+                # this a busy loop.
+                sending_maps = maps and tank.map_source is not None
+                due = min(next_state, next_map) if sending_maps else next_state
+                time.sleep(min(0.02, max(0.0, due - time.monotonic())))
         except (OSError, ValueError) as exc:
             tank.log(f"ws write ended: {exc}")
         except Exception:

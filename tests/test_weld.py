@@ -134,6 +134,7 @@ def main() -> int:                                            # noqa: C901
     servers = []
 
     def serve(*args, **kw):
+        kw.setdefault("console", "")      # never the machine's own :8080 (CLAUDE.md 36)
         s = TS.TwinServer(*args, **kw).start()
         servers.append(s)
         return s

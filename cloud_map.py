@@ -743,6 +743,11 @@ class CloudMap:
         self._wake = threading.Event()
         self._closing = False
         self._worker: Optional[threading.Thread] = None
+        # The last stats() answer, for `stats(block=False)`. Seeded here,
+        # while nothing else can hold the lock, so a non-blocking caller
+        # always has something to fall back on.
+        self._stats_cache: Dict[str, Any] = {}
+        self.stats()
 
     # -- the control loop's half --------------------------------------------
 
@@ -1683,7 +1688,24 @@ class CloudMap:
             nxt = (header["rev"], dead_sent + len(dead))
             return nxt, header, payload
 
-    def stats(self) -> Dict[str, Any]:
+    def stats(self, block: bool = True) -> Dict[str, Any]:
+        """The map's counters. `block=False` NEVER WAITS for the worker.
+
+        THE CONTROL THREAD MUST CALL IT WITH block=False. The worker holds
+        `_lock` for most of every fold, and a fold costs 74-152 ms on the
+        robot once the room is mapped, so a blocking read from the 10 Hz
+        state publish waited out whatever was left of it. Measured on
+        drive_v3_2026-10-13_18-24-02: the publish stage p95 90.6 ms in AUTO,
+        and per 1 s window its cost tracked the worker's busy time (corr
+        +0.79). On the bench a blocking read waited p95 40.5 ms at a 61 ms
+        fold and a non-blocking one 0.1 ms (CLAUDE.md 39.1).
+
+        With block=False and the lock busy this returns the LAST answer, at
+        most one fold old, with `scans_dropped` fresh (it lives under the
+        mail lock, which is only ever held for a pointer swap) and
+        `stale: True` so a reader can tell. Every fresh answer refreshes
+        that copy, whichever way it was asked for.
+        """
         # `scans_dropped` lives under `_mail_lock` and everything else under
         # `_lock`, so it is read FIRST and the two locks are never held at the
         # same time. Nothing in this class takes them in the other order
@@ -1692,21 +1714,33 @@ class CloudMap:
         # one lock is cheaper to keep true than remembering an ordering rule.
         with self._mail_lock:
             dropped_scans = int(self.scans_dropped)
-        with self._lock:
-            return {"voxels": self._n_live, "slots": self._n,
-                    "dead": len(self._dead),
-                    "tracked": int(self._keys.size),
-                    "dropped": self.dropped, "carved": self.carved,
-                    "scans": self.scans,
-                    "cuts": len(self._cuts), "cut_removed": self.cut_removed,
-                    "scans_dropped": dropped_scans,
-                    "points": self.points_seen, "res": self.res,
-                    "epoch": self.epoch, "state": self.state,
-                    "source": self.source, "layer": self.layer,
-                    "built_at": self.built_at,
-                    "coloured": self.coloured,
-                    "fold_ms": round(self.fold_ms, 3),
-                    "full": self._n_live >= self.max_voxels}
+        if not self._lock.acquire(blocking=bool(block)):
+            out = dict(self._stats_cache)
+            out["scans_dropped"] = dropped_scans
+            out["stale"] = True
+            return out
+        try:
+            out = self._stats_locked(dropped_scans)
+            self._stats_cache = out
+        finally:
+            self._lock.release()
+        return dict(out, stale=False)
+
+    def _stats_locked(self, dropped_scans: int) -> Dict[str, Any]:
+        return {"voxels": self._n_live, "slots": self._n,
+                "dead": len(self._dead),
+                "tracked": int(self._keys.size),
+                "dropped": self.dropped, "carved": self.carved,
+                "scans": self.scans,
+                "cuts": len(self._cuts), "cut_removed": self.cut_removed,
+                "scans_dropped": dropped_scans,
+                "points": self.points_seen, "res": self.res,
+                "epoch": self.epoch, "state": self.state,
+                "source": self.source, "layer": self.layer,
+                "built_at": self.built_at,
+                "coloured": self.coloured,
+                "fold_ms": round(self.fold_ms, 3),
+                "full": self._n_live >= self.max_voxels}
 
     def bounds(self) -> Optional[Tuple[float, float, float, float, float, float]]:
         """(x0, y0, z0, x1, y1, z1) in metres, or None while empty."""

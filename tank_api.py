@@ -64,6 +64,40 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 # default loads strict=True, prints the usual banner, and drives a worse
 # policy with no error to notice.
 #
+# 2026-10-15: BACK TO model_4000, ON INSTRUCTION, BECAUSE THE CAMERA IS GONE.
+#
+# Pranav removed the Intel D455 from the AMR on 2026-10-15 and asked that the
+# deployed policy be the best one that never used it. model_3400's contract
+# needs the camera: it trained with the camera low channel live (CLAUDE.md
+# 28.3) and with two outputs that aim a gimbal. On a camera-less AMR those
+# inputs read "clear" on every step and the aim outputs go nowhere, which is
+# section 22's shape - a policy shown a different world from the one it
+# trained in. model_4000 trained with that channel OFF on both sides and has
+# no gimbal, which is the AMR as it now is. control_node_v3 reads the 258
+# inputs and configures the stack in gimbal mode `off` by itself.
+#
+# Between the two camera-less checkpoints (both 258 inputs, 2 actions),
+# measured 2026-10-15 on every drive log of each whose control loop ran at
+# 43.5 to 50 Hz (a stalled loop measures the stall, not the policy):
+#
+#                          model_3000              model_4000
+#   drives, distance       8, 207 m                3, 66 m
+#   goals reached          40 of 70 (57%)          13 of 22 (59%)
+#   rotation per metre     123 deg/m               117 deg/m
+#   overshoot, median      18-56 deg on 6 drives,  5, 12, 21 deg
+#                          1 deg on a 7th
+#
+# A tie on goals and rotation, lower overshoot on model_4000, and it trained
+# in the section 25 rooms (1.8 to 7.5 m) where model_3000 never saw a room
+# narrower than 3.0 m against a real 2.44 m corridor. Small samples on
+# different days and layouts: read it as "at least as good", not as a
+# measured win. model_4000's two bad drives (1 of 4 and 0 of 5 goals) ran
+# with the loop stalled at 31 and 21 Hz, the second with the camera live.
+#
+# Everything below about model_3400 is kept as the record of why it was
+# deployed from 2026-09-09 to 2026-10-15. Its sim grading beat model_4000
+# with the camera and gimbal live; it is not the contract of this AMR now.
+#
 # checkpoints/2026-09-09_04-44-42/model_3400.pt is the FIRST policy that AIMS
 # THE CAMERA, and that is the whole reason it supersedes model_4000. It is a
 # different CONTRACT, not merely newer weights, and that is the thing to hold
@@ -155,7 +189,7 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 # Relative on purpose: the tree moves between the Jetson, the Mac and Colab,
 # and an absolute path is the 20.26 failure with a different prefix. Callers
 # resolve it against the repo root with deployed_ckpt_path().
-DEPLOYED_CKPT = "checkpoints/2026-09-09_04-44-42/model_3400.pt"
+DEPLOYED_CKPT = "checkpoints/2026-08-30_15-40-11/model_4000.pt"
 
 
 def deployed_ckpt_path(repo_root: str = "") -> str:

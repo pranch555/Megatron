@@ -58,15 +58,37 @@ warehouse, `/api/weld/` for the weld bay, `/api/room/` for the room.
                             serves every twin, so this is shared and its `amr`
                             event goes out on every event stream.
 
+THE ROOM TWIN'S AMR IS THE REAL ONE. The room is a drawn copy of the real lab
+and the AMR really is in it, so its event stream also carries `pose` events:
+where the AMR is in ROOM coordinates, about 10 times a second, with the goal
+it is driving to and its planned route. They come from the robot console's
+own state stream (`/ws?maps=0&readonly=1`: state frames only, and the robot
+refuses commands on it), converted by `room_pose` with the room's `dock` as
+the place the AMR started. The warehouse and the weld bay are fictional sites;
+their AMR stays a stand-in.
+
+    POST /api/room/goal     {"x": 2.8, "z": 3.1}, a spot on the room's floor.
+                            Sent to the robot as its own `goto`, converted back
+                            into the robot's frame, and the reply is the
+                            ROBOT's answer: the route length, or why it will
+                            not go (its planner is the judge, on its own map).
+    POST /api/room/stop     the robot's `cancel`: stop driving to the goal.
+
 WHY SERVER-SENT EVENTS AND NOT THE CONSOLE'S WEBSOCKET. Everything here flows
 one way, server to browser; the only inputs are POSTs from the scanner and
 the demo buttons. EventSource reconnects by itself and needs no framing code,
 so this file carries none of webserver.py's RFC 6455 codec.
 
-NOTHING HERE CAN DRIVE THE TANK. It is a different process on a different
-port from the operator console, with no route to `tank_api.CommandQueue`.
-A manager's browser pointed at this can fill a picture of a shelf and nothing
-else. That separation is the reason it is its own server.
+THE ROOM TWIN CAN SEND THE AMR TO A SPOT, AND NOTHING ELSE CAN. Until
+2026-10-13 nothing here could drive the tank at all; Pranav then asked for the
+room twin to set goals "like the AMR map". Exactly two commands can leave this
+server, `goto` and `cancel`, only from the room twin, only while the AMR's
+position is live and anchored to the room, and through the console's own
+`POST /api/cmd`, so the robot's arbiter, planner and safety layer judge them
+exactly as they judge the AMR map's. `--view-only` turns even those off (a
+screen for managers who should watch, not drive). The state stream stays
+read-only either way. `--console-token` is the console's `--token`, if it has
+one.
 
 TWO CLOCKS. Every message carries `server_now`, and the page measures "how
 long ago" against the SERVER's clock, never its own: a manager's laptop is
@@ -83,16 +105,21 @@ scanning, nothing in view" are different states and are drawn differently.
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
+import math
 import os
 import queue
 import random
+import socket
+import struct
 import threading
 import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Deque, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import room_layout
 import twin_layout
@@ -110,6 +137,30 @@ DEFAULT_CONSOLE = "http://127.0.0.1:8080"
 # this probe (`radar`), and a fan that jumps every 2 s reads as a stall. One
 # GET of a ~3 kB snapshot a second costs the console nothing it would notice.
 CONSOLE_POLL_S = 1.0
+# The console's state stream, for the room twin's live AMR. State frames only
+# (no map, no cloud: those are megabytes and this wants about 60 bytes of
+# pose), and read-only, so the robot itself refuses any command on it.
+CONSOLE_STREAM_PATH = "/ws?maps=0&readonly=1"
+# The console sends state at 10 Hz and pings every few seconds, so this much
+# silence is a dead link, not a quiet one.
+CONSOLE_STREAM_SILENT_S = 3.0
+CONSOLE_STREAM_MAX_FRAME = 16 * 1024 * 1024
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+# A pose the robot itself says not to trust. `pose` keeps arriving in both
+# cases: frozen at the last odometry when the estimator has gone silent, and
+# invented when it has diverged (CLAUDE.md 15.8, 21.3).
+# A goal is sent only on a pose this fresh, the twin page's own staleness rule
+# (twin_kit LIVE_STALE_S): a goal is turned into the robot's frame through
+# the anchor, and a click on a page that is drawing a lost AMR was aimed at a
+# picture, not at the robot.
+GOAL_POSE_MAX_AGE_S = 3.0
+# The route drawn in the room is the robot's planned path, thinned to at most
+# this many points; it rides every pose event, so it is kept small.
+ROUTE_MAX_POINTS = 40
+# The only commands the twins may send, and only the room twin sends them.
+TWIN_COMMANDS = ("goto", "cancel")
+POSE_DISTRUST = {"watchdog_odom": "no odometry: the LiDAR estimator has gone quiet",
+                 "diverged": "localisation diverged"}
 DEFAULT_STATE = os.path.join(HERE, "twin_data", "state.json")
 DEFAULT_PORT = 8090
 
@@ -674,7 +725,8 @@ class TwinServer:
                  weld: Optional[weld_layout.WeldLayout] = None,
                  weld_state_path: Optional[str] = "derive",
                  room: Optional[room_layout.RoomLayout] = None,
-                 room_state_path: Optional[str] = "derive"):
+                 room_state_path: Optional[str] = "derive",
+                 can_drive: bool = True, console_token: str = ""):
         if weld is None:
             weld = weld_layout.load()
         if room is None:
@@ -717,6 +769,18 @@ class TwinServer:
         self.stopping = threading.Event()
         self.console = console.rstrip("/") if console else ""
         self.console_status: Dict[str, Any] = {"up": False, "checked": False}
+        # The real AMR in the room twin: the last `pose` event sent (with
+        # `at`, this server's clock), the console `t` it came from, and why
+        # there is none when the console has a pose but no anchor.
+        self.room_pose_last: Optional[Dict[str, Any]] = None
+        # The anchor the last pose was converted with, for turning a clicked
+        # goal back into the robot's frame.
+        self._origin_last: Optional[Dict[str, float]] = None
+        self.can_drive = bool(can_drive)
+        self.console_token = console_token
+        self._pose_t: Any = None
+        self._streamed = False
+        self.pose_note = ""
         self.httpd: Optional[ThreadingHTTPServer] = None
         self._threads: List[threading.Thread] = []
 
@@ -768,6 +832,83 @@ class TwinServer:
         ev = self._stamp(self.room_state.simulate(self.rng))
         self.room_hub.publish("scan", ev)
         return ev
+
+    def do_room_goal(self, x: Any, z: Any) -> Tuple[int, Dict[str, Any]]:
+        """Send the AMR to a spot on the room's floor: the robot's own `goto`,
+        in the robot's frame. Returns (http status, reply), and the reply is
+        the ROBOT's ack with the goal it accepted turned back into the room,
+        so a goal its planner nudged clear of a wall is drawn where it really
+        is. Every refusal says why, here or from the robot (CONTROL_API.md:
+        goto MUST be able to say no)."""
+        if not self.can_drive:
+            return 403, {"ok": False, "reason": "this twin server is view-only (--view-only)"}
+        try:
+            gx, gz = float(x), float(z)
+        except (TypeError, ValueError):
+            return 400, {"ok": False, "reason": "need numeric 'x' and 'z'"}
+        floor = self.room_layout.raw.get("floor") or {}
+        if not (math.isfinite(gx) and math.isfinite(gz)
+                and 0.0 <= gx <= float(floor.get("w", 0)) and 0.0 <= gz <= float(floor.get("d", 0))):
+            return 400, {"ok": False, "reason": "that spot is not on the room's floor"}
+        last, origin = self.room_pose_last, self._origin_last
+        if last is None or origin is None:
+            return 409, {"ok": False, "reason": "the AMR's position is not live in this room"}
+        if not last.get("ok") or time.time() - last["at"] > GOAL_POSE_MAX_AGE_S:
+            return 409, {"ok": False, "reason": "the AMR's position is lost"
+                         + (f": {last['why']}" if last.get("why") else "")}
+        dock = self.room_layout.raw.get("dock")
+        ox, oy = room_to_odom(gx, gz, origin, dock)
+        code, ack = self._console_cmd({"cmd": "goto", "x": round(ox, 4), "y": round(oy, 4)})
+        if ack.get("ok") and "x" in ack and "y" in ack:
+            try:
+                ax, az = odom_to_room(float(ack["x"]), float(ack["y"]), origin, dock)
+                ack["room"] = {"x": round(ax, 3), "z": round(az, 3)}
+            except (TypeError, ValueError):
+                pass
+        return code, ack
+
+    def do_room_stop(self) -> Tuple[int, Dict[str, Any]]:
+        """The robot's `cancel`: stop driving to the goal. Needs no pose; a stop
+        must work whatever the twin thinks of the AMR's position."""
+        if not self.can_drive:
+            return 403, {"ok": False, "reason": "this twin server is view-only (--view-only)"}
+        return self._console_cmd({"cmd": "cancel"})
+
+    def _console_cmd(self, cmd: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        """One command to the console, waiting for the control loop's ack
+        (webserver POST /api/cmd?wait=1). Only TWIN_COMMANDS ever get here."""
+        import urllib.error
+        import urllib.request
+        if cmd.get("cmd") not in TWIN_COMMANDS:
+            return 400, {"ok": False, "reason": f"the twins cannot send {cmd.get('cmd')!r}"}
+        if not self.console:
+            return 503, {"ok": False, "reason": "no AMR console configured"}
+        url = self.console + "/api/cmd?wait=1" + (
+            "&token=" + quote(self.console_token) if self.console_token else "")
+        req = urllib.request.Request(url, data=json.dumps(cmd).encode("utf-8"), method="POST",
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=5.0) as r:
+                body = json.loads(r.read().decode("utf-8") or "{}")
+                if r.status == 202:
+                    # A console older than ?wait=1 queues the command and says
+                    # nothing more. It WAS sent; whether the robot took it is
+                    # unknown, and the reply must not claim either way.
+                    return 200, {"ok": True, "queued": True, "cmd": cmd.get("cmd"),
+                                 "reason": "sent, but this AMR console does not report "
+                                           "whether the AMR accepted it"}
+                return 200, body
+        except urllib.error.HTTPError as e:
+            try:
+                body = json.loads(e.read().decode("utf-8") or "{}")
+            except ValueError:
+                body = {}
+            reason = body.get("reason") or f"the AMR console answered {e.code}"
+            if e.code == 403:
+                reason = "the AMR console wants a token (start this server with --console-token)"
+            return (502 if e.code >= 500 else 409), {"ok": False, "reason": reason}
+        except Exception as e:                  # noqa: BLE001
+            return 503, {"ok": False, "reason": f"the AMR console is not answering ({type(e).__name__})"}
 
     def do_room_reset(self) -> Dict[str, Any]:
         snap = self.room_state.reset()
@@ -853,15 +994,88 @@ class TwinServer:
                 self._publish_amr(ev)
 
     def _watch_console(self) -> None:
-        """Ask the robot console how the AMR is, for the doors page.
+        """Follow the robot console: how the AMR is, for the doors page, and
+        where it is, for the room twin.
 
         Server side, so the browser needs no cross-origin permission, and on
-        its own thread, so a robot that is off costs a timed-out request every
-        CONSOLE_POLL_S and nothing else. A console started with --token answers
-        401: that is still a console that is UP, and the page says so."""
+        its own thread, so a robot that is off costs a refused connection every
+        CONSOLE_POLL_S and nothing else.
+
+        STREAM FIRST. The console's state stream delivers every snapshot (10 Hz)
+        on one connection. Polling /api/state that fast would cost the robot a
+        connection and a printed line per request: the console prints every
+        HTTP request in the operator's terminal, so even this server's old 1 Hz
+        probe put a line a second there. When the stream cannot be had (a
+        console locked with --token, an older console, a test's HTTP-only
+        stand-in, or none) the one-shot probe says which, once per
+        CONSOLE_POLL_S, as before. A console started with --token answers 403:
+        that is still a console that is UP, and the page says so."""
         while not self.stopping.is_set():
-            self.console_status = probe_console(self.console)
+            self._streamed = False
+            why = (stream_console(self.console, self._on_console_state, self.stopping,
+                                  token=self.console_token)
+                   if self.console else "down")
+            if self._streamed:
+                self._pose_lost(f"lost the AMR console's stream ({why})")
+            if self.stopping.is_set():
+                break
+            status, snap = _probe(self.console, token=self.console_token)
+            self.console_status = dict(status, stream=why)
+            if snap is not None:
+                self._feed_pose(snap)
+            else:
+                self._pose_lost("no state from the AMR console"
+                                + (" (it wants a token)" if status.get("locked") else ""))
             self.stopping.wait(CONSOLE_POLL_S)
+
+    def _on_console_state(self, snap: Dict[str, Any]) -> None:
+        self._streamed = True
+        self.console_status = dict(console_summary(snap), stream="live")
+        self._feed_pose(snap)
+
+    def _feed_pose(self, snap: Dict[str, Any]) -> None:
+        """One console snapshot in, at most one `pose` event out on the room's
+        stream. A snapshot whose `t` was already seen is not a new pose (the
+        stream and the robot both tick at 10 Hz, unsynchronised)."""
+        p = room_pose(snap, self.room_layout.raw.get("dock"))
+        if p is None:
+            self.pose_note = ("unanchored" if isinstance(snap.get("pose"), dict)
+                              and snap.get("odom_origin") is None else "")
+            return
+        t = snap.get("t")
+        if t is not None and t == self._pose_t:
+            return
+        self._pose_t = t
+        safety = snap.get("safety") if isinstance(snap.get("safety"), dict) else {}
+        why = POSE_DISTRUST.get(str(safety.get("state") or ""), "")
+        vel = snap.get("vel") if isinstance(snap.get("vel"), dict) else {}
+        try:
+            v = round(float(vel.get("v") or 0.0), 3)
+        except (TypeError, ValueError):
+            v = 0.0
+        dock = self.room_layout.raw.get("dock")
+        origin = snap.get("odom_origin")
+        ev = dict(p, ok=not why, why=why, mode=str(snap.get("mode") or ""), v=v,
+                  phase=str(snap.get("phase") or ""), note=str(snap.get("note") or ""),
+                  goal=room_goal(snap.get("goal"), origin, dock),
+                  route=room_route(snap.get("path"), origin, dock),
+                  can_drive=self.can_drive)
+        self._origin_last = dict(origin)
+        self.pose_note = ""
+        self.room_pose_last = dict(ev, at=time.time())
+        self.room_hub.publish("pose", self._stamp(ev))
+
+    def _pose_lost(self, why: str) -> None:
+        """Say ONCE that the room's AMR stopped being tracked, rather than let
+        a page show a frozen AMR as if it were still live (CLAUDE.md 26.1). A
+        page that misses this still goes stale on its own clock."""
+        last = self.room_pose_last
+        if last is None or not last.get("ok"):
+            return
+        ev = {k: v for k, v in last.items() if k != "at"}
+        ev.update(ok=False, why=why)
+        self.room_pose_last = dict(ev, at=time.time())
+        self.room_hub.publish("pose", self._stamp(ev))
 
     def links(self) -> Dict[str, Any]:
         """What /api/links serves."""
@@ -870,9 +1084,13 @@ class TwinServer:
             port = urlparse(self.console).port if self.console else None
         except ValueError:
             port = None
+        pose = self.room_pose_last
+        if pose is not None:
+            pose = dict(pose, age_s=round(time.time() - pose["at"], 1))
         return {"console_port": port or 8080, "twin_port": self.port,
                 "console": dict(self.console_status), "twins": list(TWINS),
-                "fan": fan_geometry()}
+                "fan": fan_geometry(), "room_pose": pose,
+                "room_pose_note": self.pose_note, "can_drive": self.can_drive}
 
     def stop(self) -> None:
         self.stopping.set()
@@ -897,26 +1115,276 @@ def probe_console(base: str, timeout: float = 1.0) -> Dict[str, Any]:
 
     Returns {"up": False} when nothing answers. The numbers are the robot's
     own; nothing is estimated here."""
+    return _probe(base, timeout)[0]
+
+
+def _probe(base: str, timeout: float = 1.0,
+           token: str = "") -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    """probe_console's answer AND the snapshot it came from (None when there
+    was none), so a console that only speaks HTTP still moves the room's AMR,
+    once a probe."""
     import urllib.error
     import urllib.request
     out: Dict[str, Any] = {"up": False, "checked": True, "t": time.time()}
     if not base:
-        return out
+        return out, None
     try:
-        with urllib.request.urlopen(base + "/api/state", timeout=timeout) as r:
+        url = base + "/api/state" + ("?token=" + quote(token) if token else "")
+        with urllib.request.urlopen(url, timeout=timeout) as r:
             snap = json.loads(r.read().decode("utf-8") or "{}")
     except urllib.error.HTTPError as e:
         out.update(up=e.code in (401, 403), locked=e.code in (401, 403))
-        return out
+        return out, None
     except Exception:                           # noqa: BLE001
-        return out
+        return out, None
+    if not isinstance(snap, dict):
+        return out, None
+    return console_summary(snap), snap
+
+
+def console_summary(snap: Dict[str, Any]) -> Dict[str, Any]:
+    """A console snapshot as the doors page reads it: up, mode, phase, safety,
+    battery and the ray fan. The same summary whether it came by the state
+    stream or by a one-shot probe."""
     safety = snap.get("safety") or {}
     mv = snap.get("battery_mv")
-    out.update(up=True, mode=str(snap.get("mode") or ""), phase=str(snap.get("phase") or ""),
-               safety=str(safety.get("state") or "") if isinstance(safety, dict) else "",
-               battery_v=round(mv / 1000.0, 2) if isinstance(mv, (int, float)) and mv > 0 else None,
-               radar=_radar(snap))
+    return {"up": True, "checked": True, "t": time.time(),
+            "mode": str(snap.get("mode") or ""), "phase": str(snap.get("phase") or ""),
+            "safety": str(safety.get("state") or "") if isinstance(safety, dict) else "",
+            "battery_v": round(mv / 1000.0, 2) if isinstance(mv, (int, float)) and mv > 0 else None,
+            "radar": _radar(snap)}
+
+
+def room_pose(snap: Dict[str, Any], dock: Optional[Dict[str, Any]]) -> Optional[Dict[str, float]]:
+    """Where the AMR is in the ROOM twin, from one console snapshot. None when
+    it cannot be said: no pose, no anchor, no dock, or anything malformed.
+
+    THE ANCHOR. FAST-LIO's frame starts where the AMR was when FAST-LIO
+    started, and `odom_origin` is the chassis pose the console publishes for
+    that instant (control_node_v3.odom_origin: not zero, the LiDAR is 5.75 cm
+    ahead of the chassis and turned -5.33 deg). The room's `dock` is where the
+    AMR physically starts, measured by tape. So the pose RELATIVE TO THE
+    ORIGIN, turned by the dock's heading, is the pose relative to the dock:
+
+        phi = dock heading - origin yaw
+        (X east, Y north) = R(phi) (pose - origin)
+        room x = dock x + X,   room z = dock z - Y   (z grows away from north)
+        room yaw = dock heading + (pose yaw - origin yaw)
+
+    Both frames turn counter-clockwise seen from above (ROS yaw; the twin's
+    heading 90 is north), so there is no sign flip in the angle. This is only
+    as right as the start was: FAST-LIO must be started with the AMR on the
+    dock, facing the dock's heading."""
+    if not isinstance(dock, dict):
+        return None
+    pose, origin = snap.get("pose"), snap.get("odom_origin")
+    if not isinstance(pose, dict) or not isinstance(origin, dict):
+        return None
+    try:
+        ox, oy, oyaw = float(pose["x"]), float(pose["y"]), float(pose["yaw"])
+        x0, y0, yaw0 = float(origin["x"]), float(origin["y"]), float(origin["yaw"])
+        dx, dz = float(dock["x"]), float(dock["z"])
+        head = math.radians(float(dock.get("heading_deg") or 0.0))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in (ox, oy, oyaw, x0, y0, yaw0, dx, dz, head)):
+        return None
+    rx, rz = odom_to_room(ox, oy, origin, dock)
+    yaw = math.atan2(math.sin(head + oyaw - yaw0), math.cos(head + oyaw - yaw0))
+    return {"x": round(rx, 4), "z": round(rz, 4), "yaw": round(yaw, 5)}
+
+
+def _anchor(origin: Dict[str, Any], dock: Dict[str, Any]) -> Tuple[float, float, float, float, float]:
+    """(origin x, origin y, phi, dock x, dock z), phi = dock heading - origin yaw."""
+    head = math.radians(float(dock.get("heading_deg") or 0.0))
+    return (float(origin["x"]), float(origin["y"]), head - float(origin["yaw"]),
+            float(dock["x"]), float(dock["z"]))
+
+
+def odom_to_room(x: float, y: float, origin: Dict[str, Any],
+                 dock: Dict[str, Any]) -> Tuple[float, float]:
+    """A point in the robot's frame to the room's (x, z). room_pose's maths."""
+    x0, y0, phi, dx, dz = _anchor(origin, dock)
+    ex, ey = x - x0, y - y0
+    east = math.cos(phi) * ex - math.sin(phi) * ey
+    north = math.sin(phi) * ex + math.cos(phi) * ey
+    return dx + east, dz - north
+
+
+def room_to_odom(rx: float, rz: float, origin: Dict[str, Any],
+                 dock: Dict[str, Any]) -> Tuple[float, float]:
+    """The inverse of odom_to_room: a spot on the room's floor in the robot's
+    frame, which is what `goto` takes."""
+    x0, y0, phi, dx, dz = _anchor(origin, dock)
+    east, north = rx - dx, dz - rz
+    return (x0 + math.cos(phi) * east + math.sin(phi) * north,
+            y0 - math.sin(phi) * east + math.cos(phi) * north)
+
+
+def room_goal(goal: Any, origin: Any, dock: Any) -> Optional[Dict[str, Any]]:
+    """The robot's current goal (a console snapshot's `goal`) in the room, with
+    how far it is by the route, or None when there is none."""
+    if not isinstance(goal, dict) or not isinstance(origin, dict) or not isinstance(dock, dict):
+        return None
+    try:
+        rx, rz = odom_to_room(float(goal["x"]), float(goal["y"]), origin, dock)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not (math.isfinite(rx) and math.isfinite(rz)):
+        return None
+    geo = goal.get("geodesic_m")
+    return {"x": round(rx, 3), "z": round(rz, 3),
+            "geodesic_m": round(float(geo), 2) if isinstance(geo, (int, float)) and math.isfinite(geo) else None,
+            "reachable": bool(goal.get("reachable", True)),
+            "reason": str(goal.get("reason") or "")}
+
+
+def room_route(path: Any, origin: Any, dock: Any) -> List[List[float]]:
+    """The robot's planned route (a snapshot's `path`) in the room, thinned to
+    at most ROUTE_MAX_POINTS points, ends kept."""
+    if not isinstance(path, list) or len(path) < 2 or not isinstance(origin, dict) \
+            or not isinstance(dock, dict):
+        return []
+    step = max(1, math.ceil((len(path) - 1) / (ROUTE_MAX_POINTS - 1)))
+    keep = path[::step]
+    if keep[-1] is not path[-1]:
+        keep.append(path[-1])
+    out = []
+    try:
+        for p in keep:
+            rx, rz = odom_to_room(float(p[0]), float(p[1]), origin, dock)
+            out.append([round(rx, 3), round(rz, 3)])
+    except (TypeError, ValueError, IndexError):
+        return []
     return out
+
+
+def _ws_read_exact(f, n: int) -> bytes:
+    data = f.read(n)
+    if data is None or len(data) < n:
+        raise ConnectionError("the console closed the stream")
+    return data
+
+
+def _ws_read_frame(f) -> Tuple[bool, int, bytes]:
+    b0, b1 = _ws_read_exact(f, 2)
+    n = b1 & 0x7F
+    if n == 126:
+        n = struct.unpack("!H", _ws_read_exact(f, 2))[0]
+    elif n == 127:
+        n = struct.unpack("!Q", _ws_read_exact(f, 8))[0]
+    if n > CONSOLE_STREAM_MAX_FRAME:
+        raise ValueError(f"a {n} byte frame")
+    mask = _ws_read_exact(f, 4) if b1 & 0x80 else None
+    data = _ws_read_exact(f, n) if n else b""
+    if mask:
+        data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+    return bool(b0 & 0x80), b0 & 0x0F, data
+
+
+def _ws_client_frame(payload: bytes, opcode: int) -> bytes:
+    """A client frame must be masked (RFC 6455 5.3). Only pong and close are
+    ever sent: this client has nothing to say to the robot."""
+    mask = os.urandom(4)
+    n = len(payload)
+    head = bytes([0x80 | opcode])
+    if n < 126:
+        head += bytes([0x80 | n])
+    elif n < 65536:
+        head += bytes([0x80 | 126]) + struct.pack("!H", n)
+    else:
+        head += bytes([0x80 | 127]) + struct.pack("!Q", n)
+    return head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+
+
+def stream_console(base: str, on_state, stopping: threading.Event,
+                   connect_timeout: float = 1.0, token: str = "") -> str:
+    """Follow the console's state stream, calling `on_state(snapshot)` for
+    every state frame, until it ends. Returns why it ended:
+
+        down     nothing answered            locked   the console wants a token
+        no-ws    it answered, not a stream   closed   the stream was closed
+        silent   nothing for CONSOLE_STREAM_SILENT_S
+        stopped  `stopping` was set          bad      a frame too large to be ours
+
+    Reads only. The connection asks for `readonly=1`, so the robot refuses any
+    command on it anyway, and the only frames this ever sends are a pong and
+    a close."""
+    try:
+        u = urlparse(base)
+        host, port = u.hostname or "127.0.0.1", u.port or 80
+    except ValueError:
+        return "down"
+    try:
+        sock = socket.create_connection((host, port), timeout=connect_timeout)
+    except OSError:
+        return "down"
+    try:
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        path = CONSOLE_STREAM_PATH + ("&token=" + quote(token) if token else "")
+        sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\n"
+                      "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                      f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n")
+                     .encode("ascii"))
+        f = sock.makefile("rb")
+        status = f.readline(1024).decode("latin-1").split()
+        headers: Dict[str, str] = {}
+        while True:
+            line = f.readline(8192)
+            if not line or line in (b"\r\n", b"\n"):
+                break
+            k, _, v = line.decode("latin-1").partition(":")
+            headers[k.strip().lower()] = v.strip()
+        code = int(status[1]) if len(status) > 1 and status[1].isdigit() else 0
+        if code in (401, 403):
+            return "locked"
+        want = base64.b64encode(hashlib.sha1((key + WS_GUID).encode("ascii")).digest()).decode("ascii")
+        if code != 101 or headers.get("sec-websocket-accept") != want:
+            return "no-ws"
+        sock.settimeout(CONSOLE_STREAM_SILENT_S)
+        parts: List[bytes] = []
+        part_op = 0
+        while not stopping.is_set():
+            fin, op, data = _ws_read_frame(f)
+            if op == 0x8:
+                return "closed"
+            if op == 0x9:
+                sock.sendall(_ws_client_frame(data, 0xA))
+                continue
+            if op == 0x0:
+                parts.append(data)
+            elif op in (0x1, 0x2):
+                parts, part_op = [data], op
+            else:
+                continue
+            if not fin:
+                continue
+            msg_op, payload = part_op, b"".join(parts)
+            parts = []
+            if msg_op != 0x1:
+                continue                    # a map frame from an older console
+            try:
+                msg = json.loads(payload.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if isinstance(msg, dict) and msg.get("type") == "state":
+                on_state(msg)
+        try:
+            sock.sendall(_ws_client_frame(struct.pack("!H", 1000), 0x8))
+        except OSError:
+            pass
+        return "stopped"
+    except socket.timeout:
+        return "silent"
+    except ValueError:
+        return "bad"
+    except (ConnectionError, OSError):
+        return "closed"
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
 
 
 def _radar(snap: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1009,7 +1477,8 @@ class _Handler(BaseHTTPRequestHandler):
             snap["viewers"] = len(self.twin.room_hub)
             return self._json(200, TwinServer._stamp(snap))
         if path == "/api/room/events":
-            return self._events(self.twin.room_hub, self.twin.room_state)
+            return self._events(self.twin.room_hub, self.twin.room_state,
+                                after=self.twin.room_pose_last)
         if path == "/labels":
             return self._labels(parse_qs(u.query))
         if path in ("", "/", "/index.html"):
@@ -1074,7 +1543,7 @@ class _Handler(BaseHTTPRequestHandler):
             body = f.read()
         return self._bytes(200, body, CONTENT_TYPES.get(ext, "application/octet-stream"))
 
-    def _events(self, hub: Hub, state: Any):
+    def _events(self, hub: Hub, state: Any, after: Optional[Dict[str, Any]] = None):
         # SUBSCRIBE FIRST, then snapshot. Anything that lands in between is
         # queued AND in the snapshot; the page drops it by `rev`.
         q = hub.subscribe()
@@ -1086,6 +1555,11 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Connection", "keep-alive")
             self.end_headers()
             self._sse("snapshot", TwinServer._stamp(state.snapshot()))
+            # The room's last known AMR pose, so a page opened mid-drive draws
+            # the AMR where it is rather than on the dock until the next one.
+            if after is not None:
+                self._sse("pose", TwinServer._stamp(
+                    {k: v for k, v in after.items() if k != "at"}))
             while not self.twin.stopping.is_set():
                 try:
                     kind, data = q.get(timeout=PING_S)
@@ -1169,6 +1643,12 @@ class _Handler(BaseHTTPRequestHandler):
         if u.path == "/api/room/reset":
             snap = tw.do_room_reset()
             return self._json(200, {"ok": True, "rev": snap["rev"]})
+        if u.path == "/api/room/goal":
+            code, ack = tw.do_room_goal(body.get("x"), body.get("z"))
+            return self._json(code, ack)
+        if u.path == "/api/room/stop":
+            code, ack = tw.do_room_stop()
+            return self._json(code, ack)
         return self._json(404, {"ok": False, "error": "unknown endpoint"})
 
     def _authorised(self, query: Dict[str, list]) -> bool:
@@ -1226,6 +1706,13 @@ def main() -> int:
     ap.add_argument("--token", default="",
                     help="if set, every POST must carry it as the X-Twin-Token "
                          "header or ?token=. Viewing never needs it.")
+    ap.add_argument("--view-only", action="store_true",
+                    help="the room twin cannot send the AMR anywhere: no goals, "
+                         "no stop. For a screen that should watch, not drive.")
+    ap.add_argument("--console-token", default="",
+                    help="the AMR console's --token, if it was started with one, "
+                         "so this server can follow it and send the room twin's "
+                         "goals to it")
     a = ap.parse_args()
 
     layout = twin_layout.load(a.layout)
@@ -1234,7 +1721,8 @@ def main() -> int:
     tw = TwinServer(layout, a.state, host=a.host, port=a.port, token=a.token,
                     console=a.console, weld=weld,
                     weld_state_path=a.weld_state or "derive",
-                    room=room, room_state_path=a.room_state or "derive")
+                    room=room, room_state_path=a.room_state or "derive",
+                    can_drive=not a.view_only, console_token=a.console_token)
     if a.reset:
         tw.state.reset()
         tw.weld_state.reset()
@@ -1253,6 +1741,10 @@ def main() -> int:
     print(f"    room       /room/   {room.raw.get('name', '')}: {len(room.zones)} "
           f"zones, {rs['welds']} coupon welds, {rs['inspected']} inspected, "
           f"{rs['failed']} with a defect")
+    print("    driving    " + ("OFF (--view-only): the room twin only watches the AMR"
+                                if a.view_only else
+                                "the room twin can send the AMR to a spot and stop it "
+                                "(--view-only turns that off)"))
     print("    saved to   " + "  and  ".join(
         s.path or "(memory only)" for s in (tw.state, tw.weld_state, tw.room_state)) + "\n")
     for url, label in tw.urls():

@@ -86,6 +86,213 @@ def same_plan(a, b):
     return True, None
 
 
+def room_map(block=True):
+    """A 6 x 6 m room, and optionally a 1 m solid block centred on (2, 0)
+    that makes a goal there UNROUTABLE (inflated, it is wider than
+    GOAL_NUDGE_M, so there is no free cell to nudge the goal to)."""
+    xs = np.arange(-3.0, 3.0001, 0.02)
+    walls = [np.stack([xs, np.full_like(xs, y)], 1) for y in (-3.0, 3.0)]
+    walls += [np.stack([np.full_like(xs, x), xs], 1) for x in (-3.0, 3.0)]
+    pts = np.concatenate(walls)
+    xyz = np.concatenate([pts, np.full((len(pts), 1), 0.2)], 1)
+    w = WorldMap()
+    g = OccupancyGridV2()
+    for _ in range(6):
+        g.update(xyz.astype(np.float32), (0.0, 0.0), 0.0)
+    w.integrate_grid(g, (0.0, 0.0))
+    if block:
+        # Painted SOLID in the map itself. A grid fed points only paints the
+        # faces the sensor sees, so a block built from a scan keeps an
+        # unknown interior, and unknown is routable.
+        from world_map import OCCUPIED_AT
+        x0, y0 = w.world_to_cell(1.5, -0.5)
+        x1, y1 = w.world_to_cell(2.5, 0.5)
+        w.hits[y0:y1 + 1, x0:x1 + 1] = 2.0 * OCCUPIED_AT
+        w.observed[y0:y1 + 1, x0:x1 + 1] = True
+    return w
+
+
+class _Src:
+    pose = (0.0, 0.0, 0.0)
+    t_odom = t_cloud = 0.0
+
+    def poll(self):
+        pass
+
+    def take_cloud(self):
+        return None
+
+    def shutdown(self):
+        pass
+
+
+class _Act:
+    def set_wheel_speeds(self, wl, wr):
+        pass
+
+    def stop(self):
+        return True
+
+
+class _Log:
+    def __init__(self):
+        self.events = []
+
+    def event(self, kind, **kw):
+        self.events.append((kind, kw))
+
+    def step(self, **kw):
+        pass
+
+
+SLOW_S = 0.30          # the stand-in wavefront's cost, about the real 196 ms
+
+
+def controller(world, blocking, clock):
+    import control_node_v3 as CN
+    ctl = CN.TankController(_Src(), _Act(), object(), world=world,
+                            clock=clock, logger=_Log(),
+                            blocking_loop=blocking)
+    return ctl
+
+
+def timed(fn, *a):
+    t0 = time.perf_counter()
+    fn(*a)
+    return (time.perf_counter() - t0) * 1e3
+
+
+def wait_job(ctl, timeout=5.0):
+    job = ctl._route_job
+    if job is not None:
+        job[0].result(timeout)
+
+
+def test_background_refresh():
+    """THE 2026-10-15 LOOP FIX, through the real TankController (CLAUDE.md
+    39.6). The wavefront is made deliberately slow (SLOW_S) so that "did the
+    control thread wait for it" is a timing question with a wide margin:
+    under 50 ms against at least 300."""
+    import control_node_v3 as CN
+    import wavefront as wf
+    real = wf.distance_field_m
+    calls = []
+
+    def slow(*a, **k):
+        calls.append(1)
+        time.sleep(SLOW_S)
+        return real(*a, **k)
+
+    wf.distance_field_m = slow
+    try:
+        _background_refresh(CN, calls)
+    finally:
+        wf.distance_field_m = real
+
+
+def _background_refresh(CN, calls):
+    now = [100.0]
+    clock = lambda: now[0]                                  # noqa: E731
+    goal = {"cmd": "goto", "x": -2.0, "y": 1.5}
+
+    # -- 6. goto builds the route ONCE, and the replan uses it ------------
+    for blocking, want in ((False, 1), (True, 2)):
+        calls.clear()
+        ctl = controller(room_map(block=False), blocking, clock)
+        ack = ctl._handle(dict(goal))
+        ctl._replan((0.0, 0.0))
+        check(f"goto then the first replan: {want} wavefront build(s) with "
+              f"blocking_loop={blocking}",
+              ack.ok and len(calls) == want and ctl.plan.ok,
+              f"ack {ack.ok} {ack.reason!r}, builds {len(calls)}, "
+              f"plan ok {ctl.plan.ok}. The old loop built the same field "
+              f"twice per goal on the control thread.")
+
+    # -- 7. the 2 s refresh goes to the worker ----------------------------
+    ctl = controller(room_map(block=False), False, clock)
+    ctl._handle(dict(goal))
+    ctl._replan((0.0, 0.0))
+    before = ctl._route
+    plan_before = ctl.plan
+    now[0] += CN.FIELD_REBUILD_S
+    ms = timed(ctl._replan, (0.0, 0.0))
+    check("a due refresh does not make the control thread wait",
+          ms < 50.0 and ctl._route_job is not None,
+          f"replan took {ms:.1f} ms against a {SLOW_S * 1e3:.0f} ms build")
+    ok, fld = same_plan(plan_before, ctl.plan)
+    check("and while it is in flight the old field keeps driving",
+          ctl._route is before and ok, f"first difference: {fld}")
+    t_sub = now[0]
+    wait_job(ctl)
+    now[0] += 0.3
+    ctl._replan((0.0, 0.0))
+    check("the new field is used from the first replan after it lands, "
+          "aged from when its map was copied",
+          ctl._route is not before and ctl._route_t == t_sub
+          and ctl._route_job is None and ctl.plan.ok,
+          f"route_t {ctl._route_t} vs submitted {t_sub}")
+    fresh = wp.plan_to(ctl.world, (0.0, 0.0), ctl.goal,
+                       lookaheads=CN.LOOKAHEADS_M)
+    ok, fld = same_plan(fresh, ctl.plan)
+    check("and the plan it gives is the plan a fresh inline build gives",
+          ok, f"first difference: {fld}")
+    ev = [kw for k, kw in ctl.logger.events if k == "route"]
+    check("each background build is logged with its cost and lateness",
+          len(ev) == 1 and ev[0]["ok"] and ev[0]["ms"] >= SLOW_S * 1e3 * 0.9,
+          str(ev))
+
+    # the same refresh on the old loop blocks, so the switch really is one
+    ctl = controller(room_map(block=False), True, clock)
+    ctl._handle(dict(goal))
+    ctl._replan((0.0, 0.0))
+    now[0] += CN.FIELD_REBUILD_S
+    ms = timed(ctl._replan, (0.0, 0.0))
+    check("--blocking-loop restores the old refresh, on the control thread",
+          ms >= SLOW_S * 1e3 * 0.9 and ctl._route_job is None,
+          f"replan took {ms:.0f} ms")
+
+    # -- 8. a goal for a different place never inherits a stale build -----
+    ctl = controller(room_map(block=False), False, clock)
+    ctl._handle(dict(goal))
+    ctl._replan((0.0, 0.0))
+    now[0] += CN.FIELD_REBUILD_S
+    ctl._replan((0.0, 0.0))                     # refresh in flight
+    ctl._handle({"cmd": "goto", "x": -2.0, "y": -1.5})
+    seeded = ctl._route
+    wait_job(ctl)
+    n = len(calls)
+    ctl._replan((0.0, 0.0))
+    check("a build that lands after the goal moved is discarded, and the "
+          "new goal's field from goto is kept",
+          ctl._route is seeded and len(calls) == n and ctl.plan.ok
+          and wp.same_goal(ctl._route.key,
+                           wp.route_key(ctl.world, ctl.goal,
+                                        ctl.cfg.geofence, True)),
+          f"goal {ctl.goal}, route goal {ctl._route.key[:2]}, "
+          f"builds on that replan {len(calls) - n}")
+
+    # -- 9. an unroutable goal is retried on the worker -------------------
+    ctl = controller(room_map(block=True), False, clock)
+    ctl.goal = (2.0, 0.0)
+    ctl.arbiter.set_mode(CN.MODE_AUTO)
+    ctl._replan((0.0, 0.0))
+    check("a goal inside an obstacle is refused with a reason",
+          not ctl.plan.ok and "obstacle" in ctl.plan.reason
+          and ctl._route_fail is not None, repr(ctl.plan.reason))
+    ctl.world = room_map(block=False)           # the obstacle is gone
+    calls.clear()
+    ms = timed(ctl._replan, (0.0, 0.0))
+    check("when it becomes routable the build does not land on the "
+          "control thread",
+          ms < 50.0 and not ctl.plan.ok and ctl._route_job is not None,
+          f"replan took {ms:.1f} ms")
+    wait_job(ctl)
+    ctl._replan((0.0, 0.0))
+    check("and the tank gets its route from the worker's answer",
+          ctl.plan.ok and ctl._route_fail is None and len(calls) == 1,
+          f"plan ok {ctl.plan.ok}, builds {len(calls)}")
+
+
 def main() -> int:
     print(__doc__.strip().splitlines()[0])
     print()
@@ -166,6 +373,9 @@ def main() -> int:
           CN.FIELD_REBUILD_S == S.REPLAN_PERIOD_S,
           f"node {CN.FIELD_REBUILD_S} s vs sim REPLAN_PERIOD_S "
           f"{S.REPLAN_PERIOD_S} s")
+
+    # -- 6-9. the refresh is on a worker, through the real controller -----
+    test_background_refresh()
 
     print("\n" + ("ALL TESTS PASSED" if all(results)
                   else f"{results.count(False)} of {len(results)} TESTS FAILED"))

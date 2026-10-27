@@ -29,6 +29,9 @@
 # the doors page is there to open while the LiDAR is still spinning up.
 # --no-twin leaves them out. One that is already running is reused, not
 # replaced, and is left running on exit; one started here stops with Ctrl-C.
+# The ROOM twin follows the AMR live and a tap on its floor can send the AMR
+# there (CLAUDE.md 36, 37); --twin-view-only starts it watch-only. --token is
+# handed to the twin server too, or it could neither follow nor drive.
 #
 # START ORDER IS NOT COSMETIC. Started into silence FAST-LIO stalls at
 # "Node init finished" forever, never reaches "IMU Initial Done", and never
@@ -54,6 +57,14 @@ set -uo pipefail
 TANK_HOME=/mnt/ssd/Megatron
 ROS_ENV=/mnt/ssd/tank_ros_ws/tank_env.sh
 VENV_PY=/mnt/ssd/tank_venv/bin/python
+# 2026-10-15: model_4000 AGAIN, ON INSTRUCTION. The Intel D455 was removed
+# from the AMR, and model_3400 below trained with a live camera channel and
+# two gimbal outputs, so without the camera it drives on inputs that never
+# fire. model_4000 is 258 inputs, 2 actions, no camera, no gimbal: the AMR
+# as it now is. tank_api.DEPLOYED_CKPT carries the measurements behind the
+# choice over model_3000. Everything from here to CKPT is the record of the
+# model_3400 period, 2026-09-09 to 2026-10-15.
+#
 # 263-dim v3 policy, and it AIMS THE CAMERA. model_3400 (2026-09-09) is the
 # first policy on the gimbal contract, which is why it supersedes
 # model_4000 - a different observation and action width, not just newer
@@ -95,13 +106,13 @@ VENV_PY=/mnt/ssd/tank_venv/bin/python
 # what gives it something to aim. Without it the tank drives correctly and
 # its two aim outputs go nowhere, which the banner says.
 #
-# Superseded: checkpoints/2026-08-30_15-40-11/model_4000.pt.
+# Superseded model_4000 from 2026-09-09; superseded BY it again 2026-10-15.
 #
 # KEEP THIS IN STEP WITH tank_api.DEPLOYED_CKPT. It is passed explicitly so
 # an operator reading this file can see which policy is about to drive, but
 # that makes it a SECOND copy of the path, which is how CLAUDE.md 18.1
 # happened. verify_fixlists 21.1 fails if the two ever disagree.
-CKPT=checkpoints/2026-09-09_04-44-42/model_3400.pt
+CKPT=checkpoints/2026-08-30_15-40-11/model_4000.pt
 LIDAR_IF=enP8p1s0
 I2C_BUS=7
 FASTLIO_CFG=unilidar_l2.yaml
@@ -123,6 +134,8 @@ RESTART=0
 USE_RVIZ=0
 SKIP_CHECKS=0
 START_TWIN=1
+TWIN_VIEW_ONLY=0
+CONSOLE_TOKEN=""
 PASSTHRU=()
 
 # ---------------------------------------------------------------- args
@@ -133,6 +146,8 @@ while [ $# -gt 0 ]; do
         --rviz)        USE_RVIZ=1; shift ;;
         --skip-checks) SKIP_CHECKS=1; shift ;;
         --no-twin)     START_TWIN=0; shift ;;
+        --twin-view-only) TWIN_VIEW_ONLY=1; shift ;;
+        --token)       CONSOLE_TOKEN="$2"; PASSTHRU+=(--token "$2"); shift 2 ;;
         --checkpoint)  CKPT="$2"; shift 2 ;;
         --port)        PORT="$2"; PASSTHRU+=(--port "$2"); shift 2 ;;
         -h|--help)
@@ -144,6 +159,9 @@ while [ $# -gt 0 ]; do
             echo "--no-twin   do not start twin_server.py (the doors page and the"
             echo "            twins on :$TWIN_PORT). By default it starts first, or an"
             echo "            already running one is reused."
+            echo "--twin-view-only   the room twin only WATCHES the AMR; a tap on its"
+            echo "            floor sends nothing. By default it can send the AMR to"
+            echo "            a spot and stop it, like the AMR map."
             echo
             echo "Anything not listed above is forwarded to control_node_v3.py,"
             echo "for example --speed 0.5, --token secret, --map lab, --scan,\n--vel-source model."
@@ -441,8 +459,10 @@ if [ "$START_TWIN" -eq 1 ]; then
         ylw "  $TWIN_NOTE"
     else
         TWIN_LOG="$LOG_DIR/twin_$STAMP.log"
-        setsid "$VENV_PY" twin_server.py --port "$TWIN_PORT" \
-            --console "http://127.0.0.1:$PORT" >"$TWIN_LOG" 2>&1 &
+        TWIN_ARGS=(--port "$TWIN_PORT" --console "http://127.0.0.1:$PORT")
+        [ -n "$CONSOLE_TOKEN" ] && TWIN_ARGS+=(--console-token "$CONSOLE_TOKEN")
+        [ "$TWIN_VIEW_ONLY" -eq 1 ] && TWIN_ARGS+=(--view-only)
+        setsid "$VENV_PY" twin_server.py "${TWIN_ARGS[@]}" >"$TWIN_LOG" 2>&1 &
         TWIN_PID=$!
         start=$SECONDS
         until twin_up || ! kill -0 "$TWIN_PID" 2>/dev/null \

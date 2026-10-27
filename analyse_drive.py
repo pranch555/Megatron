@@ -606,7 +606,19 @@ def sec_loop(d):
                   f"max {dt.max()*1000:5.1f}   "
                   f"over 40 ms: {np.mean(dt > 0.040)*100:.1f}%")
         return
-    keys = [k for k in have[0] if k != "loop"]
+    # The UNION of every step's stages, in order of first appearance. It was
+    # `have[0]`'s keys, and the node fills `log` and `pub` only AFTER it has
+    # written the step (control_node_v3.run), so the first record never has
+    # them and this section silently dropped the publish stage from every
+    # log: drive_v3_2026-10-07_16-30-36 read "0.1% of steps over 40 ms"
+    # while `pub` alone was over 40 ms on 7.8% of MANUAL and 9.3% of IDLE
+    # steps (CLAUDE.md 39.2). For the same reason `log` and `pub` in a
+    # record are the PREVIOUS iteration's, one step behind the rest.
+    keys = []
+    for h in have:
+        for k in h:
+            if k != "loop" and k not in keys:
+                keys.append(k)
     total = np.array([sum(h.get(k, 0.0) for k in keys) for h in have])
     # _stage_ms() has ALREADY converted every value to milliseconds,
     # INCLUDING "loop". Multiplying again here reported a 20 ms loop as

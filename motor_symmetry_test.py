@@ -35,8 +35,8 @@ import sys
 import time
 
 from motor_bridge import (DEFAULT_ADDRESS, DEFAULT_BUS, HiwonderEMM,
-from motor_bridge import battery_state
                           MotorBridge, load_config, open_smbus)
+from motor_bridge import battery_state
 
 SETTLE_S = 0.6          # let the board's speed loop reach the setpoint
 SAMPLES = 8             # encoder reads averaged per command

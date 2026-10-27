@@ -8,7 +8,7 @@
  *   <twin prefix>layout  once per twin: what the twin door draws
  *   <twin prefix>state   every few seconds: what is on its floor now */
 import {
-  apiPrefix, consoleStatus, fanRays, fitIso, greeting, kindOf, paintOrder, project, sceneOf, twinLine,
+  amrFootprint, apiPrefix, consoleStatus, fanRays, fitIso, greeting, kindOf, paintOrder, project, roomLive, sceneOf, twinLine,
 } from './home_logic.js';
 
 const M = window.Megatron;
@@ -77,8 +77,8 @@ const TONES = {
     post: '#3a424c', beam: '#59636e', shelf: '#d3d8de', box: '#d2ad78', 'box-ver': '#d2ad78', lid: '#22b35e', pallet: '#c7a472',
     steel: '#9aa5b1', plate: '#aab3bd', stand: '#f2b630', timber: '#b7895a', screen: '#f07a2a', fixture: '#8d97a2', stem: '#56606b',
     'weld-pass': '#22b35e', 'weld-fail': '#d9493f', 'weld-pending': '#8a94a0',
-    wood: '#c9a37a', 'desk-white': '#f2f2ef', 'desk-black': '#2a2f36', leg: '#3a424c', alu: '#c3c9d0', robot: '#86b8e6',
-    chair: '#2a2f36', cabinet: '#2a2f36', 'screen-dark': '#15181c',
+    wood: '#c9a37a', 'desk-white': '#f2f2ef', 'desk-black': '#2a2f36', 'desk-grey': '#b4bab4', leg: '#3a424c', alu: '#c3c9d0', robot: '#c9ced4',
+    chair: '#2a2f36', cabinet: '#2a2f36', 'screen-dark': '#15181c', belt: '#1c1f23',
     amr: '#fdfdfe', amrLine: '#272d35', mast: '#272d35', ring: '34, 179, 94', tape: '#f2c230', tapeInk: '#3a434e',
   },
   night: {
@@ -87,8 +87,8 @@ const TONES = {
     post: '#6f8aa3', beam: '#55708a', shelf: '#223242', box: '#4b5d70', 'box-ver': '#3fd0c9', lid: null, pallet: '#5d5040',
     steel: '#6f8aa3', plate: '#5a7189', stand: '#b8902e', timber: '#7a6247', screen: '#9a4a22', fixture: '#4a6178', stem: '#9fb3c6',
     'weld-pass': '#3fd0c9', 'weld-fail': '#ff5a4f', 'weld-pending': '#7c93a8',
-    wood: '#6b5a48', 'desk-white': '#6a7a8c', 'desk-black': '#0f151c', leg: '#16222e', alu: '#4a6178', robot: '#4f7fb8',
-    chair: '#16222e', cabinet: '#16222e', 'screen-dark': '#0b131b',
+    wood: '#6b5a48', 'desk-white': '#6a7a8c', 'desk-black': '#0f151c', 'desk-grey': '#4a5866', leg: '#16222e', alu: '#4a6178', robot: '#9aa8b6',
+    chair: '#16222e', cabinet: '#16222e', 'screen-dark': '#0b131b', belt: '#0b1016',
     amr: '#ffb547', amrLine: '#0b131b', mast: '#ffb547', ring: '255, 181, 71', tape: '#b8902e', tapeInk: '#aebdcc',
   },
 };
@@ -128,6 +128,14 @@ function repaintAll() { twinCache = null; for (const k in views) views[k].dirty 
 
 /* ================================================================ door 01: the AMR */
 let links = null, fan = null, consoleUp = false;
+// The room's real AMR (roomLive): the latest pose, and the one drawn, which
+// eases toward it so a 1 Hz poll reads as motion, as the fan does.
+let live = null, liveDisp = null;
+function setLive(lv) {
+  if (!!lv !== !!live) { twinCache = null; liveDisp = null; }  // the parked AMR comes and goes from the cache
+  live = lv;
+  vTwin.dirty = true;
+}
 let disp = null, target = null;                      // displayed and latest ray ranges
 
 function paintConsole() {
@@ -146,6 +154,8 @@ async function pollLinks() {
     if (!r.ok) throw new Error(r.status);
     links = await r.json();
     if (links.fan) fan = links.fan;
+    setLive(roomLive(links, twinId));
+    paintTwinPlate();
     M.setPorts({ console: links.console_port, twin: links.twin_port });
     paintLinks();
     const rays = fanRays(links.console && links.console.radar, fan);
@@ -154,6 +164,7 @@ async function pollLinks() {
     else if (!disp || disp.length !== rays.length) disp = rays.map(x => ({ ...x }));
   } catch (e) {
     links = null; target = null; disp = null;
+    setLive(null);
   }
   paintConsole();
   vMap.dirty = true;
@@ -271,7 +282,7 @@ function paintTwinPlate() {
   $('twin-title').textContent = row.label;
   $('door-twin').setAttribute('aria-label', `Open the ${row.lower}`);
   const lay = layouts.get(twinId);
-  $('twin-sub').textContent = twinError || (lay ? twinLine(kindOf(lay), tstate) : 'Loading');
+  $('twin-sub').textContent = twinError || (lay ? twinLine(kindOf(lay), tstate, live) : 'Loading');
   $('twin-note').textContent = row.label;
 }
 
@@ -314,6 +325,7 @@ async function swapTwin(id) {
   d.classList.add('swapping');
   const shut = new Promise(r => setTimeout(r, RM ? 0 : 300));
   twinId = id; tstate = null; scene = null; stateKey = ''; twinError = '';
+  setLive(roomLive(links, id));
   paintLinks(); paintTwinPlate();
   await Promise.all([shut, pollState()]);
   if (twinId === id) d.classList.remove('swapping');
@@ -400,8 +412,9 @@ function renderTwin(v) {
     else if (d.wall === 'north') quad(ctx, [P(d.from, 0, 0.02), P(d.to, 0, 0.02), P(d.to, dh, 0.02), P(d.from, dh, 0.02)], T.door, T.line, lw);
   }
   // everything on the floor, far to near, with the AMR parked at its dock
+  // unless the real one is being drawn where it is (drawTwin)
   const prims = S.prims.slice();
-  if (S.dock) {
+  if (S.dock && !live) {
     const along = Math.round(((S.dock.heading_deg || 0) % 180 + 180) % 180) === 90 ? 'z' : 'x';
     const hl = (along === 'x' ? S.amr.l : S.amr.w) / 2, hz = (along === 'x' ? S.amr.w : S.amr.l) / 2, x = S.dock.x, z = S.dock.z;
     prims.push({ x0: x - hl, x1: x + hl, y0: 0.04 * S.amr.h, y1: S.amr.h, z0: z - hz, z1: z + hz, tone: 'amr' });
@@ -423,19 +436,47 @@ function renderTwin(v) {
   return { c, fit };
 }
 
-function drawTwin(now) {
+function drawTwin(now, dt) {
   const v = vTwin, { ctx } = v;
   if (!v.w || !v.h) return;
   const online = !!(tstate && tstate.amr && tstate.amr.online);
-  if (!v.dirty && !(online && !RM)) return;
+  let moving = false;
+  if (live) {
+    if (!liveDisp) liveDisp = { ...live };
+    const k = RM ? 1 : 1 - Math.exp(-dt * 4);
+    const dx = live.x - liveDisp.x, dz = live.z - liveDisp.z;
+    let dy = live.yaw - liveDisp.yaw;
+    dy = Math.atan2(Math.sin(dy), Math.cos(dy));
+    if (Math.hypot(dx, dz) > 0.002 || Math.abs(dy) > 0.002) {
+      liveDisp.x += dx * k; liveDisp.z += dz * k; liveDisp.yaw += dy * k; moving = true;
+    }
+  }
+  const breathing = !RM && (live ? live.fresh : online);
+  if (!v.dirty && !moving && !breathing) return;
   v.dirty = false;
   if (!twinCache || twinCache.c.width !== v.cv.width || twinCache.c.height !== v.cv.height) twinCache = renderTwin(v);
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.drawImage(twinCache.c, 0, 0);
-  // An AMR that is sending heartbeats gets a ring that breathes, as on the twin pages.
-  if (online && scene && scene.dock && twinCache.fit) {
+  // The room's real AMR, where it is: its footprint on the floor, its top, and
+  // a nose. Drawn over the cached scene, so it can move without a re-render.
+  if (live && liveDisp && scene && twinCache.fit) {
     ctx.setTransform(v.dpr, 0, 0, v.dpr, 0, 0);
-    const T = tones(), [rx, ry] = project(twinCache.fit, scene.dock.x, 0, scene.dock.z);
+    const T = tones(), fit = twinCache.fit, a = scene.amr;
+    const top = amrFootprint(liveDisp.x, liveDisp.z, liveDisp.yaw, a.l, a.w).map(([x, z]) => project(fit, x, a.h, z));
+    ctx.globalAlpha = live.fresh ? 1 : 0.45;
+    ctx.beginPath(); top.forEach((p, i) => (i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]))); ctx.closePath();
+    ctx.fillStyle = T.amr; ctx.fill(); ctx.strokeStyle = T.amrLine; ctx.lineWidth = 1; ctx.stroke();
+    const nose = project(fit, liveDisp.x + Math.cos(liveDisp.yaw) * a.l * 0.42, a.h, liveDisp.z - Math.sin(liveDisp.yaw) * a.l * 0.42);
+    ctx.beginPath(); ctx.arc(nose[0], nose[1], Math.max(1.5, 0.12 * a.l * fit.sc), 0, 2 * Math.PI);
+    ctx.fillStyle = `rgb(${T.ring})`; ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+  // An AMR that is sending heartbeats, or a live one, gets a ring that
+  // breathes, as on the twin pages.
+  const at = live && liveDisp ? liveDisp : (scene && scene.dock);
+  if (breathing && at && twinCache.fit) {
+    ctx.setTransform(v.dpr, 0, 0, v.dpr, 0, 0);
+    const T = tones(), [rx, ry] = project(twinCache.fit, at.x, 0, at.z);
     const r = scene.amr.l * (1 + 0.12 * Math.sin(now / 220)) * twinCache.fit.sc;
     ctx.beginPath(); ctx.ellipse(rx, ry, r * Math.SQRT2 * 0.866, r * Math.SQRT2 * 0.5, 0, 0, 2 * Math.PI);
     ctx.strokeStyle = `rgba(${T.ring}, .7)`; ctx.lineWidth = 2; ctx.stroke();
@@ -449,7 +490,7 @@ function frame(now) {
   const dt = Math.min(0.1, (now - last) / 1000); last = now;
   if (document.hidden) return;
   drawMap(now, dt);
-  drawTwin(now);
+  drawTwin(now, dt);
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { vMap.dirty = true; vTwin.dirty = true; } });
 if (document.fonts && document.fonts.ready) document.fonts.ready.then(repaintAll);

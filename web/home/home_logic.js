@@ -49,8 +49,35 @@ export function consoleStatus(c) {
 
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
-/* The twin door's plate line, from that twin's /state `stats` and `amr`. */
-export function twinLine(kind, state) {
+/* The room's REAL AMR, for door 02, from /api/links `room_pose`
+ * (twin_server.room_pose, already in room coordinates). Only the room: it is a
+ * drawn copy of the real lab, while the warehouse and the weld bay are
+ * fictional sites whose AMR is a stand-in. Null when there is no pose to draw;
+ * otherwise `fresh` says whether it is current, by the twin page's own rule
+ * (twin_kit LIVE_STALE_S), so the two pages never disagree about it. */
+export const LIVE_STALE_S = 3;
+export function roomLive(links, twin) {
+  const p = links && links.room_pose;
+  if (twin !== 'room' || !p) return null;
+  const x = Number(p.x), z = Number(p.z), yaw = Number(p.yaw), age = Number(p.age_s);
+  if (![x, z, yaw].every(Number.isFinite)) return null;
+  return { x, z, yaw, fresh: !!p.ok && Number.isFinite(age) && age < LIVE_STALE_S };
+}
+
+/* The four floor corners of an AMR `l` long and `w` wide, centred on (x, z)
+ * and facing `yaw` in the twin's convention (0 east, +pi/2 north, so forward
+ * is (cos yaw, -sin yaw) in x and z), front pair first. */
+export function amrFootprint(x, z, yaw, l, w) {
+  const fx = Math.cos(yaw), fz = -Math.sin(yaw), sx = -fz, sz = fx;
+  const hl = l / 2, hw = w / 2;
+  return [[x + fx * hl + sx * hw, z + fz * hl + sz * hw], [x + fx * hl - sx * hw, z + fz * hl - sz * hw],
+          [x - fx * hl - sx * hw, z - fz * hl - sz * hw], [x - fx * hl + sx * hw, z - fz * hl + sz * hw]];
+}
+
+/* The twin door's plate line, from that twin's /state `stats` and `amr`, and
+ * for the room the live AMR (`roomLive`), which says more than the scanner's
+ * heartbeat does. */
+export function twinLine(kind, state, live = null) {
   if (!state || !state.stats) return 'Loading';
   const s = state.stats;
   let text;
@@ -61,7 +88,8 @@ export function twinLine(kind, state) {
     text = `${s.inspected | 0} of ${plural(s.welds | 0, 'weld', 'welds')} inspected`;
     text += ` · ${plural(s.failed | 0, 'defect', 'defects')}`;
   }
-  if (state.amr && state.amr.online) text += ' · AMR scanning';
+  if (live) text += live.fresh ? ' · AMR live' : ' · AMR position lost';
+  else if (state.amr && state.amr.online) text += ' · AMR scanning';
   return text;
 }
 
@@ -235,7 +263,7 @@ function fixtures(lay, skip, prims) {
   }
 }
 
-const DESK_TONE = { wood: 'wood', white: 'desk-white', black: 'desk-black' };
+const DESK_TONE = { wood: 'wood', white: 'desk-white', black: 'desk-black', grey: 'desk-grey' };
 
 function roomPrims(lay, state, prims) {
   const skip = [];
@@ -244,15 +272,16 @@ function roomPrims(lay, state, prims) {
     if (!Array.isArray(b) || b.length < 4) continue;
     skip.push(b);
     // `top` is a desk's height, but a cabinet's is the list of what stands on it.
-    const [x0, z0, x1, z1] = b, top = typeof f.top === 'number' ? f.top : (f.type === 'cabinet' ? 1.05 : 0.74);
-    if (f.type === 'desk' || f.type === 'robot') {
-      const tone = f.type === 'robot' ? 'alu' : (DESK_TONE[f.style] || 'wood');
+    const [x0, z0, x1, z1] = b;
+    const top = typeof f.top === 'number' ? f.top : f.type === 'cabinet' ? (f.height || 1.05) : 0.74;
+    if (f.type === 'desk' || f.type === 'table' || f.type === 'robot') {
+      const tone = DESK_TONE[f.style] || (f.type === 'desk' ? 'wood' : 'desk-white');
       prims.push(box(x0, x1, top - 0.04, top, z0, z1, tone));
       for (const [lx, lz] of [[x0 + 0.04, z0 + 0.04], [x1 - 0.04, z0 + 0.04], [x0 + 0.04, z1 - 0.04], [x1 - 0.04, z1 - 0.04]]) {
         prims.push(box(lx - 0.025, lx + 0.025, 0, top - 0.04, lz - 0.025, lz + 0.025, 'leg'));
       }
       if (f.type === 'robot') {
-        const cx = (x0 + x1) / 2, cz = (z0 + z1) / 2;
+        const [cx, cz] = Array.isArray(f.arm) ? f.arm : [(x0 + x1) / 2, (z0 + z1) / 2];
         prims.push(box(cx - 0.07, cx + 0.07, top, top + 0.55, cz - 0.07, cz + 0.07, 'robot'));
       }
       for (const m of f.monitors || []) {
@@ -264,6 +293,13 @@ function roomPrims(lay, state, prims) {
       }
     } else if (f.type === 'chair') {
       prims.push(box(x0, x1, 0, 0.48, z0, z1, 'chair'));
+    } else if (f.type === 'conveyor') {
+      // a black belt on a steel frame, open underneath
+      prims.push(box(x0, x1, top - 0.09, top - 0.01, z0, z1, 'steel'));
+      prims.push(box(x0 + 0.02, x1 - 0.02, top - 0.01, top, z0 + 0.03, z1 - 0.03, 'belt'));
+      for (const lx of [x0 + 0.1, (x0 + x1) / 2, x1 - 0.1]) {
+        for (const lz of [z0 + 0.04, z1 - 0.04]) prims.push(box(lx - 0.02, lx + 0.02, 0, top - 0.09, lz - 0.02, lz + 0.02, 'steel'));
+      }
     } else {
       prims.push(box(x0, x1, 0, top, z0, z1, 'cabinet'));
     }

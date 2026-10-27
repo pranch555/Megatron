@@ -172,6 +172,10 @@ def main() -> int:                                            # noqa: C901
     procs = []
 
     def serve(*args, **kw):
+        # No console unless a test names one: the default is the machine's own
+        # :8080, and a live AMR there puts its real pose on the room's stream
+        # (CLAUDE.md 36), which is not what these checks are about.
+        kw.setdefault("console", "")
         s = TS.TwinServer(*args, **kw).start()
         servers.append(s)
         return s
@@ -324,9 +328,9 @@ def main() -> int:                                            # noqa: C901
         e_fovl = bad(lambda r: fur(r, "chair-A1").update(box=[0.60, 0.87, 1.16, 1.43]))
         e_fdup = bad(lambda r: r["furniture"].append(dict(r["furniture"][0])))
         e_zoff = bad(lambda r: zn(r, "2").update(x1=5.40))
-        # zone 2 stretched north onto the robot table (the white work table this
-        # once used was removed from the room)
-        e_zfur = bad(lambda r: zn(r, "2").update(z0=0.80))
+        # zone 2 stretched north onto the robot table (and the conveyor in
+        # front of it; the robot table is listed first, so it is the one named)
+        e_zfur = bad(lambda r: zn(r, "2").update(z0=0.50))
         e_zz = bad(lambda r: zn(r, "4").update(x1=3.40))
         check("a furniture box off the floor, two overlapping, a duplicate id, a zone off the "
               "floor, over furniture, or over another zone are each REFUSED for its own reason",
@@ -336,7 +340,9 @@ def main() -> int:                                            # noqa: C901
               and e_zfur and "zone 2" in e_zfur and "robot-cell" in e_zfur
               and e_zz and "zones 3" in e_zz and "overlap" in e_zz,
               f"{e_foff} | {e_fovl} | {e_fdup} | {e_zoff} | {e_zfur} | {e_zz}")
-        e_out = bad(lambda r: wd(r, "Z1-1").update(at=[1.60, 2.25]))
+        # zone 1 starts at x 1.30 and a butt coupon is 0.30 m long, so a
+        # coupon centred at 1.40 pokes 0.05 m out of its west edge
+        e_out = bad(lambda r: wd(r, "Z1-1").update(at=[1.40, 2.25]))
         e_unk = bad(lambda r: wd(r, "Z2-1").update(zone="9"))
         e_dup = bad(lambda r: r["welds"].append(dict(r["welds"][0])))
         e_type = bad(lambda r: wd(r, "Z3-1").update(type="spot"))
@@ -349,19 +355,22 @@ def main() -> int:                                            # noqa: C901
               f"{e_out} | {e_unk} | {e_dup} | {e_type} | {e_side}")
         robot = fur(raw, "robot-cell")["box"]
         e_sfur = bad(lambda r: wd(r, "Z2-1").update(scan=[3.30, (robot[1] + robot[3]) / 2]))
-        e_snear = bad(lambda r: wd(r, "Z2-1").update(scan=[3.50, robot[3] + SCAN_CLEAR - 0.05]))
+        # zone 2's scan aisle runs between the conveyor and the zone, so the
+        # conveyor is the furniture a scan point there comes close to
+        belt = fur(raw, "conveyor")["box"]
+        e_snear = bad(lambda r: wd(r, "Z2-1").update(scan=[3.50, belt[3] + SCAN_CLEAR - 0.05]))
         e_szone = bad(lambda r: wd(r, "Z1-1").update(scan=[1.73, zrect["1"][3] + 0.15]))
         e_wall = bad(lambda r: wd(r, "Z2-3").update(scan=[4.20, 0.10]))
-        desk = fur(raw, "desk-A2")["box"]
+        desk = fur(raw, "table-W")["box"]
         e_dock = bad(lambda r: r["dock"].update(x=(desk[0] + desk[2]) / 2, z=(desk[1] + desk[3]) / 2))
         e_door = bad(lambda r: r["doors"][0].update(wall="up"))
         e_item = bad(lambda r: r["wall_items"][0].update(to=fd + 0.8))
         check("also REFUSED: a scan point inside furniture, just under the clearance from it, "
-              "inside a ZONE's clearance, by a wall; a dock inside a desk; a door on an unknown "
+              "inside a ZONE's clearance, by a wall; a dock inside a table; a door on an unknown "
               "wall; a wall item past its wall's end",
-              e_sfur and "robot-cell" in e_sfur and e_snear and "robot-cell" in e_snear
+              e_sfur and "robot-cell" in e_sfur and e_snear and "conveyor" in e_snear
               and e_szone and "zone 1" in e_szone and e_wall and "wall" in e_wall
-              and e_dock and "dock" in e_dock and "desk-A2" in e_dock
+              and e_dock and "dock" in e_dock and "table-W" in e_dock
               and e_door and "unknown wall" in e_door
               and e_item and "not inside that wall" in e_item,
               f"{e_sfur} | {e_snear} | {e_szone} | {e_wall} | {e_dock} | {e_door} | {e_item}")

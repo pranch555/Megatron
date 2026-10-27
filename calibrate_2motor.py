@@ -21,7 +21,6 @@ import sys
 import time
 
 from motor_bridge import (
-from motor_bridge import battery_state
     DEFAULT_ADDRESS,
     DEFAULT_BUS,
     MOTOR_TYPE_JGB37_520,
@@ -29,6 +28,7 @@ from motor_bridge import battery_state
     open_smbus,
     save_config,
 )
+from motor_bridge import battery_state
 from motor_id import wait_quiet
 
 # Pass --counts-per-rev N to skip the hand measurement in step 3.
