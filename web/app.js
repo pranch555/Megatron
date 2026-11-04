@@ -309,7 +309,10 @@ function onHello(msg) {
 
   const bits = [];
   if (S.caps.simulated) bits.push('SIMULATED AMR - nothing here moves real hardware.');
-  if (S.caps.policy === 'stub') {
+  if (S.caps.lidar === false) {
+    bits.push('No LiDAR running: you can drive by hand, but nothing stops the AMR ' +
+              'for obstacles, so keep it in sight. Goals need the LiDAR.');
+  } else if (S.caps.policy === 'stub') {
     bits.push('Running the STAND-IN pilot, not the trained policy: ' +
               'no compatible checkpoint was loadable.');
   } else if (S.caps.policy === 'none') {

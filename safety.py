@@ -94,6 +94,12 @@ class SafetyConfig:
     # catch a SILENT one, and those two jobs want different numbers.
     odom_max_age: float = 0.45       # s; measured median gap 80 ms, max 410
     scan_max_age: float = 0.50       # s, extractor runs at ~10 Hz
+    # False ONLY when no LiDAR is running at all (--no-lidar, wheel_odom.py).
+    # With a LiDAR, scans going quiet means the AMR is blind and must stop.
+    # Without one there were never going to be any, and this check would hold
+    # the wheels at zero forever. The forward-arc stop below goes quiet too,
+    # because its rays read clear: in that mode a person is the obstacle stop.
+    require_scan: bool = True
     require_goal: bool = True
     # Localisation plausibility. FAST-LIO can diverge outright - after fast
     # pivots the estimator blew up and kept publishing FRESH messages while
@@ -264,7 +270,8 @@ class SafetyLayer:
             st.state = STATE_WATCHDOG_ODOM
             st.reasons.append(f"odom age {age:.3f}s > {cfg.odom_max_age}s")
             return self._finish(st, 0.0, 0.0)
-        if self._last_scan is None or (now - self._last_scan) > cfg.scan_max_age:
+        if cfg.require_scan and (self._last_scan is None
+                                 or (now - self._last_scan) > cfg.scan_max_age):
             age = float("inf") if self._last_scan is None else now - self._last_scan
             st.state = STATE_WATCHDOG_SCAN
             st.reasons.append(f"scan age {age:.3f}s > {cfg.scan_max_age}s")

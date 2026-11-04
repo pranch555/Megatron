@@ -1556,6 +1556,28 @@ is in git history and in the DGX backup.
 
 ---
 
+## 25. The Mid-360 in the simulator (11-03)
+
+- **Sim view from real beam directions, not a flat 3 m.** Why: first sight dead ahead p50 0.80 m on the
+  robot against 2.92 m in the sim; rays ahead valid 74% against 99.9%. Rejected: floor returns as free
+  space, the 10-27 plan, which moved validity 74.4% -> 73.6% in a real replay. Status: in the sim, a model
+  no real pole or box has refereed. (MID360_PLAN 8.1)
+- **All LiDAR points and a 5 cm band floor.** Why: Pranav's choice. All points costs FAST-LIO 20 -> 27% of a
+  core and the map 13.3 -> 17.4 ms a scan; first sight ahead reaches 1.65 m against 1.25. Floor returns are gone
+  by 3 cm. Rejected: 4 cm, because only one floor was measured. Status: in force. (MID360_PLAN 8.4)
+- **Self mask by bearing from the LiDAR, not a body box.** Why: a box changed nothing, the wedge took scans
+  inside the stop 5.8% -> 2.8% with no loss of forward reach. Status: sim blind there; NOT in the robot's
+  filter yet. (MID360_PLAN 8.10)
+- **Two sensor offsets.** Why: /Odometry is the IMU, 2.2 cm ahead and 2.3 cm right of the LiDAR, which the pivot
+  fit and the 0.301 m height both show. Status: ray origin applied, pose offset waits for the Mid-360 chain.
+- **POSE_LEAD_S 0.** Why: pose 31 ms late on arrival with no trailing, so 0.24 would read it 109-209 ms ahead.
+  Status: in force, not driven. (MID360_PLAN 8.2)
+- **Wheel dead time 40-120 ms in the sim, FALL_TAU_S 0.18.** Why: measured 70-110 ms, and no tau could absorb
+  the gyro's 140-160 ms. The coast stays 9.4 cm. Status: applied; where it comes from is OPEN. (MID360_PLAN 8.12)
+- **THIN_HIT_PROB 0.70, not the modelled 0.96.** Why: no real pole was tested. Status: a chosen margin.
+- **Wood-only ranges.** Why: Pranav will drive on wood only. Status: in force. (MID360_PLAN 8.9)
+- **Low channel and camera frozen, not re-derived.** Why: neither runs. Status: frozen with notes.
+
 ## Appendix A. Calls that turned out wrong
 
 Kept in one place because the pattern matters more than any single entry:
@@ -1595,3 +1617,6 @@ measurement rather than by re-reading the reasoning.
 | The route rebuild is slow because the control thread is starved | 196 ms on its own; the wavefront grows with the map | 24 |
 | 10-07 drove with 0.1% of steps over 40 ms | 10.9%; the analyser never counted the publish stage | 24 |
 | FAST-LIO lags ~126 ms (23.4) | ~28 ms of processing, measured per message; 126 was a fit against a 150 ms encoder window | 24 |
+| The pivot fit gives the LiDAR's position | it gives the IMU's, 2.2 cm ahead and 2.3 cm right of it | 25 |
+| The view ahead ends at 2.2 m | that is the floor; the sensing limit is 1.60-1.66 m | 25 |
+| Stopping the motor server protects the battery | the Jetson and LiDAR run off the same pack | 25 |

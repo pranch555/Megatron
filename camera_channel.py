@@ -192,7 +192,9 @@ CAM_RAY_MAX_M = float(RAY_MAX)
 # sim randomises its `band_lo` over (0.05, 0.25), which CONTAINS it, so the
 # sim's domain randomisation covers the robot rather than excluding it
 # (CLAUDE.md 16.3).
-LOW_Z_MAX_M = float(BAND_Z_MIN)
+# FROZEN AT 0.07 on 2026-11-03: the camera is off the AMR, and the LiDAR band floor moving to 0.05
+# is no reason to re-derive a channel that cannot run. If a camera returns, this must follow it.
+LOW_Z_MAX_M = 0.07
 
 # How often the CALLER must fold for the confirmation lag to match training.
 # Mirror of `sim/camera_sim.CAM_FOLD_HZ`; this module does not schedule

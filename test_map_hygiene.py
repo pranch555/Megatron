@@ -16,6 +16,7 @@ Run with any python3 that has numpy:
     /mnt/ssd/tank_venv/bin/python /mnt/ssd/Megatron/test_map_hygiene.py
 """
 
+import sensor_fan as FAN
 import math
 import sys
 
@@ -71,7 +72,9 @@ g = OccupancyGridV2()
 for k in range(4):
     g.update(wall_points(), (0.0, 0.0), 0.0)
 d0, valid0, _ = ray0(g)
-check("wall occupied within 4 scans", abs(d0 - 2.0) <= 0.1, f"ray0={d0:.2f}")
+# Rays are cast from the sensor, so the wall reads short by its offset.
+_expect = 2.0 - FAN.SENSOR_FORWARD_OFFSET_M
+check("wall occupied within 4 scans", abs(d0 - _expect) <= 0.06, f"ray0={d0:.2f}, expected {_expect:.2f}")
 check("wall ray is valid", valid0)
 
 print("== 2. THE ENTOMBMENT: stationary robot + scatter must stay free ==")
@@ -222,7 +225,9 @@ for k in range(3):
 low4 = float(g.extract_low_rays((0.0, 0.0), 0.0)[0])
 check("one burst scan does not paint a low obstacle", low1 == 1.5,
       f"low ray0={low1:.2f}")
-check("a persistent low obstacle confirms by scan 4", abs(low4 - 0.8) <= 0.1,
+# Rays start at the sensor, so 0.8 m from the turning point reads short by its offset.
+check("a persistent low obstacle confirms by scan 4",
+      abs(low4 - (0.8 - FAN.SENSOR_FORWARD_OFFSET_M)) <= 0.06,
       f"low ray0={low4:.2f}")
 
 print("== 8. a thin object grazed every 5th scan still confirms ==")

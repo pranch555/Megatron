@@ -31,6 +31,7 @@ import torch
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
 
+import sensor_fan as FAN                                    # noqa: E402
 from ray_extractor import OccupancyGrid                     # noqa: E402
 from sim.sim_grid import (                                  # noqa: E402
     OCCUPIED_AT, RAY_MAX, RESOLUTION, SELF_RADIUS,
@@ -147,13 +148,14 @@ def test_coverage_signature():
     v = valid[0].numpy()
 
     n_valid = int(v.sum())
-    check("standing still, 9 of 16 sectors are valid, matching the measured "
-          "9/16 exactly",
-          n_valid == 9, f"got {n_valid}")
+    _exp = [i for i in range(16)
+            if abs(((i * 22.5 + 180.0) % 360.0) - 180.0) > 0.5 * FAN.LIVE_FOV_DEG]
+    check("standing still, only the sectors behind the live FOV are blind",
+          n_valid == 16 - len(_exp), f"got {n_valid}, expected {16 - len(_exp)}")
 
     blind = sorted(int(i) for i in np.nonzero(~v)[0])
-    check("and the blind arc is sectors 5 to 11, the measured 157.5 deg rear",
-          blind == [5, 6, 7, 8, 9, 10, 11], f"got {blind}")
+    check("and the blind arc is the blocked rear, derived from the FOV",
+          blind == _exp, f"got {blind}, expected {_exp}")
 
     # Pivoting must fill the rear, which is what proves grid memory is doing
     # the work rather than the sensor.
@@ -339,7 +341,7 @@ def test_sensor_offset():
           far > RAY_MAX - 0.1 + SENSOR_FORWARD_OFFSET_M - 0.05,
           f"observed out to {far:.3f} m, sensor offset "
           f"{SENSOR_FORWARD_OFFSET_M} m")
-    check("the offset is the measured value", SENSOR_FORWARD_OFFSET_M == 0.0575)
+    check("the offset is the measured value", SENSOR_FORWARD_OFFSET_M == 0.101)
 
 
 # --------------------------------------------------------------------------
@@ -379,8 +381,10 @@ def test_batching():
     # at yaw 0 after filling at yaw pi would put the sensor 0.115 m from
     # where it looked - real parallax, but not what this check is about.)
     _, vv_own = g2.rays(torch.zeros(4), torch.zeros(4), yaws, 16)
-    check("every heading reproduces the same 9/16 robot-frame signature",
-          bool((vv_own.sum(dim=1) == 9).all()),
+    _nv = 16 - sum(abs(((i * 22.5 + 180.0) % 360.0) - 180.0) > 0.5 * FAN.LIVE_FOV_DEG
+                   for i in range(16))
+    check("every heading reproduces the same robot-frame signature",
+          bool((vv_own.sum(dim=1) == _nv).all()),
           f"counts {vv_own.sum(dim=1).tolist()}")
     _, vv = g2.rays(torch.zeros(4), torch.zeros(4), torch.zeros(4), 16)
     blind_sets = [tuple(i for i in range(16) if not bool(vv[e, i]))
@@ -388,8 +392,8 @@ def test_batching():
     check("and in the WORLD frame each heading observed a different arc",
           len(set(blind_sets)) == 4, f"{blind_sets}")
     counts = vv_own.sum(dim=1)
-    check("each heading sees a different 9 sectors",
-          bool((counts == 9).all()) and not bool(
+    check("each heading sees a different set of sectors",
+          bool((counts == _nv).all()) and not bool(
               torch.equal(vv[0], vv[2])),
           f"valid counts {counts.tolist()}")
 

@@ -5,6 +5,13 @@
 #   ./run_tank.sh              live map on the console, motors DISABLED
 #   ./run_tank.sh --drive      the same, with the motors armed
 #
+# 2026-11-02: THE LIDAR IS OPTIONAL, AND IT IS OFF BY DEFAULT. The Unitree L2 is
+# gone and the Mid-360 has no FAST-LIO chain yet (MID360_PLAN section 0), so the
+# default is --lidar none: no LiDAR needed at all, no driver, no FAST-LIO, the
+# console up in seconds, and the AMR driven BY HAND from it. The pose comes from
+# the wheels, nothing stops the AMR for obstacles, and goals are refused.
+# --lidar l2 starts the old L2 and FAST-LIO chain described below.
+#
 # 2026-08-23: obs 13/14 now come from the ENCODERS by default, differenced
 # over 150 ms. Until this change the policy's sense of its own rotation was a
 # model of its own COMMAND, which the drive logs measured reading 1.3-1.5
@@ -13,8 +20,8 @@
 # which one actually ran; it falls back to the model whenever the encoder
 # window is cold or the read fails. See CLAUDE.md 17.3.
 #
-# Starts the three things that must run, in the one order that works, and
-# waits for each to be genuinely ready before starting the next:
+# With --lidar l2 it starts the three things that must run, in the one order
+# that works, and waits for each to be genuinely ready before starting the next:
 #
 #   1. the Unitree L2 driver          publishes /unilidar/cloud + /unilidar/imu
 #   2. FAST-LIO2                      publishes /Odometry + /cloud_registered
@@ -131,6 +138,7 @@ FASTLIO_LOG="$LOG_DIR/fastlio_$STAMP.log"
 
 DRIVE=0
 RESTART=0
+LIDAR_MODE=none
 USE_RVIZ=0
 SKIP_CHECKS=0
 START_TWIN=1
@@ -143,6 +151,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --drive)       DRIVE=1; shift ;;
         --restart)     RESTART=1; shift ;;
+        --lidar)       LIDAR_MODE="${2:-}"; shift; [ $# -gt 0 ] && shift ;;
         --rviz)        USE_RVIZ=1; shift ;;
         --skip-checks) SKIP_CHECKS=1; shift ;;
         --no-twin)     START_TWIN=0; shift ;;
@@ -156,6 +165,9 @@ while [ $# -gt 0 ]; do
             # it mid-sentence once the twins paragraph was added.
             sed -n '3,/^[^#]/p' "$0" | grep '^#' | sed 's/^# \{0,1\}//'
             echo
+            echo "--lidar none   the default. No LiDAR needed: hand driving from the"
+            echo "            console, pose from the wheels, no obstacle stop, no goals."
+            echo "--lidar l2     start the Unitree L2 driver and FAST-LIO first."
             echo "--no-twin   do not start twin_server.py (the doors page and the"
             echo "            twins on :$TWIN_PORT). By default it starts first, or an"
             echo "            already running one is reused."
@@ -197,6 +209,11 @@ ylw()  { printf '\033[33m%s\033[0m\n' "$*"; }
 step() { printf '\n\033[1m==== %s\033[0m\n' "$*"; }
 
 die() { red "FAILED: $*"; exit 1; }
+
+case "$LIDAR_MODE" in
+    none|l2) ;;
+    *) red "FAILED: --lidar takes none or l2, got '$LIDAR_MODE'"; exit 2 ;;
+esac
 
 # ---------------------------------------------------------------- cleanup
 LIDAR_PID=""
@@ -356,14 +373,20 @@ cd "$TANK_HOME" || die "no $TANK_HOME"
 
 step "preflight"
 
-[ -f "$CKPT" ] || die "checkpoint not found: $TANK_HOME/$CKPT"
-grn "  checkpoint : $CKPT"
+if [ "$LIDAR_MODE" = l2 ]; then
+    [ -f "$CKPT" ] || die "checkpoint not found: $TANK_HOME/$CKPT"
+    grn "  checkpoint : $CKPT"
 
-for f in tank_hw_config.json tank_level_calib.json tank_lidar_offset.json tank_yaw_align.json; do
-    [ -f "$f" ] || ylw "  MISSING calibration file $f (the node may fall back to defaults)"
-done
+    for f in tank_hw_config.json tank_level_calib.json tank_lidar_offset.json tank_yaw_align.json; do
+        [ -f "$f" ] || ylw "  MISSING calibration file $f (the node may fall back to defaults)"
+    done
 
-check_fastlio_blind
+    check_fastlio_blind
+else
+    # Only the motor map matters here: no policy, no LiDAR calibration.
+    [ -f tank_hw_config.json ] || ylw "  MISSING tank_hw_config.json (the motor map)"
+    grn "  LiDAR      : not needed for this run (--lidar none)"
+fi
 
 if [ "$RESTART" -eq 1 ]; then
     echo "  --restart: killing any stale nodes"
@@ -373,7 +396,9 @@ if [ "$RESTART" -eq 1 ]; then
     sleep 2
 fi
 
-for proc in unitree_lidar_ros2 fastlio_mapping control_node_v3; do
+CHECK_PROCS=(control_node_v3)
+[ "$LIDAR_MODE" = l2 ] && CHECK_PROCS+=(unitree_lidar_ros2 fastlio_mapping)
+for proc in "${CHECK_PROCS[@]}"; do
     if pgrep -f "$proc" >/dev/null 2>&1; then
         die "$proc is already running. Stop it, or re-run with --restart"
     fi
@@ -384,22 +409,24 @@ if ss -ltn 2>/dev/null | grep -q ":$PORT "; then
 fi
 
 if [ "$SKIP_CHECKS" -eq 0 ]; then
-    carrier=$(cat "/sys/class/net/$LIDAR_IF/carrier" 2>/dev/null)
-    if [ "$carrier" != "1" ]; then
-        red "  LiDAR ethernet $LIDAR_IF has NO LINK (carrier=${carrier:-none})"
-        echo "     the L2 is not plugged in, or not powered and spinning."
-        echo "     if the cable is in, force the address with:  nmcli connection up Lidar"
-        die "no LiDAR link"
-    fi
-    if ip -br addr show "$LIDAR_IF" 2>/dev/null | grep -q 192.168.123.120; then
-        grn "  LiDAR link : up, 192.168.123.120 applied"
-    else
-        ylw "  LiDAR link is up but 192.168.123.120 is NOT applied yet"
-        echo "     trying: nmcli connection up Lidar"
-        nmcli connection up Lidar >/dev/null 2>&1
-        sleep 2
-        ip -br addr show "$LIDAR_IF" | grep -q 192.168.123.120 \
-            && grn "  address applied" || die "could not apply the Lidar profile"
+    if [ "$LIDAR_MODE" = l2 ]; then
+        carrier=$(cat "/sys/class/net/$LIDAR_IF/carrier" 2>/dev/null)
+        if [ "$carrier" != "1" ]; then
+            red "  LiDAR ethernet $LIDAR_IF has NO LINK (carrier=${carrier:-none})"
+            echo "     the L2 is not plugged in, or not powered and spinning."
+            echo "     if the cable is in, force the address with:  nmcli connection up Lidar"
+            die "no LiDAR link"
+        fi
+        if ip -br addr show "$LIDAR_IF" 2>/dev/null | grep -q 192.168.123.120; then
+            grn "  LiDAR link : up, 192.168.123.120 applied"
+        else
+            ylw "  LiDAR link is up but 192.168.123.120 is NOT applied yet"
+            echo "     trying: nmcli connection up Lidar"
+            nmcli connection up Lidar >/dev/null 2>&1
+            sleep 2
+            ip -br addr show "$LIDAR_IF" | grep -q 192.168.123.120 \
+                && grn "  address applied" || die "could not apply the Lidar profile"
+        fi
     fi
 
     mv_raw=$(i2cget -y "$I2C_BUS" 0x34 0x00 w 2>/dev/null)
@@ -421,16 +448,18 @@ fi
 
 mkdir -p "$LOG_DIR"
 
-# ROS's own setup.bash reads unset variables (AMENT_TRACE_SETUP_FILES and
-# friends), which `set -u` turns into a fatal error. Relax it just here.
-set +u
-# shellcheck disable=SC1090
-source "$ROS_ENV" || die "could not source $ROS_ENV"
-set -u
-# tank_env.sh exports a stale TANK_DIR. Ours is TANK_HOME, so just re-assert
-# the working directory and move on.
-cd "$TANK_HOME" || die "no $TANK_HOME"
-grn "  ros2       : humble, workspace sourced"
+if [ "$LIDAR_MODE" = l2 ]; then
+    # ROS's own setup.bash reads unset variables (AMENT_TRACE_SETUP_FILES and
+    # friends), which `set -u` turns into a fatal error. Relax it just here.
+    set +u
+    # shellcheck disable=SC1090
+    source "$ROS_ENV" || die "could not source $ROS_ENV"
+    set -u
+    # tank_env.sh exports a stale TANK_DIR. Ours is TANK_HOME, so just re-assert
+    # the working directory and move on.
+    cd "$TANK_HOME" || die "no $TANK_HOME"
+    grn "  ros2       : humble, workspace sourced"
+fi
 
 # ---------------------------------------------------------------- 0. twins
 # The rest of the frontend. It reads the console's /api/state to show the
@@ -483,6 +512,7 @@ if [ "$START_TWIN" -eq 1 ]; then
     fi
 fi
 
+start_lidar_chain() {
 # ---------------------------------------------------------------- 1. LiDAR
 step "1/3  Unitree L2 driver"
 if [ "$USE_RVIZ" -eq 1 ]; then
@@ -547,26 +577,41 @@ if ! wait_for_message /Odometry 45; then
     die "/Odometry never carried a message"
 fi
 grn "  /Odometry is live"
+}
+
+if [ "$LIDAR_MODE" = l2 ]; then
+    start_lidar_chain
+fi
 
 # ---------------------------------------------------------------- 3. control
-step "3/3  control node"
+step "control node"
 
 CTRL_ARGS=(--checkpoint "$CKPT")
+[ "$LIDAR_MODE" = none ] && CTRL_ARGS+=(--no-lidar)
 if [ "$DRIVE" -eq 1 ]; then
-    ylw "  MOTORS ARMED. The tank can move. Space bar or the red button is STOP."
+    ylw "  MOTORS ARMED. The AMR can move. Space bar or the red button is STOP."
 else
     CTRL_ARGS+=(--dry-run)
-    grn "  DRY RUN: full perception, map and policy, motors disabled."
+    if [ "$LIDAR_MODE" = none ]; then
+        grn "  DRY RUN: the console and the encoders, motors disabled."
+    else
+        grn "  DRY RUN: full perception, map and policy, motors disabled."
+    fi
     echo "           re-run with --drive when you want it to move."
+fi
+if [ "$LIDAR_MODE" = none ]; then
+    ylw "  NO LIDAR: drive by hand from the console. NOTHING STOPS THE AMR FOR"
+    ylw "  OBSTACLES, so keep it in sight. Goals are refused."
 fi
 CTRL_ARGS+=("${PASSTHRU[@]+"${PASSTHRU[@]}"}")
 
 # NOT just the first address. `hostname -I` lists the LiDAR link first on
 # this machine (192.168.123.x is Unitree's own private subnet, reachable
-# only from the L2), so the console URL printed here was one no laptop could
-# open while the control node printed a different, working one. Prefer any
-# address that is NOT on that subnet.
+# only from the L2, and 192.168.1.50 is this end of the Mid-360's cable), so
+# the console URL printed here was one no laptop could open while the control
+# node printed a different, working one. Prefer any other address.
 IP=$(hostname -I | tr ' ' '\n' | grep -v '^192\.168\.123\.' \
+     | grep -v '^192\.168\.1\.50$' \
      | grep -v '^169\.254\.' | grep -v '^$' | head -1)
 [ -n "$IP" ] || IP=$(hostname -I | awk '{print $1}')
 echo

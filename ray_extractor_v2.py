@@ -207,6 +207,10 @@ LOW_RAY_MAX = 1.5                 # S.LOW_RAY_MAX_M, the honest edge of the
 # fixed too (CLAUDE.md 20.14 already asks for threadlock rather than a
 # third tightening). That is why LOW_ENABLED defaults to False - see
 # `low_enabled` on the constructor.
+# FROZEN 2026-11-03. The main band's floor came down to 0.05, which would close this channel's
+# window, so it keeps its own top. It ships OFF and nothing reads it. If it ever comes back, derive
+# it again on the Mid-360, whose floor tail has gone by 3 cm against the L2's 2.3 cm RMS.
+LOW_Z_TOP_M = 0.070
 LOW_Z_MIN_M = 0.050               # NOT SUFFICIENT against the real levelling
                                   # chain - see the block above. Kept as a
                                   # floor under a channel that ships OFF.
@@ -225,10 +229,10 @@ MARK_MAX_M = 4.0                  # half the 8 m window; beyond this nothing
 # provably standing on the floor is the bare box, and clearing is the one
 # operation where being conservative means clearing LESS.
 BODY_LENGTH_M = 0.2700            # S.BARE_BODY_LENGTH_M
-BODY_WIDTH_M = 0.1905             # S.WIDTH_M
-BODY_OFFSET_X_M = -0.0325         # S.BODY_OFFSET_X_M, chassis centre behind
-                                  # the rotation centre
-SWEPT_RADIUS_M = 0.2080           # S.SWEPT_RADIUS_M, the rear corner
+BODY_WIDTH_M = 0.1905             # S.BARE_BODY_WIDTH_M
+BODY_OFFSET_X_M = 0.021           # S.BODY_OFFSET_X_M, chassis centre AHEAD of
+                                  # the rotation centre since 2026-11-03
+SWEPT_RADIUS_M = 0.1955           # S.SWEPT_RADIUS_M, the front corner since 2026-11-03
 MAX_SWEEP_SUBSTEPS = 16           # bounds the cost of one clear_swept call.
                                   # A W_MAX step at 50 Hz needs 1; 16 covers
                                   # a 90 deg jump, which is a loop stall, and
@@ -580,7 +584,7 @@ class OccupancyGridV2(OccupancyGrid):
             # floor of 0.0 sits in the middle of the floor's own 0.023 m
             # scatter and half of every floor return lands in the band. See
             # LOW_Z_MIN_M for the empty-room measurement.
-            keep = (z > LOW_Z_MIN_M) & (z < self.z_min)   # under the main band
+            keep = (z > LOW_Z_MIN_M) & (z < LOW_Z_TOP_M)
             if self.self_radius > 0.0:
                 dx = p[:, 0] - float(robot_xy[0])
                 dy = p[:, 1] - float(robot_xy[1])

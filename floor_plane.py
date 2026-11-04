@@ -107,8 +107,10 @@ SMOOTH = 0.85             # EMA on the plane; the mount is rigid, so smooth hard
 GHOST_REJECT_M = 0.08     # 2x RANSAC_TOL below the held plane is not floor
 NEAR_BEST = 0.8           # "near-best support" for the in-window preference
 REACQUIRE_AFTER = 100     # consecutive refusals (~8 s at 12 Hz) before reset
-LIDAR_HEIGHT_M = 0.249    # measured, TANK_SPEC.md: the sensor's height above
-                          # the floor; rigid mount, so it does not change
+LIDAR_HEIGHT_M = 0.259    # the Mid-360's optical centre above the floor, measured 0.258-0.264
+# THE ANCHOR READS /Odometry z, WHICH IS THE IMU, not the LiDAR: 4.0 cm above it through FAST-LIO's
+# stock extrinsic and this mount, measured 0.301-0.302 m on three drives. The L2 had one number.
+ODOM_HEIGHT_M = 0.30
 ANCHOR_WINDOW_M = 0.20    # how far a floor candidate may sit from the anchor
 
 
@@ -195,7 +197,7 @@ class FloorPlane:
         if len(cand) < MIN_PATCHES:
             return self._refuse()
 
-        anchor = None if sensor_z is None else float(sensor_z) - LIDAR_HEIGHT_M
+        anchor = None if sensor_z is None else float(sensor_z) - ODOM_HEIGHT_M
         best = self._ransac(cand, robot_xy, anchor)
         if best is None:
             return self._refuse()

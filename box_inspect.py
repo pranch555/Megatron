@@ -92,12 +92,12 @@ ARRIVAL_RADIUS_M = 0.25
 # sensor_fan.SENSOR_FORWARD_OFFSET_M - the LiDAR ahead of the ROTATION CENTRE.
 # CLAUDE.md 14.9: this is 0.0575 and NOT the 0.09 tape figure, which is
 # measured from the geometric centre. Both are true at once.
-SENSOR_FORWARD_OFFSET_M = 0.0575
+SENSOR_FORWARD_OFFSET_M = 0.101
 
 # sim/tank_spec_sim.SWEPT_RADIUS_M, derived there from the offset body box.
 # What a pivot actually sweeps, 15.7% more than the bounding circle of a
 # centred body (CLAUDE.md 14.9).
-SWEPT_RADIUS_M = 0.2080
+SWEPT_RADIUS_M = 0.1955
 
 # cloud_map.VOXEL_M. The occlusion march quantises to this.
 CLOUD_VOXEL_M = 0.04

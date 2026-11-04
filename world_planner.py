@@ -40,7 +40,7 @@ import wavefront as wf
 from world_map import OCCUPIED, UNKNOWN, WorldMap
 
 PLAN_RES_M = 0.10
-FOOTPRINT_RADIUS_M = 0.1797        # sim/tank_spec_sim.py, from the tape measure
+FOOTPRINT_RADIUS_M = 0.1779        # sim/tank_spec_sim.py, from the tape measure
 PATH_POINT_SPACING_M = 0.20        # decimation for the wire, not for driving
 GOAL_NUDGE_M = 0.40                # how far to look for a clear cell nearby
 

@@ -50,7 +50,7 @@ from sensor_fan import SENSOR_FORWARD_OFFSET_M
 # Sim-matched constants. Do not change without retraining.
 RAY_COUNT = 16
 RAY_MAX = 3.0
-BAND_Z_MIN = 0.07     # m above floor - below this is scan noise (sim band v2)
+BAND_Z_MIN = 0.05     # m above floor, Pranav's choice 2026-11-03, was 0.07; S.BAND_Z_MIN
 # THE LID IS THE TANK'S OWN HEIGHT, and it moved on 2026-09-08.
 #
 # The rule this encodes, in Pranav's words: "i want the tank to be able to go
@@ -84,7 +84,7 @@ BAND_Z_MIN = 0.07     # m above floor - below this is scan noise (sim band v2)
 # away from it. See CLAUDE.md 22 for what the reverse costs.
 #
 # Pinned against S.HEIGHT_M in verify_fixlists; the two cannot move alone.
-BAND_Z_MAX = 0.48
+BAND_Z_MAX = 0.505    # S.HEIGHT_M 0.4572 + the same 4.8 cm of headroom; was 0.48
 
 # Grid defaults
 RESOLUTION = 0.05     # m per cell

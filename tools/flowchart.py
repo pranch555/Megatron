@@ -73,7 +73,7 @@ SUBSYSTEMS = [
         "floor_plane.py", "self_mask.py", "sensor_fan.py", "sensor_geom.py",
         "world_map.py", "world_planner.py", "wavefront.py", "safety.py",
         "motor_bridge.py", "stall_watch.py", "startup_scan.py",
-        "step_logger.py", "cloud_map.py"]),
+        "step_logger.py", "cloud_map.py", "wheel_odom.py"]),
     ("console", "AMR console (web/, served by the control node on :8080)", True, [
         "web/index.html", "web/app.js", "web/style.css", "web/splat.js",
         "web/sw.js", "web/make_icons.py"]),
@@ -96,7 +96,7 @@ SUBSYSTEMS = [
         "calibrate_2motor.py", "characterize*.py", "measure_*.py", "motor_*.py",
         "i2c_continuity.py", "pinprobe.py", "wiretest.py", "release_tracks.py",
         "verify_geometry.py", "spot_check.py", "dump_near_field.py",
-        "net_sweep.py", "rtt_probe.py"]),
+        "mid360_capture.py", "net_sweep.py", "rtt_probe.py"]),
     ("analysis", "Drive-log and training-run analysis", True, [
         "analyse_drive.py", "cloud_health.py", "read_events.py"]),
 ]

@@ -139,10 +139,10 @@ from sensor_fan import SENSOR_FORWARD_OFFSET_M
 # length and one is a height, both 12 inches, and conflating them would be
 # invisible until the day one of them moves.
 BODY_LENGTH_M = 0.2700          # S.BARE_BODY_LENGTH_M, the bare deck
-BODY_WIDTH_M = 0.1905           # S.WIDTH_M
-BODY_OFFSET_X_M = -0.0325       # S.BODY_OFFSET_X_M, box centre behind (x, y)
-ENVELOPE_LENGTH_M = 0.3048      # S.LENGTH_M, bare body PLUS the LiDAR nose
-TOTAL_HEIGHT_M = 0.4318         # S.HEIGHT_M, floor to the top of the TANK
+BODY_WIDTH_M = 0.1905           # S.BARE_BODY_WIDTH_M
+BODY_OFFSET_X_M = 0.021         # S.BODY_OFFSET_X_M, box centre ahead of (x, y)
+ENVELOPE_LENGTH_M = 0.2921      # S.LENGTH_M, bare body PLUS the LiDAR nose
+TOTAL_HEIGHT_M = 0.4572         # S.HEIGHT_M, floor to the top of the TANK
 LIDAR_TOP_M = 0.3048            # floor to the top of the LiDAR, which is what
                                 # the "lidar" box below actually models
 

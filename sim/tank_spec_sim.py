@@ -22,8 +22,10 @@ import math
 # 1 ft. Use the TOTAL envelope for the 2D collision footprint, because that
 # is what clips walls and furniture when the robot turns.
 BARE_BODY_LENGTH_M = 0.2700
-LENGTH_M = 0.3048               # 12 in total, including the LiDAR extension
-WIDTH_M = 0.1905                # 7.5 in
+# TAPED 2026-11-03 by Pranav with the enclosure on, Mid-360 fitted: 11.5 x 8 x 18 in.
+LENGTH_M = 0.2921               # 11.5 in
+WIDTH_M = 0.2032                # 8 in
+BARE_BODY_WIDTH_M = 0.1905      # 7.5 in, what is provably on the floor; clear_footprint's width
 # TAPED 2026-09-08: 17 in, floor to the top of the camera stack. It read
 # 0.3048 (12 in, LiDAR only) until then, and the tank grew when the gimbal,
 # the RealSense and the riser that lifts the lens clear of the LiDAR went on.
@@ -32,7 +34,7 @@ WIDTH_M = 0.1905                # 7.5 in
 # would one day happen. Nothing in the 2D collision path reads this - the
 # footprint is a rectangle in plan - so what it decides is the SENSING LID
 # (ray_extractor.BAND_Z_MAX, pinned against this) and the camera self mask.
-HEIGHT_M = 0.4318               # 17 in, floor to the top of the camera stack
+HEIGHT_M = 0.4572               # 18 in, floor to the top, gimbal tower included
 GROUND_CLEARANCE_M = 0.0330     # 1.3 in
 FOOTPRINT_RADIUS_M = 0.5 * math.hypot(LENGTH_M, WIDTH_M)      # 0.1797
 
@@ -78,7 +80,12 @@ FOOTPRINT_RADIUS_M = 0.5 * math.hypot(LENGTH_M, WIDTH_M)      # 0.1797
 # body offset in place, the ray origin still lands 0.0575 + 0.0325 = 0.0900 m
 # ahead of the CHASSIS CENTRE, which is where the LiDAR physically is. Both
 # numbers are now true at once, and the assertion below keeps them that way.
-BODY_OFFSET_X_M = -0.0325
+#
+# +0.021 FROM 2026-11-03, Mid-360 and enclosure fitted. Tape: LiDAR 8.0 cm ahead of the chassis
+# centre. Drive 5 pivot fit: LiDAR 10.1 cm ahead of the turning point. So the chassis centre sits
+# 2.1 cm AHEAD of the turning point, and the sign has flipped from the L2 robot's -0.0325 above.
+# Everything said above about the rear corner being the wide one is therefore about that robot.
+BODY_OFFSET_X_M = 0.021
 
 # Radius of the circle the tank actually sweeps when it pivots in place,
 # about the point it actually pivots about. DERIVED, never typed: with the
@@ -95,7 +102,7 @@ SWEPT_RADIUS_M = math.hypot(abs(BODY_OFFSET_X_M) + 0.5 * LENGTH_M,
 # them must come out at 0.09. Asserted at import rather than trusted,
 # because these two constants live in different files and a future edit to
 # either one would silently move the LiDAR.
-LIDAR_AHEAD_OF_CHASSIS_CENTRE_M = 0.0900
+LIDAR_AHEAD_OF_CHASSIS_CENTRE_M = 0.0800     # Pranav's tape, 2026-11-03
 
 TRACK_WIDTH_GEOM_M = 0.1524     # 6 in, centre to centre
 TRACK_WIDTH_EFF_M = 0.168       # measured from 5 pivot tests, spread 2.4%
@@ -118,11 +125,27 @@ YAW_GAIN = 0.2583               # yaw_rate = YAW_GAIN x (wr - wl), R^2 0.99993
 #
 # Rise is not first order: tau falls as the commanded step grows, because the
 # board saturates PWM on a large error. Measured, tracks in the air:
+#
+# REPLACED 2026-11-03 BY FLOOR MEASUREMENTS. The old table, (2.05, 0.201), (5.11, 0.161),
+# (8.18, 0.061), was taken with the tracks in the air and read 98 ms at 7 rad/s, which trained
+# 61-162 ms against 160-180 measured on the floor, so a hard start was outside training. On the
+# floor tau hardly moves with speed. Drives 3, 4 and 5, wheels, on the log's own clock, with the
+# dead time below fitted beside it (tools/mid360/edges.py, MID360_PLAN 7 and 8.10):
 RISE_TAU_KNOTS = (
-    (2.05, 0.201),              # cmd 10
-    (5.11, 0.161),              # cmd 25
-    (8.18, 0.061),              # cmd 40, the operating point
+    (2.81, 0.140),              # reverse, n 3
+    (3.82, 0.155),              # pivot, 150-160, n 16
+    (7.04, 0.170),              # forward, 160-180, n 14
 )
+
+# WHEEL DEAD TIME, new 2026-11-03. On every start and stop nothing happens for 70-110 ms after
+# the command changes, on both straight and pivot, and the sim had none. Replaying the real
+# commands through this model, the gyro answered 140-160 ms late with no setting of tau able to
+# absorb it (MID360_PLAN 8.3). Cause not known: board, backlash or track slack. The encoder read
+# of it is on one clock, so the wheel-log clock doubt cannot touch it, but the same doubt says
+# the chassis figure could be 40-80 ms different, hence a range wider than the encoders' own.
+CMD_DEAD_STEPS_RANGE = (2, 6)   # body steps at 50 Hz, 40-120 ms
+CMD_DEAD_STEPS_NOMINAL = 4      # 80 ms
+CMD_DEAD_DEPTH = CMD_DEAD_STEPS_RANGE[1] + 1
 
 # Fall tau. FOUR measurements on TWO surfaces, resolved 2026-08-22 by tape.
 # The 2026-08-21 reading of this was wrong; this records why, because the
@@ -238,7 +261,12 @@ MASS_SCALE_RANGE = (MASS_RANGE_KG[0] / MASS_MEASURED_KG,
 # an unresolved question smaller than the domain randomisation already applied
 # cannot change what the policy learns.
 
-FALL_TAU_S = 0.2609             # CHASSIS, midpoint of carpet-to-wood, 2026-08-22
+# 0.18 FROM 2026-11-03: the stop now has the dead time in front of it, so tau alone must not
+# carry the whole coast or it is counted twice. CMD_DEAD 80 ms + 180 ms x 0.36 m/s = 9.4 cm, the
+# same chassis coast as before and inside the 8.4-11.1 cm taped on WOOD above, which is the only
+# floor this AMR will drive. The wheels alone read 150-170 ms; the difference is the skid.
+FALL_TAU_S = 0.18               # CHASSIS, on wood, with CMD_DEAD_STEPS in front of it
+FALL_TAU_S_2026_08_22 = 0.2609  # the same coast with no dead time
 FALL_TAU_S_WHEELS = 0.195       # what the ENCODERS see; not what the body does
 FALL_TAU_S_AIR = 0.261          # tracks in the air, for reference
 FALL_TAU_S_POSE_2026_08_21 = 0.4556   # SUPERSEDED: FAST-LIO lag, not the chassis
@@ -400,11 +428,14 @@ GOAL_OVERHEAD_S = 1.05          # per goal: decelerate + settle hold + turn out
 # ---------------------------------------------------------------------------
 N_RAYS = 32
 RAY_MAX_M = 3.0
-RAY_NOISE_STD_M = 0.0145        # measured; the old sim used 0.05, 3.4x too much
+RAY_NOISE_STD_M = 0.007         # Mid-360, floor spread 5-7 mm, an upper bound. L2 was 0.0145
 GRID_RES_M = 0.05               # collision and sensing grid
 PLAN_RES_M = 0.10               # wavefront planning grid
-BAND_Z_MIN = 0.07
-BAND_Z_MAX = 0.48               # MIRROR of ray_extractor.BAND_Z_MAX; the
+# 5 CM, Pranav's choice 2026-11-03. Floor returns have gone by 3 cm on the wood floor (MID360_PLAN
+# 8.10), against 2.3 cm RMS on the L2, which is what set the old 7 cm. It closes most of the trap
+# between the 3.3 cm belly and the band floor, and moves the limit ahead from 1.50 m to 1.66 m.
+BAND_Z_MIN = 0.05
+BAND_Z_MAX = 0.505               # MIRROR of ray_extractor.BAND_Z_MAX; the
                                 # tank is HEIGHT_M 0.4318 tall and this passes
                                 # an overhang only if it leaves 4.8 cm of
                                 # headroom. Read by sim/room_eval.py alone -
@@ -823,10 +854,19 @@ def _reload_for_tests(mode: str):
 # chair leg really does sit at 25%. That is physically right - a rosette is
 # much more likely to graze a 40 cm table edge than a 5 cm leg - and it is
 # why the leg, not the edge, is the case this models.
-THIN_HIT_PROB = 0.25
+#
+# 0.70 FROM 2026-11-03. With all points the virtual 3 cm pole in real beam directions is hit
+# 0.96x as often as a 5 cm cell (sim/mid360_view.THIN_RATIO), and the range limit is now carried by
+# HIT_PROB. 0.96 is a model that no real pole has refereed, and a real leg is dark and round, so
+# training keeps margin. Everything above is the L2's rosette.
+THIN_HIT_PROB = 0.70
 
-CLOUD_HZ = 12.0                 # real LiDAR rate
-RAY_HOLD_STEPS = 4              # 50 Hz / 12 Hz, matches the real refresh
+CLOUD_HZ = 10.0                 # Mid-360, measured 10.00 Hz on three drives
+RAY_HOLD_STEPS = 5              # 50 Hz / 10 Hz, matches the real refresh
+
+# THE POSE ALSO ARRIVES AT 10 Hz, one per scan, so between scans it is held (measured gap 100 ms,
+# p95 108), where the sim used to deliver a fresh late pose at 50 Hz.
+POSE_HOLD_STEPS = 5
 
 # POLICY DECIMATION, 2026-08-20 (chnages.md section 3). The policy now
 # DECIDES at 12.5 Hz - one decision per sensor refresh - while the body
@@ -848,7 +888,11 @@ COLD_START_S = 5.54             # time for the real grid to reach steady coverag
 # total age spans 80-240 ms, bracketing the measurement. Delivered as
 # whole frames because that is how the real chain quantises too: the policy
 # always sees a coherent past scan, never an interpolated one.
-LATENCY_MS_RANGE = (80.0, 180.0)
+#
+# MID-360, 2026-11-03: arrival 31 ms + half a 100 ms scan = about 81 ms of age before the hold,
+# so one whole 100 ms frame is the closest match, and the tail reaching two frames covers the
+# pose gaps measured up to 262 ms. Total age 100-300 ms against a real 31-231.
+LATENCY_MS_RANGE = (80.0, 160.0)
 LATENCY_FRAME_MS = 1000.0 * RAY_HOLD_STEPS / CONTROL_HZ      # 80 ms
 
 # Fraction of episodes that start COLD: a few scans from the start pose (the
@@ -940,7 +984,9 @@ LOOKAHEAD_2_M = 1.2
 # standard being met: the randomisation must CONTAIN reality, not start at it.
 RAND_TAU_SCALE = (0.7 * MASS_SCALE_RANGE[0], 1.4 * MASS_SCALE_RANGE[1])     # both rise and fall, keeps the asymmetry
 RAND_TRACK_WIDTH = (0.95, 1.05)
-RAND_YAW_GAIN = (0.8, 1.25)     # carpet versus hard floor
+# WOOD ONLY, Pranav 2026-11-03. Measured on it: pivots 0.2559-0.2600 (0.991-1.006x), arcs up to
+# 1.02x. It was (0.8, 1.25) for carpet against hard floor.
+RAND_YAW_GAIN = (0.90, 1.12)
 RAND_BATTERY = (0.85, 1.0)      # scales the wheel speed ceiling
 
 # THE L2 READS LONG. Measured 2026-08-17, tank_range_accuracy.json, against a
@@ -968,7 +1014,11 @@ RAND_BATTERY = (0.85, 1.0)      # scales the wheel speed ceiling
 # the residual error is exactly "obstacles and gaps look further and wider
 # than they are", which is what scaling the ray read reproduces. Collision
 # and clearance stay on TRUE geometry, as privileged shaping should.
-RAND_RANGE_SCALE = (1.00, 1.10)
+#
+# THE MID-360 IS NOT THE L2. Odometry against the wheels reads 0.98-1.00 on straights, and a
+# LiDAR reading long would make the odometry read long by the same amount. A hint rather than a
+# measurement, since no board check was taken, so the range stays either side of 1.
+RAND_RANGE_SCALE = (0.97, 1.03)
 
 # Mechanical pull, modelled as a YAW-RATE bias proportional to body speed:
 #     w = yaw_gain x (wr - wl)  +  yaw_pull x v
@@ -979,7 +1029,9 @@ RAND_RANGE_SCALE = (1.00, 1.10)
 # a command error, so it belongs in the body after the board - where the
 # board's own 1% speed loop cannot cancel it, exactly as on the real floor.
 # Measured +1.9 deg/m = +0.0332 rad/m sits inside the range.
-RAND_YAW_PULL = (-0.06, 0.06)   # rad of yaw per metre travelled, per episode
+# Mid-360 drives on wood read median +3.0 and +4.3 deg/m, per hold -7 to +7.5, n 24: wider than
+# the old +-3.4 and biased left, so the range is -4 to +8 deg/m. A small sample.
+RAND_YAW_PULL = (-0.07, 0.14)   # rad of yaw per metre travelled, per episode
 
 # Pose drift (plan K 4.1 / M): FAST-LIO's believed pose drifts against
 # reality. Per-episode random-walk sigma, applied per control step to the
@@ -1017,7 +1069,12 @@ RAND_POSE_DRIFT_YAW = 0.0002    # rad / sqrt(step), max
 # distribution is wide and skewed, so the range is wide: 2 steps is 40 ms
 # (a good scan, sampled immediately) and 20 steps is 400 ms (a late scan
 # during a replan stall). Nominal evaluation pins POSE_LAG_STEPS_NOMINAL.
-POSE_LAG_STEPS_RANGE = (2, 20)        # body steps at 50 Hz, i.e. 40 to 400 ms
+#
+# MID-360, 2026-11-03: FAST-LIO's pose arrives 31 ms after its stamp (p95 35) and shows no trailing
+# against the gyro (-5 ms) or the wheels. With the 0-100 ms hold (POSE_HOLD_STEPS) that is 31-131
+# ms at the policy. The wheel-log clock doubt says stamps may be 40-80 ms late themselves, so the
+# range reaches past it: 20-140 ms here plus the hold is 20-240 ms. The L2's 40-400 is above.
+POSE_LAG_STEPS_RANGE = (1, 7)         # body steps at 50 Hz
 
 # ---------------------------------------------------------------------------
 # PROPRIOCEPTION LAG - obs 13/14, and the largest measured sim-to-real gap
@@ -1059,12 +1116,20 @@ POSE_LAG_STEPS_RANGE = (2, 20)        # body steps at 50 Hz, i.e. 40 to 400 ms
 # So the sim now models what a FIXED robot supplies - an encoder-derived
 # estimate, late and slightly low - rather than either the truth it used to
 # hand over or the fiction the robot currently computes.
-VEL_LAG_STEPS_RANGE = (5, 12)         # 100 to 240 ms, the measured band
-VEL_LAG_STEPS_NOMINAL = 8             # 160 ms
+# Encoder window 150 ms, so at least 75 ms, plus the loop. The gyro comparison reads 25-45 ms on a
+# clock that may be 40-80 ms off. It was (5, 12) on the L2.
+VEL_LAG_STEPS_RANGE = (3, 8)          # 60 to 160 ms
+VEL_LAG_STEPS_NOMINAL = 5             # 100 ms
 VEL_LAG_DEPTH = VEL_LAG_STEPS_RANGE[1] + 1
-RAND_VEL_OBS_GAIN = (0.79, 1.01)      # measured encoder-vs-chassis slope
+RAND_VEL_OBS_GAIN = (0.90, 1.05)      # encoder over gyro on pivots 1.001, wood. L2 era: 0.79-1.01
 VEL_OBS_LEAD_MS_MODELLED = 300.0      # what the CURRENT robot does instead
-POSE_LAG_STEPS_NOMINAL = 8            # 160 ms, near the measured median
+POSE_LAG_STEPS_NOMINAL = 2            # 40 ms, plus the hold is a mean of 90, measured mean 81
+
+# THE AMR LEANS (Pranav 2026-11-02, up to about 2 deg). Parked and driving nose 13.65-15.69, side
+# -0.55 to +1.57 deg over the drives. The floor fit follows it, so only the top of the view moves:
+# 2 deg of nose is 1.29-2.36 m of limit dead ahead at the 5 cm floor. Drawn per episode.
+RAND_LEAN_NOSE_DEG = (-2.0, 2.0)      # + is nose further down, relative to the table's 14.78
+RAND_LEAN_SIDE_DEG = (-1.0, 1.5)
 POSE_LAG_DEPTH = POSE_LAG_STEPS_RANGE[1] + 1
 POSE_LAG_MEASURED_MS = 300.0          # typical, for the record
 

@@ -557,7 +557,8 @@ class TankTask:
                  device: torch.device | str = "cpu",
                  seed: int = 0,
                  episode_steps: int = S.EPISODE_STEPS,
-                 heading_task_frac: float = 1.0):
+                 heading_task_frac: float = 1.0,
+                 view_model: bool = True):
         self.n = int(num_envs)
         self.device = torch.device(device)
         self.res = float(res)
@@ -583,7 +584,8 @@ class TankTask:
         # `_refresh` below stop passing one.
         self.grid = SimOccupancyGrid(num_envs, n_cells=n_cells, res=res,
                                      device=device, ray_chunk=64,
-                                     camera_low=S.GIMBAL_ENABLED)
+                                     camera_low=S.GIMBAL_ENABLED,
+                                     view_model=view_model)
         self.fp = RectFootprint(res=res, window_m=0.6, device=device)
 
         z = lambda: torch.zeros(self.n, dtype=torch.float32, device=self.device)
@@ -769,6 +771,13 @@ class TankTask:
         # Tests and deterministic evaluation can zero this to get the old
         # exact-pose behaviour back; see set_pose_lag().
         self._pose_lag_enabled = True
+        # What the policy reads between scans: the pose only arrives once per
+        # scan (S.POSE_HOLD_STEPS), so it is held. 1 turns the hold off.
+        self.pose_hold_steps = S.POSE_HOLD_STEPS
+        self._hold_x = torch.zeros(self.n, dtype=torch.float32, device=self.device)
+        self._hold_y = torch.zeros_like(self._hold_x)
+        self._hold_s = torch.zeros_like(self._hold_x)
+        self._hold_c = torch.ones_like(self._hold_x)
 
         # Yaw rate one body step ago, for the W_YAW_RATE smoothness term.
         # Body state, not action state: it must follow the ACHIEVED rate.
@@ -1390,6 +1399,15 @@ class TankTask:
         self.drift_x[idx] = 0.0
         self.drift_y[idx] = 0.0
         self.drift_yaw[idx] = 0.0
+        if self.grid.view_model:
+            k_ = idx.numel()
+            nose = (torch.rand(k_, device=self.device)
+                    * (S.RAND_LEAN_NOSE_DEG[1] - S.RAND_LEAN_NOSE_DEG[0])
+                    + S.RAND_LEAN_NOSE_DEG[0])
+            side = (torch.rand(k_, device=self.device)
+                    * (S.RAND_LEAN_SIDE_DEG[1] - S.RAND_LEAN_SIDE_DEG[0])
+                    + S.RAND_LEAN_SIDE_DEG[0])
+            self.grid.set_lean(idx, nose, side)
         self.prime_pose_ring(idx)
         self.prime_vel_ring(idx)
         if self._vel_lag_enabled:
@@ -1503,11 +1521,9 @@ class TankTask:
             return (self.dyn.x + self.drift_x,
                     self.dyn.y + self.drift_y,
                     self.dyn.yaw + self.drift_yaw)
-        b = torch.arange(self.n, device=self.device)
-        i = (self._pose_head - self.pose_lag) % S.POSE_LAG_DEPTH
-        yaw = torch.atan2(self.pose_ring_s[b, i], self.pose_ring_c[b, i])
-        return (self.pose_ring_x[b, i] + self.drift_x,
-                self.pose_ring_y[b, i] + self.drift_y,
+        yaw = torch.atan2(self._hold_s, self._hold_c)
+        return (self._hold_x + self.drift_x,
+                self._hold_y + self.drift_y,
                 yaw + self.drift_yaw)
 
     def believed_vel(self) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -1567,6 +1583,10 @@ class TankTask:
         self.pose_ring_y[idx] = self.dyn.y[idx].unsqueeze(1)
         self.pose_ring_s[idx] = torch.sin(self.dyn.yaw[idx]).unsqueeze(1)
         self.pose_ring_c[idx] = torch.cos(self.dyn.yaw[idx]).unsqueeze(1)
+        self._hold_x[idx] = self.dyn.x[idx]
+        self._hold_y[idx] = self.dyn.y[idx]
+        self._hold_s[idx] = torch.sin(self.dyn.yaw[idx])
+        self._hold_c[idx] = torch.cos(self.dyn.yaw[idx])
 
     def prime_gimbal_rings(self, idx: Optional[torch.Tensor] = None) -> None:
         """Flood both gimbal rings with the CURRENT angles and zero rates.
@@ -1618,6 +1638,7 @@ class TankTask:
         """
         self.pose_lag[:] = S.POSE_LAG_STEPS_NOMINAL
         self.vel_lag[:] = S.VEL_LAG_STEPS_NOMINAL
+        self.grid.lean_k[:] = 1.0
         # The gimbal delays are real properties of the servo and the serial
         # link, not noise, so nominal grading PINS them rather than removing
         # them - same rule as the two above.
@@ -1665,6 +1686,13 @@ class TankTask:
         self.pose_ring_y[:, h] = self.dyn.y
         self.pose_ring_s[:, h] = torch.sin(self.dyn.yaw)
         self.pose_ring_c[:, h] = torch.cos(self.dyn.yaw)
+        if self._tick % self.pose_hold_steps == 0:
+            b = torch.arange(self.n, device=self.device)
+            i = (h - self.pose_lag) % S.POSE_LAG_DEPTH
+            self._hold_x = self.pose_ring_x[b, i]
+            self._hold_y = self.pose_ring_y[b, i]
+            self._hold_s = self.pose_ring_s[b, i]
+            self._hold_c = self.pose_ring_c[b, i]
 
     # ----------------------------------------------------------- gimbal
 

@@ -407,7 +407,11 @@ def checkpoint_gimbal_mode(path: str,
 # That is also the answer to "what if we get a bad read that takes 300 ms" -
 # a 300 ms arrival age produces a 300 ms larger lead by construction,
 # without anyone choosing a number for it.
-POSE_LEAD_S = 0.24              # FAST-LIO's INTERNAL lag alone. 0.26 measured
+# 0.0 FOR THE MID-360, 2026-11-03 (MID360_PLAN 8.2 item 7). Its pose arrives 31 ms after its stamp
+# with no trailing against the gyro, so with the 0-100 ms hold the policy reads 31-131 ms, in the
+# middle of the 20-240 ms the sim now trains. The old 0.24 would read it 109-209 ms in the future.
+# Everything above and the next lines are about the L2.
+POSE_LEAD_S = 0.0               # was 0.24: FAST-LIO's INTERNAL lag alone. 0.26 measured
                                 # total minus the 18 ms median arrival age on
                                 # the drive it was fitted to. 0 disables the
                                 # whole correction; --pose-lead overrides.
@@ -550,6 +554,17 @@ class TankController:
         # is a dict lookup after the first call.
         bind_runtime()
         self.src = source
+        # NO LIDAR RUNNING (wheel_odom.py): hand driving only. The policy is
+        # dropped HERE rather than trusted to the caller, so this is a
+        # property of the class and not of one launcher: with no map, no rays
+        # and a dead-reckoned pose, nothing but a person may move the wheels.
+        # Goals, AUTO and EXPLORE then take the same "no policy" path a
+        # missing checkpoint takes. The pose is not late, so it gets no lead.
+        self.no_lidar = bool(getattr(source, "no_lidar", False))
+        if self.no_lidar:
+            policy = None
+            pose_lead_s = 0.0
+            scan_on_start = False
         # Fixed for the life of the source: see odom_origin().
         self._odom_origin = odom_origin(source)
         self.act = actuator
@@ -558,7 +573,9 @@ class TankController:
         self.world = world or WorldMap()
         self.logger = logger
         self.log = log or (lambda msg: None)
-        self.vel_from_wheels = bool(vel_from_wheels) and hasattr(
+        # Always from the wheels with no LiDAR: differencing a pose that is
+        # itself integrated from these speeds would hold both at zero forever.
+        self.vel_from_wheels = (bool(vel_from_wheels) or self.no_lidar) and hasattr(
             actuator, "wheel_speeds")
         # Seconds to predict the pose forward before the policy and the
         # planner read it. See POSE_LEAD_S. Clamped to something physical:
@@ -633,7 +650,8 @@ class TankController:
         # looks exactly like a dead sensor and it is not one.
         self.safety = SafetyLayer(SafetyConfig(
             stop_distance=c["stop_distance"], forward_arc=forward_arc(),
-            max_wheel_radps=c["max_wheel_radps"]), clock=clock)
+            max_wheel_radps=c["max_wheel_radps"],
+            require_scan=not self.no_lidar), clock=clock)
         # ...and so must the pose lead, for exactly the same reason: it ages
         # t_odom to decide how far to predict forward. Against the wall clock
         # in the simulator that difference is the loop's real-time deficit,
@@ -820,7 +838,11 @@ class TankController:
                 self.safety.feed_odom(self.src.t_odom)
                 new_odom = (self.src.t_odom is not None
                             and self.src.t_odom != last_odom_t)
-                if new_odom and not self.safety.feed_pose(x, y, self.src.t_odom):
+                # Skipped with no LiDAR: there is no estimator to diverge, and
+                # one garbled encoder read must not latch an ESTOP that blames
+                # FAST-LIO.
+                if (new_odom and not self.no_lidar
+                        and not self.safety.feed_pose(x, y, self.src.t_odom)):
                     # A diverged estimator does not recover on its own, and it
                     # publishes fresh, plausible, invented poses while diverged.
                     self.arbiter.estop(True)
@@ -905,6 +927,9 @@ class TankController:
                 if new_odom:
                     prev_xy, prev_t, prev_yaw = (x, y), self.src.t_odom, yaw
                     last_odom_t = self.src.t_odom
+                # With no LiDAR those same wheel speeds ARE the pose.
+                if self.no_lidar:
+                    self.src.advance(v, w)
 
                 # THE POSE THE STEERING LOOP SEES, advanced by its own
                 # measured lateness. Computed AFTER the velocity, because it
@@ -1802,6 +1827,8 @@ class TankController:
         # WHERE THIS FRAME STARTED, so a viewer can put `pose` into a real
         # room (twin_server.room_pose). Constant, and about 60 bytes.
         snap["odom_origin"] = self._odom_origin
+        # For a viewer that never saw the caps, such as the doors page.
+        snap["lidar"] = not self.no_lidar
         self.snapshots.publish(snap)
 
     def _publish_boot(self, note: str) -> None:
@@ -1863,7 +1890,7 @@ class TankController:
         if name == "set_mode":
             mode = str(cmd.get("mode", ""))
             if mode in (MODE_AUTO, MODE_EXPLORE) and self.policy is None:
-                return Ack(False, name, reason="no policy loaded; MANUAL only")
+                return Ack(False, name, reason=self._why_manual_only())
             if mode == MODE_AUTO and self.goal is None:
                 return Ack(False, name, reason="set a goal first")
             if mode == MODE_EXPLORE:
@@ -1912,6 +1939,10 @@ class TankController:
             return self.arbiter.set_mode(MODE_IDLE)
 
         if name == "scan":
+            # A pivot with nothing to look through would only spin the AMR.
+            if self.no_lidar:
+                return Ack(False, name, reason="no LiDAR running, so there is "
+                                               "nothing to scan with")
             self._begin_scan()
             self._note = "rescanning"
             return Ack(True, name)
@@ -1948,9 +1979,15 @@ class TankController:
 
         return Ack(False, name or "?", reason=f"unknown command {name!r}")
 
+    def _why_manual_only(self) -> str:
+        if self.no_lidar:
+            return ("no LiDAR running, so no map and no obstacle stop; "
+                    "MANUAL only")
+        return "no policy loaded; MANUAL only"
+
     def _cmd_goto(self, cmd: Dict[str, Any]) -> Ack:
         if self.policy is None:
-            return Ack(False, "goto", reason="no policy loaded; MANUAL only")
+            return Ack(False, "goto", reason=self._why_manual_only())
         if self.arbiter.estopped:
             return Ack(False, "goto", reason="estop latched")
         if self.src.pose is None:
@@ -3721,6 +3758,7 @@ def main() -> int:
 
     from control_node_v2 import Ros2SourceV2
     from webserver import TankServer
+    from wheel_odom import WheelOdomSource
 
     ap = argparse.ArgumentParser(
         description="v3 control node: the v2 policy behind a live web console")
@@ -3809,6 +3847,12 @@ def main() -> int:
                          "residual mount tilt measured on 2026-08-24. FIX "
                          "THE MOUNT FIRST, confirm the residual with "
                          "dump_near_field.py, and only then turn this on.")
+    ap.add_argument("--no-lidar", action="store_true",
+                    help="run with no LiDAR and no FAST-LIO, for hand driving "
+                         "from the console. The pose is dead reckoned from "
+                         "the wheels (wheel_odom.py). No map, no obstacle "
+                         "stop, and goals are refused: a person is the only "
+                         "thing that can move the wheels.")
     ap.add_argument("--no-cloud", action="store_true",
                     help="do not build the 3-D LiDAR point cloud the console "
                          "can switch to. It is DISPLAY ONLY - nothing steers "
@@ -3949,7 +3993,14 @@ def main() -> int:
     # up: MANUAL driving and the map are exactly what an operator needs in
     # order to work out why. It is reported loudly instead.
     policy, policy_kind = None, "none"
-    if not os.path.isfile(a.checkpoint):
+    if a.no_lidar:
+        # No clouds will ever arrive, so a cloud layer would only sit on the
+        # console reading as a stalled LiDAR. --no-cloud says the true thing.
+        a.no_cloud = True
+        log("NO LIDAR  : hand driving only, pose dead reckoned from the wheels.")
+        log("            NOTHING STOPS THE AMR FOR OBSTACLES. Goals and "
+            "autonomy are refused.")
+    elif not os.path.isfile(a.checkpoint):
         log(f"NO POLICY : {a.checkpoint} not found - MANUAL driving only")
     else:
         try:
@@ -3987,7 +4038,8 @@ def main() -> int:
             cfg.update(geofence=Geofence.from_json(fence))
         log(f"map       : {a.map} ({world.coverage():.0%} observed)")
 
-    src = Ros2SourceV2(a.cloud_topic, a.odom_topic, a.floor_z)
+    src = (WheelOdomSource() if a.no_lidar
+           else Ros2SourceV2(a.cloud_topic, a.odom_topic, a.floor_z))
 
     actuator = NullActuator()
     if not a.dry_run or not a.no_board:
@@ -4047,10 +4099,8 @@ def main() -> int:
                     f"({e.__class__.__name__}"
                     + (f" {e.errno}" if getattr(e, "errno", None) else "")
                     + "), so enc/vsrc/i2c")
-                log("            will be null. Everything else - LiDAR, map, "
-                    "planner, policy,")
-                log("            console - runs normally. Check motor power "
-                    "and the four IIC")
+                log("            will be null. Everything else runs normally. "
+                    "Check motor power and the four IIC")
                 log("            wires if you wanted the velocity path in "
                     "this run.")
         # SAY WHERE obs 13/14 COME FROM, out loud, at startup. Until
@@ -4098,7 +4148,9 @@ def main() -> int:
     else:
         log("LOOP      : route refresh on a worker thread, cloud stats never "
             "wait. --blocking-loop restores the old loop.")
-    if ctl.pose_lead_s > 0.0:
+    if ctl.no_lidar:
+        pass                # nothing steers on this pose, so there is no lead
+    elif ctl.pose_lead_s > 0.0:
         log(f"POSE LEAD : {ctl.pose_lead_s:.3f} s - the policy and the "
             f"planner steer on a pose predicted forward by the measured")
         log("            FAST-LIO lag. The grid, the rays and the divergence "
@@ -4193,6 +4245,10 @@ def main() -> int:
             log("            report a camera that never moves. Pass "
                 "--gimbal PORT_OR_ENDPOINT to give them a board.")
     logger.event("config", node="v3", checkpoint=a.checkpoint,
+                 # WHERE THIS DRIVE'S POSE CAME FROM. A wheel-only path and a
+                 # FAST-LIO path are the same fields in the same log, and only
+                 # one of them can be trusted past a few metres.
+                 lidar=("none" if ctl.no_lidar else "fastlio"),
                  # WHICH OBSERVATION AND ACTION CONTRACT THIS DRIVE RAN
                  # UNDER, and where that was decided. Two checkpoints of the
                  # same width can be trained under different modes, and a
@@ -4257,6 +4313,7 @@ def main() -> int:
     server = TankServer(ctl.snapshots, ctl.commands, map_source=ctl.map_source,
                         host=a.host, port=a.port, token=a.token,
                         caps=dict(robot_caps(), policy=policy_kind,
+                                  lidar=not ctl.no_lidar,
                                   cloud=cloud_caps(ctl.cloud),
                                   twin_port=twin_page_port(a)), log=log)
     server.start()
@@ -4279,9 +4336,10 @@ def main() -> int:
     # starts, so it used to announce "waiting for odometry" over the top of a
     # run whose odometry was already live and whose launcher had just said so
     # three lines earlier. Phrased as the instruction it actually is.
-    print("  if nothing happens: the L2 node must be started BEFORE "
-          "FAST-LIO,\n  or FAST-LIO stalls at 'Node init finished' and never "
-          "recovers.\n")
+    if not ctl.no_lidar:
+        print("  if nothing happens: the L2 node must be started BEFORE "
+              "FAST-LIO,\n  or FAST-LIO stalls at 'Node init finished' and "
+              "never recovers.\n")
 
     try:
         reason = ctl.run()

@@ -8,7 +8,7 @@
  *   <twin prefix>layout  once per twin: what the twin door draws
  *   <twin prefix>state   every few seconds: what is on its floor now */
 import {
-  amrFootprint, apiPrefix, consoleStatus, fanRays, fitIso, greeting, kindOf, paintOrder, project, roomLive, sceneOf, twinLine,
+  amrFootprint, apiPrefix, consoleStatus, fanRays, fitIso, greeting, kindOf, paintOrder, project, roomLive, sceneOf, seenRange, twinLine,
 } from './home_logic.js';
 
 const M = window.Megatron;
@@ -236,15 +236,26 @@ function drawMap(now, dt) {
       ctx.strokeStyle = `rgba(${lineRGB}, ${ray.valid ? 0.12 : 0.05})`; ctx.stroke();
     }
     const fanR = disp.filter(r => !r.rear);
+    // GREEN ONLY WHERE SOMETHING WAS MEASURED (seenRange). The rays that
+    // measured nothing are dashed and grey, as the AMR map draws them.
     ctx.beginPath(); ctx.moveTo(sx, sy);
-    for (const ray of fanR) { const [px, py] = P(ray.a, ray.r); ctx.lineTo(px, py); }
+    for (const ray of fanR) { const [px, py] = P(ray.a, seenRange(ray)); ctx.lineTo(px, py); }
     ctx.closePath();
     ctx.fillStyle = `rgba(${accRGB}, .13)`; ctx.fill();
     ctx.beginPath();
-    for (const ray of fanR) { const [px, py] = P(ray.a, ray.r); ctx.moveTo(sx, sy); ctx.lineTo(px, py); }
+    for (const ray of fanR) { if (!ray.valid) continue; const [px, py] = P(ray.a, ray.r); ctx.moveTo(sx, sy); ctx.lineTo(px, py); }
     ctx.strokeStyle = `rgba(${nearRGB}, .16)`; ctx.stroke();
     ctx.beginPath();
-    fanR.forEach((ray, i) => { const [px, py] = P(ray.a, ray.r); if (i) ctx.lineTo(px, py); else ctx.moveTo(px, py); });
+    for (const ray of fanR) { if (ray.valid) continue; const [px, py] = P(ray.a, ray.r); ctx.moveTo(sx, sy); ctx.lineTo(px, py); }
+    ctx.setLineDash([3, 4]); ctx.strokeStyle = `rgba(${lineRGB}, .2)`; ctx.stroke(); ctx.setLineDash([]);
+    ctx.beginPath();
+    let pen = false;
+    for (const ray of fanR) {
+      if (!ray.valid) { pen = false; continue; }
+      const [px, py] = P(ray.a, ray.r);
+      if (pen) ctx.lineTo(px, py); else ctx.moveTo(px, py);
+      pen = true;
+    }
     ctx.strokeStyle = `rgba(${accRGB}, .75)`; ctx.lineWidth = 1.5;
     if (night()) { ctx.shadowColor = `rgba(${accRGB}, .8)`; ctx.shadowBlur = 8; }
     ctx.stroke(); ctx.shadowBlur = 0; ctx.lineWidth = 1;
@@ -268,7 +279,7 @@ function drawMap(now, dt) {
   if (radar && consoleUp) {
     ctx.fillStyle = `rgba(${lineRGB}, .6)`; ctx.font = `500 11px ${css('--mono', 'monospace')}`;
     ctx.textAlign = 'left'; ctx.textBaseline = 'bottom';
-    ctx.fillText(`${radar.v.toFixed(2)} m/s · ${radar.w.toFixed(2)} rad/s`, 12, h - 10);
+    ctx.fillText(`${radar.v.toFixed(2)} m/s · ${radar.w.toFixed(2)} rad/s${links.console.lidar === false ? ' · no LiDAR' : ''}`, 12, h - 10);
   }
 }
 

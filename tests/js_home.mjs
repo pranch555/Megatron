@@ -61,6 +61,16 @@ async function main() {
     const b = H.consoleStatus({ checked: true, up: true, mode: 'MANUAL', battery_v: null, safety: 'watchdog_odom' }).line;
     return { ok: a === 'Driving to a goal · battery 11.8 V' && b === 'Manual drive · safety: watchdog odom', detail: `${a} | ${b}` };
   });
+  await run('the AMR plate says when no LiDAR is running, and only then', () => {
+    const none = H.consoleStatus({ checked: true, up: true, mode: 'MANUAL', lidar: false, battery_v: 11.84, safety: 'ok' }).line;
+    const live = H.consoleStatus({ checked: true, up: true, mode: 'MANUAL', lidar: true, safety: 'ok' }).line;
+    const old = H.consoleStatus({ checked: true, up: true, mode: 'MANUAL', safety: 'ok' }).line;
+    return { ok: none === 'Manual drive · no LiDAR · battery 11.8 V' && live === 'Manual drive' && old === 'Manual drive', detail: `${none} | ${live} | ${old}` };
+  });
+  await run('a ray that measured nothing draws NO green, however long its clip', () => {
+    const blind = H.seenRange({ valid: false, r: 3.0 }), seen = H.seenRange({ valid: true, r: 1.25 });
+    return { ok: blind === 0 && seen === 1.25, detail: `blind ${blind}, seen ${seen}` };
+  });
 
   await run('each twin is asked at the prefix the twin server serves it on', () => ({
     ok: H.apiPrefix('warehouse') === '/api/' && H.apiPrefix('weld') === '/api/weld/' && H.apiPrefix('room') === '/api/room/'

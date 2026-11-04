@@ -1152,6 +1152,7 @@ def console_summary(snap: Dict[str, Any]) -> Dict[str, Any]:
             "mode": str(snap.get("mode") or ""), "phase": str(snap.get("phase") or ""),
             "safety": str(safety.get("state") or "") if isinstance(safety, dict) else "",
             "battery_v": round(mv / 1000.0, 2) if isinstance(mv, (int, float)) and mv > 0 else None,
+            "lidar": snap.get("lidar"),
             "radar": _radar(snap)}
 
 

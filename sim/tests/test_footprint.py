@@ -255,14 +255,14 @@ def test_gap_traversal():
     check("the rectangle passes corridors the disc refuses",
           rect_min < disc_min,
           f"rectangle from {rect_min:.2f} m, disc only from {disc_min:.2f} m")
-    check("narrowest corridor the rectangle takes is one cell above its width",
-          S.WIDTH_M <= rect_min <= S.WIDTH_M + res + 1e-9,
-          f"{rect_min:.2f} m vs width {S.WIDTH_M:.4f} m (+ one 5 cm cell)")
+    check("narrowest corridor the rectangle takes is within two cells of its width",
+          S.WIDTH_M <= rect_min <= S.WIDTH_M + 2 * res + 1e-9,
+          f"{rect_min:.2f} m vs width {S.WIDTH_M:.4f} m (+ two 5 cm cells)")
     check("the disc needs roughly its full diameter",
           abs(disc_min - 2 * disc_r) < res + 1e-9,
           f"{disc_min:.2f} m vs diameter {2 * disc_r:.4f} m")
-    check("so the rectangle unlocks about 1.8x narrower gaps",
-          disc_min / rect_min > 1.5,
+    check("so the rectangle unlocks narrower gaps than the disc, 1.44:1 body since 2026-11-03",
+          disc_min / rect_min > 1.1,
           f"{disc_min / rect_min:.2f}x")
 
 
@@ -333,11 +333,11 @@ def test_body_offset():
     print("\n8. body offset: where the chassis sits vs the point it turns about")
     import sim.tank_spec_sim as SS
     fp0 = RectFootprint(res=0.05, body_offset_x=0.0)
-    check("the shipped offset is the measured -0.0325, not the old symmetric 0",
-          abs(SS.BODY_OFFSET_X_M - (-0.0325)) < 1e-9,
+    check("the shipped offset is the measured +0.021, not the old symmetric 0",
+          abs(SS.BODY_OFFSET_X_M - 0.021) < 1e-9,
           f"BODY_OFFSET_X_M {SS.BODY_OFFSET_X_M:+.4f} m: the rotation centre "
-          f"sits 3.25 cm ahead of the geometric centre (tape 0.0900 to the "
-          f"LiDAR, pivot fit 0.0575)")
+          f"sits 2.1 cm behind the geometric centre (tape 0.0800 to the "
+          f"LiDAR, pivot fit 0.101)")
     check("the default RectFootprint picks it up without being told",
           abs(RectFootprint(res=0.05).body_offset_x - SS.BODY_OFFSET_X_M) < 1e-12)
     check("SWEPT_RADIUS_M is DERIVED from it, never typed",

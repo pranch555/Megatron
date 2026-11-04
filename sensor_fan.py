@@ -95,7 +95,13 @@ N_ALL = N_FAN + N_REAR
 # DERIVED, never retyped: a literal here is the same class of bug as the
 # ray index literals this module exists to remove, and it goes stale the
 # moment N_REAR changes.
-LIVE_FOV_DEG = 200.0
+# 290 DEG, THE MID-360 AS FITTED, 2026-11-03 (MID360_PLAN 8.10). It read 200 for the L2. The
+# gimbal tower and the enclosure stop every beam from about +-145-150 deg to dead astern, at
+# 0.09-0.16 m from the LiDAR, and the deployed self mask ignores +-145 deg within 0.60 m, so
+# +-145 is the honest edge. Raising this shrinks REAR_BLIND_IDX from 9 to 5 of 13 sectors, which
+# weakens `reverse_blind` with no weight changed: watch `arrival` in the sanity run (CLAUDE.md
+# 16.13). At 340 deg the assertion below fails at import.
+LIVE_FOV_DEG = 290.0
 REAR_BLIND_IDX = tuple(
     j for j, d in enumerate(REAR_DEG)
     if 0.5 * LIVE_FOV_DEG < d < 360.0 - 0.5 * LIVE_FOV_DEG)
@@ -145,7 +151,14 @@ SENSOR_DEAD_ZONE_M = 0.36
 # centre on this front-heavy tank, aug20night 2.2); the marker test in
 # aug20night section 2.2 settles it. Until then everything is referenced to
 # the centre of rotation, where 0.0575 is the measured truth.
-SENSOR_FORWARD_OFFSET_M = 0.0575
+#
+# 0.101 M, THE MID-360 AS FITTED, 2026-11-03 (MID360_PLAN 8.2, 8.10). This is the RAY ORIGIN: the
+# LiDAR's optical centre, ahead of the turning point. It read 0.0575 for the L2, where the pose
+# and the rays shared one point. They do not here. /Odometry is the IMU, which sits 2.16 cm ahead,
+# 2.33 cm right and 4.00 cm above the LiDAR origin, so a pivot fit reads 12.3 cm ahead, 2.0 right
+# (drive 5) and the LiDAR is 12.3 - 2.2 = 10.1 cm ahead, on the centre line. The pose offset is a
+# separate number and belongs to the node's calibration file, not to this constant.
+SENSOR_FORWARD_OFFSET_M = 0.101
 
 
 def fan_angles_rad() -> tuple:

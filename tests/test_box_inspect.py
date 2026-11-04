@@ -290,7 +290,9 @@ def group4_reasons():
 
     # -- a wall right behind the far face makes its standoff unreachable
     w2 = open_room()
-    put_wall(w2, 2.4, -1.5, 2.4, 1.5)
+    # On the standoff point, which the Mid-360's ray origin moved out from 2.4 to 2.6. NOTE a wall
+    # BETWEEN the face and the standoff is not refused, as the box mission has no line-of-sight test.
+    put_wall(w2, 2.6, -1.5, 2.6, 1.5)
     far = BI.OrientedBox(1.6, 0.0, 0.20, 0.3, 0.3, 0.3, 0.0,
                          observed=("+x", "-x", "+y", "-y"))
     v, _ = BI.plan_inspection(far, w2, tank)

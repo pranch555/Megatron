@@ -55,6 +55,7 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import sensor_fan as FAN                    # noqa: E402
 
+from . import mid360_view as MV              # noqa: E402
 from . import tank_spec_sim as S            # noqa: E402
 from .footprint import box_sdf, to_body_frame   # noqa: E402
 
@@ -113,7 +114,7 @@ MAX_SWEEP_SUBSTEPS = 16
 # rate-scaled from its ~2 Hz fold cadence to this grid's 12.5 Hz updates.
 PLAN_VOTE_UP = 1.0
 PLAN_VOTE_DOWN = -0.5
-PLAN_VOTE_SCALE = 2.0 / 12.5
+PLAN_VOTE_SCALE = 2.0 / S.CLOUD_HZ
 PLAN_HIT_MAX = 8.0
 PLAN_OCCUPIED_AT = 2.0
 # The near-field dead zone, a disc on the SENSOR (sensor_fan.py). The 32 deg
@@ -124,6 +125,11 @@ PLAN_OCCUPIED_AT = 2.0
 # stays at RAY_MIN_M and does not grow to the dead zone. The zone only
 # bites for things never mapped from further out: the 2026-08-17 bag.
 DEAD_ZONE_M = FAN.SENSOR_DEAD_ZONE_M
+# Where a NEW HIT can start, which is not the dead zone. The robot paints from SELF_RADIUS of the
+# turning point (ray_extractor.update) and only refuses to call a cell FREE inside DEAD_ZONE_M
+# (CLAUDE.md 20.25); the lowest beam ahead reaches a 5 cm object at (0.259 - 0.05) / tan(61.6 deg)
+# = 0.113 m. Calculated. The closest real in-band return ahead in the drives is 0.29 m.
+NEAR_HIT_M = 0.12
 
 # Sensor model, derived from the measured coverage rather than assumed.
 #
@@ -138,7 +144,7 @@ DEAD_ZONE_M = FAN.SENSOR_DEAD_ZONE_M
 # space, giving 7 valid instead of 9.
 LOW_RAY_MAX = 1.5     # S.LOW_RAY_MAX_M; see tank_spec_sim for why 1.5 and not 3.0
 
-SENSOR_FOV_RAD = math.radians(200.0)
+SENSOR_FOV_RAD = math.radians(FAN.LIVE_FOV_DEG)
 # (SENSOR_FORWARD_OFFSET_M is imported from sensor_fan above: the L2 sits
 # ahead of the centre of rotation, and there is exactly one number for it.)
 
@@ -148,7 +154,8 @@ SENSOR_FOV_RAD = math.radians(200.0)
 # 200 deg / 256 rays = 0.78 deg, which leaves a 0.041 m gap at 3 m, inside one
 # cell. 128 rays gives 1.575 deg and 0.082 m, which punches holes in the
 # observed mask and makes forward rays read as unobserved.
-N_SENSOR_RAYS = 256
+# 290 deg / 320 rays = 0.91 deg, under the 0.955 deg bound above. Was 256 over 200 deg.
+N_SENSOR_RAYS = 320
 
 # A ray counts as observed when the sensor has swept essentially all of it.
 # Testing a single endpoint cell is too brittle. (Extraction rays are now
@@ -172,6 +179,7 @@ class SimOccupancyGrid:
                  decay: float = DECAY,
                  n_sensor_rays: int = N_SENSOR_RAYS,
                  fov: float = SENSOR_FOV_RAD,
+                 view_model: bool = False,
                  ray_chunk: int = 32,
                  elem_budget: int = 6_000_000,
                  camera_low: bool = False):
@@ -298,7 +306,7 @@ class SimOccupancyGrid:
         # Pinned against the robot's copy in verify_fixlists; clearing is the
         # one operation where being conservative means clearing LESS.
         self._body_half_len = 0.5 * S.BARE_BODY_LENGTH_M
-        self._body_half_wid = 0.5 * S.WIDTH_M
+        self._body_half_wid = 0.5 * S.BARE_BODY_WIDTH_M
         self._body_offset_x = S.BODY_OFFSET_X_M
         reach = (math.hypot(self._body_half_len, self._body_half_wid)
                  + abs(self._body_offset_x) + self.res)
@@ -340,6 +348,46 @@ class SimOccupancyGrid:
                          device=self.device) * step
         self.t = t[t <= RAY_MAX]
 
+        # -- WHAT THE MID-360 CAN SEE (sim/mid360_view.py, MID360_PLAN 8.1) --
+        # False is the old exact view: every solid is seen at any range, and
+        # every ray marks what it passed through. Direct users of this class
+        # and exact-geometry tests want that. TankTask turns this on.
+        #
+        # True reproduces two things the robot does and the old view did not:
+        #   1. a cell is hit only with the measured chance for its range and
+        #      bearing, which is zero past the top of the view (1.66 m ahead)
+        #   2. a bearing marks space as looked through ONLY when it has an
+        #      in-band return this scan, because _visibility throws floor
+        #      returns away. So open floor ahead stays UNKNOWN and those rays
+        #      read invalid. In drives 3, 4 and 5, 52-75% of ahead rays read
+        #      valid against 99.9% in the old sim.
+        self.view_model = bool(view_model)
+        a = self.sensor_angles
+        adeg = torch.rad2deg(a).abs().cpu().numpy()
+        import numpy as _np
+        bear = _np.asarray(MV.BEARINGS_DEG, dtype=_np.float32)
+        tab = _np.asarray(MV.HIT_PROB, dtype=_np.float32)
+        hp = _np.stack([_np.interp(adeg, bear, tab[:, j])
+                        for j in range(tab.shape[1])], axis=1)
+        self._hit_prob = torch.as_tensor(hp, dtype=torch.float32,
+                                         device=self.device)   # (R, n ranges)
+        self._mv_r0 = float(MV.RANGES_M[0])
+        self._mv_dr = float(MV.RANGES_M[1] - MV.RANGES_M[0])
+        self._mv_nr = len(MV.RANGES_M)
+        self._top_slope = torch.as_tensor(
+            _np.interp(adeg, bear, _np.asarray(MV.TOP_SLOPE, dtype=_np.float32)),
+            dtype=torch.float32, device=self.device)           # (R,)
+        # (B, R) multiplier on range into the table, from the episode's lean.
+        self.lean_k = torch.ones((self.n_envs, a.numel()), dtype=torch.float32,
+                                 device=self.device)
+        # First range along each ray that can be painted: NEAR_HIT_M from the
+        # sensor and SELF_RADIUS from the turning point, the robot's own gate.
+        off = SENSOR_FORWARD_OFFSET_M
+        tt = self.t.view(1, -1)
+        d2 = off * off + tt * tt + 2.0 * off * tt * torch.cos(a).view(-1, 1)
+        okc = (d2 >= SELF_RADIUS * SELF_RADIUS) & (tt >= NEAR_HIT_M)
+        self._near_hit = self.t[torch.argmax(okc.int(), dim=1)]
+
     @property
     def observed(self) -> torch.Tensor:
         """(B, n, n) bool view of the flat buffer, minus the sentinel."""
@@ -373,6 +421,29 @@ class SimOccupancyGrid:
         self._swept_valid[idx] = False
 
     # -------------------------------------------------------------- update
+
+    def set_lean(self, idx: torch.Tensor, nose_deg: torch.Tensor,
+                 side_deg: torch.Tensor) -> None:
+        """Set these environments' chassis lean for the view model.
+
+        The floor fit follows a lean, so heights do not move; only the top of
+        the view does. Going `depression` further down shortens the limit by
+        tan(new) / tan(old), which is applied as a stretch on range into the
+        table. Where the top beam is at or above level there is no limit to
+        shorten, so nothing changes. Clamped, because the ratio has a pole at
+        a beam that the lean brings exactly level.
+        """
+        if idx.numel() == 0:
+            return
+        a = self.sensor_angles.view(1, -1)
+        d = (nose_deg.view(-1, 1) * torch.cos(a)
+             + side_deg.view(-1, 1) * torch.sin(a))
+        slope = self._top_slope.view(1, -1)
+        new = torch.tan(torch.atan(slope) + torch.deg2rad(d))
+        k = torch.where(slope > 0.005,
+                        (new / slope.clamp(min=0.005)).clamp(0.2, 3.0),
+                        torch.ones_like(new))
+        self.lean_k[idx] = k
 
     def update(self,
                truth_occ: torch.Tensor,
@@ -435,6 +506,13 @@ class SimOccupancyGrid:
         # nothing. A solid cell in there still occludes what is behind it -
         # the conservative model - it is simply not updated this scan.
         near_ok = (self.t >= DEAD_ZONE_M).view(1, 1, -1)
+        # One draw per cell per scan, however many sensor rays land on it,
+        # with no per-cell allocation: at 4096 envs a whole-grid torch.rand is
+        # 105 M floats every scan. A multiplicative hash of the cell index,
+        # shifted by a fresh per-env seed, is uniform enough for this and
+        # costs one float per ray.
+        seed = (torch.rand(self.n_envs, device=self.device)
+                if self.view_model else None)
 
         env_ids = torch.arange(b, device=self.device)
         if env_mask is not None:
@@ -478,6 +556,20 @@ class SimOccupancyGrid:
                 first = torch.where(any_hit, first,
                                     torch.full_like(first, n_s - 1))
                 seen = (s_idx <= first.unsqueeze(-1)) & inside & near_ok
+                if self.view_model:
+                    t_stop = self.t[first]
+                    j = ((t_stop * self.lean_k[eids][:, lo:hi] - self._mv_r0)
+                         / self._mv_dr).round().long().clamp(0, self._mv_nr - 1)
+                    rows = torch.arange(lo, hi, device=self.device).view(
+                        1, -1).expand_as(first)
+                    p = self._hit_prob[rows, j]
+                    c = torch.gather(flat, -1, first.unsqueeze(-1)).squeeze(-1).float()
+                    u = torch.frac(c * 0.6180339887 + torch.remainder(c, 251.0) * 0.0731
+                                   + seed[eids].unsqueeze(1))
+                    got = u < p
+                    # No in-band return on this bearing means nothing was
+                    # looked through as far as the map can say.
+                    seen = seen & got.unsqueeze(-1)
 
                 # Mark observed, fixed size: samples that are NOT seen are
                 # redirected to the sentinel slot instead of being filtered
@@ -490,7 +582,10 @@ class SimOccupancyGrid:
                 # Record the hit cell - as a BOOL, one vote per cell per
                 # scan however many sensor rays converge on it, which is the
                 # 2026-08-19 rule. A stop inside the dead zone is no return.
-                hit_ok = any_hit & (self.t[first] >= DEAD_ZONE_M)
+                if self.view_model:
+                    hit_ok = any_hit & got & (t_stop >= self._near_hit[lo:hi])
+                else:
+                    hit_ok = any_hit & (self.t[first] >= DEAD_ZONE_M)
                 hit_c = torch.gather(flat, -1, first.unsqueeze(-1)).squeeze(-1)
                 lin_h = eids.view(-1, 1) * nn + hit_c               # (E, R)
                 lin_h = torch.where(hit_ok, lin_h,

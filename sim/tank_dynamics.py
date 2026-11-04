@@ -101,6 +101,16 @@ class TankDynamics:
         # parameters are randomised rather than pinned.
         self.stiction_knee = o(S.STICTION_KNEE_RADPS)
         self.stiction_frac = o(S.STICTION_FRAC)
+        # Wheel dead time: the board and drivetrain answer a command late.
+        # A ring of past wheel targets, read `dead_steps` back. See
+        # tank_spec_sim.CMD_DEAD_STEPS_RANGE for the measurement.
+        self.dead_steps = torch.full((self.n,), S.CMD_DEAD_STEPS_NOMINAL,
+                                     dtype=torch.long, device=self.device)
+        self._dead_l = torch.zeros((self.n, S.CMD_DEAD_DEPTH),
+                                   dtype=torch.float32, device=self.device)
+        self._dead_r = torch.zeros_like(self._dead_l)
+        self._dead_head = 0
+        self._dead_enabled = True
 
         self._rise_x = tuple(k[0] for k in S.RISE_TAU_KNOTS)
         self._rise_y = tuple(k[1] for k in S.RISE_TAU_KNOTS)
@@ -118,6 +128,8 @@ class TankDynamics:
             return
         for t in (self.v, self.w, self.wl, self.wr, self.cmd_v, self.cmd_w):
             t[idx] = 0.0
+        self._dead_l[idx] = 0.0
+        self._dead_r[idx] = 0.0
         self.x[idx] = 0.0 if x is None else x
         self.y[idx] = 0.0 if y is None else y
         self.yaw[idx] = 0.0 if yaw is None else yaw
@@ -140,6 +152,10 @@ class TankDynamics:
         self.yaw_pull[idx] = u(*S.RAND_YAW_PULL)
         self.stiction_knee[idx] = u(*S.RAND_STICTION_KNEE)
         self.stiction_frac[idx] = u(*S.RAND_STICTION_FRAC)
+        if self._dead_enabled:
+            lo, hi = S.CMD_DEAD_STEPS_RANGE
+            self.dead_steps[idx] = torch.randint(lo, hi + 1, (k,),
+                                                 device=self.device)
 
     def set_nominal(self) -> None:
         """Pin every randomised parameter to its measured value. Used by the
@@ -151,6 +167,15 @@ class TankDynamics:
         self.yaw_pull[:] = 0.0
         self.stiction_knee[:] = S.STICTION_KNEE_RADPS
         self.stiction_frac[:] = S.STICTION_FRAC
+        self.dead_steps[:] = (S.CMD_DEAD_STEPS_NOMINAL
+                              if self._dead_enabled else 0)
+
+    def set_dead_time(self, enabled: bool) -> None:
+        """Turn the wheel dead time on or off. Off is for tests that measure a
+        time constant on its own. Same shape as TankTask.set_pose_lag,
+        including restoring the NOMINAL on re-enable."""
+        self._dead_enabled = bool(enabled)
+        self.dead_steps[:] = S.CMD_DEAD_STEPS_NOMINAL if enabled else 0
 
     # ------------------------------------------------------------ conversion
 
@@ -259,6 +284,16 @@ class TankDynamics:
         # cannot even express be rescued by rounding.
         tl = self._stiction(self._quantise(tl))
         tr = self._stiction(self._quantise(tr))
+
+        # The command reaches the wheels late, and the lag below starts from
+        # there, so the measured dead time and tau stay separate numbers.
+        self._dead_head = (self._dead_head + 1) % S.CMD_DEAD_DEPTH
+        self._dead_l[:, self._dead_head] = tl
+        self._dead_r[:, self._dead_head] = tr
+        b = torch.arange(self.n, device=self.device)
+        i = (self._dead_head - self.dead_steps) % S.CMD_DEAD_DEPTH
+        tl = self._dead_l[b, i]
+        tr = self._dead_r[b, i]
 
         self.wl = self._lag(self.wl, tl)
         self.wr = self._lag(self.wr, tr)

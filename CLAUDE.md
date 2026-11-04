@@ -3,6 +3,18 @@
 Autonomous tracked tank: LiDAR navigation via hierarchical RL trained in Isaac Lab,
 deploying to a Jetson Orin Nano.
 
+> **2026-11-03: A NEW SESSION READS `HANDOFF_MID360.md` FIRST.** It says what is
+> running right now, what Pranav has decided, what is left before the retrain, and
+> the exact commands. The driving data on the Mid-360 is collected; the parked checks
+> and every simulator change are not done. Nothing from that session is committed.
+>
+> **2026-11-02: THE LIDAR IS NOW A LIVOX MID-360 THAT REPORTS DEVICE TYPE 35, SO
+> USE `msg_MID360s_launch.py`. THE UNITREE L2 IS GONE, AND `./run_tank.sh` NO
+> LONGER NEEDS ANY LIDAR.** It defaults to `--lidar none`:
+> hand driving from the console, pose from the wheels, no obstacle stop, goals
+> refused. Everything below about the L2 chain needs `--lidar l2`. Section 40 is
+> this change; `MID360_PLAN.md` is what has been measured about the new sensor.
+>
 > **2026-10-15: THE D455 CAMERA IS REMOVED AND THE DEPLOYED POLICY IS
 > `model_4000` AGAIN, NOT `model_3400`.** Everything below about the camera
 > and the gimbal describes hardware that is no longer on the AMR. Sections 38
@@ -8600,3 +8612,207 @@ furniture; the start spot is beside something (drive 1 began 0.42 m from it).
 
 Goals over the run: 7 sent, 3 arrived (one after an escape), 2 replaced
 before arriving, 1 stalled 0.28 m short, and the home goal above.
+
+---
+
+## 40. THE AMR RUNS WITH NO LIDAR (2026-11-02)
+
+Pranav: *"fix the connection so i can run it even without the need to turn on
+lidar so its not dependent on it."* The L2 is gone, the Mid-360 has no FAST-LIO
+chain yet (`MID360_PLAN.md`), and hand driving is how the motion data for the
+retrain gets collected. **Driven on the real motors from Safari on the Mac,
+2026-11-02 (40.4). With no LiDAR in the loop, and no obstacle stop.**
+
+### 40.1 What tied it to the LiDAR, and what replaced each
+
+```
+   run_tank.sh quit with no Ethernet link      --lidar none, the new default;
+                                               --lidar l2 is the old chain
+   the loop waited forever for a pose          wheel_odom.WheelOdomSource, encoder
+                                               speeds integrated from (0, 0, 0)
+   watchdog_odom held the wheels at zero       that source is as fresh as the loop
+   watchdog_scan held the wheels at zero       SafetyConfig.require_scan, False
+                                               only in this mode
+```
+
+`./run_tank.sh --drive`, then Manual in the console. Up in 5 s against minutes
+for the L2 chain. ROS is not sourced in this mode and does not need to exist.
+`--drive` still refuses if the motor board does not answer.
+
+### 40.2 What this mode is NOT
+
+**Nothing stops the AMR for obstacles.** The forward-arc stop reads rays that
+come from the LiDAR, so it never fires. The stick's heartbeat, STOP, the speed
+cap and the motor board check all still work (`tests/test_no_lidar.py` checks
+each). The console and the doors page say "no LiDAR" so this cannot be forgotten.
+
+**Only a person can move the wheels, and that is structural.**
+`TankController.__init__` reads `source.no_lidar` and drops the policy, whoever
+built it, so goals, AUTO and EXPLORE take the existing "no policy" refusal with a
+reason naming the LiDAR. The console's "Spin and scan" and any startup scan are
+refused too. A dead-reckoned pose drifts without bound (a pivot alone is
+0.77-0.87x of the wheel model on carpet, 22.5), so nothing may steer on it.
+
+The room twin draws nothing and refuses taps: `odom_origin` is None, the path
+`sim_server` already takes. The drive log's `config` event carries
+`lidar: "none"` or `"fastlio"`, because a wheel-only path and a FAST-LIO path are
+the same fields in the same log (17.3's `vsrc` lesson).
+
+**With a LiDAR chain nothing changed:** `require_scan` defaults to True and a
+source without `no_lidar` behaves exactly as before. Group 5 of the suite drives a
+plain source with quiet scans and the wheels stay at zero.
+
+### 40.3 Found on the way
+
+**The doors page drew "no LiDAR" as a green all-clear fan.** Door 01 filled the
+fan from every ray's range and ignored `valid`, so a ray that measured nothing
+drew out to its 3.0 m clip. The AMR map has always drawn those dashed. Seen only
+by rendering it. `home_logic.seenRange` now gives no green where nothing was
+measured, and the unmeasured rays are dashed. This predates the mode: it applied
+to any invalid ray on a real LiDAR too, just never to all of them at once.
+
+**A background process ignores SIGINT.** Non-interactive shells start `&` jobs
+with SIGINT ignored, so `kill -INT` on my test launch did nothing and a "restart"
+quietly kept talking to the old node, which read as a code bug. Interactive
+Ctrl-C is not affected.
+
+**SIGTERM IS NOT A SAFE STOP WITH THE MOTORS ARMED, AND THIS IS STILL OPEN.** The
+node has no signal handlers, so SIGTERM kills it without running `act.stop()`,
+and the board holds its last speed with no timeout (16.12). Only SIGINT reaches
+the clean stop. To run it detached, reset SIGINT to default before exec and stop
+it with SIGINT: `/mnt/ssd/tank_tmp/amr_start.py --drive` and
+`/mnt/ssd/tank_tmp/amr_stop.sh` do that (outside the repo). The fix in the node is
+a SIGTERM handler that sets `ctl._stop`.
+
+**Run `run_tank.sh` from a script file when automating it** (34): preflight's
+`pgrep -f` still matches any shell whose command line mentions the node's name.
+
+### 40.4 Verified, and what is not
+
+- `tests/test_no_lidar.py` **49 checks**, in `run_all_tests.py`: the dead
+  reckoning against closed forms, the safety switch on both sides, the real
+  control loop driven by hand, every autonomy command refused, a LiDAR chain
+  still stopping on quiet scans, the real node as a process with no ROS in its
+  environment, and the launcher. **Mutation tested six ways**: policy kept, scan
+  watchdog not lifted, lifted for everyone, pose not advanced, scan button not
+  refused, yaw sign flipped. Each fails it.
+- The real `run_tank.sh` on the Jetson: 5 s to a live console, `--drive` refused
+  with the board off, and in a real browser W drove forward (x 0.427 m in 1.5 s,
+  wheels 7.04), A pivoted left (yaw +1.66 rad), letting go stopped both wheels.
+- `run_all_tests.py` on the Jetson: 40 passed, 2 failed. One is 28.8's camera
+  planner fold timing, untouched. The other was `test_flowchart.py` wanting
+  `wheel_odom.py` and `mid360_capture.py` in SUBSYSTEMS; fixed and passing when
+  rerun alone, the full suite not rerun after it. `verify_fixlists.py` via
+  `gpu_python.sh`: 186 ok, 0 FAIL, then stops at section 29 on `zstandard`
+  missing from the GPU venv, as in 36.4 and 38.4.
+
+- **Driven on the real motors**, `logs/drive_v3_2026-11-02_22-16-52.jsonl`, Pranav
+  from Safari on the Mac: *"ok i can move it from my mac"*. At the time it was
+  read: loop 50.0 Hz (dt median 20.0 ms, p95 20.3, max 33.7), `vsrc` encoder on
+  every manual step, `i2c` all zero, safety `ok` throughout, battery 12.76 V.
+
+**NOT verified:** how far the wheel pose drifts on a real drive, and `--lidar l2`,
+whose steps moved inside a function and were only syntax checked because there is
+no L2 left to run them against.
+
+### 40.5 Next
+
+**The driver connection is fixed, measured the same evening.** The sensor reports
+device type 35, the SDK's Mid-360S, while its product string says Mid-360. The
+plain config only sets up type 9 and the SDK silently drops any other, so the
+driver waited forever with no error, and it had looked like a network fault for
+two days. `msg_MID360s_launch.py` gives `/livox/lidar` at 10.0 Hz and `/livox/imu`
+at 200.0 Hz (`MID360_PLAN` section 0). A read-only probe that needs no root found
+it in one run, by sending the search and printing what came back.
+
+Next: FAST-LIO on it (`mid360.yaml` still has `blind: 0.5`, and its stock
+extrinsics are for the plain Mid-360, unchecked for type 35), then a hand drive
+with it running, which is where the pose lag gets measured.
+
+**Mount re-measured after the first hand drive**, `mid360_2026-11-02_22-21-11`:
++x 14.12 deg (14.42 on 10-31), +y **1.47** (0.38), height 0.264 m (0.260), floor
+against gravity 0.46 deg. About 1.1 deg of roll has moved relative to the floor.
+
+**The AMR rests up to about 2 deg off, by Pranav's account**: a tracked chassis
+can stop leaning on its front or back, depending on how it came to a halt. So a
+parked tilt is not a fixed constant and the retrain has to account for it; by
+calculation the forward reach swings about 1.7 to 3.0 m (MID360_PLAN section 2
+item 7). The sim has no chassis pitch, so this is NOT modelled yet. Most of the
+change above is on +y rather than +x, which that lean does not explain if +x is
+the nose, and the nose direction is still an inference.
+
+**The battery is 3S**, Pranav 2026-11-02, matching `motor_bridge.BATTERY_CELLS`.
+26.5's 4S pack is not what is fitted now.
+
+**The second hand drive was not captured by the LiDAR recording, and the live pose
+was 1.3 s late** (`MID360_PLAN` section 4). The bag stopped at its 20 minute limit
+11 minutes before the driving began, so it is a 20 minute parked baseline: 2.3 cm
+net move, about 6 mm jitter. In that live run `/Odometry` arrived 1335 ms after
+its stamp, against 28 ms on the L2 (39.10); replaying the same bag gives 23 ms, and
+27 ms with the recorder running, so FAST-LIO's speed, its settings and the recorder
+are ruled out and the live driver path is the suspect. NOT diagnosed: it needs the
+sensor on (`/mnt/ssd/tank_tmp/lag_trials.sh`). Rule out this delay before reading
+any pose lag from a drive.
+
+> **The rule: when a recording exists to capture a person doing something later,
+> confirm it is still running when they start. A clean close and the right file
+> size said nothing about whether the drive was in it. Only lining the driving
+> minutes up against the bag's time range did.**
+
+**The 1.3 s delay flips per driver start, cause NOT found** (`MID360_PLAN` section
+5): clean starts read 17-25 ms, bad ones 1319-1336 ms, on identical settings. Check
+the pose age after every start and restart the driver until it is clean, before
+anyone drives. Never read a recording's `.db3` while it records: that killed the
+recorder (`database is locked`), and the third drive has no LiDAR data either.
+
+**First motion data on the Mid-360, 2026-11-03** (`MID360_PLAN` section 6): on a
+clean start the pose is 25 ms old and matches the gyro, yaw gain 1.002x sim, the
+nose is sensor +x (-2.1 deg), the sensor sits 11.0 cm ahead of the turning point.
+Start with `/mnt/ssd/tank_tmp/mid360_go.sh`.
+
+**The stops drive, 2026-11-03** (`MID360_PLAN` section 7): letting go of a key zeroes
+the command within 20 ms. A stop is worth about 230 ms on every motion, inside the
+163-430 ms the sim trains. Two gaps to the sim, neither applied: a hard start from
+rest has tau 180 ms on the floor against 98 (the knots were measured with the tracks
+in the air, and the sim trains up to 162), and every start and stop has 70-110 ms of
+dead time the sim does not model.
+
+---
+
+## 41. THE SIM MATCHES THE MID-360 (2026-11-03). NOT TRAINED, NOT DRIVEN
+
+`MID360_PLAN.md` section 8 is the full record. Pranav asked for everything to be cross-checked before
+training, and it found the sim's view of the world far from this sensor.
+
+**Measured against the real pipeline:** drive 4 replayed through real FAST-LIO, the real floor fit and the
+real grid. An obstacle dead ahead first appeared at p50 0.80 m (max 1.23) against 2.92 m in the sim, and
+rays ahead read valid 74% against 99.9%. Only returns in the band mark space as looked through, and the top
+beam ahead leaves the band at 1.60-1.66 m, not the 2.2 m where it meets the floor.
+
+**Corrections to the handoff:** the pivot fit's "11-12 cm ahead, 2 cm right" is the IMU, since `/Odometry`
+reports it. The LiDAR is 10.1 cm ahead on the centre line, so pose and rays now need two numbers.
+`floor_plane` anchors on the IMU's 0.30 m. `dense_publish_en: false` would have left the map 206 points a
+scan. `POSE_LEAD_S` 0.24 would read the pose 109-209 ms in the future, so it is 0.
+
+**The tank paints itself** (8.4, 8.10): returns behind the LiDAR reach the map and swing ahead when it turns,
+the phantom cage of section 20 with a new painter. A body-shaped mask does nothing, a wedge by bearing from
+the LiDAR (145+ deg within 0.60 m) fixes it at no cost to forward reach: 5.8% -> 2.8% of scans inside the
+stop. NOT yet in the robot's filter; the sim treats that wedge as blind.
+
+**Decided by Pranav:** all points, 5 cm band floor, ignore all of the AMR, enclosure on, wood floor only,
+facing on arrival later, tape 11.5 x 8 x 18 in with LiDAR 8 cm ahead of the chassis centre.
+
+**Applied:** `sim/mid360_view.py`, the view model, per-episode lean, wheel dead time 40-120 ms, floor rise and
+fall, 10 Hz sensor and pose, geometry and wood-only ranges, with the mirrors on the robot side. The low channel
+and the camera are frozen where they were, since neither runs.
+
+**Verified:** `run_all_tests.py` 42 of 42, `verify_fixlists.py` 463 of 463, all `sim/tests`. Expert gate PASSED,
+path ratio 0.845-0.969, a new baseline (8.11). 64-env sanity run PASSED: arrival on 162 of 200 iterations, mean
+level 3.00, no non-finite values. `test_no_lidar` failed once under load on `Ctrl-C stops it cleanly` and passes
+49 of 49 alone, and the node did crash on exit once on the robot after a good stop (8.10).
+
+**NOT done:** training; a Mid-360 chain in `run_tank.sh`; a level calibration for the upside-down mount; the
+wedge in the robot's filter; the L2's calibration files replaced. The 1.3 s pose delay's cause is still unknown.
+**Open, 8.12:** where the 70-110 ms motor delay comes from. `tools/mid360/delay_test.py` is written, tested only
+against a fake, and should run before training.
+

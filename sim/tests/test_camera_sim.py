@@ -55,6 +55,7 @@ from sim.sim_grid import (                                   # noqa: E402
 FAILURES = []
 N = 160                      # 8 m at 5 cm, the deployment window size
 ORIGIN = -4.0                # so world (0, 0) sits at the grid centre
+import sensor_fan as _FAN                       # noqa: E402  the scene was placed for the L2's ray origin
 BAND_LO = 0.15               # mid of world_gen.BAND_LO_RANGE_M (0.05, 0.25)
 
 
@@ -401,7 +402,7 @@ def test_empty_room():
     d = g.low_rays(torch.zeros(1), torch.zeros(1), torch.zeros(1),
                    torch.tensor([0.0]), max_range=C.CAM_RAY_MAX_M)
     check("but a real 5 cm object at 1.0 m IS reported, at the right range",
-          abs(float(d[0, 0]) - 1.0) < 0.12,
+          abs(float(d[0, 0]) - (1.0 - (_FAN.SENSOR_FORWARD_OFFSET_M - 0.0575))) < 0.12,
           f"low ray reads {float(d[0, 0]):.3f} m")
 
     # ... and over seeds, because one draw is not a measurement.
@@ -451,7 +452,7 @@ def test_both_directions():
     dl = g.low_rays(torch.zeros(1), torch.zeros(1), torch.zeros(1),
                     torch.tensor([0.0]), max_range=C.CAM_RAY_MAX_M)
     check("and the CAMERA sees it - that is the whole work package",
-          abs(float(dl[0, 0]) - 1.0) < 0.12, f"{float(dl[0, 0]):.3f} m")
+          abs(float(dl[0, 0]) - (1.0 - (_FAN.SENSOR_FORWARD_OFFSET_M - 0.0575))) < 0.12, f"{float(dl[0, 0]):.3f} m")
 
     # OUTSIDE THE HORIZONTAL FRAME. HFOV 87 deg, so +/-43.5 deg; put it at
     # 70 deg off the nose, well outside, at the same range.
@@ -583,7 +584,7 @@ def test_detection_range():
     for name, hgt in (("cable 20 mm", 0.020),
                       ("trap floor 33 mm", S.GROUND_CLEARANCE_M),
                       ("50 mm", 0.050),
-                      ("band floor 70 mm", S.BAND_Z_MIN),
+                      ("band floor 70 mm", 0.07),
                       ("200 mm", 0.200)):
         ok = torch.nonzero(gate <= hgt).flatten()
         lim = float(t[ok.max()]) if ok.numel() else 0.0

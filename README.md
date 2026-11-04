@@ -20,15 +20,18 @@ cloud, and a web console, a doors page and three digital twins sit on top.
 
 ## Run it
 
-On the Jetson, everything at once (LiDAR, FAST-LIO, the control node and its
-console, and the doors and twins). Motors stay disabled unless you add
-`--drive`:
+On the Jetson, the control node and its console, and the doors and twins.
+No LiDAR is needed: the AMR is driven by hand from the console, with no obstacle
+stop and no goals (CLAUDE.md 40). Motors stay disabled unless you add `--drive`:
 
 ```
 cd /mnt/ssd/Megatron
 ./run_tank.sh
 ./run_tank.sh --drive
 ```
+
+`--lidar l2` also starts the old Unitree L2 driver and FAST-LIO. The Livox
+Mid-360 that replaced the L2 has no chain yet (MID360_PLAN.md).
 
 The camera and the gimbal are off unless asked for: add `--camera local` for
 the D455 on the Jetson and `--gimbal tcp://100.127.194.60:5557` for the gimbal on the

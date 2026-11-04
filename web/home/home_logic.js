@@ -42,6 +42,7 @@ export function consoleStatus(c) {
   if (c.locked) return { state: 'locked', chip: 'Locked', line: 'Running · needs its access token' };
   const mode = String(c.mode || '').toUpperCase();
   const parts = [MODE_WORDS[mode] || (mode ? mode[0] + mode.slice(1).toLowerCase() : 'Running')];
+  if (c.lidar === false) parts.push('no LiDAR');
   if (typeof c.battery_v === 'number' && c.battery_v > 0) parts.push(`battery ${c.battery_v.toFixed(1)} V`);
   if (c.safety && c.safety !== 'ok') parts.push(`safety: ${String(c.safety).replace(/_/g, ' ')}`);
   return { state: mode === 'ESTOP' ? 'stopped' : 'live', chip: mode === 'ESTOP' ? 'Stopped' : 'Live', line: parts.join(' · ') };
@@ -112,6 +113,11 @@ export function fanRays(radar, fan) {
   }
   return out;
 }
+
+/* How far the green "seen" fan reaches along one ray: its range if it measured
+ * something, nothing if it did not. A ray with no data still carries its 3.0 m
+ * clip, so with no LiDAR running the whole fan used to draw as open floor. */
+export const seenRange = (ray) => (ray.valid ? ray.r : 0);
 
 /* ------------------------------------------------------------ the twin model */
 

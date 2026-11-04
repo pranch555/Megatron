@@ -93,9 +93,10 @@ def test_step_response():
 
     # The asymmetry itself, which is what shapes steering.
     ratio = S.FALL_TAU_S / S.RISE_TAU_KNOTS[-1][1]
-    check("coasting is several times slower than driving, so a turn that "
-          "relies on slowing one track arrives late",
-          ratio > 3.0, f"fall/rise = {ratio:.1f}x")
+    # On the FLOOR the two are close: rise 140-170 ms, fall 180 ms with the skid (MID360_PLAN 7). The
+    # old 4-7x was measured with the tracks in the air, against a table that read 61 ms at speed.
+    check("on the floor coasting is only a little slower than driving",
+          1.0 <= ratio <= 1.5, f"fall/rise = {ratio:.1f}x")
 
     # A commanded reversal must take the DRIVING branch, not the coast
     # branch. Compare it against what coasting would have given over the same
@@ -171,7 +172,9 @@ def test_stopping_distance():
 
     x0 = float(d.x[0])
     drive_open_loop(d, 0.0, 0.0, 500)              # 10 s, well past settling
-    travelled = float(d.x[0]) - x0
+    # drive_open_loop bypasses step(), so the wheel dead time is added back here: the tank carries
+    # on at full speed for that long before the coast even begins.
+    travelled = float(d.x[0]) - x0 + v0 * S.CMD_DEAD_STEPS_NOMINAL * S.CONTROL_DT
     err = abs(travelled - S.STOPPING_DISTANCE_M) / S.STOPPING_DISTANCE_M
     check("stopping distance matches the measurement",
           err < 0.20, f"got {travelled:.4f} m vs {S.STOPPING_DISTANCE_M} m, "

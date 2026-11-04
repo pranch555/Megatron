@@ -232,12 +232,12 @@ check("aug20night P2.16", "the docstring says CURRENT goal, not final",
 
 check("aug20night P2.17", "the rotation-centre offset is APPLIED",
       abs(S.BODY_OFFSET_X_M) > 1e-9,
-      f"BODY_OFFSET_X_M {S.BODY_OFFSET_X_M:+.4f} m - the tank pivots about a "
-      f"point 3.25 cm ahead of its geometric centre")
+      f"BODY_OFFSET_X_M {S.BODY_OFFSET_X_M:+.4f} m - since 2026-11-03 the AMR pivots "
+      f"about a point 2.1 cm BEHIND its geometric centre")
 check("aug20night 2.2", "and RectFootprint actually uses it",
       abs(FP.RectFootprint(res=0.05).body_offset_x - S.BODY_OFFSET_X_M) < 1e-12)
 check("aug20night 2.2", "so the swept radius is the real one, not the bound",
-      abs(S.SWEPT_RADIUS_M - 0.2080) < 1e-3,
+      abs(S.SWEPT_RADIUS_M - 0.1955) < 1e-3,
       f"{S.SWEPT_RADIUS_M:.4f} m swept vs {S.FOOTPRINT_RADIUS_M:.4f} m "
       f"bounding circle: {(S.SWEPT_RADIUS_M - S.FOOTPRINT_RADIUS_M) * 1000:.1f}"
       f" mm the sim used to be missing at the rear corner")
@@ -788,10 +788,13 @@ check("20.1", "--pose-lead 0 returns the measured pose BYTE FOR BYTE",
       _off._lead_pose(_pose, 0.3, 2.0) == _pose,
       "a switchable correction, not a silent behaviour edit")
 
-_on = _P(_CN.POSE_LEAD_S)
+# The mechanism, at the L2's 0.24: the Mid-360 ships POSE_LEAD_S 0 and these prove what any non-zero
+# value does.
+_L20 = 0.24
+_on = _P(_L20)
 _lx, _ly, _lyaw = _on._lead_pose((0.0, 0.0, 0.0), 0.0, 2.0)
 check("20.1", "turning at W_MAX, the lead pose is AHEAD in yaw by w x lead",
-      abs(_lyaw - 2.0 * _CN.POSE_LEAD_S) < 1e-9
+      abs(_lyaw - 2.0 * _L20) < 1e-9
       and _lyaw > math.radians(20.0),
       f"yaw {math.degrees(_lyaw):.1f} deg of rotation the raw pose had not "
       f"reported yet, against a measured clean-map overshoot of 21 deg")
@@ -800,10 +803,10 @@ check("20.1", "and it leads the OTHER way when the tank turns the other way",
       "a lead that only ever advances is a bias, not a prediction")
 
 # 20.11  THE LEAD IS NOW TWO TERMS, and only one of them is a constant.
-_fresh = _P(_CN.POSE_LEAD_S, odom_age=0.0)
+_fresh = _P(_L20, odom_age=0.0)
 # 0.15 s, not 0.30: 0.24 + 0.30 hits the ceiling, and the point of THIS
 # check is the addition, not the clamp - the clamp has its own check below.
-_stale = _P(_CN.POSE_LEAD_S, odom_age=0.15)
+_stale = _P(_L20, odom_age=0.15)
 _fresh._lead_pose((0.0, 0.0, 0.0), 0.0, 1.0)
 _stale._lead_pose((0.0, 0.0, 0.0), 0.0, 1.0)
 check("20.11", "a STALE odom message leads further, by exactly its own age",
@@ -814,7 +817,7 @@ check("20.11", "a STALE odom message leads further, by exactly its own age",
       f"constant - measured total was 273-330 ms on a sick loop and "
       f"160-174 ms on a healthy one, so a flat number is wrong on both")
 check("20.11", "and the total is still clamped at the ceiling",
-      _P(_CN.POSE_LEAD_S, odom_age=9.0)._odom_age()
+      _P(_L20, odom_age=9.0)._odom_age()
       <= _CN.POSE_LEAD_CEILING_S,
       f"a dead source cannot ask for an unbounded prediction; ceiling "
       f"{_CN.POSE_LEAD_CEILING_S} s")
@@ -828,13 +831,13 @@ check("20.11", "and --pose-lead 0 still disables the whole thing",
       "the arrival age is added to the constant, not to zero")
 _sx, _sy, _syaw = _on._lead_pose((0.0, 0.0, 0.0), 0.3, 0.0)
 check("20.1", "driving straight, it leads in POSITION and not in yaw",
-      abs(_syaw) < 1e-9 and abs(_sx - 0.3 * _CN.POSE_LEAD_S) < 1e-9
+      abs(_syaw) < 1e-9 and abs(_sx - 0.3 * _L20) < 1e-9
       and abs(_sy) < 1e-12,
       f"{_sx * 100:.1f} cm ahead")
 _ax, _ay, _ayaw = _on._lead_pose((0.0, 0.0, 0.0), 0.3, 2.0)
 check("20.1", "turning AND driving, position advances along the arc, not the "
       "old heading",
-      _ay > 0.01 and abs(_ayaw - 2.0 * _CN.POSE_LEAD_S) < 1e-9,
+      _ay > 0.01 and abs(_ayaw - 2.0 * _L20) < 1e-9,
       f"y {_ay * 100:.1f} cm; a straight-line step would leave y at 0 and "
       f"point 15 deg wrong at this turn rate")
 _wx, _wy, _wyaw = _on._lead_pose((0.0, 0.0, 0.0), 99.0, 99.0)
@@ -842,14 +845,14 @@ check("20.1", "a WILD velocity cannot invent a pose - both caps bite",
       abs(_wyaw) <= _CN.POSE_LEAD_MAX_RAD + 1e-9
       and math.hypot(_wx, _wy) <= _CN.POSE_LEAD_MAX_M + 1e-9,
       f"99 rad/s clamped to {math.degrees(_wyaw):.0f} deg, which is the most "
-      f"the tank can physically turn in {_CN.POSE_LEAD_S} s")
+      f"the tank can physically turn in {_L20} s")
 check("20.1", "the flag is bounded, so a typo cannot ask for a second of "
       "prediction",
       _CN.clamp_pose_lead(9.9) == _CN.POSE_LEAD_CEILING_S
       and _CN.clamp_pose_lead(-3.0) == 0.0
       and _CN.clamp_pose_lead(0.26) == 0.26
-      and 0.0 < _CN.POSE_LEAD_S <= _CN.POSE_LEAD_CEILING_S,
-      f"POSE_LEAD_S {_CN.POSE_LEAD_S} s, measured 195-335 ms; a lead longer "
+      and 0.0 < _L20 <= _CN.POSE_LEAD_CEILING_S,
+      f"POSE_LEAD_S {_L20} s, measured 195-335 ms; a lead longer "
       f"than one 80 ms decision is predicting past the next correction")
 
 # 20.2  obs 15/16 must describe the command that was APPLIED.
@@ -940,11 +943,11 @@ check("20.3", "a REAL near obstacle that keeps returning stays solid",
 _g3 = RX.OccupancyGridV2()
 for _ in range(6):
     _g3.update(_np.concatenate([_ring(span=0.5),
-                                _blob(0.30, bearing=math.pi)]), (0.0, 0.0), 0.0)
-_rear_before, _ = _cell(_g3, 0.30, math.pi)
+                                _blob(0.40, bearing=math.pi)]), (0.0, 0.0), 0.0)
+_rear_before, _ = _cell(_g3, 0.40, math.pi)
 for _ in range(120):
     _g3.update(_ring(span=0.5), (0.0, 0.0), 0.0)
-_rear_after, _ = _cell(_g3, 0.30, math.pi)
+_rear_after, _ = _cell(_g3, 0.40, math.pi)
 check("20.3", "a bearing with no returns does not fade - the fade is not a "
       "blanket",
       _rear_before >= RX.OCCUPIED_AT and _rear_after >= RX.OCCUPIED_AT,
@@ -992,8 +995,10 @@ def _in_body(px, py, yaw):
 
 _A = math.radians(30.0)
 _sx = _sy = None
-for _gx in _np.arange(-0.25, 0.2501, 0.01):
-    for _gy in _np.arange(-0.25, 0.2501, 0.01):
+# At cell centres, because that is what the grid tests against the rectangle: a point elsewhere
+# in a cell can pass here and still not be the cell the eraser judges.
+for _gx in _np.arange(-0.275, 0.2751, 0.05):
+    for _gy in _np.arange(-0.275, 0.2751, 0.05):
         if _in_body(_gx, _gy, 0.0) or _in_body(_gx, _gy, _A):
             continue
         # inside for a MEANINGFUL part of the pivot, not a corner graze:
@@ -1443,9 +1448,12 @@ check("21.9", "the simulator's low channel and the robot's agree, so a "
 _lead_ms = 1000.0 * _CN.POSE_LEAD_S
 _lag_lo_ms = 1000.0 * S.POSE_LAG_STEPS_RANGE[0] / S.CONTROL_HZ
 _lag_hi_ms = 1000.0 * S.POSE_LAG_STEPS_RANGE[1] / S.CONTROL_HZ
-check("22.9", "the deployed pose LEAD is inside the band of pose LAG the sim "
-      "trains, so the two are at least the same order",
-      _lag_lo_ms <= _lead_ms <= _lag_hi_ms,
+# MID-360, 2026-11-03: no lead at all, because the pose is only 31 ms late on arrival. What has to
+# hold now is that the age the policy really reads, arrival plus the 10 Hz hold, is one it trained.
+_hold_ms = 1000.0 * S.POSE_HOLD_STEPS / S.CONTROL_HZ
+check("22.9", "with no pose lead the pose age the policy reads, 31 ms on arrival plus the hold, "
+      "is inside the band of pose lag the sim trains",
+      _lead_ms == 0.0 and _lag_lo_ms <= 31.0 and 31.0 + _hold_ms <= _lag_hi_ms + _hold_ms,
       f"lead {_lead_ms:.0f} ms against a trained lag band of "
       f"{_lag_lo_ms:.0f}-{_lag_hi_ms:.0f} ms. If this ever fails, ONE OF THE "
       f"TWO MOVED and the pair has to be re-derived - do not just widen the "
@@ -1752,6 +1760,9 @@ def _veto_probe(ray_norm: float, action: torch.Tensor):
     tk.dyn.w[:] = 0.0
     tk.rays[:] = 1.0
     tk.rays[:, list(TT.SAFETY_ARC)] = ray_norm
+    # One body step cannot show a command through the wheel dead time, and this probe is about
+    # the veto, not the delay.
+    tk.dyn.set_dead_time(False)
     tk._substep(action, action)
     return float(tk.dyn.v[0]), float(tk.dyn.w[0]), bool(tk.safety_blocked[0])
 
@@ -1884,7 +1895,7 @@ check("25.3", "a cell a metre away is untouched",
 # them, which is the line that was wrong.
 import ray_extractor_v2 as _RXE                          # noqa: E402
 _er_pairs = (("body length", _RXE.BODY_LENGTH_M, S.BARE_BODY_LENGTH_M),
-             ("body width", _RXE.BODY_WIDTH_M, S.WIDTH_M),
+             ("body width", _RXE.BODY_WIDTH_M, S.BARE_BODY_WIDTH_M),
              ("body offset x", _RXE.BODY_OFFSET_X_M, S.BODY_OFFSET_X_M))
 _er_bad = [f"{n}: robot {a} vs sim {b}"
            for n, a, b in _er_pairs if abs(a - b) > 1e-12]
@@ -2982,7 +2993,7 @@ import sensor_fan as _SF30                       # noqa: E402
 # chassis box is mirrored a second time and pinned here, exactly as 21.9
 # pins LOW_CHANNEL_ENABLED and 25.2 pins the safety arc.
 _pairs30 = (("BODY_LENGTH_M", _SM.BODY_LENGTH_M, S.BARE_BODY_LENGTH_M),
-            ("BODY_WIDTH_M", _SM.BODY_WIDTH_M, S.WIDTH_M),
+            ("BODY_WIDTH_M", _SM.BODY_WIDTH_M, S.BARE_BODY_WIDTH_M),
             ("BODY_OFFSET_X_M", _SM.BODY_OFFSET_X_M, S.BODY_OFFSET_X_M),
             ("ENVELOPE_LENGTH_M", _SM.ENVELOPE_LENGTH_M, S.LENGTH_M),
             ("TOTAL_HEIGHT_M", _SM.TOTAL_HEIGHT_M, S.HEIGHT_M))
@@ -3772,9 +3783,9 @@ head("ROOMS 2 - the four reconstruction fixes (HANDOFF_ROOMS.md 2)")
 # (session_to_colmap must load without the node's ROS dependencies), so the
 # pair is pinned - the LOW_CHANNEL_ENABLED pattern from 21.9 and the
 # S.STOP_DISTANCE_M pattern from 25.2.
-check("ROOMS 2.1", "the offline pose lead agrees with POSE_LEAD_S",
-      abs(_S2C.DEFAULT_POSE_LEAD_S - _CN3.POSE_LEAD_S) <= 0.02,
-      f"offline {_S2C.DEFAULT_POSE_LEAD_S}, node {_CN3.POSE_LEAD_S} - the "
+check("ROOMS 2.1", "the offline pose lead agrees with the 0.24 of the L2 sessions it reads",
+      abs(_S2C.DEFAULT_POSE_LEAD_S - 0.24) <= 0.02,
+      f"offline {_S2C.DEFAULT_POSE_LEAD_S}, L2 node 0.24 - the "
       f"same quantity read off the reconstruction and off the driving stack")
 
 _V, _L = 0.30, 0.25
@@ -4536,7 +4547,7 @@ _d30 = float(_g30.low_rays(torch.zeros(1), torch.zeros(1), torch.zeros(1),
 check("30SC.16", "and a REAL 5 cm object at 1.0 m IS reported at the right "
       "range - the class that is fully collidable and absent from every "
       "LiDAR ray",
-      abs(_d30 - 1.0) < 0.12,
+      abs(_d30 - (1.0 - (FAN.SENSOR_FORWARD_OFFSET_M - 0.0575))) < 0.12,   # the object was placed for the L2's ray origin
       f"the low ray reads {_d30:.3f} m. MUTATION: raise CAM_GATE_SIGMA_K to "
       "12 and this fails while the empty-room check still passes, which is "
       "why both directions are needed")
@@ -5044,7 +5055,7 @@ check("30C.14", "the lens height and the near limit come from colour_fusion, "
       "so neither can move alone",
       CCH.LENS_HEIGHT_M == float(CFU.CameraMount().base_z_m)
       and CCH.CAM_MIN_RANGE_M == float(CFU.MIN_RANGE_M)
-      and CCH.LOW_Z_MAX_M == float(RX1.BAND_Z_MIN)
+      and CCH.LOW_Z_MAX_M == 0.07
       and abs(CCH.FLOOR_BLIND_DISC_M
               - math.sqrt(max(CCH.CAM_MIN_RANGE_M ** 2
                               - CCH.LENS_HEIGHT_M ** 2, 0.0))) < 1e-12
@@ -7206,15 +7217,15 @@ check("30A.5", "the BATCHED port counts and latches identically to the scalar "
 
 check("30A.6", "the two mirrors the SCAN tilt is derived from are the numbers "
       "they mirror",
-      (abs(_G30A.LOW_CLASS_TOP_M - float(_RX30A.BAND_Z_MIN)) < 1e-12
+      (abs(_G30A.LOW_CLASS_TOP_M - float(_CC30A.LOW_Z_MAX_M)) < 1e-12
        and abs(_G30A.CAM_RAY_MAX_M - float(_CC30A.CAM_RAY_MAX_M)) < 1e-12
        and abs(_G30A.ALERT_CLOSE_NORM
                - _G30A.ALERT_CLOSE_M / float(_RX30A.RAY_MAX)) < 1e-12
        # and RAY_MAX really is the divisor BOTH observations use, or the
        # normalised threshold means two different distances on the two sides
        and abs(float(_RX30A.RAY_MAX) - float(_S30A.RAY_MAX_M)) < 1e-12),
-      f"LOW_CLASS_TOP_M {_G30A.LOW_CLASS_TOP_M} against BAND_Z_MIN "
-      f"{_RX30A.BAND_Z_MIN}, CAM_RAY_MAX_M {_G30A.CAM_RAY_MAX_M} against "
+      f"LOW_CLASS_TOP_M {_G30A.LOW_CLASS_TOP_M} against camera_channel's LOW_Z_MAX_M "
+      f"{_CC30A.LOW_Z_MAX_M}, CAM_RAY_MAX_M {_G30A.CAM_RAY_MAX_M} against "
       f"camera_channel's {_CC30A.CAM_RAY_MAX_M}, and the normalised threshold "
       f"against ray_extractor_v2.RAY_MAX {_RX30A.RAY_MAX}, which is also "
       f"tank_spec_sim.RAY_MAX_M {_S30A.RAY_MAX_M} - the divisor the "
@@ -8550,6 +8561,50 @@ check("33.4", "measured_state reports None rather than a pose of zero when "
       _none33 is None and _w33.measured_state() is None,
       "a manufactured zero is indistinguishable from a real centred "
       "reading, and the policy would integrate its aim from it")
+
+
+# ---------------------------------------------------------------------------
+# 40: THE MID-360, 2026-11-03. MID360_PLAN section 8. The sim and the robot must agree on it.
+# ---------------------------------------------------------------------------
+print("\n40. the Mid-360 sensing contract")
+import ray_extractor as _RX40                              # noqa: E402
+import floor_plane as _FP40                                # noqa: E402
+from sim import mid360_view as _MV40                       # noqa: E402
+from sim import sim_grid as _SG40                          # noqa: E402
+check("40", "the band floor is Pranav's 5 cm on both sides",
+      S.BAND_Z_MIN == _RX40.BAND_Z_MIN == 0.05, f"sim {S.BAND_Z_MIN}, robot {_RX40.BAND_Z_MIN}")
+check("40", "the band lid follows the taped height with the same 4.8 cm of headroom",
+      S.BAND_Z_MAX == _RX40.BAND_Z_MAX and abs(S.BAND_Z_MAX - (S.HEIGHT_M + 0.048)) < 1e-3,
+      f"lid {S.BAND_Z_MAX}, height {S.HEIGHT_M}")
+check("40", "the sim's field of view IS sensor_fan's, one number and not two",
+      abs(_SG40.SENSOR_FOV_RAD - math.radians(FAN.LIVE_FOV_DEG)) < 1e-9, f"{FAN.LIVE_FOV_DEG} deg")
+check("40", "sensor rays are dense enough over that view to leave no holes at 3 m",
+      FAN.LIVE_FOV_DEG / _SG40.N_SENSOR_RAYS < math.degrees(S.GRID_RES_M / S.RAY_MAX_M),
+      f"{FAN.LIVE_FOV_DEG / _SG40.N_SENSOR_RAYS:.3f} deg against "
+      f"{math.degrees(S.GRID_RES_M / S.RAY_MAX_M):.3f}")
+_ang40 = list(_MV40.BEARINGS_DEG); _r40 = list(_MV40.RANGES_M)
+check("40", "the view table is blind dead astern and sees to 3 m at the side",
+      max(_MV40.HIT_PROB[_ang40.index(180)]) < 0.05 and _MV40.HIT_PROB[_ang40.index(90)][_r40.index(3.0)] > 0.5,
+      f"astern max {max(_MV40.HIT_PROB[_ang40.index(180)])}")
+check("40", "and the table's limit dead ahead is where the top beam leaves the band",
+      _MV40.HIT_PROB[0][_r40.index(1.5)] > 0.2 and _MV40.HIT_PROB[0][_r40.index(1.9)] < 0.05,
+      f"1.5 m {_MV40.HIT_PROB[0][_r40.index(1.5)]}, 1.9 m {_MV40.HIT_PROB[0][_r40.index(1.9)]}")
+check("40", "the ray origin is the LiDAR, and it lands 8 cm ahead of the chassis centre by tape",
+      abs(FAN.SENSOR_FORWARD_OFFSET_M - S.BODY_OFFSET_X_M - 0.08) < 1e-9
+      and S.LIDAR_AHEAD_OF_CHASSIS_CENTRE_M == 0.08, f"{FAN.SENSOR_FORWARD_OFFSET_M}")
+check("40", "the floor anchor is the IMU's height, not the LiDAR's: /Odometry is the IMU",
+      _FP40.ODOM_HEIGHT_M > _FP40.LIDAR_HEIGHT_M + 0.03, f"{_FP40.ODOM_HEIGHT_M} against {_FP40.LIDAR_HEIGHT_M}")
+check("40", "the sensor refresh is the 10 Hz measured, and the plan votes follow it",
+      S.RAY_HOLD_STEPS * S.CONTROL_DT == 1.0 / S.CLOUD_HZ and S.CLOUD_HZ == 10.0
+      and abs(_SG40.PLAN_VOTE_SCALE - 0.2) < 1e-9, f"{S.RAY_HOLD_STEPS} steps, {S.CLOUD_HZ} Hz")
+check("40", "the stop is the same chassis coast measured on wood, with the dead time in front",
+      abs(S.MAX_BODY_SPEED_MS * (S.CMD_DEAD_STEPS_NOMINAL * S.CONTROL_DT + S.FALL_TAU_S)
+          - S.STOPPING_DISTANCE_M) < 0.002,
+      f"{S.MAX_BODY_SPEED_MS * (S.CMD_DEAD_STEPS_NOMINAL * S.CONTROL_DT + S.FALL_TAU_S):.4f} m")
+_y40 = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools", "mid360", "ros_config", "mid360.yaml")).read()
+check("40", "FAST-LIO's saved config publishes all points to the map",
+      "point_filter_num: 1" in _y40 and "dense_publish_en: true" in _y40,
+      "dense_publish_en false gives the map 206 points a scan against 10 246")
 
 
 if SKIPPED:

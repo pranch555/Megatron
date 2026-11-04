@@ -195,8 +195,10 @@ def reward_for_move(task, frm, to):
     return info["terms"]
 
 
-def new_task(n_envs=2, seed=0):
-    return TankTask(n_envs, n_cells=NC, res=RES, seed=seed)
+def new_task(n_envs=2, seed=0, view_model=False):
+    # Scene tests need the exact view: what a wall does at a stated range. test_view_model below
+    # turns on what the Mid-360 can really see, which is what training runs.
+    return TankTask(n_envs, n_cells=NC, res=RES, seed=seed, view_model=view_model)
 
 
 # --------------------------------------------------------------------------
@@ -395,10 +397,11 @@ def test_observation_contract():
     act = torch.tensor([[1.0, 0.0], [1.0, 0.0]])
     frame0 = t2.rays.clone()                      # the reset-time refresh
     o, _, _, _ = t2.step(act)
+    o, _, _, _ = t2.step(act)                     # 8 body steps, past the 5 of one scan
     frame1 = t2.rays.clone()
-    check("each policy step delivers a FRESH refresh",
-          t2._tick % S.RAY_HOLD_STEPS == 0 and S.POLICY_DECIM ==
-          S.RAY_HOLD_STEPS,
+    check("rays refresh at the sensor's 10 Hz, not at the 12.5 Hz decision rate",
+          S.RAY_HOLD_STEPS == int(round(S.CONTROL_HZ / S.CLOUD_HZ))
+          and S.POLICY_DECIM == 4,
           f"tick {t2._tick}, decim {S.POLICY_DECIM}")
     check("the frame stack holds the previous decision's refresh",
           torch.allclose(o[:, O_PREV:O_LOW], frame0[:, :N_FAN]),
@@ -1103,11 +1106,13 @@ def test_sensing_signature():
     _, v16 = t.grid.rays(t.dyn.x, t.dyn.y, t.dyn.yaw, 16)
     n_valid = int(v16.sum())
     blind = [i for i in range(16) if not bool(v16[0, i])]
-    check("standing still, 9 of 16 sectors are valid - the hardware "
-          "measurement", n_valid == 9,
+    _exp = [i for i in range(16)
+            if abs(((i * 22.5 + 180.0) % 360.0) - 180.0) > 0.5 * FAN.LIVE_FOV_DEG]
+    check("standing still, only the sectors behind the live FOV are blind",
+          n_valid == 16 - len(_exp),
           f"{n_valid}/16 valid, blind sectors {blind}")
-    check("and the blind ones are the rear arc, sectors 5 to 11",
-          blind == list(range(5, 12)), f"{blind}")
+    check("and the blind ones are the blocked rear, derived from the FOV",
+          blind == _exp, f"{blind} against {_exp}")
 
     t.grid.reset_idx(idx)
     t.grid.prefill(to_sensor(t.world.truth), t.dyn.x, t.dyn.y, t.dyn.yaw,
@@ -1222,10 +1227,12 @@ def test_sensing_signature():
     # The mean over 32 samples has a standard error of 1.26 scans, so this
     # band is about 4.7 sigma either side: tight enough to catch a real
     # drift in THIN_HIT_PROB or the decay rule, loose enough not to flake.
-    check("and on average it takes far longer - the 1.3 s the real rosette "
-          "needs, not 0.33 s", 10.0 <= float(got.mean()) <= 22.0,
+    # MID-360 at THIN_HIT_PROB 0.70: mean 5.6 scans over 100k simulated legs, so this band is well
+    # clear of flake at 32 legs, and an L2-era 0.25 (mean 16.0) fails it.
+    check("and on average a thin leg takes longer than a dense surface's 4 scans",
+          4.4 <= float(got.mean()) <= 8.5,
           f"mean {float(got.mean()):.1f} scans over {NTH} legs "
-          f"(predicted 16.0), median {int(got.median())}")
+          f"(predicted 5.6), median {int(got.median())}")
 
     # GOLDEN SCENE for the centering term (aug20night 2.6): a wall on ONE
     # side only. The term must have the right SIGN structure - the blocked
@@ -1337,8 +1344,9 @@ def test_audit_fixes():
         reads.append(r[0].clone())
     reads = torch.stack(reads) * S.RAY_MAX_M
     hit_std = float(reads[:, AHEAD].std())    # centre ray: a wall hit
-    check("a hit ray carries the measured 0.0145 m noise",
-          0.010 < hit_std < 0.019, f"std {hit_std:.4f} m over 300 refreshes")
+    check("a hit ray carries the configured noise",
+          0.6 * S.RAY_NOISE_STD_M < hit_std < 1.4 * S.RAY_NOISE_STD_M,
+          f"std {hit_std:.4f} m over 300 refreshes, S.RAY_NOISE_STD_M {S.RAY_NOISE_STD_M}")
     # Whichever rays genuinely miss - found, not assumed, so the check
     # survives a change of fan geometry.
     misses = (reads.min(dim=0).values >= S.RAY_MAX_M - 1e-6)
@@ -1748,6 +1756,7 @@ def test_yaw_smoothness():
     def run(seq):
         """Drive a sequence of (v, w) commands, return summed yaw_rate cost."""
         place(t, 1.0, 1.0, 0.0)
+        t.dyn.set_dead_time(False)     # place() is not a reset, so the ring would replay old turns
         t.prev_w[:] = 0.0
         total = 0.0
         for v, w in seq:
@@ -2354,6 +2363,7 @@ def main():
     test_look_potential()
     test_priced_action_dims()
     test_gimbal_lag()
+    test_view_model()
     print("\n" + "=" * 74)
     if FAILED:
         print(f"FAILED: {len(FAILED)} check(s)")
@@ -2362,6 +2372,144 @@ def main():
         return 1
     print("ALL CHECKS PASSED")
     return 0
+
+
+def test_view_model():
+    """What the Mid-360 can really see, MID360_PLAN 8.1 and 8.10. Every check is on BOTH sides of
+    the thing it names: an old exact view would pass half of these, and a blind one the other."""
+    print("\n18. the Mid-360 view: a limit ahead, a blind rear, and no free space from the floor")
+    from sim import mid360_view as MV
+    from sim import sim_grid as SG
+    n, res, cx = 160, 0.05, 4.0
+    off = FAN.SENSOR_FORWARD_OFFSET_M
+
+    def wall(dist, bearing_deg, half_w=1.0):
+        """A wall square to the line of sight, `dist` from the sensor at that bearing."""
+        b = math.radians(bearing_deg)
+        ii = torch.arange(n, dtype=torch.float32) * res + 0.5 * res
+        yy, xx = torch.meshgrid(ii, ii, indexing="ij")
+        dx, dy = xx - (cx + off), yy - cx
+        along = dx * math.cos(b) + dy * math.sin(b)
+        across = -dx * math.sin(b) + dy * math.cos(b)
+        return ((along - dist).abs() < 0.5 * res) & (across.abs() < half_w)
+
+    def scan(truth, view=True, scans=60, nose=0.0, side=0.0):
+        g = SG.SimOccupancyGrid(1, n_cells=n, res=res, device="cpu", view_model=view)
+        g.set_lean(torch.tensor([0]), torch.tensor([nose]), torch.tensor([side]))
+        x, y, yaw = torch.tensor([cx]), torch.tensor([cx]), torch.tensor([0.0])
+        for _ in range(scans):
+            g.update(truth.unsqueeze(0), x, y, yaw)
+        return g, x, y, yaw
+
+    def ray(g, x, y, yaw, deg):
+        d, v = g.rays(x, y, yaw, [math.radians(deg)])
+        return float(d[0, 0]), bool(v[0, 0])
+
+    g, x, y, yaw = scan(wall(1.0, 0))
+    d, v = ray(g, x, y, yaw, 0)
+    check("a wall 1.0 m dead ahead is seen, at the right range, and reads valid",
+          abs(d - 1.0) < 0.08 and v, f"reads {d:.2f} m, valid {v}")
+    g, x, y, yaw = scan(wall(2.5, 0))
+    d, v = ray(g, x, y, yaw, 0)
+    check("a wall 2.5 m dead ahead is past the top of the view: no hit, and unknown",
+          d >= 2.99 and not v, f"reads {d:.2f} m, valid {v}")
+    g, x, y, yaw = scan(wall(2.5, 0), view=False)
+    d, v = ray(g, x, y, yaw, 0)
+    check("and the old exact view does see it, so the switch really switches",
+          abs(d - 2.5) < 0.08 and v, f"reads {d:.2f} m, valid {v}")
+    g, x, y, yaw = scan(wall(2.5, 90))
+    d, v = ray(g, x, y, yaw, 90)
+    check("a wall 2.5 m to the side IS seen: the limit is a forward one",
+          abs(d - 2.5) < 0.08 and v, f"reads {d:.2f} m, valid {v}")
+    g, x, y, yaw = scan(wall(1.5, 0))
+    near_d, _ = ray(g, x, y, yaw, 0)
+    g, x, y, yaw = scan(wall(1.9, 0))
+    far_d, _ = ray(g, x, y, yaw, 0)
+    check("the limit ahead falls between 1.5 and 1.9 m, measured 1.66 m",
+          near_d < 1.6 and far_d >= 2.99, f"1.5 m reads {near_d:.2f}, 1.9 m reads {far_d:.2f}")
+    g, x, y, yaw = scan(wall(1.5, 0), nose=2.0)
+    down_d, _ = ray(g, x, y, yaw, 0)
+    g, x, y, yaw = scan(wall(1.9, 0), nose=-2.0)
+    up_d, _ = ray(g, x, y, yaw, 0)
+    check("a lean moves it: nose down loses 1.5 m, nose up gains 1.9 m",
+          down_d >= 2.99 and up_d < 2.0, f"down reads {down_d:.2f}, up reads {up_d:.2f}")
+    # the floor is not evidence: nothing in band ahead, a wall only to the side
+    g, x, y, yaw = scan(wall(1.0, 90))
+    ahead = int((cx + off + 0.8) / res)
+    check("open floor ahead stays UNKNOWN, because floor returns mark nothing on the robot",
+          not bool(g.observed[0, int(cx / res), ahead]),
+          "the cell 0.8 m ahead reads observed")
+    side = int((cx + 0.6) / res)
+    check("while the space up to a wall it DID hit reads as looked through",
+          bool(g.observed[0, side, int((cx + off) / res)]), "the cell 0.6 m to the side")
+    for deg, want in ((130, True), (160, False), (180, False)):
+        g, x, y, yaw = scan(wall(1.0, deg))
+        d, v = ray(g, x, y, yaw, deg)
+        check(f"a wall 1.0 m away at {deg} deg is {'seen' if want else 'unseen, the AMR blocks that view'}",
+              (abs(d - 1.0) < 0.08) == want, f"reads {d:.2f} m, valid {v}")
+    g, x, y, yaw = scan(wall(0.25, 0, half_w=0.15))
+    d, _ = ray(g, x, y, yaw, 0)
+    check("an object 0.25 m ahead is painted, as on the robot (CLAUDE.md 20.25)",
+          abs(d - 0.25) < 0.08, f"reads {d:.2f} m")
+    g, x, y, yaw = scan(wall(0.25, 0, half_w=0.15), view=False)
+    d, _ = ray(g, x, y, yaw, 0)
+    check("where the old view refused anything inside the 0.36 m dead zone",
+          d >= 2.99, f"reads {d:.2f} m")
+    # the chance of a hit matches the table, and it is a fresh draw every scan
+    truth = wall(1.3, 0)
+    g, x, y, yaw = scan(truth, scans=1)
+    cell = (int(cx / res), int((cx + off + 1.3) / res))
+    hits = []
+    for _ in range(400):
+        g.update(truth.unsqueeze(0), x, y, yaw)
+        hits.append(bool(g._hit_flat[cell[0] * n + cell[1]]))
+    j = MV.RANGES_M.index(1.3)
+    got, want = sum(hits) / len(hits), MV.HIT_PROB[0][j]
+    check("a cell's hit rate follows the measured table, with a new draw each scan",
+          abs(got - want) < 0.2 and 0 < sum(hits) < len(hits),
+          f"{got:.2f} against {want:.2f} over {len(hits)} scans")
+    t = TankTask(4, n_cells=NC, res=RES)
+    check("training runs with this view on", t.grid.view_model)
+    t.reset_idx(torch.arange(4), level=torch.zeros(4, dtype=torch.long))
+    check("and each episode draws its own lean", float(t.grid.lean_k.std()) > 0.0)
+
+    print("\n19. the wheel dead time and the 10 Hz pose")
+    from sim.tank_dynamics import TankDynamics
+    d_ = TankDynamics(1, "cpu", quantise=False)
+    d_.set_nominal()
+    moved = []
+    for _ in range(12):
+        d_.step(torch.tensor([S.V_MAX]), torch.tensor([0.0]))
+        moved.append(float(d_.wl[0]) != 0.0)
+    first = moved.index(True)
+    check("a command reaches the wheels after the dead time, not before",
+          first == S.CMD_DEAD_STEPS_NOMINAL, f"first motion at step {first}")
+    d_ = TankDynamics(1, "cpu", quantise=False)
+    d_.set_nominal()
+    d_.set_dead_time(False)
+    d_.step(torch.tensor([S.V_MAX]), torch.tensor([0.0]))
+    check("and with it off they answer at once, so the switch is real", float(d_.wl[0]) != 0.0)
+    d_ = TankDynamics(1, "cpu", quantise=False)
+    d_.set_nominal()
+    for _ in range(40):
+        d_.step(torch.tensor([S.V_MAX]), torch.tensor([0.0]))
+    d_.reset_idx(torch.tensor([0]), randomise=False)
+    d_.step(torch.tensor([0.0]), torch.tensor([0.0]))
+    check("a reset forgets the commands in flight, or a new episode would drive off by itself",
+          float(d_.wl[0]) == 0.0, f"wl {float(d_.wl[0]):.3f}")
+    lo, hi = S.CMD_DEAD_STEPS_RANGE
+    check("the range holds the measured 70-110 ms", lo * 20 <= 70 and hi * 20 >= 110, f"{lo*20}-{hi*20} ms")
+    t2 = setup(new_task(1), open_room(), robot_cell=(25, 20), goal_cells=((75, 20),))
+    t2.set_pose_lag(True)
+    t2.prime_pose_ring()
+    t2.dyn.set_dead_time(False)
+    seen = []
+    for k in range(25):
+        t2._substep(torch.tensor([[1.0, 0.0]]), torch.tensor([[1.0, 0.0]]))
+        seen.append(float(t2.believed_pose()[0][0]))
+    changes = sum(1 for a, b in zip(seen, seen[1:]) if a != b)
+    check("the pose the policy reads changes once per scan, at 10 Hz, not every body step",
+          2 <= changes <= 25 // S.POSE_HOLD_STEPS + 1, f"{changes} changes over 25 body steps")
 
 
 if __name__ == "__main__":

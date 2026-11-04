@@ -128,8 +128,10 @@ check("the blind fraction of the shaping band is now small",
 # an object touching the bumper must NOT read as clear space
 g = OccupancyGridV2()
 g.recenter((0.0, 0.0))
+# In front of the taped body since 2026-11-03: its front face is S.BODY_OFFSET_X_M + S.LENGTH_M / 2.
+_front = S.BODY_OFFSET_X_M + 0.5 * S.LENGTH_M
 for y in np.arange(-0.10, 0.1001, 0.01):
-    for x in np.arange(0.12, 0.181, 0.01):
+    for x in np.arange(_front, _front + 0.0601, 0.01):
         g.mark_occupied(x, y)
 rays, valid = g.extract_rays_v2((0.0, 0.0), 0.0)
 check("an object against the front bumper is no longer invisible",
