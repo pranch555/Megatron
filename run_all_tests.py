@@ -105,6 +105,9 @@ TESTS = [
     ("test_no_lidar.py",
      "the AMR runs and drives BY HAND with no LiDAR, and nothing but a person "
      "can move it; with a LiDAR chain, quiet scans still stop it", []),
+    ("test_delay_test.py",
+     "the AMR runs and drives BY HAND with no LiDAR, and nothing but a person "
+     "can move it; with a LiDAR chain, quiet scans still stop it", []),
     ("test_room_live.py",
      "the room twin's AMR is the REAL one: its pose anchored at the dock "
      "through the node's odom_origin, from a state-only read-only stream "

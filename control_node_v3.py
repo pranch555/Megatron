@@ -82,6 +82,7 @@ import gimbal as GB
 from sensor_geom import load_lidar_offset, load_yaw_offset
 from ray_extractor_v2 import (BAND_Z_MAX, BAND_Z_MIN, N_RAYS, RAY_MAX,
                               OccupancyGridV2, LOW_ENABLED_DEFAULT)
+from cmd_lead import CommandLead
 from safety import STATE_OK, SafetyConfig, SafetyLayer
 from startup_scan import PivotScan
 from step_logger import StepLogger
@@ -535,6 +536,7 @@ class TankController:
                  logger: Optional[StepLogger] = None,
                  vel_from_wheels: bool = True,
                  pose_lead_s: float = POSE_LEAD_S,
+                 cmd_lead: Optional[CommandLead] = None,
                  scan_on_start: bool = False,
                  scan_kw: Optional[Dict[str, Any]] = None,
                  clock: Callable[[], float] = time.monotonic,
@@ -582,6 +584,8 @@ class TankController:
         # a lead longer than a policy decision would be predicting past the
         # next correction.
         self.pose_lead_s = clamp_pose_lead(pose_lead_s)
+        self.cmd_lead = cmd_lead
+        self._lead_t = clock()
 
         self.commands = CommandQueue()
         self.snapshots = SnapshotBuffer()
@@ -987,7 +991,7 @@ class TankController:
                 st = self.safety.filter(wl, wr, rays)
                 self._stage["policy"] = _mark() - _t
                 _t = _mark()
-                self.act.set_wheel_speeds(st.wl, st.wr)
+                self.act.set_wheel_speeds(*self._apply_lead(st, phase))
                 self._stage["act"] = _mark() - _t
                 # obs 15/16 MUST describe the command that was applied, not
                 # the one the policy asked for. Ordinary cmd_to_wheels
@@ -1616,6 +1620,23 @@ class TankController:
         self.policy.push_gimbal(st.pan_deg, st.tilt_deg,
                                 st.pan_rate_dps, st.tilt_rate_dps)
         self._gobs_pushed += 1
+
+    def _apply_lead(self, st, phase) -> Tuple[float, float]:
+        """The wheel speeds to write: the safety layer's, plus the command lead when it is on.
+
+        ONLY THE POLICY'S COMMAND GOES THROUGH THE LEAD. A safety stop writes exactly what the layer
+        said, so nothing here can add motion to a stop it ordered. Hand driving and the escape are not
+        smoothed, so they would hit it as a full step. In all of those the filter is reset, so it cannot
+        kick when the policy resumes. See cmd_lead.py.
+        """
+        if self.cmd_lead is None:
+            return st.wl, st.wr
+        now = self._clock()
+        dt, self._lead_t = now - self._lead_t, now
+        if st.state != STATE_OK or phase not in POLICY_PHASES:
+            self.cmd_lead.reset(st.wl, st.wr)
+            return st.wl, st.wr
+        return self.cmd_lead.step(st.wl, st.wr, dt)
 
     def _command_wheels(self, mode, pose, v, w, k) -> Tuple[float, float, str]:
         c = self.cfg.snapshot()
@@ -3814,6 +3835,9 @@ def main() -> int:
     ap.add_argument("--pose-velocity", action="store_true",
                     help="differentiate the pose instead of using the wheels. "
                          "HANDOFF 0.3 defect 5 says do not.")
+    ap.add_argument("--cmd-lead", action="store_true",
+                    help="a brief extra push when a wheel command changes, which cuts the time the chassis "
+                         "takes to answer. Off until a real test proves it. See cmd_lead.py.")
     ap.add_argument("--pose-lead", type=float, default=POSE_LEAD_S,
                     help="seconds to predict the pose forward before the "
                          "policy and the planner read it, to cancel the "
@@ -4139,6 +4163,7 @@ def main() -> int:
                          camera=camera, gimbal=gimbal,
                          logger=logger, vel_from_wheels=not a.pose_velocity,
                          pose_lead_s=a.pose_lead,
+                         cmd_lead=CommandLead() if a.cmd_lead else None,
                          scan_on_start=a.scan, log=log,
                          blocking_loop=a.blocking_loop)
     if ctl.blocking_loop:
@@ -4265,6 +4290,7 @@ def main() -> int:
                                                    else float(a.floor_z)),
                  vel_from_wheels=ctl.vel_from_wheels,
                  vel_source=a.vel_source, pose_lead_s=ctl.pose_lead_s,
+                 cmd_lead=a.cmd_lead,
                  # WHICH LOOP this drive ran: the 2026-10-15 fix, or the old
                  # blocking one for a baseline. Two drives that differ only
                  # in this are otherwise the same log (CLAUDE.md 39.6).

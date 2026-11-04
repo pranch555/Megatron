@@ -1,24 +1,33 @@
 #!/usr/bin/env python3
-"""Where does the motor delay come from? Times the whole chain on ONE clock.
+"""Where does the motor delay come from? One direction per run, run by hand.
 
 Every earlier figure went through the 150 ms encoder window, and compared the wheel log against the
 gyro across two clocks that may be 40-80 ms apart (MID360_PLAN 8.2 item 9). Here one process writes
-the command, polls the raw encoder counts as fast as the bus allows and reads the gyro off the wire,
+the command, polls the raw encoder counts as fast as the bus allows and reads the IMU off the wire,
 all stamped with time.monotonic, so the answer needs no alignment:
 
-    command written -> first encoder count -> first gyro motion -> 63% of the speed
+    command written -> first encoder count -> first chassis motion -> 63% of the speed
 
-It also tries a short kick: a stronger command for the first 60 ms, to see whether software can buy
-back any of the delay. The AMR moves: short pivots and short straights, about 2 minutes, needing
-about 0.5 m clear. It refuses to run beside the motor server, and it stops the motors on any exit.
+Each run does one direction and goes round the four ways of sending the command (VARIANTS), through the
+same smoothing the policy's command gets and the real cmd_lead.CommandLead, on both the start and the stop.
+Then it stops and saves. Move the AMR back, run the next one. Runs combine at the end, so repeat any of them
+for a bigger sample. Runs from before 2026-11-04 afternoon are labelled `plain` (a raw step) and `kick` (a
+raw step, flat 1.6x for the first 60 ms).
 
-    /mnt/ssd/tank_venv/bin/python tools/mid360/delay_test.py            the real test
-    python3 tools/mid360/delay_test.py --fake                           no hardware, checks the sums
-    python3 tools/mid360/delay_test.py --report <file.npz>              read a saved run again
+    delay_test.py forward | reverse | left | right      the AMR MOVES, under 30 s
+    delay_test.py --check                               nothing moves: is everything ready?
+    delay_test.py --report-all                          combine every saved run
+    delay_test.py forward --fake                        no hardware, checks the sums
+
+The board holds its last speed with no timeout, so this stops the motors on Ctrl-C, on a dropped ssh
+connection, on SIGTERM and on any error. It refuses to run beside the motor server or the Livox driver.
 """
 import argparse
+import errno
+import glob
 import math
 import os
+import signal
 import socket
 import sys
 import threading
@@ -28,10 +37,35 @@ import numpy as np
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, ROOT)
+from cmd_lead import CommandLead  # noqa: E402
 
-HOLD = {"pivot_left": .9, "pivot_right": .9, "forward": .55, "reverse": 1.35}
-SPEED = {"pivot_left": (-3.82, 3.82), "pivot_right": (3.82, -3.82), "forward": (7.04, 7.04), "reverse": (-2.81, -2.81)}
-REST_S, KICK_S, KICK_GAIN, MAX_RADPS = 1.1, 0.06, 1.6, 8.18
+SAVE_DIR = "/mnt/ssd/mid360_captures"
+
+#          left and right wheel rad/s, as hand driving commands them; hold s; what one move covers
+# The pivots hold long enough to settle, or the 63% below would be 63% of a speed never reached.
+MOVES = {"forward": ((7.04, 7.04), .60, "about 18 cm"),
+         "reverse": ((-2.81, -2.81), .80, "about 10 cm"),
+         "left": ((-3.82, 3.82), 1.20, "about 150 deg on the spot"),
+         "right": ((3.82, -3.82), 1.20, "about 150 deg on the spot")}
+OLD_HOLD = {"forward": .60, "reverse": .80, "left": .90, "right": .90}   # runs saved before `hold` was saved
+DEFAULT_MOVES = {"forward": 4, "reverse": 4, "left": 8, "right": 8}      # the straights are short of room
+PARK_S, COUNTDOWN_S, REST_S = 3.0, 3, 1.2
+EMA_DT = .02              # S.CONTROL_DT, the step S.CMD_EMA is defined over
+#            name          smoothing  push up, push down   (table in cmd_lead.py)
+VARIANTS = (("now",        .8,        None),               # what the robot does today, so it comes first
+            ("lead",       .8,        (2.0, 1.0)),
+            ("light",      .5,        None),
+            ("light_lead", .5,        (1.2, .6)))
+ORDER = ["plain", "kick"] + [v[0] for v in VARIANTS]
+MIN_VOLTS = 11.5
+
+
+class Stop(Exception):
+    """A signal asked us to stop. Raised so the `finally` that stops the motors always runs."""
+
+
+def _on_signal(signum, _frame):
+    raise Stop(signal.Signals(signum).name)
 
 
 class Fake:
@@ -39,18 +73,17 @@ class Fake:
     DEAD, TAU = 0.085, 0.150
 
     def __init__(self):
-        self.t0 = time.monotonic(); self.cmds = [(self.t0 - 9, 0., 0.)]
-        self.wl = self.wr = 0.; self.count = np.zeros(2); self.last = self.t0; self.batch = 0.
+        self.cmds = [(time.monotonic() - 9, 0., 0.)]; self.wl = self.wr = 0.
+        self.count = np.zeros(2); self.last = time.monotonic(); self.stopped = False
 
     def _adv(self):
         now = time.monotonic(); dt = now - self.last; self.last = now
         c = [x for x in self.cmds if x[0] <= now - self.DEAD][-1]
-        fall = 1.0 if (abs(c[1]) > abs(self.wl) or abs(c[2]) > abs(self.wr)) else 1.0
-        self.wl += (c[1] - self.wl) * (1 - math.exp(-dt / self.TAU * fall))
-        self.wr += (c[2] - self.wr) * (1 - math.exp(-dt / self.TAU * fall))
+        self.wl += (c[1] - self.wl) * (1 - math.exp(-dt / self.TAU))
+        self.wr += (c[2] - self.wr) * (1 - math.exp(-dt / self.TAU))
         self.count += np.array([self.wl, self.wr]) * dt * 1980 / (2 * math.pi)
 
-    def set_wheel_speeds(self, wl, wr):
+    def write(self, wl, wr):
         self.cmds.append((time.monotonic(), float(wl), float(wr))); time.sleep(0.0012)
 
     def read(self):
@@ -58,50 +91,102 @@ class Fake:
         return self.count.copy()
 
     def stop(self):
-        self.set_wheel_speeds(0, 0); return True
+        self.write(0., 0.); self.stopped = True
+        return True
 
-    def gyro(self):
-        self._adv(); return 0.2583 * (self.wr - self.wl)
+    def imu(self):
+        self._adv(); moving = abs(self.wl) + abs(self.wr) > .05
+        return (0., 0., 0.2583 * (self.wr - self.wl), 0., 0., 1. + (.2 if moving else 0.))
 
 
-def run(args):
-    fake = Fake() if args.fake else None
-    if fake is None:
-        s = socket.socket()
-        s.settimeout(.2)
-        busy = s.connect_ex(("127.0.0.1", 8080)) == 0
+class Cmd:
+    """One variant: the policy's target, through the smoothing, then the push. As the runtime applies it."""
+
+    def __init__(self, keep, gains):
+        self.keep, self.l, self.r = keep, 0., 0.
+        self.lead = CommandLead(gain_up=gains[0], gain_down=gains[1]) if gains else None
+
+    def step(self, tl, tr, dt):
+        k = self.keep ** (max(dt, 0.) / EMA_DT)
+        self.l, self.r = k * self.l + (1 - k) * tl, k * self.r + (1 - k) * tr
+        return self.lead.step(self.l, self.r, dt) if self.lead else (self.l, self.r)
+
+
+def port_busy(port):
+    s = socket.socket(); s.settimeout(.2)
+    try:
+        return s.connect_ex(("127.0.0.1", port)) == 0
+    finally:
         s.close()
-        if busy:
-            sys.exit("The motor server is running on :8080. Stop it first: two writers on one board is unsafe.")
-        from smbus2 import SMBus
-        from motor_bridge import HiwonderEMM, MotorBridge, load_config
-        cfg = load_config(os.path.join(ROOT, "tank_hw_config.json"))
-        bus = SMBus(int(cfg.get("bus", 7)))
-        bridge = MotorBridge(HiwonderEMM(bus, int(cfg.get("address", 0x34))), cfg)
+
+
+def open_imu():
+    """The IMU's UDP port, or exit saying why. The Livox driver binds the same port."""
+    import mid360_capture as M
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        u.bind((M.HOST_IP, M.IMU_PORT))
+    except OSError as e:
+        if e.errno == errno.EADDRNOTAVAIL:
+            sys.exit("STOP: the LiDAR's network link is down. Is the LiDAR on, with its Ethernet cable plugged in?")
+        sys.exit(f"STOP: cannot open the LiDAR's IMU port ({e}). Is the Livox driver running? Stop it first.")
+    u.settimeout(2.0)
+    try:
+        u.recv(2048)
+    except socket.timeout:
+        sys.exit("STOP: no IMU data for 2 s. Is the LiDAR on, with its Ethernet cable plugged in?")
+    return u, M
+
+
+def open_board():
+    from smbus2 import SMBus
+    from motor_bridge import HiwonderEMM, load_config
+    cfg = load_config(os.path.join(ROOT, "tank_hw_config.json"))
+    bus = SMBus(int(cfg.get("bus") or 7))
+    board = HiwonderEMM(bus, int(cfg.get("address") or 0x34))
+    try:
+        volts = board.read_battery_v()
+    except OSError as e:
+        sys.exit(f"STOP: the motor board does not answer ({e}). Is it powered?")
+    if volts < MIN_VOLTS:
+        sys.exit(f"STOP: battery {volts:.2f} V, under {MIN_VOLTS} V. Charge it first.")
+    return board, cfg, volts
+
+
+def check():
+    if port_busy(8080):
+        sys.exit("STOP: the motor server is running on :8080. Stop it first: /mnt/ssd/tank_tmp/amr_stop.sh")
+    _, _, volts = open_board()
+    print(f"battery {volts:.2f} V, motor board answers")
+    u, _ = open_imu(); u.close()
+    print(f"READY: battery {volts:.2f} V, motor board answers, LiDAR IMU streaming, motor server off. Nothing moved.")
+
+
+def run(a):
+    (wl, wr), hold, covers = MOVES[a.move]
+    fake = Fake() if a.fake else None
+    if fake is None:
+        if port_busy(8080):
+            sys.exit("STOP: the motor server is running on :8080. Stop it first: /mnt/ssd/tank_tmp/amr_stop.sh")
+        from motor_bridge import MotorBridge
+        board, cfg, volts = open_board()
+        u, M = open_imu()
+        bridge = MotorBridge(board, cfg)
         bridge.configure_board()
         ch = [bridge.channels[n] for n in (bridge.left_keys[0], bridge.right_keys[0])]
-        sg = [bridge.enc_signs[n] for n in (bridge.left_keys[0], bridge.right_keys[0])]
-        batt = bridge.board.read_battery_v()
-        print(f"battery {batt:.2f} V")
-        if batt < 11.5:
-            sys.exit("Battery under 11.5 V: charge it first.")
-        read = lambda: np.array(bridge.board.read_encoders(), dtype=np.int64)[ch] * np.array(sg)
-        write = bridge.set_wheel_speeds
-        stop = bridge.stop
+        sg = np.array([bridge.enc_signs[n] for n in (bridge.left_keys[0], bridge.right_keys[0])])
+        read = lambda: np.array(board.read_encoders(), dtype=np.int64)[ch] * sg
+        write, stop_motors = bridge.set_wheel_speeds, bridge.stop
     else:
-        read, write, stop = fake.read, fake.set_wheel_speeds, fake.stop
+        volts, read, write, stop_motors = float("nan"), fake.read, fake.write, fake.stop
     imu, enc, ev = [], [], []
     done = threading.Event()
 
-    def gyro_thread():
-        if fake is not None:
-            while not done.is_set():
-                imu.append((time.monotonic(), 0., 0., fake.gyro(), 0., 0., 1.)); time.sleep(.005)
-            return
-        import mid360_capture as M
-        u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        u.bind((M.HOST_IP, M.IMU_PORT)); u.settimeout(.2)
+    def imu_thread():
         while not done.is_set():
+            if fake is not None:
+                imu.append((time.monotonic(), *fake.imu())); time.sleep(.005)
+                continue
             try:
                 b = u.recv(2048)
             except socket.timeout:
@@ -109,96 +194,144 @@ def run(args):
             t = time.monotonic()
             r = np.frombuffer(b, M.IMU_REC, count=1, offset=M.HDR.itemsize)[0]
             imu.append((t, r["gx"], r["gy"], r["gz"], r["ax"], r["ay"], r["az"]))
-    th = threading.Thread(target=gyro_thread, daemon=True); th.start()
 
-    def spin(until, target=None):
+    def spin(until, target=None, cmd=None):
+        last = time.monotonic()
         while time.monotonic() < until:
-            enc.append((time.monotonic(), *read()))
-            if target is not None:
-                write(*target)              # the node rewrites every 20 ms; a lost write self-heals
-                until_w = time.monotonic() + .02
-                while time.monotonic() < min(until_w, until):
-                    enc.append((time.monotonic(), *read()))
-    plan = []
-    for cyc in range(args.cycles):
-        for variant in ("plain", "kick"):
-            for kind in ("pivot_left", "pivot_right", "forward", "reverse"):
-                plan.append((kind, variant))
-    print(f"{len(plan)} moves, about {len(plan) * (0.95 + REST_S) + 4:.0f} s")
+            if target is not None:          # as the node does: a lost write self-heals in 20 ms
+                now = time.monotonic()
+                write(*cmd.step(*target, now - last))
+                last = now
+            nxt = min(time.monotonic() + .02, until)
+            while time.monotonic() < nxt:
+                enc.append((time.monotonic(), *read()))
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, _on_signal)
+    n_moves = a.moves or DEFAULT_MOVES[a.move]
+    variants = [VARIANTS[i % len(VARIANTS)][0] for i in range(n_moves)]
+    print(f"\n{a.move.upper()}: {n_moves} moves, each {covers}" + (f", battery {volts:.2f} V" if volts == volts else ""))
+    print(f"THE AMR WILL MOVE. Ctrl-C stops it. Starting in {COUNTDOWN_S} s, keep your hands off.")
+    th = threading.Thread(target=imu_thread, daemon=True)
+    ok, why = None, None
     try:
-        print("parked 3 s for the gyro bias: do not touch it"); spin(time.monotonic() + 3.0)
-        for i, (kind, variant) in enumerate(plan):
-            wl, wr = SPEED[kind]
-            if variant == "kick":
-                g = min(KICK_GAIN, MAX_RADPS / max(abs(wl), abs(wr)))
-                t0 = time.monotonic(); write(wl * g, wr * g); t1 = time.monotonic()
-                ev.append((t0, t1, i, 1))
-                spin(t0 + KICK_S)
-            else:
-                t0 = time.monotonic(); write(wl, wr); t1 = time.monotonic()
-                ev.append((t0, t1, i, 1))
-            spin(t0 + HOLD[kind], (wl, wr))
-            t0 = time.monotonic(); write(0., 0.); t1 = time.monotonic()
-            ev.append((t0, t1, i, 0))
-            spin(t0 + REST_S, (0., 0.))
-            print(f"  {i + 1}/{len(plan)} {kind} {variant}")
+        for k in range(COUNTDOWN_S, 0, -1):
+            print(f"  {k}"); time.sleep(1)
+        th.start()
+        spin(time.monotonic() + PARK_S)
+        for i, var in enumerate(variants):
+            cmd = Cmd(*VARIANTS[i % len(VARIANTS)][1:])
+            t0 = time.monotonic()
+            write(*cmd.step(wl, wr, EMA_DT)); t1 = time.monotonic()
+            ev.append((t0, t1, 1, i))
+            spin(t0 + hold, (wl, wr), cmd)
+            t0 = time.monotonic()
+            write(*cmd.step(0., 0., EMA_DT)); t1 = time.monotonic()
+            ev.append((t0, t1, 0, i))
+            spin(t0 + REST_S, (0., 0.), cmd)
+            print(f"  move {i + 1} of {n_moves} done ({var})")
+    except Stop as e:
+        why = str(e)
+    except OSError as e:
+        why = f"a bus error: {e}"
     finally:
-        ok = stop()
-        done.set(); th.join(1.0)
-        print(f"motors stopped, confirmed: {ok}")
-    out = args.out or os.path.join("/mnt/ssd/tank_tmp" if os.path.isdir("/mnt/ssd/tank_tmp") else ".", time.strftime("delay_%Y-%m-%d_%H-%M-%S.npz"))
-    np.savez(out, imu=np.array(imu), enc=np.array(enc, dtype=np.float64), ev=np.array(ev),
-             kinds=np.array([p[0] for p in plan]), variants=np.array([p[1] for p in plan]))
-    print("saved", out)
-    return out
+        ok = stop_motors()
+        done.set()
+        if th.is_alive():
+            th.join(1.0)
+    if ok is False:
+        print("\n*** THE STOP WAS NOT CONFIRMED. CUT THE MOTOR POWER NOW. ***")
+    else:
+        print("motors stopped and confirmed")
+    if why:
+        print(f"stopped early: {why}. Nothing saved from this run." if not ev else f"stopped early: {why}.")
+    if not ev:
+        return 1
+    out = a.out or os.path.join(SAVE_DIR if os.path.isdir(SAVE_DIR) else ".", f"delay_{a.move}_{time.strftime('%Y-%m-%d_%H-%M-%S')}.npz")
+    np.savez(out, imu=np.array(imu), enc=np.array(enc, dtype=np.float64), ev=np.array(ev), move=a.move,
+             variants=np.array(variants), volts=volts, complete=why is None, hold=hold)
+    print(f"saved {out}")
+    report([out])
+    print("\nMove the AMR back before the next run." if a.move in ("forward", "reverse") else "")
+    return 0 if why is None else 1
 
 
-def report(path):
-    d = np.load(path); imu, enc, ev = d["imu"], d["enc"], d["ev"]; kinds, variants = d["kinds"], d["variants"]
-    ti = imu[:, 0]; base = ti < ti[0] + 2.5
-    bias = imu[base, 1:4].mean(0); u = imu[base, 4:7].mean(0); u /= np.linalg.norm(u)
-    gz = (imu[:, 1:4] - bias) @ u; noise = gz[base].std()
-    te = enc[:, 0]; c = enc[:, 1:3]; rad = 2 * math.pi / 1980
-    dte = np.diff(te) * 1e3
-    print(f"\nencoder polls every {np.median(dte):.2f} ms (p99 {np.percentile(dte, 99):.1f}); gyro noise {noise:.3f} rad/s")
-    stp = np.diff(c, axis=0); upd = te[1:][np.abs(stp).sum(1) > 0]
-    print(f"I2C write takes {np.median(ev[:, 1] - ev[:, 0]) * 1e3:.2f} ms (p99 {np.percentile(ev[:, 1] - ev[:, 0], 99) * 1e3:.2f})")
-    rows = {}
-    for t0, t1, i, up in ev:
-        kind, var = str(kinds[int(i)]), str(variants[int(i)]); s = np.array(SPEED[kind])
-        pivot = kind.startswith("pivot")
-        m = (te >= t0 - .05) & (te <= t0 + .8)
-        y = c[m] @ (np.array([-1., 1.]) if pivot else np.array([1., 1.])) * rad / 2
-        tt = te[m] - t0; y = y - y[0]
-        sgn = np.sign((s[1] - s[0]) if pivot else (s[0] + s[1]))
-        # first encoder count that moves the right way, or for a stop the last change at full rate
-        tg = np.arange(0, .8, .005)
-        yi = np.interp(tg, tt, y * sgn); rate = np.gradient(np.convolve(yi, np.ones(8) / 8, mode="same"), tg)
-        steady = abs(s[1] - s[0]) / 2 if pivot else abs(s[0] + s[1]) / 2
-        g = np.interp(t0 + tg, ti, np.convolve(gz, np.ones(3) / 3, mode="same")) * (sgn if pivot else 0)
-        thr = max(5 * noise, .12)
-        if up:
-            e0 = float(tg[np.argmax(yi > 2 * rad)]) if (yi > 2 * rad).any() else float("nan")
-            e63 = float(tg[np.argmax(rate > .63 * steady)]) if (rate > .63 * steady).any() else float("nan")
-            g0 = float(tg[np.argmax(g > thr)]) if pivot and (g > thr).any() else float("nan")
-            gs = .2583 * 2 * steady
-            g63 = float(tg[np.argmax(g > .63 * gs)]) if pivot and (g > .63 * gs).any() else float("nan")
-            rows.setdefault((kind, var, "start"), []).append((e0, g0, e63, g63))
-        else:
-            e1 = float(tg[np.argmax(rate < .63 * steady)]) if (rate < .63 * steady).any() else float("nan")
-            e2 = float(tg[np.argmax(rate < .37 * steady)]) if (rate < .37 * steady).any() else float("nan")
-            rows.setdefault((kind, var, "stop"), []).append((e1, float("nan"), e2, float("nan")))
-    print("\nmilliseconds from the command, median of the moves       n | first wheel count | first gyro | 63% at wheels | 63% at gyro")
-    for k in sorted(rows):
-        a = np.array(rows[k]) * 1e3
-        q = [np.nanmedian(a[:, j]) if np.isfinite(a[:, j]).any() else float("nan") for j in range(4)]
-        print(f"  {k[0]:12s} {k[1]:6s} {k[2]:6s} {len(a):20d} | {q[0]:13.0f} | {q[1]:10.0f} | {q[2]:13.0f} | {q[3]:11.0f}")
-    print("  (for a stop, the columns are the wheels falling through 63% and 37% of the speed)")
+def analyse(path, rows, stats):
+    """Wheels from raw counts over a centred 30 ms span, so no window lag; chassis from the gyro."""
+    d = np.load(path); imu, enc, ev = d["imu"], d["enc"], d["ev"]; move = str(d["move"]); variants = d["variants"]
+    (wl, wr), _, _ = MOVES[move]; pivot = move in ("left", "right")
+    hold = float(d["hold"]) if "hold" in d.files else OLD_HOLD[move]
+    ti = imu[:, 0]; base = ti < ti[0] + PARK_S - .5
+    bias = imu[base, 1:4].mean(0); up = imu[base, 4:7].mean(0); up /= np.linalg.norm(up)
+    sgn = np.sign(wr - wl) if pivot else np.sign(wl + wr)
+    gz = np.convolve((imu[:, 1:4] - bias) @ up, np.ones(3) / 3, mode="same") * sgn
+    gthr = max(5 * gz[base].std(), .12)
+    te = enc[:, 0]; rad = 2 * math.pi / 1980
+    w = np.array([-1., 1.]) if pivot else np.array([1., 1.])
+    y = (enc[:, 1:3] @ w) * rad / 2 * sgn
+    steady = abs(wr - wl) / 2 if pivot else abs(wl + wr) / 2
+    stats.setdefault("write", []).extend(((ev[:, 1] - ev[:, 0]) * 1e3).tolist())
+    stats.setdefault("poll", []).extend((np.diff(te) * 1e3).tolist())
+    tg = np.arange(-.05, 1.3, .005)
+    for t0, _t1, is_start, i in ev:
+        var = str(variants[int(i)])
+        speed = (np.interp(t0 + tg + .015, te, y) - np.interp(t0 + tg - .015, te, y)) / .03
+        g = np.interp(t0 + tg, ti, gz)
+        y0 = np.interp(t0, te, y); after = te > t0; moved = np.abs(y[after] - y0) >= rad * .99
+        first_count = (te[after][np.argmax(moved)] - t0) * 1e3 if moved.any() else float("nan")
+        rows.setdefault((move, var, "start" if is_start else "stop"), []).append(
+            dict(s=speed, g=g, fc=first_count, thr=gthr, hold=hold, steady=steady, pivot=pivot, tg=tg))
+
+
+def _cross(tg, x, level, rising=True):
+    k = tg >= 0; c = x[k] > level if rising else x[k] < level
+    return float(tg[k][np.argmax(c)]) * 1e3 if c.any() else float("nan")
+
+
+def report(paths):
+    rows, stats = {}, {}
+    for p in paths:
+        analyse(p, rows, stats)
+    print(f"\n{len(paths)} run(s). I2C write {np.median(stats['write']):.1f} ms, encoder polled every {np.median(stats['poll']):.1f} ms")
+    fmt = lambda v: f"{v:.0f}" if v == v else "-"
+    order = lambda k: (k[0], ORDER.index(k[1]) if k[1] in ORDER else 99)
+    print("\nSTARTS, ms from the command              n | shaft first turns | wheels 63% | chassis first | chassis 63% | chassis peak")
+    for k in sorted((k for k in rows if k[2] == "start"), key=order):
+        a = rows[k]; tg = a[0]["tg"]; S = np.mean([x["s"] for x in a], axis=0); G = np.mean([x["g"] for x in a], axis=0)
+        hold = a[0]["hold"]; end = (tg > hold - .15) & (tg < hold); sw = S[end].mean()
+        cf, c63, pk = float("nan"), float("nan"), float("nan")
+        if a[0]["pivot"]:
+            gs = G[end].mean(); cf = float(np.nanmedian([_cross(tg, x["g"], x["thr"]) for x in a]))
+            c63 = _cross(tg, G / gs, .63); pk = G[(tg > 0) & (tg < hold)].max() / gs
+        print(f"  {k[0]:8s} {k[1]:10s} start {len(a):8d} | {fmt(float(np.nanmedian([x['fc'] for x in a]))):>17s} | {fmt(_cross(tg, S / sw, .63)):>10s} | {fmt(cf):>13s} | {fmt(c63):>11s} | {'-' if pk != pk else f'{pk:.2f}':>12s}")
+    print("\nSTOPS, ms from the command               n | wheels at 37% | chassis at 37% | wheels roll on | chassis turns on")
+    for k in sorted((k for k in rows if k[2] == "stop"), key=order):
+        a = rows[k]; tg = a[0]["tg"]; S = np.mean([x["s"] for x in a], axis=0); G = np.mean([x["g"] for x in a], axis=0)
+        pre = (tg > -.05) & (tg < 0); s0 = S[pre].mean(); go = (tg >= 0) & (tg < 1.1)   # the next move starts at REST_S
+        roll = np.trapezoid(np.clip(S[go], 0, None), tg[go]) * .044 * 100
+        c37, ang = float("nan"), float("nan")
+        if a[0]["pivot"]:
+            c37 = _cross(tg, G / G[pre].mean(), .37, False); ang = math.degrees(np.trapezoid(np.clip(G[go], 0, None), tg[go]))
+        print(f"  {k[0]:8s} {k[1]:10s} stop  {len(a):8d} | {fmt(_cross(tg, S / s0, .37, False)):>13s} | {fmt(c37):>14s} | {roll:11.1f} cm | {'-' if ang != ang else f'{ang:.1f} deg':>16s}")
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--fake", action="store_true"); ap.add_argument("--report"); ap.add_argument("--out")
-    ap.add_argument("--cycles", type=int, default=4)
+    ap = argparse.ArgumentParser(description="One direction per run; see the top of this file.")
+    ap.add_argument("move", nargs="?", choices=sorted(MOVES))
+    ap.add_argument("--moves", type=int, help="how many moves this run: 4 straight, 8 on the spot, unless given")
+    ap.add_argument("--check", action="store_true", help="nothing moves: is everything ready?")
+    ap.add_argument("--report-all", action="store_true", help="combine every saved run")
+    ap.add_argument("--report", nargs="+")
+    ap.add_argument("--fake", action="store_true"); ap.add_argument("--out")
     a = ap.parse_args()
-    report(a.report if a.report else run(a))
+    if a.check:
+        check()
+    elif a.report:
+        report(a.report)
+    elif a.report_all:
+        fs = sorted(glob.glob(os.path.join(SAVE_DIR, "delay_*.npz")))
+        report(fs) if fs else sys.exit("no saved runs yet")
+    elif a.move:
+        sys.exit(run(a))
+    else:
+        ap.print_help()

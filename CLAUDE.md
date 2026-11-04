@@ -8814,5 +8814,33 @@ level 3.00, no non-finite values. `test_no_lidar` failed once under load on `Ctr
 **NOT done:** training; a Mid-360 chain in `run_tank.sh`; a level calibration for the upside-down mount; the
 wedge in the robot's filter; the L2's calibration files replaced. The 1.3 s pose delay's cause is still unknown.
 **Open, 8.12:** where the 70-110 ms motor delay comes from. `tools/mid360/delay_test.py` is written, tested only
-against a fake, and should run before training.
+against a fake, and should run before training. **Answered in 41.1.**
+
+### 41.1 THE MOTOR DELAY IS SLACK, AND THE FIX IS WRITTEN BUT OFF (2026-11-04). TRAINING WAITS
+
+`MID360_PLAN.md` 8.13 is the full record. Pranav: *"why is there a delay on the motors? fix that."* He ran
+`delay_test.py` himself, one command per direction, five runs on wood with the enclosure on. On one clock the
+shaft turns about 35 ms after a command, and the chassis reaches 63% of a pivot at 350-410 ms: the slack between
+motor and body. It is not software (at most about 20 ms) and not the clock doubt in 8.2. A flat 1.6x for the
+first 60 ms took 350-410 to 235-245 ms, with chassis peak still 1.03-1.08.
+
+**That test was a raw step, and the policy's command never is one.** It goes through `S.CMD_EMA` 0.8, which
+removes 80 ms of command-time on a step, so those numbers are not what the policy feels.
+
+**Added:** `cmd_lead.py`, a filter that pushes while the command is changing and adds nothing to a steady one, so
+it never changes the speed the AMR settles at. `TankController._apply_lead` runs it after the safety layer, only
+on the policy's phases: a safety stop writes exactly what the layer said, hand driving and the escape skip it, and
+it resets in all of those. **Behind `--cmd-lead`, off.** Logged as `cmd_lead` in the drive log's `config` event.
+`delay_test.py` now tests four variants through the real smoothing: today's, today's plus the push, lighter
+smoothing (`CMD_EMA` 0.5, a training change), and lighter plus the push. Its report was rewritten: the first one
+printed false "15" values from a filter edge at the start of the array. The raw data was fine.
+
+**The sim is NOT changed yet.** It is too fast against a raw step (80 ms + 155-170 against 135-160 + 205-235 on the
+chassis), but what it should be depends on which variant is chosen.
+
+**Verified:** `tests/test_delay_test.py` 35 of 35 on a fake AMR, on the Mac and the Jetson, including all three
+bypasses and each variant's peak and stop against the table in `cmd_lead.py`. `--help` renders. **NOT verified:**
+the four variants have not run on the real motors, and `--cmd-lead` has never driven anything. `--check` on the
+Jetson 2026-11-04 01:04 read 12.53 V and the LiDAR's link down. **Next:** Pranav runs left, right, forward and
+reverse with the LiDAR on, then choose, match the sim, re-run the suites and both gates, and only then train.
 

@@ -1576,6 +1576,17 @@ is in git history and in the DGX backup.
   the gyro's 140-160 ms. The coast stays 9.4 cm. Status: applied; where it comes from is OPEN. (MID360_PLAN 8.12)
 - **THIN_HIT_PROB 0.70, not the modelled 0.96.** Why: no real pole was tested. Status: a chosen margin.
 - **Wood-only ranges.** Why: Pranav will drive on wood only. Status: in force. (MID360_PLAN 8.9)
+- **Reduce the motor delay at the command, not by modelling it alone.** Why: shaft moves in about 35 ms, chassis
+  63% at 350-410 ms, so it is slack, and a flat 1.6x for 60 ms took it to 235-245 ms with peak still 1.03-1.08.
+  Rejected: accepting it as fixed, which the kick disproves. Rejected: adopting the kick as tested, because it was
+  a raw step and the policy's command goes through `CMD_EMA`, which removes 80 ms of command-time. Status: filter
+  written, `--cmd-lead` off; four variants through the real smoothing not yet run. (MID360_PLAN 8.13)
+- **Push only the policy's command, after the safety layer.** Why: a safety stop must reach the board exactly as
+  ordered, and a key press would hit the filter as a full step, 3x at gain 2.0, which nobody measured. Rejected:
+  applying it to everything, the first version. Status: in the code, pinned by test. (MID360_PLAN 8.13)
+- **Hold training until the variant is chosen.** Why: the sim's motor timing is too fast against a raw step, and
+  the right values depend on the choice; `CMD_EMA` itself is a contract the policy trains under. Status: Pranav
+  told, waiting on his runs. (MID360_PLAN 8.13)
 - **Low channel and camera frozen, not re-derived.** Why: neither runs. Status: frozen with notes.
 
 ## Appendix A. Calls that turned out wrong
@@ -1620,3 +1631,5 @@ measurement rather than by re-reading the reasoning.
 | The pivot fit gives the LiDAR's position | it gives the IMU's, 2.2 cm ahead and 2.3 cm right of it | 25 |
 | The view ahead ends at 2.2 m | that is the floor; the sensing limit is 1.60-1.66 m | 25 |
 | Stopping the motor server protects the battery | the Jetson and LiDAR run off the same pack | 25 |
+| The 40-80 ms between wheels and gyro may be a clock error | real: on one clock the chassis is 100-115 ms behind the wheels | 25 |
+| Test the push as a raw step | the policy's command is smoothed first, so that test could not say what the policy gets | 25 |

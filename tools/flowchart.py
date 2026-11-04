@@ -73,7 +73,7 @@ SUBSYSTEMS = [
         "floor_plane.py", "self_mask.py", "sensor_fan.py", "sensor_geom.py",
         "world_map.py", "world_planner.py", "wavefront.py", "safety.py",
         "motor_bridge.py", "stall_watch.py", "startup_scan.py",
-        "step_logger.py", "cloud_map.py", "wheel_odom.py"]),
+        "step_logger.py", "cloud_map.py", "wheel_odom.py", "cmd_lead.py"]),
     ("console", "AMR console (web/, served by the control node on :8080)", True, [
         "web/index.html", "web/app.js", "web/style.css", "web/splat.js",
         "web/sw.js", "web/make_icons.py"]),

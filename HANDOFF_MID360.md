@@ -4,6 +4,9 @@ Written 2026-11-03, about 01:30 CST, at the end of session
 `084d202e-2d71-4a64-973c-fa745bf0654f`. Full transcript, if a detail is missing here:
 `~/.claude/projects/-Users-pranav-Downloads-Megatron/084d202e-2d71-4a64-973c-fa745bf0654f.jsonl`
 
+> **2026-11-04: TRAINING WAITS ON THE MOTOR DELAY TEST.** `MID360_PLAN.md` 8.13 says what is measured, what
+> is not, and the four commands Pranav runs next, with the LiDAR on.
+>
 > **2026-11-03 cross-check: read `MID360_PLAN.md` section 8 before using any number below.**
 > It corrects several of them. The sim's view of the world is the largest gap.
 > All recordings are now also on the Mac, `/Users/pranav/Downloads/Megatron_mid360_data/`, 10 GB,

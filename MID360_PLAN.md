@@ -693,7 +693,7 @@ mask in the robot's cloud filter (8.10), which the sim already treats as blind; 
 ahead, 2.0 right and nose -2.0 deg in place of the L2's files, plus a guard so those cannot load
 silently; the node's exit crash and the SIGTERM hole.
 
-### 8.12 Where does the motor delay come from? OPEN, Pranav asked 2026-11-03
+### 8.12 Where does the motor delay come from? ANSWERED IN 8.13, Pranav asked 2026-11-03
 
 The sim's 40-120 ms copies what was measured on the AMR. It does not create a delay. Models that never
 trained on one reach the robot and turn late, which feeds overshoot (CLAUDE.md 17). Whether the real
@@ -705,9 +705,70 @@ for at most about 20 ms. The encoders are on the motor shaft, so gear backlash a
 explain the 70-110 ms they read, though the board's own speed loop could. It is also possibly overstated:
 every figure went through the 150 ms encoder window and the 40-80 ms clock doubt.
 
-`tools/mid360/delay_test.py` times the whole chain on one clock, command to raw encoder to gyro, and tries
-a 60 ms kick at the start of each move. Checked against a fake AMR with a known 85 ms: it read 90-95 ms to
-first gyro motion, and 235-240 ms to 63% against a true 235. It needs the LiDAR on, about 0.5 m clear and
-about 2 minutes. **Run it before training:** if the delay shrinks, the range in `CMD_DEAD_STEPS_RANGE` and
-`FALL_TAU_S` should follow.
+`tools/mid360/delay_test.py` times the whole chain on one clock, command to raw encoder to gyro and
+accelerometer. Pranav runs it by hand: one command per direction (forward, reverse, left, right), moving the
+AMR back between runs; runs combine. Its stops are tested on Ctrl-C, SIGTERM and a dropped ssh
+(`tests/test_delay_test.py`, fake AMR only). It needs the LiDAR on. Forward needs about 0.8 m of run, reverse
+about 0.4 m, each turn a clear circle about 0.5 m across; `--moves 2` halves a straight.
+
+### 8.13 The motor delay, timed on one clock, 2026-11-04 (raw steps run; the real test is NOT run yet)
+
+Five runs by Pranav on wood, enclosure on, battery 12.29-12.55 V, in `/mnt/ssd/mid360_captures/delay_*.npz` and
+`Megatron_mid360_data/delay/` on the Mac. `plain` is a raw step. `kick` is a raw step at a flat 1.6x for the
+first 60 ms, on the start only (capped at 1.16x going forward, by the 8.18 rad/s limit). I2C write 0.6 ms,
+encoder polled every 0.7 ms and its registers update every 9.6 ms. Milliseconds from the command:
+
+```
+   starts            n   shaft first turns   wheels 63%   chassis first   chassis 63%   chassis peak
+   left    plain     2          35              250            105            350           1.04
+   left    kick      2          33              195             80            235           1.03
+   right   plain     2          37              295            222            410           1.06
+   right   kick      2          33              195             77            245           1.08
+   forward plain     3          32              315              -              -              -
+   forward kick      3          37              255              -              -              -
+   reverse plain     2          58              280              -              -              -
+   reverse kick      2          34              255              -              -              -
+
+   stops             wheels at 37%   chassis at 37%   rolls on
+   left, right            240-260          260-275   about 26 deg
+   forward                255-260                -   11 cm of wheel
+   reverse                    250                -   4.2 cm of wheel
+```
+
+Pairs of moves, so read the sizes and not the small differences: the 222 is one direction on two moves.
+Only a turn times the chassis, because the gyro sees a turn and nothing here sees a straight.
+
+**The answers to 8.12:**
+
+- **It is the mechanical chain, not the software.** The shaft moves about 35 ms after the command, and the
+  node adds at most about 20 ms. The rest is the slack between motor and body being taken up.
+- **It is not a clock error.** On one clock the chassis reaches 63% 100-115 ms after the wheels on a plain
+  start, so the 40-80 ms doubt in 8.2 item 9 was real chassis lag.
+- **The sim is too fast for a raw step:** nominal 80 ms dead plus 155-170 ms tau, against 135-160 ms plus
+  205-235 ms fitted on the plain chassis. Not changed yet, because it depends on the next point.
+- **Pushing harder takes up the slack sooner.** The kick cut chassis 63% by about 130 ms with no real change
+  in chassis overshoot. Stops did not change, since the kick is only on the start.
+- Obs 14 is about 25-45 ms behind the chassis, so `VEL_LAG_STEPS_RANGE` (3, 8) looks too high. Not changed.
+
+**WHY THAT IS NOT YET THE FIX.** The kick was a raw step, and the policy's command never is one. It goes through
+`S.CMD_EMA` 0.8 at 50 Hz, a 90 ms filter that removes 80 ms of command-time on a step, so the numbers above are
+not what the policy feels. `cmd_lead.CommandLead` is the push written for any command, and it only touches the
+policy's command, after the safety layer. It is behind `--cmd-lead`, **off**. `delay_test.py` now goes round four
+variants through the real smoothing, on starts and stops:
+
+```
+   name         smoothing   gain up, down   extra command-time   peak    on a stop, past zero
+   now             0.8           -                -80 ms         1.00x          none
+   lead            0.8        2.0, 1.0            +61 ms         1.35x          0.07x
+   light           0.5           -                -20 ms         1.00x          none
+   light_lead      0.5        1.2, 0.6            +65 ms         1.55x          0.22x
+```
+
+`light` is a training change rather than a filter, one number in the sim and the runtime. It is free only
+because a retrain is next, and CLAUDE.md 20.10 budgeted the smoothing at 35% of the heading overshoot. Nothing
+measured says why 0.8 was chosen; it came with the first Isaac navigator.
+
+**Run next, by hand, LiDAR on:** `delay_test.py left`, `right`, `forward`, `reverse`. Then choose by chassis 63%
+and chassis peak, set `CMD_DEAD_STEPS_RANGE`, `RISE_TAU_KNOTS`, `FALL_TAU_S` and `VEL_LAG_STEPS_RANGE` from what
+the chosen chain really does, and re-run the suites and both gates. **Training waits for this.**
 
