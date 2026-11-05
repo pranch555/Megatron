@@ -84,7 +84,7 @@ SUBSYSTEMS = [
     ("sim", "Simulator, training and grading", True, [
         "sim/*", "tank_env_v2.py", "train_v2.py", "expert_gate.py", "play_v2*.py",
         "profile_sim_step.py", "view_v2.py", "sim_server.py", "gpu_python.sh",
-        "Tank_Train.ipynb"]),
+        "Tank_Train.ipynb", "Tank_Train_Mid360.ipynb"]),
     ("twins", "Doors page and digital twins (twin_server.py on :8090)", True, [
         "twin_*.py", "weld_layout.py", "room_layout.py", "web/home/*",
         "web/twin/*", "web/weld/*", "web/room/*", "web/theme/*"]),
