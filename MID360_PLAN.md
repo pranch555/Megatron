@@ -888,3 +888,5 @@ secret need Pranav's own approval. The notebook `OLD_do_not_run_Tank_Train_Mid36
 
 **Speeds, from the event files:** the two earlier Colab runs 9,969 and 10,788 steps/s (08-24, 09-09), GPU not recorded; the Spark 2,669 (08-30). The laptop about 4,000 on earlier code, from a note in the old notebook. Nothing has been measured on `4099f84` yet.
 **Past runs flattened early:** `mean_level` 3.9 by iteration 300-600, reward still climbing to about 2000.
+
+**The real speed, `4099f84` on the laptop:** 1,400 steps/s on the slow cores, 4,000 on the fast ones (CLAUDE.md 43), 6.8 GB of 12. So about 24.6 s an iteration and 13.7 hours for 2000. Started 23:34:32 on 11-04, moved to the fast cores at 23:44.

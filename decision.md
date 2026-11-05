@@ -1603,6 +1603,8 @@ is in git history and in the DGX backup.
 
 **Train on the RTX laptop.** Why: Pranav wanted the Mac to sleep, the laptop never sleeps on mains, and another session measured about 4,000 steps/s at 6.7 GB there. Rejected: Colab, which needs the browser. It stays ready as the fallback.
 
+**Run the 200-iteration check on the CPU, beside the long run, and pin training to the fast cores.** Why: 64 envs on this GPU take 19.7 s an iteration, 66 minutes of delay, and the fast cores took the run from 1,400 to 4,000 steps/s. The check stops the long run if it fails.
+
 ## Appendix A. Calls that turned out wrong
 
 Kept in one place because the pattern matters more than any single entry:
