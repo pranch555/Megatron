@@ -876,3 +876,15 @@ had the wrong sign (+y is the robot's right on this inverted sensor), now applie
 
 **Still assumed:** straight-line reversals have the same slack as turns. A long hold may break free of the dead zone (August's 84% came from holds up to 15 s), not tested. 1 count of differential while rolling read 35% on one trial, not modelled.
 The first move after sitting still (534-540 ms against 354-362) is not modelled and its cause is not known.
+
+### 8.16 Where the run is, 2026-11-04 night
+
+**Commit `4099f84`. Running on the RTX laptop** (`user@100.99.140.65`, Precision 7680, RTX 4000 Ada 12 GB), started detached at 22:54 from `C:\Megatron_mid360_runs\run_train.ps1`, on its own copy
+in `C:\Megatron_mid360`. It runs the sim suites, the scripted driver and 200 iterations on that GPU, then starts 4096 envs, 2000 iterations, level ceiling 4, gimbal off, and stops at the first failed gate.
+Gates 1 and 2 passed there on CUDA (level 0 100.0%, ratio 0.847; level 1 96.9%, 0.855). Read it with `Get-Content C:\Megatron_mid360_runs\STATUS.txt` and `train.log` beside it. Checkpoints: `C:\Megatron_mid360_runs\logs\tank_v2_mid360`.
+
+**Colab is the fallback,** not started: `Tank_Train_Mid360_4099f84.ipynb` in Drive (a copy in the repo), pinned to the same commit, with the A100 picked by hand. The Windows lock screen stops anyone starting it remotely, and Drive and the
+secret need Pranav's own approval. The notebook `OLD_do_not_run_Tank_Train_Mid360_63d8110.ipynb` is the earlier copy, on the older chain.
+
+**Speeds, from the event files:** the two earlier Colab runs 9,969 and 10,788 steps/s (08-24, 09-09), GPU not recorded; the Spark 2,669 (08-30). The laptop about 4,000 on earlier code, from a note in the old notebook. Nothing has been measured on `4099f84` yet.
+**Past runs flattened early:** `mean_level` 3.9 by iteration 300-600, reward still climbing to about 2000.

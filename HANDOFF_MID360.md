@@ -4,7 +4,7 @@ Written 2026-11-03, about 01:30 CST, at the end of session
 `084d202e-2d71-4a64-973c-fa745bf0654f`. Full transcript, if a detail is missing here:
 `~/.claude/projects/-Users-pranav-Downloads-Megatron/084d202e-2d71-4a64-973c-fa745bf0654f.jsonl`
 
-> **2026-11-04 evening: TRACK SLACK AND A LARGE DEAD ZONE FOUND, SIM NOT CHANGED YET. `MID360_PLAN.md` 8.14.**
+> **2026-11-04 night: THE RETRAIN IS RUNNING ON THE RTX LAPTOP, COMMIT `4099f84`. READ `MID360_PLAN.md` 8.16 FIRST, then 8.14 and 8.15.**
 >
 > **2026-11-04: TRAINING WAITS ON THE MOTOR DELAY TEST.** `MID360_PLAN.md` 8.13 says what is measured, what
 > is not, and the four commands Pranav runs next, with the LiDAR on.
