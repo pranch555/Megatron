@@ -8844,3 +8844,21 @@ the four variants have not run on the real motors, and `--cmd-lead` has never dr
 Jetson 2026-11-04 01:04 read 12.53 V and the LiDAR's link down. **Next:** Pranav runs left, right, forward and
 reverse with the LiDAR on, then choose, match the sim, re-run the suites and both gates, and only then train.
 
+---
+
+## 43. THE TRACKS HAVE SLACK, AND THE SIM NOW KNOWS (2026-11-04 night). GATED, NOT TRAINED, NOT DRIVEN
+
+`MID360_PLAN.md` 8.14 and 8.15 are the full record. Pranav ran the four settings, the turn check and left-right flips by hand, on wood, with the enclosure on.
+
+**THE TRACKS HAVE ABOUT 1.5 CM OF SLACK, AND IT IS A DISTANCE, NOT A TIME.** On a reversal the wheels travel 0.53-0.59 real radians before the body turns, against 0.04 going the same way, and it adds 243-272 ms on every
+setting. Printed raw, the wheels reach 4-4.7 rad/s by 250 ms with the body at zero, then dip as the load lands. **Obs 14 is encoders, so it reads full speed about 300 ms before the body moves.** That fits Pranav's complaint in section 38, and it is NOT proven to be the cause until something drives on it.
+
+**THE DEAD ZONE IS FAR LARGER THAN 17.1 SAID, ON A TURN ON THE SPOT.** 3, 15, 20, 42, 85, 98, 99% at 1, 2, 3, 4, 5, 6, 8 counts, 2 s holds. Yaw below about 0.5 rad/s barely happens from a standstill. Rolling is fine from 2 counts (97-102%). This reopens 17.1, whose 84% came from holds up to 15 s on carpet at 2.8 kg.
+
+**CHOSEN: `light_lead`, `CMD_EMA` 0.5 with `cmd_lead` on by default.** 63% same way 358 -> 232 ms, reversal 612 -> 504, stop 355 -> 251, turn after a stop 35 -> 24 deg. **A policy trained on this chain needs the push on; `--no-cmd-lead` is for comparisons.** `model_4000` was trained on the old chain.
+
+**`delay_test.py`'s "roll on" read 1.6x long**: it used the virtual 0.044 m with real radians. Real is 1980 counts a turn at 0.02743 m; virtual is 3177 at 0.044. Same metres per count.
+
+> **The rule: when every setting adds the same time, look for a distance. The first table read as a delay because it was measured in time. Dividing by wheel speed is what showed a constant, and a constant length has a physical cause.**
+
+**Before it can drive itself, unchanged and none needed for training:** a Mid-360 chain in `run_tank.sh` with the pose age check, a level calibration, the rear wedge in the robot's filter, the new offsets, the 1.3 s pose delay.

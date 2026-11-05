@@ -29,8 +29,8 @@ def sim_yaw(tau_scale=1.0, dead=0, rise=None, fall=None):
     out = []
     for i in range(len(tg)):
         j = max(0, i-dead)
-        tl = dyn._stiction(torch.tensor([float(cwl[j])], dtype=torch.float32))
-        tr = dyn._stiction(torch.tensor([float(cwr[j])], dtype=torch.float32))
+        tl, tr = dyn._dead_zone(torch.tensor([float(cwl[j])], dtype=torch.float32),
+                                torch.tensor([float(cwr[j])], dtype=torch.float32))
         dyn.wl = dyn._lag(dyn.wl, tl); dyn.wr = dyn._lag(dyn.wr, tr)
         out.append(float(S.YAW_GAIN*(dyn.wr-dyn.wl)[0]))
     S.FALL_TAU_S = F

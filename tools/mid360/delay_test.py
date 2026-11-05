@@ -15,6 +15,8 @@ for a bigger sample. Runs from before 2026-11-04 afternoon are labelled `plain` 
 raw step, flat 1.6x for the first 60 ms).
 
     delay_test.py forward | reverse | left | right      the AMR MOVES, under 30 s
+    delay_test.py flip                                  the same, turning left then right in turn: every
+                                                        move after the first starts by reversing the slack
     delay_test.py --check                               nothing moves: is everything ready?
     delay_test.py --report-all                          combine every saved run
     delay_test.py forward --fake                        no hardware, checks the sums
@@ -46,16 +48,17 @@ SAVE_DIR = "/mnt/ssd/mid360_captures"
 MOVES = {"forward": ((7.04, 7.04), .60, "about 18 cm"),
          "reverse": ((-2.81, -2.81), .80, "about 10 cm"),
          "left": ((-3.82, 3.82), 1.20, "about 150 deg on the spot"),
-         "right": ((3.82, -3.82), 1.20, "about 150 deg on the spot")}
+         "right": ((3.82, -3.82), 1.20, "about 150 deg on the spot"),
+         "flip": ((-3.82, 3.82), 1.20, "about 150 deg on the spot, left then right in turn")}
 OLD_HOLD = {"forward": .60, "reverse": .80, "left": .90, "right": .90}   # runs saved before `hold` was saved
-DEFAULT_MOVES = {"forward": 4, "reverse": 4, "left": 8, "right": 8}      # the straights are short of room
+DEFAULT_MOVES = {"forward": 4, "reverse": 4, "left": 8, "right": 8, "flip": 9}      # the straights are short of room
 PARK_S, COUNTDOWN_S, REST_S = 3.0, 3, 1.2
 EMA_DT = .02              # S.CONTROL_DT, the step S.CMD_EMA is defined over
 #            name          smoothing  push up, push down   (table in cmd_lead.py)
-VARIANTS = (("now",        .8,        None),               # what the robot does today, so it comes first
+VARIANTS = (("now",        .8,        None),               # what the robot did until 2026-11-04, so it comes first
             ("lead",       .8,        (2.0, 1.0)),
             ("light",      .5,        None),
-            ("light_lead", .5,        (1.2, .6)))
+            ("light_lead", .5,        (1.2, .6)))              # chosen 2026-11-04, MID360_PLAN 8.14
 ORDER = ["plain", "kick"] + [v[0] for v in VARIANTS]
 MIN_VOLTS = 11.5
 
@@ -209,7 +212,10 @@ def run(a):
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, _on_signal)
     n_moves = a.moves or DEFAULT_MOVES[a.move]
-    variants = [VARIANTS[i % len(VARIANTS)][0] for i in range(n_moves)]
+    seq = [VARIANTS[i % len(VARIANTS)] for i in range(n_moves)]
+    if a.move == "flip":      # the first move only sets which way the slack lies, so it is labelled apart
+        seq = [("warm", *VARIANTS[0][1:])] + seq[:-1]
+    variants = [v[0] for v in seq]
     print(f"\n{a.move.upper()}: {n_moves} moves, each {covers}" + (f", battery {volts:.2f} V" if volts == volts else ""))
     print(f"THE AMR WILL MOVE. Ctrl-C stops it. Starting in {COUNTDOWN_S} s, keep your hands off.")
     th = threading.Thread(target=imu_thread, daemon=True)
@@ -220,11 +226,12 @@ def run(a):
         th.start()
         spin(time.monotonic() + PARK_S)
         for i, var in enumerate(variants):
-            cmd = Cmd(*VARIANTS[i % len(VARIANTS)][1:])
+            cmd = Cmd(*seq[i][1:])
+            way = -1. if a.move == "flip" and i % 2 else 1.
             t0 = time.monotonic()
-            write(*cmd.step(wl, wr, EMA_DT)); t1 = time.monotonic()
+            write(*cmd.step(way * wl, way * wr, EMA_DT)); t1 = time.monotonic()
             ev.append((t0, t1, 1, i))
-            spin(t0 + hold, (wl, wr), cmd)
+            spin(t0 + hold, (way * wl, way * wr), cmd)
             t0 = time.monotonic()
             write(*cmd.step(0., 0., EMA_DT)); t1 = time.monotonic()
             ev.append((t0, t1, 0, i))
@@ -259,7 +266,7 @@ def run(a):
 def analyse(path, rows, stats):
     """Wheels from raw counts over a centred 30 ms span, so no window lag; chassis from the gyro."""
     d = np.load(path); imu, enc, ev = d["imu"], d["enc"], d["ev"]; move = str(d["move"]); variants = d["variants"]
-    (wl, wr), _, _ = MOVES[move]; pivot = move in ("left", "right")
+    (wl, wr), _, _ = MOVES[move]; pivot = move in ("left", "right", "flip")
     hold = float(d["hold"]) if "hold" in d.files else OLD_HOLD[move]
     ti = imu[:, 0]; base = ti < ti[0] + PARK_S - .5
     bias = imu[base, 1:4].mean(0); up = imu[base, 4:7].mean(0); up /= np.linalg.norm(up)
@@ -275,8 +282,9 @@ def analyse(path, rows, stats):
     tg = np.arange(-.05, 1.3, .005)
     for t0, _t1, is_start, i in ev:
         var = str(variants[int(i)])
-        speed = (np.interp(t0 + tg + .015, te, y) - np.interp(t0 + tg - .015, te, y)) / .03
-        g = np.interp(t0 + tg, ti, gz)
+        way = -1. if move == "flip" and int(i) % 2 else 1.
+        speed = way * (np.interp(t0 + tg + .015, te, y) - np.interp(t0 + tg - .015, te, y)) / .03
+        g = way * np.interp(t0 + tg, ti, gz)
         y0 = np.interp(t0, te, y); after = te > t0; moved = np.abs(y[after] - y0) >= rad * .99
         first_count = (te[after][np.argmax(moved)] - t0) * 1e3 if moved.any() else float("nan")
         rows.setdefault((move, var, "start" if is_start else "stop"), []).append(
@@ -308,7 +316,9 @@ def report(paths):
     for k in sorted((k for k in rows if k[2] == "stop"), key=order):
         a = rows[k]; tg = a[0]["tg"]; S = np.mean([x["s"] for x in a], axis=0); G = np.mean([x["g"] for x in a], axis=0)
         pre = (tg > -.05) & (tg < 0); s0 = S[pre].mean(); go = (tg >= 0) & (tg < 1.1)   # the next move starts at REST_S
-        roll = np.trapezoid(np.clip(S[go], 0, None), tg[go]) * .044 * 100
+        # 2.743 cm per real radian: `rad` above is 1980 counts a real turn. The 0.044 m in tank_hw_config.json
+        # goes with its own virtual 3177 counts a turn, and read 1.6x long here until 2026-11-04.
+        roll = np.trapezoid(np.clip(S[go], 0, None), tg[go]) * .02743 * 100
         c37, ang = float("nan"), float("nan")
         if a[0]["pivot"]:
             c37 = _cross(tg, G / G[pre].mean(), .37, False); ang = math.degrees(np.trapezoid(np.clip(G[go], 0, None), tg[go]))

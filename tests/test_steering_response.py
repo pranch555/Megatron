@@ -21,7 +21,11 @@ import importlib.util
 import json
 import math
 import os
+import signal
+import subprocess
 import sys
+import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -128,22 +132,22 @@ def test_verdicts():
         with contextlib.redirect_stdout(io.StringIO()):
             return MSR.summarise_c(rows)
 
-    v = verdict(_rows(lambda w: 0.60 if w < 0.317 else 1.0))
+    v = verdict(_rows(lambda w: 0.10 if w < 0.317 else 1.0))
     check("rate-dependent shortfall reads as a DEADBAND",
           v["verdict"] == "deadband"
-          and abs(v["floor_delivered"] - 0.60) < 0.02
+          and abs(v["floor_delivered"] - 0.10) < 0.02
           and abs(v["knee_w_radps"] - 0.32) < 1e-6,
           f"knee {v.get('knee_w_radps')} rad/s, floor "
           f"{v.get('floor_delivered')}")
     check("and it says whether that floor is inside the training range",
           v["floor_inside_training_range"] is True,
-          f"0.60 against RAND_STICTION_FRAC {S.RAND_STICTION_FRAC}")
-    v = verdict(_rows(lambda w: 0.20 if w < 0.317 else 1.0))
+          f"0.10 against RAND_STICTION_FRAC {S.RAND_STICTION_FRAC}")
+    v = verdict(_rows(lambda w: 0.60 if w < 0.317 else 1.0))
     check("a floor OUTSIDE the randomised range is called out, because a "
           "range that excludes reality trains against a machine that does "
           "not exist",
           v["floor_inside_training_range"] is False,
-          f"0.20 against {S.RAND_STICTION_FRAC}")
+          f"0.60 against {S.RAND_STICTION_FRAC}")
 
     # THE CASE THAT WAS GOT WRONG ON THE REAL BENCH RUN, 2026-08-23. One low
     # reading among five, with a 110% reading beside it, was reported as a
@@ -338,6 +342,91 @@ def test_dead_zone_verdict():
           and "FUNCTION OF HEIGHT" in out)
 
 
+# The real main(), with only the board swapped out. It holds a turn for 30 s, so the signal lands mid command.
+_DRIVER = '''
+import builtins, contextlib, importlib.util, sys, time
+sys.path[:0] = [{root!r}, {root!r} + "/sim"]
+spec = importlib.util.spec_from_file_location("msr", {root!r} + "/measure_steering_response.py")
+M = importlib.util.module_from_spec(spec); spec.loader.exec_module(M)
+class Bridge:
+    speed_window_ok = True
+    def __init__(self, *_): pass
+    def configure_board(self): pass
+    def set_wheel_speeds(self, wl, wr): print("MOVING", flush=True)
+    def read_wheel_speeds_windowed(self, _): return (1.0, -1.0)
+    def stop(self): print("STOP CALLED", flush=True); return True
+class Board:
+    def __init__(self, *_): pass
+    def read_battery_mv(self): return 12300
+M._motor_server_up = lambda: {server_up}
+M.open_smbus = lambda *_: contextlib.nullcontext(None)
+M.MotorBridge, M.HiwonderEMM, M.load_config = Bridge, Board, lambda: dict()
+builtins.input = lambda *_: ""
+sys.argv = ["m", "--phase", "a", "--no-rolling", "--counts", "5", "--hold", "30", "--out", {out!r}]
+sys.exit(M.main())
+'''
+
+
+def test_every_exit_stops_the_motors():
+    """The board holds its last speed with no timeout, and this is run by hand over ssh."""
+    print("\n[exits] every way out stops the motors")
+    for sig, name in ((signal.SIGINT, "Ctrl-C"), (signal.SIGTERM, "SIGTERM"), (signal.SIGHUP, "a dropped ssh connection")):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = os.path.join(tmp, "o.json")
+            p = subprocess.Popen([sys.executable, "-c", _DRIVER.format(root=ROOT, out=out_path, server_up=False)],
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            time.sleep(4.0)         # imports, then the first command is held
+            p.send_signal(sig)
+            text, _ = p.communicate(timeout=30)
+            check(f"{name} in mid turn reaches the stop", "MOVING" in text and "STOP CALLED" in text, text[-300:])
+            check(f"{name}: what it had goes to --out", os.path.exists(out_path), text[-300:])
+
+
+def test_refuses_beside_the_motor_server():
+    print("\n[server] it will not run with the motor server rewriting the wheels")
+    with tempfile.TemporaryDirectory() as tmp:
+        r = subprocess.run([sys.executable, "-c", _DRIVER.format(root=ROOT, out=os.path.join(tmp, "o.json"), server_up=True)],
+                           capture_output=True, text=True, timeout=30)
+    text = r.stdout + r.stderr
+    check("it stops with the way out, and nothing moved", r.returncode != 0 and "amr_stop.sh" in text and "MOVING" not in text, text[-300:])
+
+
+def test_rolling_verdict():
+    print("\n[rolling] one short trial is not a verdict")
+    row = lambda n, a: dict(counts=n, achieved=a)
+    run = [row(1, .35), row(2, 1.01), row(3, 1.02), row(4, .97)]      # the real run, 2026-11-04
+    check("the real run reads as a standstill effect, and names the one short row",
+          "standstill" in MSR.rolling_verdict(run) and "1 count fell short" in MSR.rolling_verdict(run), MSR.rolling_verdict(run))
+    check("short at every count reads as biting at speed",
+          "every speed" in MSR.rolling_verdict([row(1, .2), row(2, .3), row(3, .4), row(4, .5)]))
+    check("a mix gives no verdict", "No verdict" in MSR.rolling_verdict([row(2, 1.0), row(3, .4)]))
+    check("too few rows say nothing", MSR.rolling_verdict([row(1, .3), row(2, 1.0)]) == "")
+
+
+def test_straight_phase():
+    print("\n[straight] the slow straight lines read what the wheels did, both ways")
+
+    class Br:
+        speed_window_ok = True
+        cmds = []
+        now = (0.0, 0.0)
+
+        def set_wheel_speeds(self, wl, wr):
+            self.cmds.append((wl, wr))
+            self.now = (0.5 * wl, 0.5 * wr)     # a machine delivering half of what it is told
+
+        def read_wheel_speeds_windowed(self, _):
+            return self.now
+
+    br = Br()
+    rows = MSR.phase_s(br, [3], 1.05)
+    w = 3 / S.COUNTS_PER_RADPS
+    check("it commands the same speed to both tracks, forward then back, stopping between",
+          br.cmds == [(w, w), (0.0, 0.0), (-w, -w), (0.0, 0.0)], str(br.cmds))
+    check("half delivered reads 0.5 in BOTH directions, so going backwards is not scored as nothing",
+          [r["achieved"] for r in rows] == [0.5, 0.5], str(rows))
+
+
 def main():
     print("=" * 74)
     print("bench scripts - arithmetic and verdicts, no robot attached")
@@ -346,6 +435,10 @@ def main():
     test_verdicts()
     test_plan()
     test_dead_zone_verdict()
+    test_every_exit_stops_the_motors()
+    test_straight_phase()
+    test_rolling_verdict()
+    test_refuses_beside_the_motor_server()
     print("\n" + "=" * 74)
     if FAILED:
         print(f"FAILED: {len(FAILED)} check(s)")

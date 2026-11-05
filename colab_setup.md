@@ -106,6 +106,8 @@ it.
 
 ## 4. Get the repo onto the machine
 
+**Take the `mid360-retrain` branch, not `main`.** The Mid-360 sim is only on that branch.
+
 Upload the folder to Drive once (drag it into `MyDrive/` in the Drive
 web UI, or zip and upload). Then copy it to the local disk before every run:
 
@@ -176,7 +178,7 @@ skips off the dev machine.
 ## 6. Gate 2: the scripted expert
 
 ```python
-!python /content/Megatron/expert_gate.py --num_envs 64 --episodes 200 --gimbal learned
+!python /content/Megatron/expert_gate.py --num_envs 64 --episodes 200 --gimbal off
 ```
 
 Also mandatory, and it is the gate that has caught the most. A hand-written
@@ -203,7 +205,7 @@ instead of finishing early. For the verdict alone, add `--levels 0,1`.
 ## 7. Gate 3: the 64-env sanity run, 200 iterations, about 2.5 minutes
 
 ```python
-!python /content/Megatron/train_v2.py --num_envs 64 --max_iterations 200 --gimbal learned
+!python /content/Megatron/train_v2.py --num_envs 64 --max_iterations 200 --max_level 4 --gimbal off
 ```
 
 This is mandatory before any long run. What you are checking:
@@ -239,7 +241,7 @@ one if you forget which is which.
 ## 8. The full run
 
 ```python
-!python /content/Megatron/train_v2.py --num_envs 4096 --max_iterations 2000 --gimbal learned
+!python /content/Megatron/train_v2.py --num_envs 4096 --max_iterations 2000 --max_level 4 --gimbal off
 ```
 
 Startup: the initial world generation is a per-env python loop, measured at

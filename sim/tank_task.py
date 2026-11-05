@@ -1529,10 +1529,10 @@ class TankTask:
     def believed_vel(self) -> Tuple[torch.Tensor, torch.Tensor]:
         """The body velocities the robot THINKS it has, for obs 13/14.
 
-        Late and slightly low, because that is what an encoder-derived
-        estimate is: measured gain 0.79-1.01 against the chassis at
-        110-214 ms of lag (S.VEL_LAG_STEPS_RANGE). Reward, collision and
-        the dynamics always use the true `dyn.v` / `dyn.w`.
+        Late, because that is what an encoder-derived estimate is, and read off
+        the MOTOR side: through track slack the encoders report speed while the
+        body has not moved (MID360_PLAN 8.14). Reward, collision and the
+        dynamics always use the true `dyn.v` / `dyn.w`.
         """
         if not self._vel_lag_enabled:
             return self.dyn.v, self.dyn.w        # bypass, do not read a ring
@@ -1555,8 +1555,8 @@ class TankTask:
         """Record the TRUE body velocities into the lag ring."""
         self._vel_head = (self._vel_head + 1) % S.VEL_LAG_DEPTH
         h = self._vel_head
-        self.vel_ring_v[:, h] = self.dyn.v
-        self.vel_ring_w[:, h] = self.dyn.w
+        self.vel_ring_v[:, h] = self.dyn.enc_v
+        self.vel_ring_w[:, h] = self.dyn.enc_w
 
     def prime_vel_ring(self, idx: Optional[torch.Tensor] = None) -> None:
         """Flood the velocity ring with the current true velocities."""
@@ -1564,8 +1564,8 @@ class TankTask:
             idx = torch.arange(self.n, device=self.device)
         if idx.numel() == 0:
             return
-        self.vel_ring_v[idx] = self.dyn.v[idx].unsqueeze(1)
-        self.vel_ring_w[idx] = self.dyn.w[idx].unsqueeze(1)
+        self.vel_ring_v[idx] = self.dyn.enc_v[idx].unsqueeze(1)
+        self.vel_ring_w[idx] = self.dyn.enc_w[idx].unsqueeze(1)
 
     def prime_pose_ring(self, idx: Optional[torch.Tensor] = None) -> None:
         """Flood the pose lag ring with the CURRENT true pose.
@@ -2160,12 +2160,14 @@ class TankTask:
         fwd_min = (self.rays[:, list(SAFETY_ARC)].min(dim=1).values
                    * S.RAY_MAX_M)
         self.safety_blocked = fwd_min < S.STOP_DISTANCE_M
-        v_cmd = torch.where(self.safety_blocked & (v_cmd > 0.0),
-                            torch.zeros_like(v_cmd), v_cmd)
+        vetoed = self.safety_blocked & (v_cmd > 0.0)
+        v_cmd = torch.where(vetoed, torch.zeros_like(v_cmd), v_cmd)
 
         # Pose BEFORE the step, so a move into geometry can be refused.
         px, py = self.dyn.x.clone(), self.dyn.y.clone()
-        self.dyn.step(v_cmd, w_cmd)
+        # Where the veto acted the robot writes exactly what safety said, with no push (_apply_lead). A
+        # reverse or a pivot inside the stop is NOT that: safety.filter stays STATE_OK and the push stays on.
+        self.dyn.step(v_cmd, w_cmd, lead_off=vetoed)
         self.world.step_dynamic(S.CONTROL_DT)
 
         # CONTACT. A real tank driving into a wall does not move through it,
@@ -2193,6 +2195,10 @@ class TankTask:
             self.dyn.y = torch.where(stalled, py, self.dyn.y)
             self.dyn.v = torch.where(stalled, torch.zeros_like(self.dyn.v),
                                      self.dyn.v)
+            # What real encoders read in this stall is not measured, so obs 13 keeps reading zero as it
+            # always has, now that it comes from the motor side.
+            self.dyn.enc_v = torch.where(stalled, torch.zeros_like(self.dyn.enc_v),
+                                         self.dyn.enc_v)
             # DRAG: crossing costs momentum, scaled by how close the item
             # is to the belly.
             drag = CROSS_DECEL * (low_h / S.GROUND_CLEARANCE_M).clamp(0.0, 1.0)

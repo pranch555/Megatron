@@ -1589,6 +1589,20 @@ is in git history and in the DGX backup.
   told, waiting on his runs. (MID360_PLAN 8.13)
 - **Low channel and camera frozen, not re-derived.** Why: neither runs. Status: frozen with notes.
 
+## 27. The motor chain, the slack and the dead zone (11-04 night)
+
+**Train with `CMD_EMA` 0.5 and the push on, `light_lead`.** Why: on the real chassis, on one clock, it took 63% of a same-way turn from 358 to 232 ms, a reversal from 612 to 504, a stop from 355 to 251, and the turn after a stop from 35 to 24 deg, with no swing back. Rejected: `lead` (same start, stop 40 ms slower), `light` (no robot filter, start 70 ms slower). The cost is a filter on the robot and its twin in the sim, pinned to 1e-3 rad/s.
+
+**Keep the track slack and train with it.** Why: 1.5 cm on each track, the same on both, and Pranav checked by hand and believes it is by design. Rejected: tightening, which he did not want.
+
+**Model the dead zone as two tables, not one.** Why: a pivot delivers 20% at 3 counts where a straight line delivers 79% and rolling delivers 102%. One curve on wheel speed cannot hold all three.
+
+**Fit the plant to the chosen chain only.** Why: the plant does not reach all four settings at once (`now` 340 / 358 before the refit, `light_lead` 180 / 232), and only one of them will run.
+
+**Weight 3.5 kg, estimated, no scale.** Why: the timing was measured at that weight, so it only centres a range that barely moves, 0.625-1.65 to 0.6-1.6.
+
+**Train on the RTX laptop.** Why: Pranav wanted the Mac to sleep, the laptop never sleeps on mains, and another session measured about 4,000 steps/s at 6.7 GB there. Rejected: Colab, which needs the browser. It stays ready as the fallback.
+
 ## Appendix A. Calls that turned out wrong
 
 Kept in one place because the pattern matters more than any single entry:
@@ -1633,3 +1647,5 @@ measurement rather than by re-reading the reasoning.
 | Stopping the motor server protects the battery | the Jetson and LiDAR run off the same pack | 25 |
 | The 40-80 ms between wheels and gyro may be a clock error | real: on one clock the chassis is 100-115 ms behind the wheels | 25 |
 | Test the push as a raw step | the policy's command is smoothed first, so that test could not say what the policy gets | 25 |
+| The dead zone is one count wide, 84% (17.1) | 3% at 1 count and 42% at 4 on a pivot at 2 s holds; rolling is fine | 27 |
+| The reversal delay is a time | it is about 1.5 cm of track slack, the same time on every setting by accident of the speed | 27 |

@@ -711,7 +711,7 @@ AMR back between runs; runs combine. Its stops are tested on Ctrl-C, SIGTERM and
 (`tests/test_delay_test.py`, fake AMR only). It needs the LiDAR on. Forward needs about 0.8 m of run, reverse
 about 0.4 m, each turn a clear circle about 0.5 m across; `--moves 2` halves a straight.
 
-### 8.13 The motor delay, timed on one clock, 2026-11-04 (raw steps run; the real test is NOT run yet)
+### 8.13 The motor delay, timed on one clock, 2026-11-04 (raw steps. The four settings ran later: 8.14)
 
 Five runs by Pranav on wood, enclosure on, battery 12.29-12.55 V, in `/mnt/ssd/mid360_captures/delay_*.npz` and
 `Megatron_mid360_data/delay/` on the Mac. `plain` is a raw step. `kick` is a raw step at a flat 1.6x for the
@@ -731,8 +731,8 @@ encoder polled every 0.7 ms and its registers update every 9.6 ms. Milliseconds 
 
    stops             wheels at 37%   chassis at 37%   rolls on
    left, right            240-260          260-275   about 26 deg
-   forward                255-260                -   11 cm of wheel
-   reverse                    250                -   4.2 cm of wheel
+   forward                255-260                -   6.9 cm of wheel
+   reverse                    250                -   2.6 cm of wheel
 ```
 
 Pairs of moves, so read the sizes and not the small differences: the 222 is one direction on two moves.
@@ -772,3 +772,107 @@ measured says why 0.8 was chosen; it came with the first Isaac navigator.
 and chassis peak, set `CMD_DEAD_STEPS_RANGE`, `RISE_TAU_KNOTS`, `FALL_TAU_S` and `VEL_LAG_STEPS_RANGE` from what
 the chosen chain really does, and re-run the suites and both gates. **Training waits for this.**
 
+### 8.14 The four settings, the track slack and the dead zone, 2026-11-04 evening. MEASURED, NOTHING APPLIED
+
+Runs by Pranav, wood, enclosure on, 12.27-12.30 V: `delay_{left,right,forward,reverse}_2026-11-04_20-3*`,
+`delay_flip_2026-11-04_20-58-50`, `steering_2026-11-04.json`, on the Jetson and in `Megatron_mid360_data/delay/`.
+Per-move numbers, left and right, n 4 per setting (2 for the first-move row; flip n 2):
+
+```
+   body reaches 63%, ms    same way   reversal   added     body slows to 37%   keeps turning after a stop
+   now                        358        612      +254          340-365             35-37 deg
+   lead                       238        510      +272          275-305             28-29 deg
+   light                      301        544      +243          280-310             27-29 deg
+   light_lead                 232        504      +272          240-265             24-25 deg
+```
+
+**Choice so far: `light_lead`.** Best or tied on every line. Peak 1.09-1.14x against 1.06-1.07x, and no swing back at
+the stop (gyro under 2% backwards). Its stop goes 0.22x past zero, and that does not open the slack: the `now` move after
+it reads 0.041-0.048 rad of travel, the same as every other same-way move.
+
+**THE TRACKS HAVE SLACK, AND IT IS A DISTANCE, NOT A TIME.** The added time above is the same on every setting. Wheel travel
+from the command until the body first turns, against the gyro on one clock:
+
+```
+   same way     n 14   0.042 rad   0.12 cm of track   first motion 101 ms
+   reversal     n 8    0.561 rad   1.54 cm of track   first motion 363 ms   (6 of 8 at 0.53-0.59 rad)
+```
+
+Printed raw, `light_lead`, a reversal: wheels reach 4.05-4.68 rad/s (real radians) by 250 ms, body 0.00-0.02 rad/s until 300 ms.
+At 350 ms the body jumps to 0.73 and the wheels DIP to 2.54 as the load lands. That is backlash. Both tracks read the same.
+By calculation two tracks each travelling 1.56 cm over 0.168 m is about 10.6 deg of motor turning that never reaches the body,
+per reversal. **Obs 14 is encoders, so it reads full speed about 300 ms before the body moves.** That fits the complaint in
+CLAUDE.md 38 (the model thinks it moved before it did), and it is NOT proven to be the cause until something is driven.
+
+The sim has no slack: with today's numbers it gives 340 ms against 358 same way, and its slowest corner (dead 6 steps, tau x 1.65)
+is 460 ms against 504-612 on a reversal. Where the slack sits is not known: gearbox, hub or belt. 33 deg at the sprocket is far more
+than gearbox play should be. It is assumed, not measured, that a straight-line reversal has the same slack. Straights were not flipped.
+
+**Same-way numbers, sim against real, today's settings:** start 340 / 358, stop 360 / 355, turn on 36.5 / 35.3 deg. So 8.13's "the sim
+is too fast" held for a raw step only, which the policy never sends. For the other settings the sim is mostly 20-55 ms fast.
+
+**THE DEAD ZONE IS FAR LARGER THAN THE SIM'S, on a turn on the spot.** `measure_steering_response.py --phase a`, 2 s holds, 12.27 V:
+
+```
+   counts       1      2      3      4      5      6      8
+   rad/s      0.20   0.41   0.61   0.82   1.02   1.23   1.64
+   delivered   3%    15%    20%    42%    85%    98%    99%     mean of both ways; 2 counts read 4% and 25%
+```
+
+The sim has 84% at 1 count and 100% from 2, trained over 55-100%, so reality is OUTSIDE the range. Yaw below about 0.5-0.6 rad/s
+barely happens from a standstill. **This reopens CLAUDE.md 17.1,** which threw out `characterize.py`'s 28% at 2 counts for 84% at 1. The
+84% came from phase C: holds up to 15 s, carpet, 2.8 kg. Today: 2 s, wood, about 3.5 kg. Both can be true if a long hold breaks free,
+which is NOT tested. 2 s is the one that matters at 80 ms decisions.
+
+**Not known yet, and it decides the model:** whether this is pivot-only (dragging both tracks sideways) or bites when rolling too.
+`--phase rs` measures it, added today.
+
+**First move of a run:** `now` 534-540 ms against 354-362. On the right run the wheels went BACKWARDS first, -0.95 rad/s at 100 ms, positive
+by 200 ms, with almost no slack travel (0.003 rad). The left run does not show that as clearly. So it is not the reversal slack. Cause not known.
+
+**A bug in `delay_test.py`, fixed:** "roll on" used the virtual 0.044 m with real radians, so it read 1.6x long. The tool output pasted before
+the fix carries the old scale. Corrected in 8.13's table. Forward `now` is 9.6 cm, inside the 8.4-11.1 cm taped.
+
+**Weight:** no scale. Pranav's estimate is about 500 g over the sim's 3.0 kg, so 3.5 kg. Not applied yet.
+
+**Next:** find out if the slack can be taken up by hand. If anything is tightened, run `flip` again. `--phase rs`. Then put the slack, the dead
+zone and `light_lead` in the sim, re-run the suites and both gates, and train.
+
+### 8.15 What went into the sim, 2026-11-04 night. APPLIED, GATED, NOT TRAINED, NOT DRIVEN
+
+**Rolling and slow straights, 8.14's open question, measured** (`steering_rolling_2026-11-04.json`, wood, enclosure on, 12.27 V):
+
+```
+   counts                              1      2      3      4      5      6      8
+   small turn while rolling at 2.5    35%   101%   102%    97%                        one trial each, 1.5 s holds
+   slow straight, forward            113%    68%    75%    93%    97%    97%    99%
+   slow straight, back                 0%    39%    83%   101%    99%   100%    98%
+```
+
+So the large dead zone is a turn-on-the-spot effect: a pivot drags both tracks sideways. `--phase rs` first printed "the deadband survives at
+speed", from the mean of 35% and 101%, one trial each. That verdict was wrong and is fixed (`rolling_verdict`). Pranav checked the tracks by hand: both
+have the same free movement and he believes it is by design, so nothing was tightened and the slack is trained.
+
+**Applied.** `CMD_EMA` 0.5 and the push (`light_lead`), in the sim as `TankDynamics._lead` and on the robot as `cmd_lead.CommandLead`, on by default with
+`--no-cmd-lead` for comparisons. Track slack per track. The dead zone as two tables by count, blended by how much the tracks oppose. Obs 13/14 from the motor
+side, so they read speed through the slack as the encoders do. Weight 3.5 kg, an estimate; the timing was measured at that weight, so it only centres a range.
+
+**Fit through the real class, chain `light_lead`, real / sim:** first motion same way 82 / 120, 63% same way 232 / 220, first motion reversal 324 / 320, 63% reversal
+504 / 480-500, 37% on a stop 251 / 260, turn after it 24.4 / 25.5 deg. Dead 100 ms, rise 0.19 s on a pivot, fall 0.14 s, slack 0.55 virtual rad. **The 0.55 is a fit to the delay,
+about 1.5x the 0.355 measured,** because the real wheels start up to 100 ms later on a reversal than the model's motor side does. Forward stop 7.2 cm against 6.4.
+
+**With the randomisation, 1024 draws, p2/p50/p98 against real:** same way 160/240/340 ms (232), reversal 340/500/640 (504), stop 180/260/360 (251), turn after a stop 18/28/38 deg (24.4).
+
+**Reward by term still favours driving,** levels 0-4, per decision: expert +0.286, parked -0.052, spinning -0.060, random -0.117. `yaw_rate` is 1.4% of the expert's mass.
+The motor model costs 0.2% of a step on CPU.
+
+**An independent review of the diff found, all fixed:** the sim turned the push off on any step inside the stop, where the robot only does so when forward was actually removed, so reverses
+and pivots near obstacles were wrong (`lead_off` is now `vetoed`). **The push ignored a lowered speed cap**, so with the cap at 4.0 a command of 3.9 could write 8.18; `_apply_lead` now takes the cap from the
+safety layer. The drive log did not record what reached the board (`wout` now does). `xc_plant.py` called a removed method. A crossing stall stopped reaching obs 13.
+
+**Traps in the way to a run, all fixed:** `Tank_Train.ipynb` cloned `main`, which is the L2 world. Every command in it and in `colab_setup.md` said `--gimbal learned`, for a camera that has been removed, and the setup
+notes had no `--max_level 4`. `verify_fixlists` 20.20 now requires `--gimbal off`. **`Tank_Train_Mid360.ipynb` in Drive, made before these tests, was pinned to `63d8110` with the old chain;** it carried one fix this tree lacked, `RAND_LEAN_SIDE_DEG`
+had the wrong sign (+y is the robot's right on this inverted sensor), now applied here.
+
+**Still assumed:** straight-line reversals have the same slack as turns. A long hold may break free of the dead zone (August's 84% came from holds up to 15 s), not tested. 1 count of differential while rolling read 35% on one trial, not modelled.
+The first move after sitting still (534-540 ms against 354-362) is not modelled and its cause is not known.

@@ -21,9 +21,10 @@ the 50 Hz the node writes (tests/test_delay_test.py pins the peaks and stops). T
     0.8         none                 -80 ms          1.00x        none       what the robot does today
     0.8         2.0, 1.0             +61 ms          1.35x        0.07x
     0.5         none                 -20 ms          1.00x        none       a 29 ms filter, lands inside one 80 ms decision
-    0.5         1.2, 0.6             +65 ms          1.55x        0.22x
+    0.5         1.2, 0.6             +65 ms          1.55x        0.22x      CHOSEN, what the robot runs
 
-tools/mid360/delay_test.py measures all four on the real chassis.
+tools/mid360/delay_test.py measured all four on the real chassis, MID360_PLAN 8.14. The sim runs the same
+filter (TankDynamics._lead), so a policy trained there needs this one on: `--no-cmd-lead` is for comparisons.
 
 ONLY THE POLICY'S COMMAND GOES THROUGH THIS, and it sits after the safety layer, which it never overrides
 (TankController._apply_lead). Hand driving and the scripted escape are not smoothed, so a key press would
@@ -36,8 +37,8 @@ from __future__ import annotations
 import math
 
 TAU_S = 0.06          # the 60 ms of the kick that was measured
-GAIN_UP = 2.0         # see the table above; not chosen until the real test says so
-GAIN_DOWN = 1.0       # through the 90 ms smoothing this reaches zero and barely passes it
+GAIN_UP = 1.2         # chosen 2026-11-04 with S.CMD_EMA 0.5, the table's last row (MID360_PLAN 8.14)
+GAIN_DOWN = 0.6       # about 0.22x past zero on a stop; the gyro showed no swing back
 MAX_RADPS = 8.18      # the top of the linear region, CLAUDE.md 11.5
 
 

@@ -103,6 +103,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import signal
+import socket
 import sys
 import time
 
@@ -120,6 +122,23 @@ OUT = "tank_steering_response.json"
 SETTLE_S = 1.0          # the board's own loop plus the motor's rise tau
 HOLD_S = 2.0            # total time per command
 WINDOW_S = 0.15         # encoder differencing window, see motor_bridge
+
+
+def _motor_server_up() -> bool:
+    """The control node rewrites the wheels 50 times a second, so anything measured beside it is
+    the two of them fighting over the board. Same check as tools/mid360/delay_test.py."""
+    s = socket.socket()
+    s.settimeout(0.2)
+    try:
+        return s.connect_ex(("127.0.0.1", 8080)) == 0
+    finally:
+        s.close()
+
+
+def _on_signal(signum, _frame):
+    """The board holds its last speed with no timeout, so a dropped ssh connection or a SIGTERM
+    has to reach the same `finally` that Ctrl-C does."""
+    raise KeyboardInterrupt(signal.Signals(signum).name)
 
 
 # ---------------------------------------------------------------------------
@@ -175,6 +194,70 @@ def phase_a(br: MotorBridge, counts_list, hold: float) -> list:
     return rows
 
 
+STRAIGHT_COUNTS = (1, 2, 3, 4, 5, 6, 8)
+
+
+def phase_s(br: MotorBridge, counts_list, hold: float) -> list:
+    """Does a slow STRAIGHT line stall too? Phase A pivots, and a pivot has to
+    drag both tracks sideways, so its dead zone may not apply to a track that
+    only has to roll. Forward then back at each speed, so it stays in place.
+    """
+    cpr = S.COUNTS_PER_RADPS
+    rows = []
+    print(f"\n  {'counts':>7}{'cmd rad/s':>11}{'left':>9}{'right':>9}"
+          f"{'achieved':>10}")
+    print("  " + "-" * 46)
+    for n in counts_list:
+        w = n / cpr
+        for sign in (+1.0, -1.0):
+            br.set_wheel_speeds(sign * w, sign * w)
+            time.sleep(SETTLE_S)
+            br.read_wheel_speeds_windowed(WINDOW_S)
+            ls, rs = [], []
+            t_end = time.monotonic() + max(0.3, hold - SETTLE_S)
+            while time.monotonic() < t_end:
+                time.sleep(0.02)
+                l, r = br.read_wheel_speeds_windowed(WINDOW_S)
+                if br.speed_window_ok:
+                    ls.append(l)
+                    rs.append(r)
+            br.set_wheel_speeds(0.0, 0.0)
+            time.sleep(0.4)
+            if not ls:
+                print(f"  {n:>7}  no windowed encoder samples - skipped")
+                continue
+            ls.sort()
+            rs.sort()
+            lm, rm = ls[len(ls) // 2], rs[len(rs) // 2]
+            got = 0.5 * (lm + rm) * sign / w
+            rows.append({"counts": n, "sign": sign,
+                         "cmd_radps_per_wheel": round(w, 4),
+                         "left_radps": round(lm, 4),
+                         "right_radps": round(rm, 4),
+                         "achieved": round(got, 4)})
+            print(f"  {n:>7}{sign * w:>11.3f}{lm:>9.3f}{rm:>9.3f}{got:>10.2f}")
+    return rows
+
+
+def rolling_verdict(rows) -> str:
+    """What phase R says, or nothing when it cannot say. Each row is ONE trial, so one short row
+    is reported as that and is not averaged into the others: on 2026-11-04 the mean of 0.35 at 1 count
+    and 1.01 at 2 was printed as a dead zone that survives at speed, on a drive where 2, 3 and 4 counts
+    delivered 1.01, 1.02 and 0.97."""
+    good = [r for r in rows if r["counts"] >= 2]
+    if len(good) < 2:
+        return ""
+    if all(r["achieved"] >= 0.85 for r in good):
+        short = [r["counts"] for r in rows if r["counts"] < 2 and r["achieved"] < 0.85]
+        tail = f" {short[0]} count fell short, on one trial." if short else ""
+        return ("From 2 counts up, small turns while rolling deliver in full, so the "
+                "dead zone is a standstill effect." + tail)
+    if not any(r["achieved"] >= 0.85 for r in good):
+        return ("The shortfall survives at speed at every count from 2 up, so it is a "
+                "differential effect and bites at every speed.")
+    return "Mixed: some counts from 2 up deliver and some do not. No verdict."
+
+
 def phase_a2(br: MotorBridge, counts_list, base_radps: float, hold: float
              ) -> list:
     """Is the deadband on ABSOLUTE wheel speed, or on the DIFFERENTIAL?
@@ -221,22 +304,9 @@ def phase_a2(br: MotorBridge, counts_list, base_radps: float, hold: float
                      "ideal_diff_radps": round(ideal, 4),
                      "achieved": round(dm / ideal, 4) if ideal else None})
         print(f"  {n:>7}{ideal:>12.3f}{dm:>10.3f}{dm/ideal:>10.2f}")
-    if rows:
-        small = [r["achieved"] for r in rows if r["counts"] <= 2]
-        if small:
-            m = sum(small) / len(small)
-            print(f"\n    small differentials WHILE ROLLING deliver "
-                  f"{m:.2f} of command")
-            if m > 0.85:
-                print("    -> the deadband is START-UP STICTION on each motor.")
-                print("       It bites on pivots and near a standstill only,")
-                print("       which is what the sim models. Nothing to change.")
-            else:
-                print("    -> the deadband survives AT SPEED, so it is a")
-                print("       DIFFERENTIAL effect, not start-up stiction.")
-                print("       The sim models the wrong thing: _stiction() keys")
-                print("       on |wheel speed| and would let this through.")
-                print("       This is the more serious result of the two.")
+    verdict = rolling_verdict(rows)
+    if verdict:
+        print("\n    " + verdict)
     return rows
 
 
@@ -743,8 +813,10 @@ def main() -> int:
     ap.add_argument("--phase", default="c",
                     help="letters, any combination: c = commanded yaw vs a "
                          "protractor (the one to run), a = the wheel-level "
-                         "deadband sweep, b = the loop-delay cross-"
-                         "correlation (needs ROS). Default c.")
+                         "deadband sweep, r = small turns while rolling (the "
+                         "AMR drives forward), s = slow straight lines, b = "
+                         "the loop-delay cross-correlation (needs ROS). "
+                         "Default c.")
     ap.add_argument("--rates", default="0.10,0.20,0.32,0.50,1.00",
                     help="commanded yaw rates for phase C, rad/s. The "
                          "defaults straddle the modelled deadband knee at "
@@ -770,14 +842,20 @@ def main() -> int:
     ap.add_argument("--bus", type=int, default=DEFAULT_BUS)
     ap.add_argument("--address", type=lambda s: int(s, 0),
                     default=DEFAULT_ADDRESS)
+    ap.add_argument("--out", default=OUT,
+                    help="where the results go. The default is the tracked "
+                         "record of the 2026-08-23 bench run.")
     a = ap.parse_args()
 
     counts = [int(c) for c in a.counts.split(",") if c.strip()]
     rates = [float(r) for r in a.rates.split(",") if r.strip()]
-    bad = set(a.phase) - set("abc")
+    bad = set(a.phase) - set("abcrs")
     if bad:
-        ap.error(f"unknown phase letter(s) {sorted(bad)}; use a, b, c")
+        ap.error(f"unknown phase letter(s) {sorted(bad)}; use a, b, c, r, s")
 
+    if _motor_server_up():
+        sys.exit("STOP: the motor server is running on :8080. Stop it first: "
+                 "/mnt/ssd/tank_tmp/amr_stop.sh")
     print("=" * 70)
     print("steering response - does the tank turn what it is told to?")
     print("=" * 70)
@@ -791,6 +869,8 @@ def main() -> int:
 
     cfg = load_config()
     out = {"battery_mv": None, "air": bool(a.air)}
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, _on_signal)
     with open_smbus(a.bus) as bus:
         board = HiwonderEMM(bus, a.address)
         br = MotorBridge(board, cfg)
@@ -822,6 +902,13 @@ def main() -> int:
                     out["phase_a2"] = phase_a2(br, [c for c in counts
                                                     if c <= 6],
                                                a.base, a.hold)
+            if "r" in a.phase:
+                print("\nPHASE R - small turns while rolling. THE AMR DRIVES "
+                      "FORWARD.")
+                out["phase_r"] = phase_a2(br, counts, a.base, a.hold)
+            if "s" in a.phase:
+                print("\nPHASE S - slow straight lines, forward then back")
+                out["phase_s"] = phase_s(br, STRAIGHT_COUNTS, HOLD_S)
             if "b" in a.phase:
                 print("\nPHASE B - the control loop delay")
                 out["phase_b"] = phase_b(br, a.odom_topic, a.cycles)
@@ -831,9 +918,9 @@ def main() -> int:
             if not br.stop():
                 print("\n  *** STOP NOT CONFIRMED - CUT POWER ***")
 
-    with open(OUT, "w") as f:
+    with open(a.out, "w") as f:
         json.dump(out, f, indent=2, sort_keys=True)
-    print(f"\n  wrote {OUT}")
+    print(f"\n  wrote {a.out}")
     return 0
 
 

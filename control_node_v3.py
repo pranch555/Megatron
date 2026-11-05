@@ -991,7 +991,8 @@ class TankController:
                 st = self.safety.filter(wl, wr, rays)
                 self._stage["policy"] = _mark() - _t
                 _t = _mark()
-                self.act.set_wheel_speeds(*self._apply_lead(st, phase))
+                written = self._apply_lead(st, phase)
+                self.act.set_wheel_speeds(*written)
                 self._stage["act"] = _mark() - _t
                 # obs 15/16 MUST describe the command that was applied, not
                 # the one the policy asked for. Ordinary cmd_to_wheels
@@ -1062,6 +1063,8 @@ class TankController:
                                      wps=[list(p) for p in self.plan.waypoints],
                                      geo=self.plan.geodesic_m,
                                      wl=st.wl, wr=st.wr, state=st.state,
+                                     # what reached the board: wl and wr plus the push
+                                     wout=[round(written[0], 3), round(written[1], 3)],
                                      enc=getattr(self.act, "enc", None),
                                      # WHICH source produced obs 13/14 this
                                      # step. A drive log that cannot say
@@ -1633,6 +1636,9 @@ class TankController:
             return st.wl, st.wr
         now = self._clock()
         dt, self._lead_t = now - self._lead_t, now
+        # The operator's speed limit binds the push as well. The safety layer has already applied it to
+        # the command, so a fixed 8.18 here would let every change of command through past it.
+        self.cmd_lead.max_radps = self.safety.cfg.max_wheel_radps
         if st.state != STATE_OK or phase not in POLICY_PHASES:
             self.cmd_lead.reset(st.wl, st.wr)
             return st.wl, st.wr
@@ -3835,9 +3841,9 @@ def main() -> int:
     ap.add_argument("--pose-velocity", action="store_true",
                     help="differentiate the pose instead of using the wheels. "
                          "HANDOFF 0.3 defect 5 says do not.")
-    ap.add_argument("--cmd-lead", action="store_true",
-                    help="a brief extra push when a wheel command changes, which cuts the time the chassis "
-                         "takes to answer. Off until a real test proves it. See cmd_lead.py.")
+    ap.add_argument("--no-cmd-lead", action="store_true",
+                    help="turn off the brief extra push when a wheel command changes. The sim trains with it "
+                         "on, so this is for comparisons only. See cmd_lead.py.")
     ap.add_argument("--pose-lead", type=float, default=POSE_LEAD_S,
                     help="seconds to predict the pose forward before the "
                          "policy and the planner read it, to cancel the "
@@ -4163,7 +4169,7 @@ def main() -> int:
                          camera=camera, gimbal=gimbal,
                          logger=logger, vel_from_wheels=not a.pose_velocity,
                          pose_lead_s=a.pose_lead,
-                         cmd_lead=CommandLead() if a.cmd_lead else None,
+                         cmd_lead=None if a.no_cmd_lead else CommandLead(),
                          scan_on_start=a.scan, log=log,
                          blocking_loop=a.blocking_loop)
     if ctl.blocking_loop:
@@ -4290,7 +4296,7 @@ def main() -> int:
                                                    else float(a.floor_z)),
                  vel_from_wheels=ctl.vel_from_wheels,
                  vel_source=a.vel_source, pose_lead_s=ctl.pose_lead_s,
-                 cmd_lead=a.cmd_lead,
+                 cmd_lead=not a.no_cmd_lead,
                  # WHICH LOOP this drive ran: the 2026-10-15 fix, or the old
                  # blocking one for a baseline. Two drives that differ only
                  # in this are otherwise the same log (CLAUDE.md 39.6).

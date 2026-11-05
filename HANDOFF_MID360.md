@@ -4,6 +4,8 @@ Written 2026-11-03, about 01:30 CST, at the end of session
 `084d202e-2d71-4a64-973c-fa745bf0654f`. Full transcript, if a detail is missing here:
 `~/.claude/projects/-Users-pranav-Downloads-Megatron/084d202e-2d71-4a64-973c-fa745bf0654f.jsonl`
 
+> **2026-11-04 evening: TRACK SLACK AND A LARGE DEAD ZONE FOUND, SIM NOT CHANGED YET. `MID360_PLAN.md` 8.14.**
+>
 > **2026-11-04: TRAINING WAITS ON THE MOTOR DELAY TEST.** `MID360_PLAN.md` 8.13 says what is measured, what
 > is not, and the four commands Pranav runs next, with the LiDAR on.
 >
@@ -41,8 +43,8 @@ the simulator to match, then train. Where it stands:
 
 - **The LiDAR mount stays as it is**: upside down, about 14.4 deg tilt. Train for it.
   Do not suggest moving it.
-- **The iPhone app waits** until the training data is collected: an Xcode app with the
-  whole frontend, updating with every frontend change. Do not start it before then.
+- **The iPhone app** is built and on the phone, CLAUDE.md 42. Its status service is not
+  installed at boot until Pranav says so.
 - **The AMR can rest up to about 2 deg off**, leaning front or back depending on how it
   stopped. Training has to account for that.
 - **The battery is 3S.** The 4S note in CLAUDE.md 26.5 is not what is fitted.
@@ -146,7 +148,7 @@ python3 train_v2.py --num_envs 64 --max_iterations 200 --device cpu
 and `l2`, so it needs a Mid-360 chain, with the pose age check from `mid360_go.sh` in it.
 With no LiDAR **nothing stops the AMR for obstacles**. And the SIGTERM hole below.
 
-**6. The iPhone app**, once the data is collected.
+**6. The iPhone app** is built: CLAUDE.md 42 says what is left.
 
 ## 6. How to do things
 

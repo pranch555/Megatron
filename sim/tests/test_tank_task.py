@@ -1646,96 +1646,78 @@ def test_pose_lag():
 # --------------------------------------------------------------------------
 
 def test_stiction():
-    print("\n12. small wheel commands fall short, as the CHASSIS measured")
+    print("\n12. small wheel commands fall short, as measured on wood, 2026-11-04")
 
     from sim.tank_dynamics import TankDynamics
 
-    d = TankDynamics(1, quantise=True)
-    d.set_nominal()
+    cpr = S.COUNTS_PER_RADPS
+    half = 0.5 * S.TRACK_WIDTH_EFF_M
 
-    def achieved(wc, n=500):
-        d.reset_idx(torch.tensor([0]), randomise=False)
+    def fresh():
+        d = TankDynamics(1, quantise=True)
+        d.set_slack(False)      # how far a track gets once it is engaged is the question here
         d.set_nominal()
-        for _ in range(n):
-            d.step(torch.tensor([0.0]), torch.tensor([float(wc)]))
-        return float(d.w)
+        d.set_lead(False)
+        return d
 
-    def quantised(wc):
-        """What the board can actually EXPRESS for this command.
+    def pivot(n, steps=100):
+        d = fresh()
+        w = n / cpr * S.WHEEL_RADIUS_M / half
+        for _ in range(steps):
+            d.step(torch.zeros(1), torch.tensor([w]))
+        return float(d.w[0]) / (2 * S.YAW_GAIN * n / cpr)
 
-        The board takes an integer count, so scoring against the raw
-        command folds rounding into the answer - up to 6% at these rates,
-        which is most of the effect being measured. This is the honest
-        denominator, and using the wrong one is how the first pass at this
-        analysis produced a table that looked like scatter.
-        """
-        c = round(wc / (2 * S.YAW_GAIN) * S.COUNTS_PER_RADPS)
-        return 2 * S.YAW_GAIN * (c / S.COUNTS_PER_RADPS)
+    def straight(n, steps=100):
+        d = fresh()
+        for _ in range(steps):
+            d.step(torch.tensor([n / cpr * S.WHEEL_RADIUS_M]), torch.zeros(1))
+        return float(d.v[0]) / (n / cpr * S.WHEEL_RADIUS_M)
 
-    # measure_steering_response.py phase C, 2026-08-23, encoder-referenced
-    # (the encoders scattered 2x less than the protractor and agreed with
-    # it on the mean to 5%). Command -> delivered fraction of the QUANTISED
-    # command.
-    measured = {0.10: 0.84, 0.20: 0.98, 0.32: 1.03, 0.50: 0.99, 1.00: 1.00}
-    worst_w, worst = None, 0.0
-    for wc, frac in measured.items():
-        got = achieved(wc) / quantised(wc)
-        if abs(got - frac) > worst:
-            worst_w, worst = wc, abs(got - frac)
-    check("the sim reproduces the measured chassis pivot table",
-          worst < 0.06,
-          f"worst row {worst_w} rad/s, off by {worst*100:.0f} points")
-    check("the ONE count that falls short does, and by the measured amount",
-          abs(achieved(0.10) / quantised(0.10) - 0.84) < 0.02,
-          f"{achieved(0.10)/quantised(0.10):.2f} of the 1-count command, "
-          f"measured 0.84")
-    check("and TWO counts upward deliver in full, which is what retired the "
-          "old 28% model",
-          all(achieved(w) / quantised(w) > 0.95
-              for w in (0.20, 0.32, 0.50, 1.00)),
-          "the 28% came from a row whose own table gives it a +40% "
-          "track-width outlier off a 4.3 deg rotation")
+    def rolling(n, base=2.5, steps=100):
+        d = fresh()
+        for _ in range(steps):
+            d.step(torch.tensor([base * S.WHEEL_RADIUS_M]),
+                   torch.tensor([n / cpr * S.WHEEL_RADIUS_M / half]))
+        return float(d.wr[0] - d.wl[0]) / (2 * round(n) / cpr)
 
+    # measure_steering_response.py, MID360_PLAN 8.14, the table in tank_spec_sim
+    piv = {1: 0.03, 2: 0.145, 3: 0.20, 4: 0.42, 5: 0.85, 6: 0.98, 8: 1.0}
+    stra = {1: 0.565, 2: 0.535, 3: 0.79, 4: 0.97, 5: 1.0, 6: 1.0, 8: 1.0}
+    check("a turn on the spot delivers the measured table at every count",
+          all(abs(pivot(n) - f) < 0.03 for n, f in piv.items()),
+          " ".join(f"{n}:{pivot(n):.2f}" for n in piv))
+    check("a slow straight line delivers ITS measured table, far kinder than the pivot's",
+          all(abs(straight(n) - f) < 0.03 for n, f in stra.items()),
+          " ".join(f"{n}:{straight(n):.2f}" for n in stra))
+    check("rolling with a small differential on top delivers in full from 2 counts, as measured",
+          all(rolling(n) > 0.9 for n in (2, 3, 4)),
+          " ".join(f"{n}:{rolling(n):.2f}" for n in (2, 3, 4)))
+    check("a pure pivot under about 0.5 rad/s barely happens, which is the point",
+          pivot(3) < 0.25 and pivot(4) < 0.5)
+
+    d = fresh()
+    for _ in range(100):
+        d.step(torch.zeros(1), torch.tensor([0.05]))
     check("a 0.05 rad/s steering command still does nothing at all",
-          abs(achieved(0.05)) < 1e-6,
-          "it quantises below one board count - that is the quantiser, not "
-          "the deadband")
+          abs(float(d.w[0])) < 1e-6,
+          "it quantises below one board count - that is the quantiser, not the dead zone")
 
-    # THE CORRECTION THAT MATTERS. An earlier draft of CLAUDE.md 17.1 said
-    # the bottom sixth of the steering range was dead. It is not. Only the
-    # one-count command falls short, and only to 84%.
-    dead_w = S.STICTION_KNEE_RADPS * 2 * S.YAW_GAIN
-    check("the ATTENUATED band is one count wide, not a sixth of the range",
-          dead_w / S.W_MAX < 0.12,
-          f"below {dead_w:.3f} rad/s = {dead_w/S.W_MAX:.0%} of W_MAX, and "
-          f"even there it delivers {S.STICTION_FRAC:.0%}")
-
-    ws = [achieved(x) for x in (0.1, 0.2, 0.3, 0.5, 0.8, 1.2, 1.6, 2.0)]
+    ws = [pivot(n) * n for n in (1, 2, 3, 4, 5, 6, 8)]
     check("the response stays monotone in the command",
-          all(b >= a - 1e-6 for a, b in zip(ws, ws[1:])),
-          " ".join(f"{x:.2f}" for x in ws))
+          all(y >= x - 1e-6 for x, y in zip(ws, ws[1:])), " ".join(f"{x:.2f}" for x in ws))
 
     d2 = TankDynamics(256, quantise=True)
     d2.randomise_idx(torch.arange(256))
-    lo_f, hi_f = S.RAND_STICTION_FRAC
-    check("randomisation spreads the deadband depth over its stated range",
-          float(d2.stiction_frac.min()) >= lo_f - 1e-6
-          and float(d2.stiction_frac.max()) <= hi_f + 1e-6
-          and float(d2.stiction_frac.std()) > 0.05,
-          f"{float(d2.stiction_frac.min()):.2f}.."
-          f"{float(d2.stiction_frac.max()):.2f}")
-    check("the range CONTAINS the measurement, which the retired one did not",
-          lo_f <= S.STICTION_FRAC <= hi_f,
-          f"measured {S.STICTION_FRAC} inside ({lo_f}, {hi_f}); the old "
-          f"(0.15, 0.70) excluded it entirely")
-    check("and the knee is randomised too",
-          float(d2.stiction_knee.std()) > 0.02,
-          f"{float(d2.stiction_knee.min()):.2f}.."
-          f"{float(d2.stiction_knee.max()):.2f} rad/s")
-    check("set_nominal pins both back to the measured values",
-          (d2.set_nominal() or close(float(d2.stiction_frac[0]),
-                                     S.STICTION_FRAC))
-          and close(float(d2.stiction_knee[0]), S.STICTION_KNEE_RADPS))
+    lo, hi = S.RAND_DEAD_ZONE_SCALE
+    check("randomisation spreads the width of the dead zone over its stated range",
+          float(d2.dead_zone_scale.min()) >= lo - 1e-6
+          and float(d2.dead_zone_scale.max()) <= hi + 1e-6
+          and float(d2.dead_zone_scale.std()) > 0.05,
+          f"{float(d2.dead_zone_scale.min()):.2f}..{float(d2.dead_zone_scale.max()):.2f}")
+    d2.set_nominal()
+    check("set_nominal pins it back to the measured table", close(float(d2.dead_zone_scale[0]), 1.0))
+    check("the range the bench script checks against contains what the sweep read",
+          S.RAND_STICTION_FRAC[0] <= 0.029 <= S.RAND_STICTION_FRAC[1])
 
 
 # --------------------------------------------------------------------------
@@ -1757,6 +1739,9 @@ def test_yaw_smoothness():
         """Drive a sequence of (v, w) commands, return summed yaw_rate cost."""
         place(t, 1.0, 1.0, 0.0)
         t.dyn.set_dead_time(False)     # place() is not a reset, so the ring would replay old turns
+        t.dyn.set_slack(False)         # nor is the slack's state, and a reversal is not what this prices
+        t.dyn.lead_l[:] = 0.0          # nor the push's, which would carry one wheel's past into the next run
+        t.dyn.lead_r[:] = 0.0
         t.prev_w[:] = 0.0
         total = 0.0
         for v, w in seq:
@@ -1803,9 +1788,10 @@ def test_yaw_smoothness():
           abs(turn180) > 0.02, f"{turn180:.3f}")
 
     # it is LINEAR, so it keeps a gradient where wobble actually lives
-    small = run([(0.0, 0.4 if (i // 35) % 2 == 0 else -0.4)
+    # Above the dead zone, or the small one is mostly not happening: 0.8 rad/s is 7.5 counts a wheel.
+    small = run([(0.0, 0.8 if (i // 35) % 2 == 0 else -0.8)
                  for i in range(140)])
-    big = run([(0.0, 0.8 if (i // 35) % 2 == 0 else -0.8)
+    big = run([(0.0, 1.6 if (i // 35) % 2 == 0 else -1.6)
                for i in range(140)])
     ratio = abs(big / small) if small else 0.0
     check("doubling the wobble amplitude roughly doubles the cost (linear, "
@@ -1834,21 +1820,21 @@ def test_vel_lag():
 
     t = new_task(2)
     t.set_vel_lag(True)
-    t.vel_lag[:] = 7
+    t.vel_lag[:] = 5
     t.vel_obs_gain[:] = 1.0
     t.prime_vel_ring()
 
     seen = []
     for i in range(30):
-        t.dyn.w[:] = 0.1 * i
+        t.dyn.enc_w[:] = 0.1 * i        # it reads the encoders, which is the motor side of the slack
         t._push_vel()
         seen.append(float(t.believed_vel()[1][0]))
     trail = [0.1 * i - seen[i] for i in range(12, 30)]
     check("the believed yaw rate trails the true one by exactly vel_lag "
           "steps",
-          all(close(x, 7 * 0.1, 1e-5) for x in trail),
+          all(close(x, 5 * 0.1, 1e-5) for x in trail),
           f"mean trail {sum(trail)/len(trail):.4f} rad/s, "
-          f"expected {7*0.1:.4f}")
+          f"expected {5*0.1:.4f}")
 
     # LOW as well as late, and the gain must be a gain
     t.vel_obs_gain[:] = 0.85
@@ -1860,7 +1846,7 @@ def test_vel_lag():
     err = S.W_MAX * 0.5 * (S.VEL_LAG_STEPS_NOMINAL * S.CONTROL_DT)
     check("at half of W_MAX the nominal lag hides several degrees of turn "
           "per decision",
-          math.degrees(err) > 5.0,
+          math.degrees(err) > 4.0,
           f"{math.degrees(err):.1f} deg at "
           f"{S.VEL_LAG_STEPS_NOMINAL * S.CONTROL_DT * 1000:.0f} ms")
 
@@ -1896,11 +1882,12 @@ def test_vel_lag():
     # and the whole point: the REWARD must still see the truth
     t4 = new_task(2)
     t4.set_vel_lag(True)
-    t4.vel_lag[:] = 10
+    t4.vel_lag[:] = 5
     t4.vel_obs_gain[:] = 0.8
-    t4.dyn.v[:] = 0.25
+    t4.dyn.enc_v[:] = 0.25
     t4.prime_vel_ring()                      # believed: driving forward
     t4.dyn.v[:] = -0.09                      # truly reversing, right now
+    t4.dyn.enc_v[:] = -0.09
     t4._push_vel()
     _, _, info = t4._reward(torch.zeros((t4.n, 2)))
     check("the REWARD reads the true velocity, not the believed one - a "
@@ -2472,6 +2459,30 @@ def test_view_model():
     check("training runs with this view on", t.grid.view_model)
     t.reset_idx(torch.arange(4), level=torch.zeros(4, dtype=torch.long))
     check("and each episode draws its own lean", float(t.grid.lean_k.std()) > 0.0)
+
+    print("\n18b. the push stays on wherever the robot's safety layer stays STATE_OK")
+    from sim.tank_task import SAFETY_ARC
+
+    def inside_stop(action):
+        tv = new_task(2)
+        tv.set_nominal()
+        tv.dyn.set_dead_time(False)
+        tv.dyn.set_slack(False)
+        tv.rays[:] = 1.0
+        tv.rays[:, list(SAFETY_ARC)] = 0.5 * S.STOP_DISTANCE_M / S.RAY_MAX_M
+        act = torch.tensor([action, action], dtype=torch.float32)
+        tv._substep(act, act)
+        tl, tr = tv.dyn.cmd_to_wheels(tv.dyn.cmd_v, tv.dyn.cmd_w)
+        return float(tv.dyn.lead_l[0] - tl[0]), float(tv.dyn.lead_r[0] - tr[0])
+
+    gap = inside_stop([1.0, 0.5])
+    check("forward inside the stop is vetoed: exactly that command goes through, and the filter forgets",
+          abs(gap[0]) < 1e-6 and abs(gap[1]) < 1e-6, str(gap))
+    gap = inside_stop([-1.0, 0.0])
+    check("a REVERSE inside the stop keeps the push, because safety.filter leaves it alone",
+          abs(gap[0]) > 0.01, str(gap))
+    gap = inside_stop([0.0, 0.5])
+    check("and so does a pivot", abs(gap[1]) > 0.01, str(gap))
 
     print("\n19. the wheel dead time and the 10 Hz pose")
     from sim.tank_dynamics import TankDynamics

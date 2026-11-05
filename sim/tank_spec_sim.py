@@ -131,10 +131,17 @@ YAW_GAIN = 0.2583               # yaw_rate = YAW_GAIN x (wr - wl), R^2 0.99993
 # 61-162 ms against 160-180 measured on the floor, so a hard start was outside training. On the
 # floor tau hardly moves with speed. Drives 3, 4 and 5, wheels, on the log's own clock, with the
 # dead time below fitted beside it (tools/mid360/edges.py, MID360_PLAN 7 and 8.10):
+#
+# REFIT 2026-11-04 against the chassis on one clock, through the chain that will run (CMD_EMA 0.5 and the
+# push), with CMD_DEAD_STEPS 5, FALL_TAU_S 0.14 and TRACK_SLACK_RAD 0.55, through this class. Real / sim:
+#   first motion, same way    82 / 120      63% same way   232 / 220
+#   first motion, reversal   324 / 320      63% reversal   504 / 480-500, by what stopped before it
+#   37% on a stop            251 / 260      turn after it  24.4 / 25.5 deg
+# (MID360_PLAN 8.14.) The three knots keep the 15 ms steps the floor drives showed; only the pivot is fitted.
 RISE_TAU_KNOTS = (
-    (2.81, 0.140),              # reverse, n 3
-    (3.82, 0.155),              # pivot, 150-160, n 16
-    (7.04, 0.170),              # forward, 160-180, n 14
+    (2.81, 0.175),              # reverse
+    (3.82, 0.190),              # pivot, the fitted one
+    (7.04, 0.205),              # forward
 )
 
 # WHEEL DEAD TIME, new 2026-11-03. On every start and stop nothing happens for 70-110 ms after
@@ -143,9 +150,30 @@ RISE_TAU_KNOTS = (
 # absorb it (MID360_PLAN 8.3). Cause not known: board, backlash or track slack. The encoder read
 # of it is on one clock, so the wheel-log clock doubt cannot touch it, but the same doubt says
 # the chassis figure could be 40-80 ms different, hence a range wider than the encoders' own.
-CMD_DEAD_STEPS_RANGE = (2, 6)   # body steps at 50 Hz, 40-120 ms
-CMD_DEAD_STEPS_NOMINAL = 4      # 80 ms
+CMD_DEAD_STEPS_RANGE = (3, 7)   # body steps at 50 Hz, 60-140 ms
+CMD_DEAD_STEPS_NOMINAL = 5      # 100 ms, refit 2026-11-04 with the knots above
 CMD_DEAD_DEPTH = CMD_DEAD_STEPS_RANGE[1] + 1
+# The encoders see the shaft before the body answers: wheels reach 63% 25-50 ms ahead of the gyro on
+# one clock (MID360_PLAN 8.14), so the motor side reads the dead-time ring this many steps sooner.
+MOTOR_EARLY_STEPS = 2
+
+# TRACK SLACK, new 2026-11-04. A DISTANCE, not a time: on a reversal the wheels travel 0.53-0.59 real
+# radians (6 of 8 moves, 1.5 cm of track) before the body turns at all, against 0.04 going the same way,
+# and it adds 243-272 ms on every command setting (MID360_PLAN 8.14). The encoders read that travel as
+# speed, which is why obs 13/14 come from the motor side here rather than from the body.
+# 0.57 real rad is 0.355 of the virtual radians used everywhere in this file (3177 counts a turn
+# against a real 1980). Whether a straight-line reversal has the same slack is assumed, not measured.
+# THE MODEL NEEDS MORE THAN THAT: 0.55, fitted to when the body answers. The real wheels start up to 100 ms
+# later on a reversal than on a same-way start and this motor side does not, so it would otherwise close
+# the slack early. So this is a fit to the delay, about 1.5x the wheel travel measured, not a length.
+TRACK_SLACK_RAD = 0.55
+RAND_TRACK_SLACK = (0.75, 1.25)     # one evening, one floor, and it may change if anything is tightened
+
+# THE PUSH, the twin of cmd_lead.CommandLead (the robot runs that one; verify_fixlists pins the pair).
+# It sits between the command and the wheels. Measured with CMD_EMA 0.5, MID360_PLAN 8.14.
+CMD_LEAD_GAIN_UP = 1.2
+CMD_LEAD_GAIN_DOWN = 0.6
+CMD_LEAD_TAU_S = 0.06
 
 # Fall tau. FOUR measurements on TWO surfaces, resolved 2026-08-22 by tape.
 # The 2026-08-21 reading of this was wrong; this records why, because the
@@ -218,9 +246,14 @@ CMD_DEAD_DEPTH = CMD_DEAD_STEPS_RANGE[1] + 1
 # 2026-09-07: Pranav added payload on the second layer, shifted forward toward
 # the LiDAR. Bare chassis 1.4 kg, additions now 2.2 kg (TANK_SPEC.md records
 # 1.4 + 1.4 = 2.8 for the old configuration).
-MASS_KG = 3.0                   # the robot as it drives TODAY
-MASS_RANGE_KG = (2.5, 3.3)      # and how much it is expected to vary
-MASS_MEASURED_KG = 2.8          # what every constant below was measured at
+#
+# 2026-11-04: NOT WEIGHED, there is no scale. Pranav's estimate is about 500 g over the 3.0 kg this
+# read, with the enclosure, the Mid-360 and the 3S pack on. The rise, the fall and the dead time were
+# fitted on that same robot the same day (MID360_PLAN 8.14), so the estimate moves none of them. It
+# only centres the range below, which is +-0.5 kg because the middle of it is a guess.
+MASS_KG = 3.5                   # the robot as it drives TODAY, estimated
+MASS_RANGE_KG = (3.0, 4.0)      # and how much it could be
+MASS_MEASURED_KG = 3.5          # what the timing constants below were measured at, estimated too
 MASS_RATIO = MASS_KG / MASS_MEASURED_KG          # 1.071
 
 # THE RANGE IS THE POINT, not the nominal. Set 2026-09-08 on instruction: the
@@ -261,11 +294,12 @@ MASS_SCALE_RANGE = (MASS_RANGE_KG[0] / MASS_MEASURED_KG,
 # an unresolved question smaller than the domain randomisation already applied
 # cannot change what the policy learns.
 
-# 0.18 FROM 2026-11-03: the stop now has the dead time in front of it, so tau alone must not
+# 0.18 ON 2026-11-03, REFIT TO 0.14 ON 2026-11-04 (see RISE_TAU_KNOTS). The stop has the dead time in front of it, so tau alone must not
 # carry the whole coast or it is counted twice. CMD_DEAD 80 ms + 180 ms x 0.36 m/s = 9.4 cm, the
 # same chassis coast as before and inside the 8.4-11.1 cm taped on WOOD above, which is the only
 # floor this AMR will drive. The wheels alone read 150-170 ms; the difference is the skid.
-FALL_TAU_S = 0.18               # CHASSIS, on wood, with CMD_DEAD_STEPS in front of it
+FALL_TAU_S = 0.14               # CHASSIS, on wood, CMD_DEAD_STEPS in front of it, refit 2026-11-04 above
+FALL_TAU_S_2026_11_03 = 0.18    # before the refit, with the 80 ms dead time and CMD_EMA 0.8
 FALL_TAU_S_2026_08_22 = 0.2609  # the same coast with no dead time
 FALL_TAU_S_WHEELS = 0.195       # what the ENCODERS see; not what the body does
 FALL_TAU_S_AIR = 0.261          # tracks in the air, for reference
@@ -329,16 +363,38 @@ MAX_BODY_SPEED_MS = 0.36        # at 11.65 V
 # commands under about 0.21 rad/s of yaw - one board count - fall short, and
 # only to 84%. The deadband is a real but minor effect, not one of the
 # reasons the tank cannot hold a heading.
+#
+# SUPERSEDED 2026-11-04 by the table below. The 84% came from holds up to 15 s on carpet at 2.8 kg, and
+# the number thrown out above as a measurement error (28% at 2 counts) is close to what 2 s holds read
+# today. They can both be true if a long hold breaks free, which is not tested. 2 s is the one that
+# matters to a policy deciding every 80 ms.
+#
+# WHAT A WHEEL DELIVERS, by counts, wood, enclosure on, 12.27 V, 2 s holds, mean of both ways
+# (measure_steering_response.py, MID360_PLAN 8.14). A pivot has to drag both tracks sideways. A track
+# that only has to roll does not:
+#
+#   counts                 1      2      3      4      5      6      8
+#   pivot                 3%    15%    20%    42%    85%    98%    99%    n 2 each
+#   straight             57%    54%    79%    97%    98%    99%    99%    n 2 each, 0-113% at 1 count
+#
+# Rolling at 2.5 rad/s with a differential on top, 2, 3 and 4 counts delivered 101, 102 and 97%, so
+# above the table's top nothing is lost. 1 count there read 35%, on one trial, not modelled.
+DEAD_ZONE_COUNTS = (1, 2, 3, 4, 5, 6, 8)
+DEAD_ZONE_PIVOT = (0.03, 0.145, 0.20, 0.42, 0.85, 0.98, 1.0)
+DEAD_ZONE_STRAIGHT = (0.565, 0.535, 0.79, 0.97, 1.0, 1.0, 1.0)
+RAND_DEAD_ZONE_SCALE = (0.8, 1.25)      # widens or narrows it per episode; n is small
+
+# measure_steering_response.py reads these four to say whether a sweep fits inside training.
 STICTION_FLOOR_RADPS = 1 / COUNTS_PER_RADPS      # 0.2046, the 1-count command
-STICTION_KNEE_RADPS = 2 / COUNTS_PER_RADPS       # 0.4091, measured at 98%
-STICTION_FRAC = 0.84            # delivered at 1 count, encoder-referenced
+STICTION_KNEE_RADPS = 6 / COUNTS_PER_RADPS       # 1.227, the pivot table's 98%
+STICTION_FRAC = DEAD_ZONE_PIVOT[0]
 # ONE TRIAL at one count, so the range is wide. It contains the measurement
 # comfortably and keeps a harsher tail, but it deliberately does NOT reach
 # down to the retired 0.28: covering a number whose own table contradicts it
 # would train the policy against a machine that does not exist. If the deep
 # deadband ever needs covering, `--phase a` resolves it at low noise.
-RAND_STICTION_FRAC = (0.55, 1.00)
-RAND_STICTION_KNEE = (1.0, 2.0)     # x STICTION_KNEE_RADPS, i.e. 2 to 4 counts
+RAND_STICTION_FRAC = (0.0, 0.2)
+RAND_STICTION_KNEE = RAND_DEAD_ZONE_SCALE
 STICTION_FRAC_RETIRED_2026_08_23 = 0.28   # the characterize.py phase B1 row
 
 MECH_PULL_DEG_PER_M = 1.9       # leftward, both wheels commanded equally
@@ -381,7 +437,11 @@ V_MAX = 0.3096                  # m/s, pinned; was WHEEL_MAX_RADPS *
                                 # WHEEL_RADIUS_M - 0.5 * 0.6 * TRACK_WIDTH_EFF_M
 V_MIN = -0.10                   # reverse, for extraction not travel
 
-CMD_EMA = 0.8                   # cmd = 0.8 x cmd_prev + 0.2 x target
+# 0.8 until 2026-11-04, when the real chassis was timed through four settings on one clock (MID360_PLAN
+# 8.14): with the push below, 63% of a turn comes at 232 ms against 358, and the turn after a stop is 24
+# deg against 35. Nothing measured ever said why 0.8 was chosen; it came with the first Isaac navigator.
+# A policy trained on one setting is not valid on another, because obs 15/16 carry this filter's state.
+CMD_EMA = 0.5                   # cmd = 0.5 x cmd_prev + 0.5 x target
 
 ARRIVAL_RADIUS_M = 0.25         # 0.15 is physically unreachable
 SETTLE_V = 0.05                 # m/s, arrival also requires being nearly stopped
@@ -1118,8 +1178,10 @@ POSE_LAG_STEPS_RANGE = (1, 7)         # body steps at 50 Hz
 # hand over or the fiction the robot currently computes.
 # Encoder window 150 ms, so at least 75 ms, plus the loop. The gyro comparison reads 25-45 ms on a
 # clock that may be 40-80 ms off. It was (5, 12) on the L2.
-VEL_LAG_STEPS_RANGE = (3, 8)          # 60 to 160 ms
-VEL_LAG_STEPS_NOMINAL = 5             # 100 ms
+# 2026-11-04: now counted from the MOTOR side, not the body, so it is the 150 ms window's 75 ms plus the
+# loop. Against the body that comes out about 40 ms, inside the 25-45 ms the gyro read.
+VEL_LAG_STEPS_RANGE = (3, 6)          # 60 to 120 ms
+VEL_LAG_STEPS_NOMINAL = 4             # 80 ms
 VEL_LAG_DEPTH = VEL_LAG_STEPS_RANGE[1] + 1
 RAND_VEL_OBS_GAIN = (0.90, 1.05)      # encoder over gyro on pivots 1.001, wood. L2 era: 0.79-1.01
 VEL_OBS_LEAD_MS_MODELLED = 300.0      # what the CURRENT robot does instead
@@ -1129,7 +1191,10 @@ POSE_LAG_STEPS_NOMINAL = 2            # 40 ms, plus the hold is a mean of 90, me
 # -0.55 to +1.57 deg over the drives. The floor fit follows it, so only the top of the view moves:
 # 2 deg of nose is 1.29-2.36 m of limit dead ahead at the 5 cm floor. Drawn per episode.
 RAND_LEAN_NOSE_DEG = (-2.0, 2.0)      # + is nose further down, relative to the table's 14.78
-RAND_LEAN_SIDE_DEG = (-1.0, 1.5)
+# + IS THE LEFT SIDE DOWN (sim_grid.set_lean: d = nose cos a + side sin a, a CCW from the nose). The reports
+# read "+y below horizon", and on this inverted sensor +y is the robot's RIGHT, so their side -0.55 to +1.57
+# deg is -1.57 to +0.55 here. Corrected 2026-11-04; it read (-1.0, 1.5), the wrong way round.
+RAND_LEAN_SIDE_DEG = (-1.5, 1.0)
 POSE_LAG_DEPTH = POSE_LAG_STEPS_RANGE[1] + 1
 POSE_LAG_MEASURED_MS = 300.0          # typical, for the record
 

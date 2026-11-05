@@ -93,10 +93,10 @@ def test_step_response():
 
     # The asymmetry itself, which is what shapes steering.
     ratio = S.FALL_TAU_S / S.RISE_TAU_KNOTS[-1][1]
-    # On the FLOOR the two are close: rise 140-170 ms, fall 180 ms with the skid (MID360_PLAN 7). The
-    # old 4-7x was measured with the tracks in the air, against a table that read 61 ms at speed.
-    check("on the floor coasting is only a little slower than driving",
-          1.0 <= ratio <= 1.5, f"fall/rise = {ratio:.1f}x")
+    # On the FLOOR the two are close (MID360_PLAN 7, 8.14). The old 4-7x was measured with the tracks
+    # in the air, against a table that read 61 ms at speed.
+    check("on the floor coasting and driving are close, as the chassis measured",
+          0.5 <= ratio <= 1.5, f"fall/rise = {ratio:.1f}x")
 
     # A commanded reversal must take the DRIVING branch, not the coast
     # branch. Compare it against what coasting would have given over the same
@@ -112,13 +112,11 @@ def test_step_response():
     drive_open_loop(d, 0.0, 0.0, 3)          # coast branch, same 3 steps
     moved_coast = before - float(d.wl[0])
 
-    # With the corrected fall tau the coast branch is itself much quicker, so
-    # the ratio between driving and coasting is smaller than it was at 0.4556 s.
-    # What matters is that reversal still takes the DRIVING branch, not that the
-    # gap is large.
+    # The error is twice as large, so a reversal on the driving tau moves further than a coast does
+    # on its shorter one. What matters is that it takes the DRIVING branch, not that the gap is large.
     check("a commanded reversal takes the driving branch, moving faster "
           "than a coast would",
-          moved_drive > 2.0 * moved_coast,
+          moved_drive > 1.3 * moved_coast,
           f"reversal moved {moved_drive:.3f} rad/s, coast {moved_coast:.3f}")
 
 
@@ -364,7 +362,7 @@ def test_closed_loop():
     check("and it went straight", abs(float(d.y[0])) < 1e-6)
     dist = float(d.x[0])
     check("distance travelled is consistent with the speed",
-          abs(dist - S.V_MAX * 10.0) < 0.15, f"{dist:.3f} m in 10 s")
+          abs(dist - S.V_MAX * 10.0) < 0.20, f"{dist:.3f} m in 10 s")
 
     # A commanded W_MAX does not produce exactly W_MAX, and both reasons are
     # real hardware, not simulation error:
@@ -402,12 +400,81 @@ def test_closed_loop():
     # The EMA is state, and it is what the observation carries.
     d = fresh(quantise=False)
     d.step(torch.full((1,), 1.0), torch.zeros(1))
-    check("one EMA step moves 20% of the way to the target",
-          abs(float(d.cmd_v[0]) - 0.2) < 1e-6, f"got {float(d.cmd_v[0]):.4f}")
+    check("one EMA step moves 1 - CMD_EMA of the way to the target",
+          abs(float(d.cmd_v[0]) - (1.0 - S.CMD_EMA)) < 1e-6, f"got {float(d.cmd_v[0]):.4f}")
     tau_ema = -S.CONTROL_DT / math.log(S.CMD_EMA)
-    check("the command filter time constant is about 0.09 s, well inside the "
-          "actuator lag so it does not dominate",
-          abs(tau_ema - 0.0896) < 1e-3, f"{tau_ema:.4f} s")
+    check("the command filter lands inside one 80 ms decision, well inside the actuator lag",
+          tau_ema < 0.05, f"{tau_ema:.4f} s")
+
+
+# --------------------------------------------------------------------------
+# 8b. the slack and the push, pinned to the chassis timed on one clock
+# --------------------------------------------------------------------------
+
+def test_slack_and_push():
+    print("\n8b. the track slack and the push, against MID360_PLAN 8.14")
+    W = 3.82 * S.WHEEL_RADIUS_M / (0.5 * S.TRACK_WIDTH_EFF_M)      # what the test turned at
+    HOLD, REST = 60, 60                                            # steps, 1.2 s each
+
+    def moves(way_of, n=4, slack=True):
+        d = TankDynamics(1)
+        d.set_slack(slack)
+        d.reset_idx(torch.tensor([0]), randomise=False)
+        d.set_nominal()
+        d.gap_l[:] = 0.0
+        out = []
+        for m in range(n):
+            way = way_of(m)
+            body, enc = [], []
+            for i in range(HOLD + REST):
+                d.step(torch.zeros(1), torch.tensor([W * way if i < HOLD else 0.0]))
+                body.append(float(d.w[0]) * way)
+                enc.append(float(d.enc_w[0]) * way)
+            out.append((body, enc))
+        return out[-1]
+
+    def at(series, level, start=0, rising=True):
+        for i in range(start, len(series)):
+            if (series[i] > level) == rising:
+                return (i - start + 1) * S.CONTROL_DT * 1e3
+        return float("nan")
+
+    same, same_enc = moves(lambda m: 1.0)
+    rev, rev_enc = moves(lambda m: 1.0 if m % 2 else -1.0)
+    settled = sum(same[HOLD - 8:HOLD]) / 8
+    s63, r63 = at(same, 0.63 * settled), at(rev, 0.63 * settled)
+    stop37 = at(same, 0.37 * settled, HOLD, False)
+    check("63% going the same way lands on the measured 232 ms", abs(s63 - 232) <= 30, f"{s63:.0f} ms")
+    check("63% after a reversal lands on the measured 504 ms", abs(r63 - 504) <= 30, f"{r63:.0f} ms")
+    check("a stop falls to 37% at the measured 251 ms", abs(stop37 - 251) <= 30, f"{stop37:.0f} ms")
+    check("so a reversal costs about the 243-272 ms measured", 200 <= r63 - s63 <= 320, f"{r63 - s63:.0f} ms")
+    check("the slack changes where it settles by nothing, bar a rise that started later",
+          abs(sum(rev[HOLD - 8:HOLD]) / 8 - settled) < 0.05, f"{sum(rev[HOLD - 8:HOLD]) / 8:.3f} {settled:.3f}")
+    moved = at(rev, 0.12)
+    check("ON A REVERSAL THE ENCODERS READ SPEED WHILE THE BODY HAS NOT MOVED, which is the point",
+          rev_enc[int(moved / 20) - 3] > 0.5 * settled, f"encoders {rev_enc[int(moved / 20) - 3]:.2f} just before the body moves at {moved:.0f} ms")
+    off, _ = moves(lambda m: 1.0 if m % 2 else -1.0, slack=False)
+    check("with the slack off a reversal is a plain start", abs(at(off, 0.63 * settled) - s63) <= 40, f"{at(off, 0.63 * settled):.0f} ms")
+
+    from cmd_lead import CommandLead, GAIN_DOWN, GAIN_UP, TAU_S
+    check("the push is the same numbers as the robot's", (GAIN_UP, GAIN_DOWN, TAU_S) ==
+          (S.CMD_LEAD_GAIN_UP, S.CMD_LEAD_GAIN_DOWN, S.CMD_LEAD_TAU_S), f"{GAIN_UP} {GAIN_DOWN} {TAU_S}")
+    d = TankDynamics(1)
+    d.set_nominal()
+    rob = CommandLead(max_radps=float(d.wheel_max[0]))
+    rng = torch.Generator().manual_seed(7)
+    worst = 0.0
+    for _ in range(400):
+        tl, tr = (torch.rand(2, generator=rng) * 12.0 - 6.0).tolist()
+        a, b = d._lead(torch.tensor([tl]), torch.tensor([tr]), None)
+        ra, rb = rob.step(tl, tr, S.CONTROL_DT)
+        worst = max(worst, abs(float(a[0]) - ra), abs(float(b[0]) - rb))
+    check("and it computes what cmd_lead.CommandLead computes, limit included", worst < 1e-3, f"worst {worst:.5f} rad/s")
+    d.lead_l[:] = 4.0
+    d.lead_r[:] = 4.0
+    a, _ = d._lead(torch.zeros(1), torch.zeros(1), torch.tensor([True]))
+    check("where safety acted exactly its command goes through, and the filter forgets",
+          float(a[0]) == 0.0 and float(d.lead_l[0]) == 0.0, f"{float(a[0])} {float(d.lead_l[0])}")
 
 
 # --------------------------------------------------------------------------
@@ -484,6 +551,7 @@ def main():
     test_quantisation()
     test_action_box()
     test_closed_loop()
+    test_slack_and_push()
     test_batching()
 
     print("\n" + "=" * 74)

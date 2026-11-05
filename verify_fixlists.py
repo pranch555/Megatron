@@ -525,6 +525,7 @@ def _pivot_diff(counts):
 def _delivered(counts):
     """Achieved / QUANTISED-command, the honest denominator."""
     q = 2 * S.YAW_GAIN * (counts / S.COUNTS_PER_RADPS)
+    _d.set_slack(False)      # how much a track delivers once engaged is the question here
     _d.reset_idx(torch.tensor([0]), randomise=False)
     _d.set_nominal()
     for _ in range(500):
@@ -532,16 +533,17 @@ def _delivered(counts):
     return float(_d.w) / q
 
 
-check("17.1", "the sim models the deadband MEASURED AT THE CHASSIS",
-      abs(_delivered(1) - 0.84) < 0.03 and _delivered(2) > 0.95,
-      f"1 count {_delivered(1):.2f} (measured 0.84), "
-      f"2 counts {_delivered(2):.2f} (measured 0.98)")
-check("17.1", "and the attenuated band is ONE COUNT wide, not a sixth of "
-      "the steering range",
-      (S.STICTION_KNEE_RADPS * 2 * S.YAW_GAIN) / S.W_MAX < 0.12,
-      f"below {S.STICTION_KNEE_RADPS*2*S.YAW_GAIN:.3f} rad/s; the retired "
-      f"28%-across-two-counts model came from a row that is a +40% "
-      f"track-width outlier in its own table")
+check("17.1", "the sim models the turn on the spot MEASURED ON WOOD, 2 s holds (MID360_PLAN 8.14)",
+      abs(_delivered(1) - 0.03) < 0.03 and abs(_delivered(2) - 0.145) < 0.03
+      and abs(_delivered(4) - 0.42) < 0.03 and _delivered(6) > 0.95,
+      f"1 count {_delivered(1):.2f} (measured 0.03), 2 counts {_delivered(2):.2f} (0.145), "
+      f"4 counts {_delivered(4):.2f} (0.42), 6 counts {_delivered(6):.2f} (0.98). This replaced "
+      f"0.84 at 1 count, which came from holds up to 15 s on carpet at 2.8 kg")
+check("17.1", "and on a pivot the attenuated band ends at 6 counts, about a third of the steering "
+      "range, both ends checked",
+      0.25 < (S.STICTION_KNEE_RADPS * 2 * S.YAW_GAIN) / S.W_MAX < 0.40,
+      f"below {S.STICTION_KNEE_RADPS*2*S.YAW_GAIN:.3f} rad/s. Rolling is not like this: 2 to 4 counts "
+      f"delivered 97-102% with both tracks moving, which is why the table is about pivots")
 check("17.1", "the randomised range CONTAINS the measurement",
       S.RAND_STICTION_FRAC[0] <= S.STICTION_FRAC <= S.RAND_STICTION_FRAC[1],
       f"{S.STICTION_FRAC} inside {S.RAND_STICTION_FRAC}; the retired "
@@ -584,15 +586,15 @@ check("17.2", "and the lag is randomised per episode, never a fixed constant",
 
 _v = TT.TankTask(2, n_cells=60, res=S.GRID_RES_M, device="cpu", seed=4)
 _v.set_vel_lag(True)
-_v.vel_lag[:] = 7
+_v.vel_lag[:] = 5
 _v.vel_obs_gain[:] = 1.0
 _v.prime_vel_ring()
 for _i in range(1, 25):
-    _v.dyn.w[:] = 0.1 * _i
+    _v.dyn.enc_w[:] = 0.1 * _i        # the encoders, the motor side of the track slack
     _v._push_vel()
 check("17.3", "obs 13/14 are LATE too - the tank's sense of its own motion",
-      abs((float(_v.dyn.w[0]) - float(_v.believed_vel()[1][0]))
-          - 7 * 0.1) < 1e-4,
+      abs((float(_v.dyn.enc_w[0]) - float(_v.believed_vel()[1][0]))
+          - 5 * 0.1) < 1e-4,
       "measured: the robot's estimate LED the chassis by 263-386 ms while "
       "reading 1.3-1.5 rad/s against a true 0.25-1.05")
 _v.dyn.v[:] = -0.09
@@ -1176,7 +1178,9 @@ for _f in ("Tank_Train.ipynb", "colab_setup.md"):
     for _ln in open(_fp, encoding="utf-8").read().splitlines():
         if any(t in _ln for t in _GB_SCRIPTS) and "--num_envs" in _ln:
             _gb_cmds.append((_f, _ln.strip().strip('",\\n ')))
-_gb_bad = [f"{f}: {c}" for f, c in _gb_cmds if "--gimbal" not in c]
+# `off` since the camera came off the AMR, 2026-10-15. Found 2026-11-04 still saying `learned`, which
+# would have trained a camera-aiming policy for a robot with no camera.
+_gb_bad = [f"{f}: {c}" for f, c in _gb_cmds if "--gimbal off" not in c and "{" not in c.split("--gimbal")[-1]]
 check("20.20", "every Colab command that BUILDS the task names --gimbal",
       bool(_gb_cmds) and not _gb_bad,
       f"{len(_gb_cmds)} launch commands checked, all explicit. --gimbal "
@@ -1763,6 +1767,7 @@ def _veto_probe(ray_norm: float, action: torch.Tensor):
     # One body step cannot show a command through the wheel dead time, and this probe is about
     # the veto, not the delay.
     tk.dyn.set_dead_time(False)
+    tk.dyn.set_slack(False)         # nor the slack, which a reset draws at random
     tk._substep(action, action)
     return float(tk.dyn.v[0]), float(tk.dyn.w[0]), bool(tk.safety_blocked[0])
 
@@ -8597,9 +8602,9 @@ check("40", "the floor anchor is the IMU's height, not the LiDAR's: /Odometry is
 check("40", "the sensor refresh is the 10 Hz measured, and the plan votes follow it",
       S.RAY_HOLD_STEPS * S.CONTROL_DT == 1.0 / S.CLOUD_HZ and S.CLOUD_HZ == 10.0
       and abs(_SG40.PLAN_VOTE_SCALE - 0.2) < 1e-9, f"{S.RAY_HOLD_STEPS} steps, {S.CLOUD_HZ} Hz")
-check("40", "the stop is the same chassis coast measured on wood, with the dead time in front",
-      abs(S.MAX_BODY_SPEED_MS * (S.CMD_DEAD_STEPS_NOMINAL * S.CONTROL_DT + S.FALL_TAU_S)
-          - S.STOPPING_DISTANCE_M) < 0.002,
+# 7.1-11.7 cm is the span of the four coast measurements (CLAUDE.md 16.3). Both ends, 22.10 defect 5.
+check("40", "the stop stays inside the chassis coasts measured, with the dead time in front",
+      0.071 <= S.MAX_BODY_SPEED_MS * (S.CMD_DEAD_STEPS_NOMINAL * S.CONTROL_DT + S.FALL_TAU_S) <= 0.117,
       f"{S.MAX_BODY_SPEED_MS * (S.CMD_DEAD_STEPS_NOMINAL * S.CONTROL_DT + S.FALL_TAU_S):.4f} m")
 _y40 = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools", "mid360", "ros_config", "mid360.yaml")).read()
 check("40", "FAST-LIO's saved config publishes all points to the map",

@@ -60,6 +60,18 @@ with tempfile.TemporaryDirectory() as tmp:
     check("a stop during the countdown saves nothing and moved nothing", "Nothing saved" in out and not os.path.exists(os.path.join(tmp, "c.npz")), out[-300:])
     rc, out = runit("--report", os.path.join(tmp, "forward.npz"), os.path.join(tmp, "left.npz"))
     check("runs combine into one report", rc == 0 and "2 run(s)" in out and "forward" in out and "left" in out, out[-300:])
+    f = os.path.join(tmp, "flip.npz")
+    rc, out = runit("flip", "--fake", "--moves", "3", "--out", f)
+    d_ = np.load(f)
+    check("flip: a warm-up move labelled apart, then the variants in order", list(d_["variants"]) == ["warm", "now", "lead"], str(d_["variants"]))
+    ways = [np.sign(np.interp(t + .9, d_["enc"][:, 0], d_["enc"][:, 2]) - np.interp(t + .3, d_["enc"][:, 0], d_["enc"][:, 2]))
+            for t, _, st, _ in d_["ev"] if st]
+    check("flip: the AMR really turns one way and then the other", ways == [1., -1., 1.], str(ways))
+    # 63% is a ratio, so it cannot see a wrong sign. First motion and the turn after a stop are not ratios, and can.
+    fp, fs = row("flip", "now", "start"), row("flip", "now", "stop")
+    check("flip: the sums recover the fake's delay on a move the other way, so its sign is handled",
+          len(fp) > 4 and fp[3] != "-" and 75 <= float(fp[3]) <= 150 and 315 <= float(fp[4]) <= 370, str(fp))
+    check("flip: and the turn after that stop is counted the right way round", len(fs) > 4 and float(fs[4].split()[0]) > 20, str(fs))
 
 srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 try:
@@ -106,8 +118,11 @@ for nm, peak, floor_ in (("now", 1.001, -.001), ("lead", 1.4, -.1), ("light", 1.
     check(f"{nm}: and it settles on the command, and on exactly nothing", abs(a_[-1] - 1) < 1e-3 and abs(b_[-1]) < 1e-3, f"{a_[-1]:.4f} {b_[-1]:.4f}")
 sys.path.insert(0, os.path.join(ROOT, "sim"))
 import tank_spec_sim as S                                  # noqa: E402
-check("the smoothing is the runtime's, or this measures a chain the robot does not have",
-      DT.VARIANTS[0][1] == S.CMD_EMA and abs(DT.EMA_DT - S.CONTROL_DT) < 1e-9, f"{DT.VARIANTS[0][1]} {DT.EMA_DT}")
+chosen = next(v for v in DT.VARIANTS if v[0] == "light_lead")
+check("the chosen setting is the runtime's smoothing, or this measures a chain the robot does not have",
+      chosen[1] == S.CMD_EMA and abs(DT.EMA_DT - S.CONTROL_DT) < 1e-9, f"{chosen[1]} {DT.EMA_DT}")
+check("and its push is the robot's and the sim's", chosen[2] == (CommandLead().gain_up, CommandLead().gain_down)
+      == (S.CMD_LEAD_GAIN_UP, S.CMD_LEAD_GAIN_DOWN), str(chosen[2]))
 import control_node_v3 as CN                               # noqa: E402
 from safety import STATE_OK                                # noqa: E402
 
@@ -122,14 +137,19 @@ class Ctl:
     _clock = staticmethod(lambda: 0.0)
     _lead_t = 0.0
 
-    def __init__(self, lead):
+    def __init__(self, lead, cap=8.18):
         self.cmd_lead = lead
+        self.safety = type("Sf", (), {"cfg": type("Cf", (), {"max_wheel_radps": cap})})
 
 
 check("with the lead off the node writes exactly what the safety layer said",
       Ctl(None)._apply_lead(St(4.0, 4.0, STATE_OK), "auto") == (4.0, 4.0))
 c_ = Ctl(CommandLead())
 check("with it on, the policy's command gets the push", c_._apply_lead(St(4.0, 4.0, STATE_OK), "auto")[0] > 4.0)
+c2_ = Ctl(CommandLead(), cap=4.0)
+got_ = c2_._apply_lead(St(3.9, 1.95, STATE_OK), "auto")
+check("THE OPERATOR'S SPEED LIMIT BINDS THE PUSH TOO, and a turn keeps its radius",
+      max(abs(got_[0]), abs(got_[1])) <= 4.0 + 1e-9 and abs(got_[0] / got_[1] - 2.0) < 1e-9, str(got_))
 check("A SAFETY STOP BYPASSES IT: exactly zero reaches the board, with no opposing push",
       c_._apply_lead(St(0.0, 0.0, "blocked"), "auto") == (0.0, 0.0))
 c_.cmd_lead.reset(4.0, 4.0)

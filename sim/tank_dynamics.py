@@ -13,9 +13,18 @@ with guessed damping and effort limits.
         |  saturation: scale BOTH wheels by one factor, never clip each
         |              independently, or the steering differential dies
         v
+    the push while a command is changing (cmd_lead.CommandLead on the robot)
+        |
+        v
     quantise to int8 board units (~0.2 rad/s steps)
         |
-        |  asymmetric first-order lag, driving vs coasting
+        |  the dead zone: what a small count really delivers, pivot or straight
+        |
+        |  dead time, then asymmetric first-order lag, driving vs coasting
+        v
+    motor side, what the encoders read (obs 13/14)
+        |
+        |  track slack: this wheel travel never reaches the body on a reversal
         v
     actual wheel speeds
         |
@@ -81,6 +90,12 @@ class TankDynamics:
         self.v, self.w = z(), z()
         # actual wheel speeds, virtual rad/s
         self.wl, self.wr = z(), z()
+        # the motor side, which is what an encoder reads, and where it sits inside the slack
+        self.ml, self.mr = z(), z()
+        self.enc_v, self.enc_w = z(), z()
+        self.gap_l = torch.full((self.n,), float(S.TRACK_SLACK_RAD), device=self.device)
+        self.gap_r = self.gap_l.clone()
+        self.lead_l, self.lead_r = z(), z()
         # the EMA-filtered command, which is also observation state
         self.cmd_v, self.cmd_w = z(), z()
 
@@ -99,8 +114,11 @@ class TankDynamics:
         # execute. Measured, and previously not modelled at all - see
         # tank_spec_sim.STICTION_KNEE_RADPS for the table and why the two
         # parameters are randomised rather than pinned.
-        self.stiction_knee = o(S.STICTION_KNEE_RADPS)
-        self.stiction_frac = o(S.STICTION_FRAC)
+        self.dead_zone_scale = o(1.0)
+        self._dz_x = tuple(c / S.COUNTS_PER_RADPS for c in S.DEAD_ZONE_COUNTS)
+        self.slack = o(S.TRACK_SLACK_RAD)
+        self._slack_enabled = True
+        self._lead_enabled = True
         # Wheel dead time: the board and drivetrain answer a command late.
         # A ring of past wheel targets, read `dead_steps` back. See
         # tank_spec_sim.CMD_DEAD_STEPS_RANGE for the measurement.
@@ -126,7 +144,8 @@ class TankDynamics:
         the randomised parameters."""
         if idx.numel() == 0:
             return
-        for t in (self.v, self.w, self.wl, self.wr, self.cmd_v, self.cmd_w):
+        for t in (self.v, self.w, self.wl, self.wr, self.cmd_v, self.cmd_w,
+                  self.ml, self.mr, self.enc_v, self.enc_w, self.lead_l, self.lead_r):
             t[idx] = 0.0
         self._dead_l[idx] = 0.0
         self._dead_r[idx] = 0.0
@@ -135,6 +154,14 @@ class TankDynamics:
         self.yaw[idx] = 0.0 if yaw is None else yaw
         if randomise:
             self.randomise_idx(idx)
+        # Nothing says which way the slack lay when an episode starts, so it is drawn. A deterministic
+        # reset closes it toward forward, so a test that drives forward starts engaged.
+        if randomise:
+            self.gap_l[idx] = torch.rand(idx.numel(), device=self.device) * self.slack[idx]
+            self.gap_r[idx] = torch.rand(idx.numel(), device=self.device) * self.slack[idx]
+        else:
+            self.gap_l[idx] = self.slack[idx]
+            self.gap_r[idx] = self.slack[idx]
 
     def randomise_idx(self, idx: torch.Tensor) -> None:
         """Roll the domain randomisation for these environments."""
@@ -150,8 +177,9 @@ class TankDynamics:
         self.tau_scale[idx] = u(*S.RAND_TAU_SCALE)
         self.wheel_max[idx] = S.WHEEL_MAX_RADPS * u(*S.RAND_BATTERY)
         self.yaw_pull[idx] = u(*S.RAND_YAW_PULL)
-        self.stiction_knee[idx] = u(*S.RAND_STICTION_KNEE)
-        self.stiction_frac[idx] = u(*S.RAND_STICTION_FRAC)
+        self.dead_zone_scale[idx] = u(*S.RAND_DEAD_ZONE_SCALE)
+        if self._slack_enabled:
+            self.slack[idx] = S.TRACK_SLACK_RAD * u(*S.RAND_TRACK_SLACK)
         if self._dead_enabled:
             lo, hi = S.CMD_DEAD_STEPS_RANGE
             self.dead_steps[idx] = torch.randint(lo, hi + 1, (k,),
@@ -165,8 +193,8 @@ class TankDynamics:
         self.tau_scale[:] = 1.0
         self.wheel_max[:] = S.WHEEL_MAX_RADPS
         self.yaw_pull[:] = 0.0
-        self.stiction_knee[:] = S.STICTION_KNEE_RADPS
-        self.stiction_frac[:] = S.STICTION_FRAC
+        self.dead_zone_scale[:] = 1.0
+        self.slack[:] = S.TRACK_SLACK_RAD if self._slack_enabled else 0.0
         self.dead_steps[:] = (S.CMD_DEAD_STEPS_NOMINAL
                               if self._dead_enabled else 0)
 
@@ -176,6 +204,18 @@ class TankDynamics:
         including restoring the NOMINAL on re-enable."""
         self._dead_enabled = bool(enabled)
         self.dead_steps[:] = S.CMD_DEAD_STEPS_NOMINAL if enabled else 0
+
+    def set_slack(self, enabled: bool) -> None:
+        """Turn the track slack on or off, for tests that measure something else. Same shape as
+        set_dead_time."""
+        self._slack_enabled = bool(enabled)
+        self.slack[:] = S.TRACK_SLACK_RAD if enabled else 0.0
+
+    def set_lead(self, enabled: bool) -> None:
+        """Turn the push off, for tests of a plain step."""
+        self._lead_enabled = bool(enabled)
+        self.lead_l[:] = 0.0
+        self.lead_r[:] = 0.0
 
     # ------------------------------------------------------------ conversion
 
@@ -206,31 +246,58 @@ class TankDynamics:
         counts = counts.clamp(-S.MAX_SPEED_COUNTS, S.MAX_SPEED_COUNTS)
         return counts / S.COUNTS_PER_RADPS
 
-    def _stiction(self, target: torch.Tensor) -> torch.Tensor:
-        """Small wheel commands fall short. Measured; see tank_spec_sim.
+    def _lead(self, tl: torch.Tensor, tr: torch.Tensor,
+              off: Optional[torch.Tensor]) -> Tuple[torch.Tensor, torch.Tensor]:
+        """The push while a command is changing, cmd_lead.CommandLead batched. `off` is where the
+        safety layer has acted: as on the robot it writes exactly that, and the filter forgets."""
+        if not self._lead_enabled:
+            return tl, tr
+        keep = 1.0 - torch.exp(torch.as_tensor(-self.dt / S.CMD_LEAD_TAU_S, device=self.device))
 
-        `characterize.py` pivoted the tank at a commanded +-2 counts per
-        wheel (0.409 rad/s) and the wheels reached 0.113 - 28% of command -
-        while +-3 counts and everything above it tracked to 1%. That is
-        start-up stiction, and the SIGN of the effect is what matters here:
-        the fine steering corrections a policy learns to hold a heading with
-        are exactly the commands that do not execute on the real tank.
+        def one(cmd, lag):
+            err = cmd - lag
+            rising = (cmd.abs() > lag.abs()) & (cmd * lag >= 0.0)
+            gain = torch.where(rising, torch.full_like(cmd, S.CMD_LEAD_GAIN_UP),
+                               torch.full_like(cmd, S.CMD_LEAD_GAIN_DOWN))
+            return cmd + gain * err, lag + err * keep
 
-        The gain is `stiction_frac` at and below STICTION_FLOOR_RADPS (the
-        2-count command that was measured), ramps linearly to 1.0 at
-        `stiction_knee` (the 3-count command that tracked to 1%), and is
-        exactly 1.0 above it. That reproduces BOTH measured points instead
-        of splitting the difference between them. The ramp is continuous
-        everywhere, so no gradient sees a cliff; the shape BETWEEN the two
-        points is a choice, not a measurement, which is why both parameters
-        are randomised per episode.
+        ol, self.lead_l = one(tl, self.lead_l)
+        or_, self.lead_r = one(tr, self.lead_r)
+        peak = torch.maximum(ol.abs(), or_.abs())
+        scale = torch.where(peak > self.wheel_max,
+                            self.wheel_max / peak.clamp(min=1e-9),
+                            torch.ones_like(peak))
+        ol, or_ = ol * scale, or_ * scale
+        if off is not None:
+            ol = torch.where(off, tl, ol)
+            or_ = torch.where(off, tr, or_)
+            self.lead_l = torch.where(off, tl, self.lead_l)
+            self.lead_r = torch.where(off, tr, self.lead_r)
+        return ol, or_
+
+    def _dead_zone(self, tl: torch.Tensor, tr: torch.Tensor
+                   ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """What a small count really delivers. Measured; see tank_spec_sim.DEAD_ZONE_COUNTS.
+
+        A pivot drags both tracks sideways and a straight line does not, so the two tables are blended
+        by how much the tracks oppose: 1 when they turn the same way, 0 on a pure pivot. The blend between
+        those two is a choice and not a measurement. Above the top count nothing is lost, which is what
+        rolling with a differential on top measured.
         """
-        a = target.abs()
-        floor = S.STICTION_FLOOR_RADPS
-        span = (self.stiction_knee - floor).clamp(min=1e-6)
-        t = ((a - floor) / span).clamp(min=0.0, max=1.0)
-        gain = self.stiction_frac + (1.0 - self.stiction_frac) * t
-        return target * gain
+        same = ((tl + tr).abs() / (tl.abs() + tr.abs()).clamp(min=1e-9)).clamp(0.0, 1.0)
+
+        def gain(t):
+            x = t.abs() / self.dead_zone_scale
+            return (same * _lerp_table(x, self._dz_x, S.DEAD_ZONE_STRAIGHT)
+                    + (1.0 - same) * _lerp_table(x, self._dz_x, S.DEAD_ZONE_PIVOT))
+
+        return tl * gain(tl), tr * gain(tr)
+
+    def _through_slack(self, gap: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        """The command the body gets: all of it once the slack has closed on the side being driven,
+        and nothing before that, so the body coasts while the motor runs free."""
+        closed = ((target > 0.0) & (gap >= self.slack - 1e-6)) | ((target < 0.0) & (gap <= 1e-6))
+        return torch.where(closed, target, torch.zeros_like(target))
 
     def _lag(self, current: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         """Asymmetric first-order lag.
@@ -264,7 +331,8 @@ class TankDynamics:
 
     # ----------------------------------------------------------------- step
 
-    def step(self, action_v: torch.Tensor, action_w: torch.Tensor
+    def step(self, action_v: torch.Tensor, action_w: torch.Tensor,
+             lead_off: Optional[torch.Tensor] = None
              ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Advance one control step.
 
@@ -278,12 +346,12 @@ class TankDynamics:
         self.cmd_w = S.CMD_EMA * self.cmd_w + (1.0 - S.CMD_EMA) * action_w
 
         tl, tr = self.cmd_to_wheels(self.cmd_v, self.cmd_w)
+        tl, tr = self._lead(tl, tr, lead_off)
         # Order matters and is physical: the board receives an integer count
-        # (quantise), and the MOTOR then falls short of small counts
-        # (stiction). Applying stiction first would let a command the board
-        # cannot even express be rescued by rounding.
-        tl = self._stiction(self._quantise(tl))
-        tr = self._stiction(self._quantise(tr))
+        # (quantise), and the MOTOR then falls short of small counts. Applying
+        # the dead zone first would let a command the board cannot even express
+        # be rescued by rounding.
+        tl, tr = self._dead_zone(self._quantise(tl), self._quantise(tr))
 
         # The command reaches the wheels late, and the lag below starts from
         # there, so the measured dead time and tau stay separate numbers.
@@ -294,9 +362,17 @@ class TankDynamics:
         i = (self._dead_head - self.dead_steps) % S.CMD_DEAD_DEPTH
         tl = self._dead_l[b, i]
         tr = self._dead_r[b, i]
+        i_m = (self._dead_head - (self.dead_steps - S.MOTOR_EARLY_STEPS).clamp(min=0)) % S.CMD_DEAD_DEPTH
 
-        self.wl = self._lag(self.wl, tl)
-        self.wr = self._lag(self.wr, tr)
+        self.ml = self._lag(self.ml, self._dead_l[b, i_m])
+        self.mr = self._lag(self.mr, self._dead_r[b, i_m])
+        self.enc_v = S.WHEEL_RADIUS_M * 0.5 * (self.ml + self.mr)
+        self.enc_w = self.yaw_gain * (self.mr - self.ml)
+        self.gap_l = torch.minimum((self.gap_l + self.ml * self.dt).clamp(min=0.0), self.slack)
+        self.gap_r = torch.minimum((self.gap_r + self.mr * self.dt).clamp(min=0.0), self.slack)
+
+        self.wl = self._lag(self.wl, self._through_slack(self.gap_l, tl))
+        self.wr = self._lag(self.wr, self._through_slack(self.gap_r, tr))
 
         self.v = S.WHEEL_RADIUS_M * 0.5 * (self.wl + self.wr)
         # The pull enters AFTER the wheels: it is track slip the board's own
