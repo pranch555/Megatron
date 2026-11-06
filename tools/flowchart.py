@@ -80,7 +80,8 @@ SUBSYSTEMS = [
     ("camera", "Camera, colour point cloud and gimbal", True, [
         "camera_*.py", "colour_fusion.py", "pi_camera_node.py", "gimbal*.py"]),
     ("missions", "Box and gesture missions", True, [
-        "box_*.py", "gesture_*.py", "point_to_go.py", "Box_Detector_Train.ipynb"]),
+        "box_*.py", "gesture_*.py", "point_to_go.py", "face_id.py", "face_enroll.py",
+        "vision_node.py", "person_lock.py", "Box_Detector_Train.ipynb"]),
     ("sim", "Simulator, training and grading", True, [
         "sim/*", "tank_env_v2.py", "train_v2.py", "expert_gate.py", "play_v2*.py",
         "profile_sim_step.py", "view_v2.py", "sim_server.py", "gpu_python.sh",

@@ -55,6 +55,15 @@ twin_data/
 # Never committed.
 romm images/
 
+# FACE DATA, and it must never reach git: face_data/gallery.npz is biometric
+# data about real people (face_id.py), and the vision logs beside it name them.
+face_data/
+
+# VISION MODELS. 50 MB, reproducible, and checked by checksum at startup
+# (face_id.MODEL_SHA256). YuNet and SFace are from the OpenCV model zoo, and
+# yolo11n-pose.onnx is exported by the line in gesture_detector.py's header.
+models/vision/
+
 # WELD CAPTURES. The weld camera's raw frames and live-view saves, about
 # 120 MB a lap (24 raw 5 MB frames). The real folder lives here so it shows
 # in the project; /mnt/ssd/weld_captures is a link to it, so the weld tools'

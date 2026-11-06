@@ -1051,6 +1051,45 @@ console docs, and the commit messages (hashes given).
   no retrain needed. Pointing range capped at 2.19 m, and a pointed goal is
   never nudged (a nudge becomes a named refusal), because elevation error
   grows with range squared. Status: built, not driven. (HANDOFF_GIMBAL 2.4)
+- **Anyone can stop the AMR; only an enrolled person can send it anywhere.**
+  Why: a false stop costs a stopped AMR, a false go costs a moving one. Faces are
+  an intent filter, not security. Status: built, no real person yet. (CLAUDE 40)
+- **All vision runs on the Pi; the Jetson gets no camera and no vision work.**
+  Why: the loop stalls of CLAUDE 38 and 39. It receives the same `cancel` the
+  console's button sends. (CLAUDE 40)
+- **Faces use YuNet and SFace on the CPU through OpenCV, not the Hailo.** Why: no
+  per-chip compile, and the identity layer only knows the `FaceEngine` interface,
+  so Hailo can replace it later. Stranger embeddings are never kept. (CLAUDE 40)
+- **No camera guards the rear.** Why: Pranav declined it 2026-11-04 because a
+  depth camera cannot read close range. Reverses REALSENSE_PLAN 13.1's "build
+  this first". (CLAUDE 40)
+- **Locking on is a sign: a hand flat on the chest, the other arm down.** The
+  same sign again lets go. Why: it is the only pose with a wrist INBOARD of its
+  shoulder, so it cannot overlap the four existing signs (swept, 14,400 arm
+  pairs), and it reads as "this is me". While locked only that person's signs
+  count, STOP still from anyone. Status: built, no real person. (CLAUDE 41)
+- **A lost lock is re-found by face, never by place.** Why: whoever steps into
+  the spot would otherwise get the camera and the command gate. Strangers'
+  faces outvoting the locked track make the lock let go of that body. (CLAUDE 41)
+- **The gimbal cancels the AMR's own turn from the console's yaw stream, at
+  20 Hz.** Why: frames arrive at 5 Hz, 0.2 s late. In simulation an 86 deg
+  pivot held 2.6 deg mid-turn with the yaw fed forward against 48 deg without.
+  Status: built, no real gimbal or AMR. (CLAUDE 41)
+- **The face model is in memory only while somebody needs recognising.** Why:
+  90 MB held, 85 MB given back on release, a quarter second to reload. A known
+  person's identity rides on their tracked body instead, re-checked when two
+  people cross, when a stranger comes closer, and every 60 s. (CLAUDE 41.5b)
+- **Enrolment is guided like a phone's: twelve sides, each once, slowly.** Why:
+  the old fixed-interval sampling took the same view again whenever the head
+  paused. (CLAUDE 41.5b)
+- **MIN_FACE_PX 32 -> 20, with small crops enlarged and far templates stored.**
+  Why: measured on LFW and confirmed on the shipped code, 20 px now matches
+  what 32 px was, about 4.8 m on the D455 where it was 3.0. (CLAUDE 41.5b)
+- **No voice commands.** Built 2026-11-06 (Whisper small.en on the RTX
+  laptop, a wake word, commands to the console) and removed the same day on
+  Pranav's instruction. Nothing of it remains in the tree. One finding worth
+  keeping if it is ever revisited: Whisper PRIMED with the command phrases said
+  them on noise, and once acted on a click burst. (CLAUDE 41)
 
 ### 17.12 The console and control API (designed 08-12, built 08-18)
 
@@ -1595,3 +1634,4 @@ measurement rather than by re-reading the reasoning.
 | The route rebuild is slow because the control thread is starved | 196 ms on its own; the wavefront grows with the map | 24 |
 | 10-07 drove with 0.1% of steps over 40 ms | 10.9%; the analyser never counted the publish stage | 24 |
 | FAST-LIO lags ~126 ms (23.4) | ~28 ms of processing, measured per message; 126 was a fit against a 150 ms encoder window | 24 |
+| Lead the AMR's yaw by the stream lag plus the servo lag | the servo lag only; the stream lag was already in the stamps, a 35 deg overshoot at every stop | 17.11 |

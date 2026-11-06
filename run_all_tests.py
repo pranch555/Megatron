@@ -121,6 +121,16 @@ TESTS = [
     ("test_gesture_mission.py",
      "FOLLOW, SCAN_AND_STORE and POINT_TO_GO as GOAL SOURCES - the standoff "
      "the tank never closes inside, and STOP from any state", []),
+    ("test_face_id.py",
+     "who counts: anyone can stop the AMR, only an enrolled person can send "
+     "it, what is kept about a face, and vision_node's console link", []),
+    ("test_face_enroll.py",
+     "the phone-style enrolment: the head's direction from five landmarks, "
+     "every side taken once, the pace, and blurred or foreign views refused",
+     []),
+    ("test_person_lock.py",
+     "the LOCK sign, a lock re-found by face only, the gimbal ray against a "
+     "brute-force camera, and the AMR pivoting under a locked camera", []),
     ("test_flowchart.py",
      "FLOWCHART.md is current, every .py parses, every file has a subsystem, "
      "and the prose names only files that exist", []),

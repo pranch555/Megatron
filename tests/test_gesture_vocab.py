@@ -301,7 +301,7 @@ def main():
           r.reason == GV.R_NO_RULE, f"reason {r.reason}")
 
     # ==========================================================================
-    print("\n[5] the four rules are PAIRWISE EXCLUSIVE, over a sweep")
+    print("\n[5] the five rules are PAIRWISE EXCLUSIVE, over a sweep")
     # ==========================================================================
 
     check("STOP is first in the ladder", GV.LADDER[0] == GV.C_STOP,
@@ -313,7 +313,10 @@ def main():
     # a single stochastic pass over a rule set can miss the case it exists to
     # find and would then read as "the rules are exclusive" rather than as "the
     # sweep never reached SCAN_AND_STORE". 100 arm poses per side, 10000 pairs.
-    LATS = (-0.30, 0.15, 0.62, 0.95, 1.30)
+    # -0.60 is a wrist INBOARD of its shoulder, which only LOCK accepts. Without
+    # it the sweep could never reach LOCK and the "every command" check below
+    # would be the thing that caught it, not the exclusivity check.
+    LATS = (-0.60, -0.30, 0.15, 0.62, 0.95, 1.30)
     RISES = (-0.90, -0.26, 0.00, 0.26, 0.90)
     ELBOWS = (110.0, 155.0, 165.0, 178.0)
     ARM_GRID = [(la, ri, el) for la in LATS for ri in RISES for el in ELBOWS]
@@ -336,6 +339,10 @@ def main():
             if any(x.up and y.down and not y.out for x, y in ((L, Rt), (Rt, L))):
                 hits += 1
             if any(x.straight and x.out and not x.up and y.down and not y.out
+                   for x, y in ((L, Rt), (Rt, L))):
+                hits += 1
+            if any(x.inboard and x.chest_high and x.bent and y.down
+                   and not y.out and not y.inboard
                    for x, y in ((L, Rt), (Rt, L))):
                 hits += 1
             matched_two += int(hits > 1)
