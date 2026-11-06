@@ -890,3 +890,6 @@ secret need Pranav's own approval. The notebook `OLD_do_not_run_Tank_Train_Mid36
 **Past runs flattened early:** `mean_level` 3.9 by iteration 300-600, reward still climbing to about 2000.
 
 **The real speed, `4099f84` on the laptop:** 1,400 steps/s on the slow cores, 4,000 on the fast ones (CLAUDE.md 43), 6.8 GB of 12. So about 24.6 s an iteration and 13.7 hours for 2000. Started 23:34:32 on 11-04, moved to the fast cores at 23:44.
+
+**STOPPED BY PRANAV at 11:23 on 11-05, iteration 937 of 2000. The last checkpoint is `model_900.pt`,** on the laptop in `C:\Megatron_mid360_runs\logs\tank_v2_mid360\2026-11-04_23-35-09` and copied to the Mac in `Megatron_mid360_data/training/2026-11-04_23-35-09`. At iterations 881-921, with exploration noise: 78% finished, 21% bumped, 17% timed out, 3.31 goals an episode, level 3.96. Not graded frozen yet.
+**The speed halved from iteration 524, about 04:15:** 3,100 to 1,200-2,100 steps/s, GPU 65 W to 38 W, while the battery fell from 94% to 8% on mains, then charged at only 2-3 W. So the charger most likely could not carry the load. Not proven; which charger was fitted is not known. Resume with `--resume_ckpt`, `--start_level 3`, `--max_level 4`, `--gimbal off`, then `fast_cores.ps1`.

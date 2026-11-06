@@ -1480,7 +1480,12 @@ _lead_para = _cn_src[:_cn_src.index("POSE_LEAD_S = ")]
 # what its own message claims - the retired name is still in the paragraph
 # as history, so the literal kept matching. That is 18.1 arriving inside the
 # check written to catch 18.1.
-_cur_model = os.path.splitext(os.path.basename(_TA.DEPLOYED_CKPT))[0]
+# 2026-11-05: the run folder is part of the name now. The Mid-360 model is
+# a model_1999.pt, and so are two August checkpoints this paragraph already
+# names as history, so the bare file name would match the old ones and the
+# check would pass without the new model ever being written in.
+_cur_model = os.path.splitext(
+    "/".join(_TA.DEPLOYED_CKPT.replace("\\", "/").split("/")[-2:]))[0]
 check("22.9", "and the lead's written rationale names the CURRENT checkpoint's "
       "training distribution, not a retired one",
       _cur_model in _lead_para and "EXPIRED" in _lead_para,

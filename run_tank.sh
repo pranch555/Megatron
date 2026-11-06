@@ -64,6 +64,16 @@ set -uo pipefail
 TANK_HOME=/mnt/ssd/Megatron
 ROS_ENV=/mnt/ssd/tank_ros_ws/tank_env.sh
 VENV_PY=/mnt/ssd/tank_venv/bin/python
+# 2026-11-05: THE MID-360 MODEL, 2026-11-05_21-37-48/model_1999. Trained on
+# commit 4099f84, the sim matched to the Mid-360 and the motor chain
+# (CLAUDE.md 41, 43): laptop to iteration 900, then Colab to 1999. Not the
+# August model_1999; the run folder is what tells them apart. Same contract
+# as model_4000 (258 inputs, 2 actions, gimbal off), so the node needs no
+# other change to load it, and it needs cmd_lead ON, which is the default.
+# Graded frozen in tank_api.DEPLOYED_CKPT's record. NOT DRIVEN: nothing in
+# this script runs a policy on the Mid-360 yet. --lidar none drives by hand
+# and refuses goals, and --lidar l2 starts a sensor that is no longer fitted.
+#
 # 2026-10-15: model_4000 AGAIN, ON INSTRUCTION. The Intel D455 was removed
 # from the AMR, and model_3400 below trained with a live camera channel and
 # two gimbal outputs, so without the camera it drives on inputs that never
@@ -119,7 +129,7 @@ VENV_PY=/mnt/ssd/tank_venv/bin/python
 # an operator reading this file can see which policy is about to drive, but
 # that makes it a SECOND copy of the path, which is how CLAUDE.md 18.1
 # happened. verify_fixlists 21.1 fails if the two ever disagree.
-CKPT=checkpoints/2026-08-30_15-40-11/model_4000.pt
+CKPT=checkpoints/2026-11-05_21-37-48/model_1999.pt
 LIDAR_IF=enP8p1s0
 I2C_BUS=7
 FASTLIO_CFG=unilidar_l2.yaml

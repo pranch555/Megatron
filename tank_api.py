@@ -64,6 +64,60 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 # default loads strict=True, prints the usual banner, and drives a worse
 # policy with no error to notice.
 #
+# 2026-11-05: THE MID-360 MODEL, checkpoints/2026-11-05_21-37-48/model_1999.pt,
+# ON INSTRUCTION ("the latest model that was trained, wired into everything").
+#
+# NOT the August model_1999 (checkpoints/2026-08-18_23-05-45 and
+# 2026-08-23_04-00-45). Same file name, different run: name this one by its
+# run folder. It trained on commit 4099f84, clean tree, the sim matched to
+# the Mid-360 (CLAUDE.md 41) and to the motor chain with the push
+# (CLAUDE.md 43). It is two runs end to end: the RTX laptop from scratch to
+# iteration 937 (checkpoints/2026-11-04_23-35-09/model_900.pt, sha256
+# 339f7dcb...), then Colab's A100 resumed model_900 at start level 3 for
+# 1100 more, to 1999. sha256 476008e9.... The contract is model_4000's:
+#
+#   infos["tank"] = {"gimbal": "off", "obs_dim": 258, "n_act": 2,
+#                    "max_level": 4, "room_min_m": 1.8, "room_max_m": 7.5}
+#
+# so the node loads it with no other change. It needs cmd_lead ON, the
+# default: it trained on that chain, and model_4000 did not.
+#
+# From the Colab event file: mean_level 3.97 from iteration 1000 to the end,
+# reward flat at 37 to 56, the same early flattening as every run before it.
+#
+# GRADED FROZEN 2026-11-05 on the Mac, play_v2_deadband.py, 64 episodes,
+# 32 envs on cpu, deterministic mean action, curriculum frozen, randomised,
+# seed 7, on this tree (the sim is byte-identical to 4099f84):
+#
+#   level 3                      model_900   model_1999    bar
+#   success                         89.1%       95.3%
+#   stuck (wedged, terminal)         7.8%        4.7%
+#   timeout                          3.1%        0.0%
+#   episodes touching anything      15.6%        7.8%      under 10%
+#   goals : contacts               12.22:1     37.83:1     D3 >= 3.0
+#   goals per episode                3.44        3.55
+#   min clearance p50               0.117       0.147 m
+#   yaw sign changes / m             1.38        1.15      the dither meter
+#   approach decelerates            77.0%       53.8%
+#
+#   level 4, its ceiling         model_900   model_1999    bar
+#   success                         78.1%       85.9%
+#   stuck / timeout              6.2 / 15.6%  3.1 / 10.9%
+#   episodes touching anything      23.4%       15.6%
+#   goals : contacts                4.83:1      6.94:1     D4 >= 2.5
+#   goals per episode                3.17        3.69
+#   yaw sign changes / m             2.89        2.19
+#
+# Better on everything but the slowing on approach. At level 4 one episode
+# in six still touches something, so keep it in sight. NOT comparable to the
+# model_4000 and model_3400 table below: that was graded on the L2 sim, and
+# this sim sees far less (CLAUDE.md 41: an obstacle ahead first appears at
+# about 0.8 m, not 2.9).
+#
+# NOT DRIVEN. The robot has no chain that runs a policy on the Mid-360 yet
+# (run_tank.sh --lidar none refuses goals), so this constant is what the
+# node WILL load, not something that has moved the AMR.
+#
 # 2026-10-15: BACK TO model_4000, ON INSTRUCTION, BECAUSE THE CAMERA IS GONE.
 #
 # Pranav removed the Intel D455 from the AMR on 2026-10-15 and asked that the
@@ -189,7 +243,7 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 # Relative on purpose: the tree moves between the Jetson, the Mac and Colab,
 # and an absolute path is the 20.26 failure with a different prefix. Callers
 # resolve it against the repo root with deployed_ckpt_path().
-DEPLOYED_CKPT = "checkpoints/2026-08-30_15-40-11/model_4000.pt"
+DEPLOYED_CKPT = "checkpoints/2026-11-05_21-37-48/model_1999.pt"
 
 
 def deployed_ckpt_path(repo_root: str = "") -> str:

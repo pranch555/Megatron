@@ -58,6 +58,13 @@ format. The full measurement record still goes into `CLAUDE.md` as before.
 19. [Backup, cleanup and the flowchart (10-13)](#19-backup-cleanup-and-the-flowchart-10-13)
 20. [The weld captures folder lives in the project, ignored (10-13)](#20-the-weld-captures-folder-lives-in-the-project-ignored-10-13)
 21. [The room twin re-laid from new photos (10-13)](#21-the-room-twin-re-laid-from-new-photos-10-13)
+22. [The room twin's AMR follows the real AMR (10-13)](#22-the-room-twins-amr-follows-the-real-amr-10-13)
+23. [Tap the room twin and the AMR drives there (10-13)](#23-tap-the-room-twin-and-the-amr-drives-there-10-13)
+24. [The lag, phase 1, and model_4000 again (10-15)](#24-the-lag-phase-1-and-model_4000-again-10-15)
+25. [The Mid-360 in the simulator (11-03)](#25-the-mid-360-in-the-simulator-11-03)
+27. [The motor chain, the slack and the dead zone (11-04 night)](#27-the-motor-chain-the-slack-and-the-dead-zone-11-04-night)
+28. [The D455 on the laptop (11-05)](#28-the-d455-on-the-laptop-11-05)
+29. [The Mid-360 model is the deployed model (11-05)](#29-the-mid-360-model-is-the-deployed-model-11-05)
 
 Appendix A. [Calls that turned out wrong](#appendix-a-calls-that-turned-out-wrong)
 
@@ -1604,6 +1611,123 @@ is in git history and in the DGX backup.
 **Train on the RTX laptop.** Why: Pranav wanted the Mac to sleep, the laptop never sleeps on mains, and another session measured about 4,000 steps/s at 6.7 GB there. Rejected: Colab, which needs the browser. It stays ready as the fallback.
 
 **Run the 200-iteration check on the CPU, beside the long run, and pin training to the fast cores.** Why: 64 envs on this GPU take 19.7 s an iteration, 66 minutes of delay, and the fast cores took the run from 1,400 to 4,000 steps/s. The check stops the long run if it fails.
+
+## 28. The D455 on the laptop (11-05)
+
+- **Hand signs, faces and follow are tried on the Mac first, in their own folder `d455_vision/` with its own Python
+  environment.** Why: Pranav asked for it not to be mixed with anything else, and the Mac's packages (pyrealsense2-macosx
+  2.56.5, OpenCV 5) must never reach the Jetson's `tank_venv` or the training. Rejected: new files in the repo root beside
+  `gesture_*.py`. Status: in force. (d455_vision/README.md)
+- **The D455 is found by the one mode only it has, 1280x800, not by the camera list's order.** Why: ffmpeg named it
+  device [1], and OpenCV's 1 was the FaceTime camera at 1920x1080; the first check passed on the wrong camera. Status: in
+  force, seen working: OpenCV index 0, 1280x800 at 15.0 fps measured.
+- **Depth on the Mac runs under sudo.** Why: without root the SDK finds the camera and then fails with "failed to set power
+  state", a macOS 12+ USB rule that a udev rule removes on Linux. Status: waiting on Pranav's first run.
+- **Follow needs no retrain.** Why: the Mid-360 policy still drives to goals (`sim/tank_task.py`, 3 to 5 an episode) and
+  `gesture_mission.py` FOLLOW is a goal source. Status: in force; the detection side has not yet run on real frames.
+- **Open: the camera is on USB 2** (480 Mb/s through the WD22TB4 dock, and still after it moved ports), which caps the modes.
+  Status: Pranav to try the cable from the D455 box.
+- **Arm signs first, by running the robot's own `gesture_detector.py` and `gesture_vocab.py` unchanged** in
+  `d455_vision/live_gestures.py`. Why: they are what FOLLOW is built on and read from metres away; Pranav said start after
+  that was recommended. Rejected for now: finger signs (MediaPipe hands), which need the person within about 2 m. Status:
+  built, runs on photos and the camera path; not yet tried on a person.
+- **The pose model's ONNX decode is right.** Why: against ultralytics' own decode of the same file, the worst confident
+  keypoint was 0.5 px apart on its two sample photos. Status: verified.
+- **Open: the repo's ultralytics backend swaps red and blue** (`gesture_detector.UltralyticsPoseDetector` and
+  `box_detector`'s twin hand RGB to an API that expects BGR; one wrist moved 108 px). The robot runs ONNX, so nothing live is
+  affected. Status: not fixed, it is robot code outside the folder; Pranav to decide.
+- **CoreML by default on the Mac.** Why: 36.7 ms median against 93.4 ms on the CPU, same keypoints within 0.6 px. Status: in force.
+- **The biggest person is the one read.** Why: no robot code chooses yet; it is a laptop choice, not a robot decision.
+  Status: in force on the laptop only.
+- **A second way to the colour picture, through Intel's SDK under sudo.** Why: after the camera moved ports macOS attached
+  to its depth half ("Depth Camera 455 Depth", the projector's dots in false colour) and the webcam route had no colour to
+  read; nothing in software chooses which half macOS takes. The SDK also gives the real focal length. On USB 2 it takes the
+  biggest size that still runs at 15 fps, because a held sign needs frames more than pixels. Status: **does not work on
+  this Mac**: under sudo the SDK segfaults on the line that opens the camera, on USB 2 and USB 3 (20:17), matching
+  librealsense issue 14302 (D455, Apple Silicon, IMU set-up, 2.56.5 and 2.57.3). Kept for Linux. On the Mac, colour is the
+  webcam route only and there is no depth.
+- **The first cable was USB 2 only.** Why: 480 Mb/s on it in two ports, 5 Gb/s at once on the short cable. Status: use the
+  short cable.
+- **Finger signs as well as arm signs, read on every frame** (`d455_vision/hand_signs.py`, `hand_detector.py`). Why: Pranav
+  wants his fingers to give commands, and close to the camera the arms and shoulders are out of the picture, so arm signs
+  refuse exactly when the AMR is near. OPEN_PALM is STOP, THUMB_UP is FOLLOW, VICTORY is SCAN_AND_STORE; FIST, POINTING and
+  THUMB_DOWN are shown and command nothing. Rejected: MediaPipe's own learned gesture recognizer, which returns a label and a
+  score but never a reason (gesture_vocab's argument); POINTING as POINT_TO_GO, because a fingertip is a few centimetres of
+  baseline against the shoulder-to-wrist ray. Status: 37 synthetic checks pass; runs live at 14.1 fps with both models; not
+  yet tried on a real hand. The mapping is one table, `HAND_COMMANDS`, for Pranav to change.
+- **Finger angles are measured on MediaPipe's 3D hand shape, not the image.** Why: a finger bent toward the camera looks
+  straight in the image; the test shows a half-bent hand reading as OPEN_PALM from the image alone and refused from the 3D
+  shape. The thumb's UP uses the image, because up means up in the room. Status: in force, pinned by test.
+- **STOP from arms or hand wins at once; any other two commands must agree or nothing fires.** Why: the abort must not be
+  outvoted, and a tracked vehicle should not pick between FOLLOW and SCAN_AND_STORE on a guess. Both go through the same
+  `GestureTracker`, so a finger STOP holds for the same 0.4 s as an arm STOP. Status: in force, pinned by test.
+- **A dropped frame no longer restarts a sign's hold** (`hand_signs.Bridge`, 0.25 s). Why: Pranav found the finger signs hit or
+  miss; `GestureTracker` restarts on ONE differing reading and was sized for 5 Hz, and at 14.1 fps a 0.8 s hold is about 12
+  readings in a row. Pinned: a STOP with every third frame lost never fired in 2 s; with the bridge it fires at 0.43 s. 0.25 s
+  is 3 frames at 14.1 fps and keeps at least gesture_vocab's own DWELL_FRAMES of real sightings in every hold. It never makes a
+  sign from nothing, never delays a different sign, and does not bridge a disagreement. Status: in force, pinned by test.
+- **Search a close-up around each wrist the body model sees when the full frame found no hand there** (MediaPipe Holistic's
+  answer). Why: MediaPipe shrinks the frame to 192x192 to find a palm, and at 1 m a palm is about 9 px after that. Measured on a
+  real pointing hand: full frame 0 of 15 frames, close-ups 15 of 15, read correctly as POINTING. Cost about 20 ms per close-up,
+  so about 10 to 11 fps with a person in view. Status: in force; `--no-closeups` turns it off for comparison.
+- **Thresholds were not retuned on one photo; `--drill` measured first.** Status: superseded by the next entry.
+- **Finger thresholds set from Pranav's drill (21:01): straight 150 -> 145, curled 110 -> 120, thumb in 0.40 -> 0.60, thumb
+  out 0.60 -> 0.68, and one unclear finger allowed (MAX_UNCLEAR 1).** Why: his hand was found in 100% of frames, and every
+  miss was a threshold: open palm 62% (straight fingers 150 to 152 deg, on the line), thumbs-up 4% (the ring finger hidden in
+  a sideways fist read 112 to 134 deg), fist 10% (tucked thumb 0.47 palms). Replayed on the same frames: 100%, 92%, 100%, 100%,
+  with no frame read as a different sign. The replay tool was checked first: with the old thresholds it reproduced three
+  signs exactly and open palm to 2 of 42 frames, 0.1 deg rounding on the 150 line. Rejected: lowering the limits without the
+  one-unclear allowance, which would have to put the curled limit above 134 and leave 11 deg to the straight one. Caveat: the
+  replay is scored on the frames that chose the numbers. Status: the straight, curled and one-unclear values in force; the
+  thumb values superseded below.
+- **Second drill (21:08), on unseen frames: open palm 100%, V 100%, fist 100%, thumbs-up 74%, and a FALSE STOP with hands down
+  (14% of frames read a hanging hand as OPEN_PALM).** The replay tool reproduced all four signs exactly (files keep 0.01 deg).
+- **Thumb in 0.60 -> 0.58, out 0.68 -> 0.60.** Why: the thumbs-up misses were all the thumb 0.61 to 0.67 palms out and plainly
+  up; over both drills fist thumbs sat 0.30 to 0.58 and thumbs-up 0.61 to 1.04. Distance alone is too close to trust, so
+  THUMB_UP also needs the thumb within 40 deg of up, and no fist frame in either drill had both. Replayed: thumbs-up 98% and
+  96%. Status: in force; scored on the frames that chose it.
+- **OPEN_PALM must be raised: wrist to middle knuckle within 60 deg of up in the image.** Why: the false STOP; a hand held up
+  to say stop points up, a hand hanging at the side points down. Rejected: raising the straight limit back, which would undo
+  the open palm's 62% -> 100%. 60 is ASSUMED and the drill now keeps the hands-down frames and the hand's direction, which it
+  did not, so it could not be replayed. Status: in force; the third drill's hands-down step replays at 100% with it (hanging
+  hand 79 to 102 deg from up); the raised open palm itself is still unmeasured.
+- **Third drill (21:15): open palm 0% (no hand found in any frame), thumbs-up 88% (misses read as FIST), V and fist 100%,
+  hands down 100% read right, but two stray STOPs fired** (0.5 s after the open-palm step, and 0.12 s into hands down).
+- **Thumbs-up is decided by the thumb's direction, not its distance: within 35 deg of up, a refused band to 45, otherwise FIST;
+  distance only as a 0.40 floor so a thumb jammed against the fist never counts.** Why: distance drifted between drills and
+  overlapped (thumbs-up as low as 0.42, fist as high as 0.58), and each distance limit was beaten by the next drill; direction
+  did not drift (thumbs-up at most 38, 27, 22 deg; fist at least 38, 88, 110). Rejected: another distance limit. Replayed:
+  94%, 98%, 100%, no fist read as a thumbs-up. THUMB_IN_FRAC removed. Status: in force; scored on the drills that chose it.
+- **The drill waits until it sees you, saves one picture per step, and records each fire's source.** Why: the open-palm 0% and
+  both stray STOPs could not be explained from what the drill had kept. `replay_drill --as-recorded` now says when a file was
+  recorded under a rule shape that no longer exists. Status: in force.
+- **Fourth drill (21:27): open palm 100% (raised, hand 4 to 9 deg from up), thumbs-up 88%, V 100%, hands down 100% with
+  nothing fired, every fire from the hand.** Fist 64%: Pranav was not looking at the camera for that step. The raised open palm
+  is now measured. His one complaint: the no-sign step.
+- **FIST must be tight: every finger at or under 95 deg.** Why: his hand resting loosely closed at his chest was labelled FIST
+  on 25 of 50 no-sign frames. Harmless (FIST commands nothing) but it reads as a misdetection. A resting hand's least-curled
+  finger measured 116 to 132 deg, a real fist's 56 to 77 over three drills; 95 is halfway. THUMB_UP keeps the loose fist test,
+  because it also needs the thumb deliberately up and the resting thumb pointed 51 to 103 deg from up. Replayed: real fists
+  100%, 100%, 98% as before; the resting hand is no sign on all 50 frames. Status: in force.
+- **MediaPipe on the laptop; the robot is open.** The repo refused it for the Jetson. The camera is planned for the Pi, where
+  it installs from pip, untried. Only `hand_detector.py` knows MediaPipe exists, so a different hand model replaces one file.
+  On the Mac it brings opencv-contrib-python, which replaced opencv-python (both install cv2).
+
+## 29. The Mid-360 model is the deployed model (11-05)
+
+- **Deploy `checkpoints/2026-11-05_21-37-48/model_1999.pt`, the Colab continuation of the laptop run, as the one policy the
+  node loads.** Why: graded frozen at level 3 it reaches 95.3% success, 7.8% of episodes touching anything (bar under 10%)
+  and 37.8 goals a contact (bar 3.0), against 89.1%, 15.6% and 12.2 for model_900, where the laptop stopped; at level 4,
+  85.9% against 78.1%. Rejected: model_900 (worse on every bar), model_4000 (trained on the L2 sim and the old motor chain).
+  Status: in force in `tank_api.DEPLOYED_CKPT` and `run_tank.sh`; NOT driven. Source: Pranav, "the latest model that was
+  trained to be wired into everything"; CLAUDE.md 44.
+- **Name it by its run folder, never by `model_1999` alone.** Why: two August checkpoints have the same file name, and
+  `verify_fixlists` 22.9 passed on the old name already in the comment it reads. Status: in force; 22.9 now reads the folder.
+- **Commit model_900 and the laptop's event file beside it.** Why: model_1999's curve starts at 900, so the first half of
+  its history is that run. Status: done.
+- **Open: no chain on the robot runs a policy on the Mid-360, and the hand signs are not hosted on the robot.** Why: CLAUDE.md
+  43's list is unchanged, and `gesture_mission.GestureAdapter` is hosted nowhere. Status: waiting on Pranav's choice of how
+  to build it, and on the Jetson.
 
 ## Appendix A. Calls that turned out wrong
 

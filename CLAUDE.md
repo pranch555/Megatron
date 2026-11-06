@@ -8864,3 +8864,53 @@ setting. Printed raw, the wheels reach 4-4.7 rad/s by 250 ms with the body at ze
 **Before it can drive itself, unchanged and none needed for training:** a Mid-360 chain in `run_tank.sh` with the pose age check, a level calibration, the rear wedge in the robot's filter, the new offsets, the 1.3 s pose delay.
 
 **THE LAPTOP RAN AT A THIRD OF ITS SPEED UNTIL THE PROCESS WAS MOVED OFF THE SLOW CORES.** Started detached with no window, `train_v2.py` got 1,400 steps/s, 70 s an iteration, using exactly one core with the GPU at 50%. This chip has 8 fast and 12 slow cores, and Windows had it on the slow ones. Turning power throttling off, AboveNormal priority and fast cores only (`tools/mid360/rtx_fast_cores.ps1`, on the laptop as `C:\Megatron_mid360_runs\fast_cores.ps1`) gave 4,000 steps/s at once, 24.6 s an iteration, GPU 90%, no restart. **It lasts as long as the process, so run it after any start or resume.** 64 envs on that GPU run 19.7 s an iteration, so the 200-iteration check runs on the CPU beside the long run and stops it if it fails (`tools/mid360/rtx_run_train.ps1`). Training started 23:34:32 on `4099f84`, in `C:\Megatron_mid360_runs\logs\tank_v2_mid360\2026-11-04_23-35-09`.
+
+---
+
+## 44. THE MID-360 MODEL IS DEPLOYED (2026-11-05). GRADED IN THE SIM, NOT DRIVEN
+
+Pranav: *"the new model is trained and i now want the latest model that was trained to be wired into everything."*
+
+**Which model.** `checkpoints/2026-11-05_21-37-48/model_1999.pt`, sha256 `476008e9...`. NOT the August `model_1999` in
+`2026-08-18_23-05-45` and `2026-08-23_04-00-45`: same file name, so name it by its run folder. One curve in two runs on commit
+`4099f84`, clean tree: the RTX laptop from scratch to iteration 937 (`checkpoints/2026-11-04_23-35-09/model_900.pt`, sha256
+`339f7dcb...`, kept as the resume point), then Colab's A100 from model_900 at start level 3 for 1100 more. Both event files and
+both `git/Megatron.diff` are committed beside them. From the Colab event file: `mean_level` 3.97 from iteration 1000 on, reward
+flat at 37 to 56. Fetched from Drive `tank_rl/logs/tank_v2_mid360/2026-11-05_21-37-48`, byte count matched.
+
+**Same contract as model_4000** (`gimbal off`, 258 inputs, 2 actions, recorded in the file), so the node loads it unchanged; it
+needs `cmd_lead` on, the default, since it trained on that chain (43). `tank_api.DEPLOYED_CKPT` and `run_tank.sh` `CKPT` both
+name it; the node, `sim_server` and `play_v2` follow the constant.
+
+**Graded frozen on the Mac,** `play_v2_deadband.py`, 64 episodes, 32 envs, deterministic, seed 7, against model_900 the same way:
+
+```
+                         level 3              level 4 (its ceiling)
+                    model_900  model_1999   model_900  model_1999   bar
+success                89.1%     95.3%        78.1%     85.9%
+touching anything      15.6%      7.8%        23.4%     15.6%      under 10% (level 3)
+goals : contacts      12.2:1    37.8:1        4.8:1     6.9:1      3.0 at 3, 2.5 at 4
+yaw flips / m          1.38      1.15         2.89      2.19
+```
+
+Better on everything except slowing on approach (77% to 54% of arrivals). Not comparable with the model_4000 and model_3400
+grades: those ran on the L2 sim, which saw an obstacle at 2.9 m where this one sees it at about 0.8 (41).
+
+**`verify_fixlists` 22.9 now names the run folder.** It checked that the paragraph above `POSE_LEAD_S` names the deployed model by
+FILE name, and "model_1999" is already in that paragraph as August history, so it would have passed with the new model never
+written in. 18.1 again, inside the check written for it.
+
+**Verified:** `verify_fixlists.py` 463 of 463; the node's default is the constant, it infers `off` from 258 inputs, and
+`tank_runtime_v3` loads the file and gives finite (4, 2) outputs.
+
+**NOT DONE, and the robot cannot drive this model yet.** `run_tank.sh` runs a policy only with `--lidar l2`, and the L2 is gone;
+`--lidar none` drives by hand and refuses goals. Still needed, unchanged from 43: a Mid-360 chain in `run_tank.sh` with the pose
+age check, a level calibration for the upside-down mount, the rear wedge in the robot's filter, the Mid-360 offsets in place of
+the L2's files with a guard, and the exit crash (MID360_PLAN 8.10). **Hand signs do not reach the robot at all:**
+`gesture_mission.GestureAdapter` is hosted nowhere, the finger signs live only in `d455_vision/` on the Mac and need MediaPipe,
+which `gesture_detector.py` avoided on JetPack on purpose, and the D455 has been off the AMR since 10-15.
+
+**Found on the way:** the working copy of this file had been cut to its last paragraph since 11-04 23:48 (two seconds before
+`42c489d`, which committed the whole file). Restored from that commit; the cut copy is in this session's scratchpad. **The
+iPhone app's section 42 is in neither:** it was written to the working copy on 11-04 about 21:20 and is not in `42c489d`. Its
+text survives in session `3b955dc3`'s log. Not restored yet.

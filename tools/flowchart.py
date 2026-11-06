@@ -53,7 +53,7 @@ END = "<!-- END GENERATED -->"
 # Directories that hold data, output or third-party code, never our source.
 SKIP_DIRS = {".git", "__pycache__", "logs", "checkpoints", "sessions", "maps",
              "twin_data", "vendor", "node_modules", ".claude", "romm images",
-             "box_detector_out"}
+             "box_detector_out", ".venv"}
 SOURCE_EXT = {".py", ".js", ".html", ".css", ".sh", ".ipynb"}
 DATA_EXT = {".json", ".npz", ".yaml", ".yml"}
 
@@ -81,6 +81,8 @@ SUBSYSTEMS = [
         "camera_*.py", "colour_fusion.py", "pi_camera_node.py", "gimbal*.py"]),
     ("missions", "Box and gesture missions", True, [
         "box_*.py", "gesture_*.py", "point_to_go.py", "Box_Detector_Train.ipynb"]),
+    ("vision_lab", "D455 hand signs, faces and follow, tried on the laptop first (d455_vision/)", True, [
+        "d455_vision/*"]),
     ("sim", "Simulator, training and grading", True, [
         "sim/*", "tank_env_v2.py", "train_v2.py", "expert_gate.py", "play_v2*.py",
         "profile_sim_step.py", "view_v2.py", "sim_server.py", "gpu_python.sh",

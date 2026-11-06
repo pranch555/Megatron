@@ -372,13 +372,22 @@ def checkpoint_gimbal_mode(path: str,
 #                steps = 40 to 400 ms, so everything below holds for it
 #                unchanged as well. A camera the policy aims does not
 #                change how late its POSE is.
+#   2026-11-05_21-37-48/model_1999   the Mid-360 model, DEPLOYED
+#                2026-11-05. Not the August model_1999 above: a new run,
+#                commit 4099f84, laptop to iteration 900 then Colab to 1999.
+#                Its sim reads sensor and pose at 10 Hz with
+#                S.POSE_LAG_STEPS_RANGE (1, 7) body steps, so it trained WITH
+#                a lag of 20 to 140 ms, and POSE_LEAD_S below is 0.0 for this
+#                sensor (MID360_PLAN 8.2 item 7). It needs `cmd_lead` ON, the
+#                default: it trained on that chain (CLAUDE.md 43).
 #
 # So the original justification for this constant - "the sim has no lag, so
 # leading moves the robot toward the training distribution" - was true for
-# model_1999 and EXPIRED the moment model_3000 was trained. DEFAULT_CKPT is
-# model_4000 again since 2026-10-15 (the camera was removed, so model_3400's
+# model_1999 and EXPIRED the moment model_3000 was trained. DEFAULT_CKPT was
+# model_4000 again from 2026-10-15 (the camera was removed, so model_3400's
 # camera and gimbal contract no longer fits the AMR); it trained with the
-# same lag. Measured on drive_v3_2026-08-24_01-45-18 with the lead live,
+# same lag. Since 2026-11-05 it is 2026-11-05_21-37-48/model_1999, the
+# Mid-360 model, which trained with the shorter lag in its entry above. Measured on drive_v3_2026-08-24_01-45-18 with the lead live,
 # the pose reaching the policy is 13-15 ms old against a trained band of 40
 # to 400: the robot is now OVER-LED relative to training, not under-led.
 #
