@@ -65,6 +65,7 @@ format. The full measurement record still goes into `CLAUDE.md` as before.
 27. [The motor chain, the slack and the dead zone (11-04 night)](#27-the-motor-chain-the-slack-and-the-dead-zone-11-04-night)
 28. [The D455 on the laptop (11-05)](#28-the-d455-on-the-laptop-11-05)
 29. [The Mid-360 model is the deployed model (11-05)](#29-the-mid-360-model-is-the-deployed-model-11-05)
+30. [The Mid-360 chain and the signs on the AMR (11-05)](#30-the-mid-360-chain-and-the-signs-on-the-amr-11-05)
 
 Appendix A. [Calls that turned out wrong](#appendix-a-calls-that-turned-out-wrong)
 
@@ -1728,6 +1729,30 @@ is in git history and in the DGX backup.
 - **Open: no chain on the robot runs a policy on the Mid-360, and the hand signs are not hosted on the robot.** Why: CLAUDE.md
   43's list is unchanged, and `gesture_mission.GestureAdapter` is hosted nowhere. Status: waiting on Pranav's choice of how
   to build it, and on the Jetson.
+
+## 30. The Mid-360 chain and the signs on the AMR (11-05)
+
+- **Build the Mid-360 chain and the sign host with the Jetson on, measuring as we go.** Why: Pranav's choice; the level check,
+  MediaPipe's install and the camera can only be proved there. Rejected: writing it all blind on the Mac. Status: built and
+  tested off the robot; the LiDAR and camera were not connected yet. Source: CLAUDE.md 44.1, 44.2.
+- **Level by keeping the sensor's +x as forward, never by the shortest arc.** Why: on drive 5's IMU the shortest arc sends +x to
+  (-0.97, -0.04, -0.26), the nose backwards on an upside-down sensor; the forward-keeping rotation is the one the cross-check
+  validated (nose 14.78, side -0.27). Rejected: the old `measure_tilt.py` method. Status: in force, and the loader refuses a
+  rotation that reverses the nose.
+- **One calibration set per sensor, the Mid-360's strict and the default.** Why: the L2's 29.7 deg, 5.75 cm and -5.33 deg would
+  have loaded silently, and a missing file meant "level", the floor above the AMR. Rejected: overwriting the L2's files (loses
+  the record) and a warning (prints are not read). Status: in force.
+- **The rear wedge in the grid, its angle derived from the sim's 290 deg.** Why: drive 5, scans with something inside the 0.30 m
+  stop 5.8% to 2.8% at no cost ahead. Status: in force; 44.1 checks it.
+- **Throw away a Mid-360 start whose pose is over 100 ms late, up to six tries.** Why: the 1.3 s delay of MID360_PLAN 5 flips
+  between starts and its cause is unknown; the model trained on 20-140 ms. Status: in force, not yet run on the robot.
+- **SIGTERM and SIGHUP stop the AMR like Ctrl-C.** Why: the board holds its last speed with no timeout, and a dropped ssh is a
+  SIGHUP. Status: in force, tested on the real node.
+- **The signs run in their own process and environment, at nice 10, with the pose model on the GPU.** Why: 300 ms a frame on the
+  CPU against 38 on the GPU, measured on the Jetson, and the node's 50 Hz loop must not compete with a camera. Rejected: hosting
+  the mission inside the control node, and MediaPipe in `tank_venv`. Status: in force.
+- **Open: where the D455 sits on the AMR.** Why: FOLLOW and POINT place the person with it; STOP and SCAN do not need it. Status:
+  waiting on Pranav's numbers for `d455_vision/d455_mount.json`.
 
 ## Appendix A. Calls that turned out wrong
 

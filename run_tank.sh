@@ -12,6 +12,14 @@
 # the wheels, nothing stops the AMR for obstacles, and goals are refused.
 # --lidar l2 starts the old L2 and FAST-LIO chain described below.
 #
+# 2026-11-05: --lidar mid360 IS THE CHAIN THAT LETS THE POLICY DRIVE AGAIN
+# (CLAUDE.md 44.1). The Livox driver, a check that the AMR rests where its
+# level calibration says, FAST-LIO on mid360.yaml, a pose age probe that
+# restarts the pair until a start is clean (the 1.3 s delay of MID360_PLAN 5
+# flips between driver starts), then the control node with the Mid-360's
+# calibration files, which it refuses to run without. The policy is
+# tank_api.DEPLOYED_CKPT, the Mid-360 model. Goals are accepted.
+#
 # 2026-08-23: obs 13/14 now come from the ENCODERS by default, differenced
 # over 150 ms. Until this change the policy's sense of its own rotation was a
 # model of its own COMMAND, which the drive logs measured reading 1.3-1.5
@@ -70,9 +78,9 @@ VENV_PY=/mnt/ssd/tank_venv/bin/python
 # August model_1999; the run folder is what tells them apart. Same contract
 # as model_4000 (258 inputs, 2 actions, gimbal off), so the node needs no
 # other change to load it, and it needs cmd_lead ON, which is the default.
-# Graded frozen in tank_api.DEPLOYED_CKPT's record. NOT DRIVEN: nothing in
-# this script runs a policy on the Mid-360 yet. --lidar none drives by hand
-# and refuses goals, and --lidar l2 starts a sensor that is no longer fitted.
+# Graded frozen in tank_api.DEPLOYED_CKPT's record. --lidar mid360 is the
+# chain that runs it (CLAUDE.md 44.1); --lidar none drives by hand and
+# refuses goals, and --lidar l2 starts a sensor that is no longer fitted.
 #
 # 2026-10-15: model_4000 AGAIN, ON INSTRUCTION. The Intel D455 was removed
 # from the AMR, and model_3400 below trained with a live camera channel and
@@ -178,6 +186,8 @@ while [ $# -gt 0 ]; do
             echo "--lidar none   the default. No LiDAR needed: hand driving from the"
             echo "            console, pose from the wheels, no obstacle stop, no goals."
             echo "--lidar l2     start the Unitree L2 driver and FAST-LIO first."
+            echo "--lidar mid360 start the Livox Mid-360 driver and FAST-LIO, check"
+            echo "            the pose is fresh, then the policy: the AMR drives itself."
             echo "--no-twin   do not start twin_server.py (the doors page and the"
             echo "            twins on :$TWIN_PORT). By default it starts first, or an"
             echo "            already running one is reused."
@@ -221,8 +231,8 @@ step() { printf '\n\033[1m==== %s\033[0m\n' "$*"; }
 die() { red "FAILED: $*"; exit 1; }
 
 case "$LIDAR_MODE" in
-    none|l2) ;;
-    *) red "FAILED: --lidar takes none or l2, got '$LIDAR_MODE'"; exit 2 ;;
+    none|l2|mid360) ;;
+    *) red "FAILED: --lidar takes none, l2 or mid360, got '$LIDAR_MODE'"; exit 2 ;;
 esac
 
 # ---------------------------------------------------------------- cleanup
@@ -392,6 +402,32 @@ if [ "$LIDAR_MODE" = l2 ]; then
     done
 
     check_fastlio_blind
+elif [ "$LIDAR_MODE" = mid360 ]; then
+    [ -f "$CKPT" ] || die "checkpoint not found: $TANK_HOME/$CKPT"
+    grn "  checkpoint : $CKPT"
+    [ -f tank_hw_config.json ] || ylw "  MISSING tank_hw_config.json (the motor map)"
+    # The node refuses to start without these (sensor_geom, CLAUDE.md 44.1);
+    # saying so here costs nothing and saves waiting for the LiDAR first.
+    for f in tank_level_calib_mid360.json tank_lidar_offset_mid360.json tank_yaw_align_mid360.json; do
+        [ -f "$f" ] || die "MISSING $f, the Mid-360's mount calibration. It is in git: git checkout -- $f"
+        grep -q '"sensor": "mid360"' "$f" || die "$f is not tagged for the Mid-360"
+    done
+    grn "  calibration: the Mid-360's three files"
+    # FAST-LIO's Mid-360 config lives in the ROS workspace, outside git, the
+    # 12.2 shape again. The repo keeps the copy that was measured with
+    # (tools/mid360/ros_config); the installed one must be that file.
+    MID360_CFG_INSTALLED=$(find "$FASTLIO_WS/install" -path '*fast_lio*config*' -name mid360.yaml 2>/dev/null | head -1)
+    if [ -z "$MID360_CFG_INSTALLED" ]; then
+        die "FAST-LIO has no installed mid360.yaml under $FASTLIO_WS/install"
+    elif ! cmp -s "$MID360_CFG_INSTALLED" tools/mid360/ros_config/mid360.yaml; then
+        red "  FAST-LIO's installed mid360.yaml differs from tools/mid360/ros_config/mid360.yaml"
+        echo "     $MID360_CFG_INSTALLED"
+        echo "     diff them; the repo's copy is the one drive 5 and the sim were measured with"
+        [ "$DRIVE" -eq 1 ] && die "refusing to arm the motors on an unmeasured FAST-LIO config"
+        ylw "  continuing anyway: motors are disabled"
+    else
+        grn "  FAST-LIO   : mid360.yaml is the measured copy"
+    fi
 else
     # Only the motor map matters here: no policy, no LiDAR calibration.
     [ -f tank_hw_config.json ] || ylw "  MISSING tank_hw_config.json (the motor map)"
@@ -401,6 +437,7 @@ fi
 if [ "$RESTART" -eq 1 ]; then
     echo "  --restart: killing any stale nodes"
     pkill -f unitree_lidar_ros2 2>/dev/null
+    pkill -f livox_ros_driver2_node 2>/dev/null
     pkill -f fastlio_mapping 2>/dev/null
     pkill -f control_node_v3 2>/dev/null
     sleep 2
@@ -408,6 +445,7 @@ fi
 
 CHECK_PROCS=(control_node_v3)
 [ "$LIDAR_MODE" = l2 ] && CHECK_PROCS+=(unitree_lidar_ros2 fastlio_mapping)
+[ "$LIDAR_MODE" = mid360 ] && CHECK_PROCS+=(livox_ros_driver2_node fastlio_mapping)
 for proc in "${CHECK_PROCS[@]}"; do
     if pgrep -f "$proc" >/dev/null 2>&1; then
         die "$proc is already running. Stop it, or re-run with --restart"
@@ -437,6 +475,20 @@ if [ "$SKIP_CHECKS" -eq 0 ]; then
             ip -br addr show "$LIDAR_IF" | grep -q 192.168.123.120 \
                 && grn "  address applied" || die "could not apply the Lidar profile"
         fi
+    elif [ "$LIDAR_MODE" = mid360 ]; then
+        # The Mid-360 is on the same port at 192.168.1.167, this end
+        # 192.168.1.50 (tools/mid360/mid360_drive.sh, MID360s_config.json).
+        carrier=$(cat "/sys/class/net/$LIDAR_IF/carrier" 2>/dev/null)
+        if [ "$carrier" != "1" ]; then
+            red "  LiDAR ethernet $LIDAR_IF has NO LINK (carrier=${carrier:-none})"
+            echo "     the Mid-360 is not plugged in or not powered."
+            die "no LiDAR link"
+        fi
+        if ping -c 2 -W 1 192.168.1.167 >/dev/null 2>&1; then
+            grn "  LiDAR link : up, the Mid-360 answers at 192.168.1.167"
+        else
+            die "the link is up but the Mid-360 does not answer at 192.168.1.167 yet; give it 20 s after power-on"
+        fi
     fi
 
     mv_raw=$(i2cget -y "$I2C_BUS" 0x34 0x00 w 2>/dev/null)
@@ -458,7 +510,7 @@ fi
 
 mkdir -p "$LOG_DIR"
 
-if [ "$LIDAR_MODE" = l2 ]; then
+if [ "$LIDAR_MODE" = l2 ] || [ "$LIDAR_MODE" = mid360 ]; then
     # ROS's own setup.bash reads unset variables (AMENT_TRACE_SETUP_FILES and
     # friends), which `set -u` turns into a fatal error. Relax it just here.
     set +u
@@ -593,11 +645,117 @@ if [ "$LIDAR_MODE" = l2 ]; then
     start_lidar_chain
 fi
 
+# ---------------------------------------------------------------- Mid-360
+# The recording scripts' proven chain (tools/mid360/mid360_go.sh, drive 5
+# clean on try 1 at 33 ms), with the control node after it instead of a bag.
+#
+# THE POSE AGE CHECK IS THE POINT OF THE LOOP. On some driver starts FAST-LIO's
+# pose arrives about 1.3 s late and stays late for that whole run, and on the
+# next start it is fine (MID360_PLAN 5, cause not found). A policy trained on a
+# pose 20-140 ms old cannot drive on one 1.3 s old, so a late start is thrown
+# away and the pair restarted, never driven on. 100 ms is mid360_go.sh's bar.
+MID360_AGE_LIMIT_MS=100
+MID360_TRIES=6
+mid360_stop_pair() {
+    local pid
+    for pid in "$FASTLIO_PID" "$LIDAR_PID"; do
+        [ -n "$pid" ] && kill -TERM -"$pid" 2>/dev/null
+    done
+    sleep 3
+    for pid in "$FASTLIO_PID" "$LIDAR_PID"; do
+        [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && kill -KILL -"$pid" 2>/dev/null
+    done
+    FASTLIO_PID=""
+    LIDAR_PID=""
+    # lw_clean.sh's last step: stale shared-memory segments from a killed
+    # DDS participant were one of the things a restart had to clear.
+    fastdds shm clean >/dev/null 2>&1
+    sleep 1
+}
+# p50 of "/Odometry stamp behind the newest IMU stamp", from the same probe
+# the recording runs used. The p1 can be negative, so the pattern allows it;
+# mid360_go.sh's did not, and would have read a clean start as unreadable.
+mid360_pose_age_ms() {
+    python3 tools/mid360/odom_probe.py 6 2>/dev/null \
+        | sed -nE 's/.*ms p1 -?[0-9]+ p50 (-?[0-9]+) p99.*/\1/p'
+}
+start_mid360_chain() {
+local try age stamp_t level_log
+for try in $(seq 1 "$MID360_TRIES"); do
+    step "1/3  Livox Mid-360 driver (try $try of $MID360_TRIES)"
+    stamp_t=$(date +%Y-%m-%d_%H-%M-%S)
+    LIDAR_LOG="$LOG_DIR/livox_s_$stamp_t.log"
+    FASTLIO_LOG="$LOG_DIR/fastlio_mid360_$stamp_t.log"
+    setsid ros2 launch livox_ros_driver2 msg_MID360s_launch.py >"$LIDAR_LOG" 2>&1 &
+    LIDAR_PID=$!
+    echo "  pid $LIDAR_PID, log $LIDAR_LOG"
+    if ! wait_for_message /livox/imu 40; then
+        show_tail "$LIDAR_LOG"
+        ylw "  no IMU data from the driver; restarting it"
+        mid360_stop_pair
+        continue
+    fi
+    grn "  /livox/imu carries data"
+
+    if [ "$try" -eq 1 ]; then
+        # FAST-LIO's world frame is the IMU's attitude at its start, and the
+        # node levels it with tank_level_calib_mid360.json. Both assume the
+        # AMR rests as it did when that file was measured, give or take the
+        # 2 deg the sim randomises. On something, or being held, it does not.
+        level_log="$LOG_DIR/level_check_$stamp_t.log"
+        if "$VENV_PY" measure_tilt.py --check --samples 400 >"$level_log" 2>&1; then
+            grn "  level      : $(grep -o '[0-9.]* deg apart' "$level_log" | head -1) from the calibration, limit 4"
+        else
+            tail -6 "$level_log" | sed 's/^/    /'
+            if [ "$DRIVE" -eq 1 ]; then
+                die "the AMR is not resting as its level calibration says, or it moved during the check (log $level_log)"
+            fi
+            ylw "  continuing anyway: motors are disabled"
+        fi
+    fi
+
+    step "2/3  FAST-LIO2 on mid360.yaml"
+    setsid ros2 launch fast_lio mapping.launch.py config_file:=mid360.yaml rviz:=false \
+        >"$FASTLIO_LOG" 2>&1 &
+    FASTLIO_PID=$!
+    echo "  pid $FASTLIO_PID, log $FASTLIO_LOG"
+    if ! wait_for_log "$FASTLIO_LOG" "IMU Initial Done" 60; then
+        show_tail "$FASTLIO_LOG"
+        ylw "  FAST-LIO never reached 'IMU Initial Done'; restarting the pair"
+        mid360_stop_pair
+        continue
+    fi
+    if ! wait_for_message /Odometry 45; then
+        show_tail "$FASTLIO_LOG"
+        ylw "  /Odometry never carried a message; restarting the pair"
+        mid360_stop_pair
+        continue
+    fi
+    grn "  /Odometry is live"
+
+    echo "  measuring the pose age for 6 s ..."
+    age=$(mid360_pose_age_ms)
+    if [ -n "$age" ] && [ "$age" -lt "$MID360_AGE_LIMIT_MS" ]; then
+        grn "  pose age   : ${age} ms behind the IMU (limit ${MID360_AGE_LIMIT_MS}), clean on try $try"
+        return 0
+    fi
+    ylw "  pose age ${age:-unreadable} ms, over ${MID360_AGE_LIMIT_MS}: the late start of MID360_PLAN 5. Restarting the pair."
+    mid360_stop_pair
+done
+die "no clean Mid-360 start in $MID360_TRIES tries; the pose never came in under ${MID360_AGE_LIMIT_MS} ms"
+}
+
+if [ "$LIDAR_MODE" = mid360 ]; then
+    start_mid360_chain
+fi
+
 # ---------------------------------------------------------------- 3. control
 step "control node"
 
 CTRL_ARGS=(--checkpoint "$CKPT")
 [ "$LIDAR_MODE" = none ] && CTRL_ARGS+=(--no-lidar)
+[ "$LIDAR_MODE" = l2 ] && CTRL_ARGS+=(--lidar-model l2)
+[ "$LIDAR_MODE" = mid360 ] && CTRL_ARGS+=(--lidar-model mid360)
 if [ "$DRIVE" -eq 1 ]; then
     ylw "  MOTORS ARMED. The AMR can move. Space bar or the red button is STOP."
 else

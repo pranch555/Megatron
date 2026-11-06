@@ -461,6 +461,80 @@ def test_real_node():
               "NOTHING STOPS THE AMR" in text)
 
 
+def test_signals_stop():
+    """SIGTERM and SIGHUP take the Ctrl-C path (CLAUDE.md 40, 44.1). Before
+    2026-11-05 they killed the node without act.stop(), and the board holds its
+    last speed with no timeout. The drive log's `stopped` event is written by
+    ctl.run()'s finally right AFTER act.stop(), so its presence is the proof the
+    stop ran, and exit 0 is the proof the interpreter did not abort on the way
+    out (the _enter_buffered_busy core dump of MID360_PLAN 8.10)."""
+    print("\n6b. SIGTERM and SIGHUP stop the AMR like Ctrl-C")
+    try:
+        import torch                                          # noqa: F401
+    except ImportError:
+        print("  [SKIP] no torch here, so the node cannot start and this group "
+              "was NOT RUN")
+        return
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        port = free_port()
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ)
+            for k in ("PYTHONPATH", "AMENT_PREFIX_PATH", "ROS_DISTRO",
+                      "LD_LIBRARY_PATH"):
+                env.pop(k, None)
+            out = open(os.path.join(tmp, "out.txt"), "w")
+            p = subprocess.Popen(
+                [sys.executable, os.path.join(HERE, "control_node_v3.py"),
+                 "--no-lidar", "--dry-run", "--no-board",
+                 "--port", str(port), "--host", "127.0.0.1", "--log-dir", tmp],
+                cwd=HERE, env=env, stdout=out, stderr=subprocess.STDOUT,
+                start_new_session=True)
+            rc = "never up"
+            try:
+                t0 = time.monotonic()
+                while time.monotonic() - t0 < 90 and p.poll() is None:
+                    try:
+                        code, state = http(port, "/api/state")
+                        if code == 200 and state.get("pose"):
+                            break
+                    except OSError:
+                        pass
+                    time.sleep(0.3)
+                if p.poll() is None:
+                    http(port, "/api/cmd?wait=1", {"cmd": "set_mode", "mode": "MANUAL"})
+                    for _ in range(6):
+                        http(port, "/api/cmd", {"cmd": "drive", "v": 0.2, "w": 0.0})
+                        time.sleep(0.08)
+                    # Signal the NODE only, as a stray kill or a hung-up
+                    # terminal would; its process group is its own here.
+                    p.send_signal(sig)
+                    try:
+                        rc = p.wait(15)
+                    except subprocess.TimeoutExpired:
+                        rc = "did not stop in 15 s"
+            finally:
+                if p.poll() is None:
+                    os.killpg(p.pid, signal.SIGKILL)
+                    p.wait(5)
+                out.close()
+            name = signal.Signals(sig).name
+            stopped = None
+            for fn in os.listdir(tmp):
+                if fn.startswith("drive_v3"):
+                    with open(os.path.join(tmp, fn)) as f:
+                        for line in f:
+                            rec = json.loads(line)
+                            if rec.get("type") == "event" and rec.get("kind") == "stopped":
+                                stopped = rec
+            text = open(os.path.join(tmp, "out.txt")).read()
+            check(f"{name} ends the node with exit 0, no abort on the way out",
+                  rc == 0, f"exit {rc}")
+            check(f"{name} reached the stop: the log's 'stopped' event is there",
+                  stopped is not None, text[-400:] if stopped is None else str(stopped)[:120])
+            check(f"{name} is said on the console",
+                  f"{name}: stopping the AMR" in text)
+
+
 def test_launcher():
     print("\n7. run_tank.sh")
     sh = os.path.join(HERE, "run_tank.sh")
@@ -468,7 +542,13 @@ def test_launcher():
     r = subprocess.run(["bash", sh, "--lidar", "bogus"], capture_output=True,
                        text=True, cwd=HERE)
     check("a mistyped --lidar is refused before anything starts",
-          r.returncode == 2 and "takes none or l2" in r.stdout, r.stdout.strip())
+          r.returncode == 2 and "takes none, l2 or mid360" in r.stdout, r.stdout.strip())
+    # 2026-11-05: mid360 is a real choice now (CLAUDE.md 44.1). --help exits
+    # before anything starts, so this proves the parser takes it, nothing more.
+    r = subprocess.run(["bash", sh, "--lidar", "mid360", "--help"],
+                       capture_output=True, text=True, cwd=HERE)
+    check("--lidar mid360 is accepted, and --help names it",
+          r.returncode == 0 and "--lidar mid360" in r.stdout, r.stdout.strip()[-200:])
 
 
 def main():
@@ -478,6 +558,7 @@ def main():
     test_only_by_hand()
     test_lidar_runs_unchanged()
     test_real_node()
+    test_signals_stop()
     test_launcher()
     failed = results.count(False)
     print(f"\n{len(results) - failed} of {len(results)} passed")

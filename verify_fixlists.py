@@ -942,7 +942,11 @@ check("20.3", "a REAL near obstacle that keeps returning stays solid",
 # ALSO what makes the blind arc remember, which is deliberate: see the
 # reverted-fix note at the top of ray_extractor_v2, and test_retrain_fixes
 # section 9, which measured a tank forgetting a wall it turned away from.
-_g3 = RX.OccupancyGridV2()
+# rear_wedge=False since 2026-11-05: this object sits 0.40 m dead astern, which
+# is inside the Mid-360's rear wedge (0.50 m from the LiDAR, bearing 180), and
+# the wedge drops it before the grid sees it. What is under test here is the
+# FADE rule, so the wedge is off for this grid; 44.1 below tests the wedge.
+_g3 = RX.OccupancyGridV2(rear_wedge=False)
 for _ in range(6):
     _g3.update(_np.concatenate([_ring(span=0.5),
                                 _blob(0.40, bearing=math.pi)]), (0.0, 0.0), 0.0)
@@ -963,6 +967,51 @@ for _ in range(80):
 check("20.3", "and it fades as soon as the tank looks that way again",
       _cell(_g3, 0.30, math.pi)[0] < RX.OCCUPIED_AT,
       f"{_cell(_g3, 0.30, math.pi)[0]:.2f}")
+
+# 44.1  THE REAR WEDGE (MID360_PLAN 8.10, CLAUDE.md 44.1). The Mid-360 sees the
+# AMR's own tower and enclosure 0.09-0.16 m behind it, and those returns,
+# painted, swing ahead on a turn: the phantom cage of section 20 again. The
+# grid drops |bearing from the LiDAR| >= 145 deg within 0.60 m, and nothing else.
+_g4 = RX.OccupancyGridV2()
+for _ in range(6):
+    _g4.update(_np.concatenate([_ring(span=0.5), _blob(0.30, bearing=math.pi),
+                                _blob(0.75, bearing=math.pi), _blob(0.30, bearing=0.0)]),
+               (0.0, 0.0), 0.0)
+check("44.1", "the AMR's own rear, 0.30 m behind the LiDAR, never reaches the grid",
+      _cell(_g4, 0.30, math.pi)[0] < RX.OCCUPIED_AT, f"{_cell(_g4, 0.30, math.pi)[0]:.2f}")
+check("44.1", "a wall 0.75 m behind, past the wedge's 0.60 m, still does",
+      _cell(_g4, 0.75, math.pi)[0] >= RX.OCCUPIED_AT, f"{_cell(_g4, 0.75, math.pi)[0]:.2f}")
+check("44.1", "and nothing ahead is touched: 0.30 m ahead still paints",
+      _cell(_g4, 0.30, 0.0)[0] >= RX.OCCUPIED_AT, f"{_cell(_g4, 0.30, 0.0)[0]:.2f}")
+check("44.1", "the wedge's edge IS the sim's blind sector, derived, not typed",
+      RX.REAR_WEDGE_DEG == 0.5 * FAN.LIVE_FOV_DEG,
+      f"{RX.REAR_WEDGE_DEG} against LIVE_FOV_DEG {FAN.LIVE_FOV_DEG} / 2")
+
+# 44.1  THE MID-360'S MOUNT CALIBRATION CANNOT BE THE L2'S. The loaders used to
+# read the L2's files by a fixed name and fall back to level and centred when one
+# was missing; on an upside-down sensor that is the floor above the AMR.
+import sensor_geom as _SG44                                    # noqa: E402
+_SG44.use_sensor("mid360")
+_R44 = _SG44.load_level_rotation()
+check("44.1", "the Mid-360's level rotation keeps the sensor's +x as the nose",
+      float((_R44 @ _np.array([1.0, 0.0, 0.0]))[0]) > 0.9,
+      f"+x -> {_np.round(_R44 @ _np.array([1.0, 0.0, 0.0]), 3)}")
+try:
+    _SG44.load_level_rotation(os.path.join(HERE, "tank_level_calib.json"))
+    _ok44 = False
+except _SG44.CalibrationError:
+    _ok44 = True
+check("44.1", "the L2's level file is REFUSED while the Mid-360 is selected", _ok44)
+_up44 = _np.array([-0.25512, -0.00472, -0.9669])        # drive 5, upside down
+_t44 = _np.array([0.0, 0.0, 1.0])
+_v44 = _np.cross(_up44 / _np.linalg.norm(_up44), _t44)
+_c44 = float(_up44 @ _t44 / _np.linalg.norm(_up44))
+_vx44 = _np.array([[0, -_v44[2], _v44[1]], [_v44[2], 0, -_v44[0]], [-_v44[1], _v44[0], 0]])
+_Rs44 = _np.eye(3) + _vx44 + _vx44 @ _vx44 * ((1 - _c44) / float(_v44 @ _v44))
+check("44.1", "and the old shortest-arc levelling WOULD have reversed the nose, which is why it went",
+      float((_Rs44 @ _np.array([1.0, 0.0, 0.0]))[0]) < 0
+      and float((_SG44.level_rotation_from_up(_up44) @ _np.array([1.0, 0.0, 0.0]))[0]) > 0.9,
+      f"shortest arc sends +x to {_np.round(_Rs44 @ _np.array([1.0, 0.0, 0.0]), 3)}")
 
 # 20.17  THE SWEPT PATH, not one rectangle at one pose. A pivot at W_MAX
 # turns 11.5 deg between 10 Hz scans and the rear corner travels 4.2 cm, so

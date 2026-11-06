@@ -1,0 +1,6 @@
+{
+  "sensor": "mid360",
+  "yaw_offset_deg": -2.0,
+  "yaw_offset_rad": -0.034907,
+  "source": "MID360_PLAN 8.10, drive 5: nose -2.0 deg (earlier drives -1.0, -2.1), measured against the level rotation that keeps +x forward. Added to the reported yaw to get the chassis heading."
+}

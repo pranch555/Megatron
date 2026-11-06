@@ -23,6 +23,27 @@ In the window: `q` quits, `s` saves a picture, `r` turns the picture 180
 degrees, `m` turns the mirror on and off. Pictures and logs land in
 `captures/`, which git ignores.
 
+## On the AMR: `sign_host.py` (2026-11-05)
+
+The same signs, read by the D455 plugged into the Jetson, drive the AMR through
+the robot's own `gesture_mission.py`. Start the AMR first, then the signs, in a
+second terminal:
+
+```
+cd /mnt/ssd/Megatron
+./run_tank.sh --lidar mid360 --drive                                   # terminal 1
+/mnt/ssd/vision_venv/bin/python d455_vision/sign_host.py --dry-run     # terminal 2: read, send nothing
+/mnt/ssd/vision_venv/bin/python d455_vision/sign_host.py               # then for real
+```
+
+STOP cancels (the AMR stops, IDLE), FOLLOW drives to 0.65 m short of you and
+keeps doing so while you move, SCAN_AND_STORE saves the map, POINT_TO_GO drives
+to where an outstretched arm points. The console's STOP and MANUAL always win.
+FOLLOW and POINT need `d455_mount.json` (where the camera sits on the AMR);
+without it only STOP and SCAN act. Its own environment is `/mnt/ssd/vision_venv`
+(`requirements_jetson.txt`), never the AMR's `tank_venv`. `test_sign_host.py`
+checks it without a camera or a robot (9 checks). CLAUDE.md 44.2.
+
 ## The four arm signs
 
 Stand 1.5 to 4 m away, facing the camera, with your shoulders and arms in the

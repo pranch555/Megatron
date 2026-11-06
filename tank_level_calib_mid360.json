@@ -1,0 +1,37 @@
+{
+  "sensor": "mid360",
+  "source": "drive 5 (bag mid360_2026-11-03_22-23-17), the first 3 s parked, /livox/imu; the construction the cross-check validated (MID360_PLAN 8.10). Re-measure live with measure_tilt.py --sensor mid360.",
+  "construction": "rows [ex, ey, up], sensor +x kept as forward (sensor_geom.level_rotation_from_up)",
+  "nose_down_deg": 14.781,
+  "side_down_deg": 0.27,
+  "tilt_deg": 165.217,
+  "up_sensor_frame": [
+    -0.25512215,
+    -0.00471835,
+    -0.96689732
+  ],
+  "R_sensor_to_level": [
+    [
+      0.9669088328,
+      -0.0012449521,
+      -0.2551191079
+    ],
+    [
+      0.0,
+      -0.9999880936,
+      0.0048798275
+    ],
+    [
+      -0.2551221454,
+      -0.0047183483,
+      -0.9668973203
+    ]
+  ],
+  "samples": 601,
+  "accel_g_norm": 1.00303,
+  "accel_std": [
+    0.00275,
+    0.00192,
+    0.00612
+  ]
+}

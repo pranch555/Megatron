@@ -444,14 +444,17 @@ def geometry_from_meta(meta: Dict[str, Any],
     elif isinstance(meta.get("lidar_offset_m"), (list, tuple)):
         off, src["off"] = tuple(meta["lidar_offset_m"]), "meta.json"
     else:
-        off, src["off"] = load_lidar_offset(), "tank_lidar_offset.json (NOT "
+        # sensor="l2": a session from before the meta keys was recorded on the
+        # L2, so its files are the L2's, whichever sensor is fitted now
+        # (sensor_geom.SENSOR_CALIB_FILES, CLAUDE.md 44.1).
+        off, src["off"] = load_lidar_offset(sensor="l2"), "tank_lidar_offset.json (NOT "
         src["off"] += "the capture's - this session predates recording it)"
     if yaw_offset_rad is not None:
         yaw, src["yaw"] = float(yaw_offset_rad), "--yaw-offset-deg"
     elif meta.get("yaw_align_rad") is not None:
         yaw, src["yaw"] = float(meta["yaw_align_rad"]), "meta.json"
     else:
-        yaw, src["yaw"] = load_yaw_offset(), "tank_yaw_align.json (NOT the "
+        yaw, src["yaw"] = load_yaw_offset(sensor="l2"), "tank_yaw_align.json (NOT the "
         src["yaw"] += "capture's - this session predates recording it)"
     if "yaw_align_applied_to_pose6" in meta:
         applied = bool(meta["yaw_align_applied_to_pose6"])

@@ -1,0 +1,6 @@
+{
+  "sensor": "mid360",
+  "offset_forward_m": 0.123,
+  "offset_left_m": -0.02,
+  "source": "MID360_PLAN 8.10, drive 5: the IMU, which /Odometry reports, is 12.3 cm ahead and 2.0 cm right of the turning point (earlier drives 11.0-12.3, 2.1-2.3). The LiDAR itself is 10.1 cm ahead on the centre line, sensor_fan.SENSOR_FORWARD_OFFSET_M."
+}

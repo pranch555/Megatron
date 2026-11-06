@@ -3886,6 +3886,13 @@ def main() -> int:
                          "residual mount tilt measured on 2026-08-24. FIX "
                          "THE MOUNT FIRST, confirm the residual with "
                          "dump_near_field.py, and only then turn this on.")
+    ap.add_argument("--lidar-model", choices=("mid360", "l2"), default="mid360",
+                    help="which sensor's mount calibration to load "
+                         "(sensor_geom.SENSOR_CALIB_FILES). The Mid-360 is "
+                         "fitted, so it is the default, and its files are "
+                         "required: missing or mis-tagged ones stop the node "
+                         "rather than loading the L2's (CLAUDE.md 44.1). "
+                         "run_tank.sh passes it.")
     ap.add_argument("--no-lidar", action="store_true",
                     help="run with no LiDAR and no FAST-LIO, for hand driving "
                          "from the console. The pose is dead reckoned from "
@@ -4003,6 +4010,10 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--log-dir", default="logs")
     a = ap.parse_args()
+    # Before ANYTHING loads a mount calibration: Ros2SourceV2 and the config
+    # event below both do, and the loaders read whichever sensor is selected.
+    import sensor_geom as _SG
+    _SG.use_sensor(a.lidar_model)
 
     def log(msg: str) -> None:
         print(f"  {msg}", flush=True)
@@ -4289,6 +4300,7 @@ def main() -> int:
                  # FAST-LIO path are the same fields in the same log, and only
                  # one of them can be trusted past a few metres.
                  lidar=("none" if ctl.no_lidar else "fastlio"),
+                 lidar_model=(None if ctl.no_lidar else a.lidar_model),
                  # WHICH OBSERVATION AND ACTION CONTRACT THIS DRIVE RAN
                  # UNDER, and where that was decided. Two checkpoints of the
                  # same width can be trained under different modes, and a
@@ -4382,6 +4394,26 @@ def main() -> int:
               "FAST-LIO,\n  or FAST-LIO stalls at 'Node init finished' and "
               "never recovers.\n")
 
+    # THE SIGTERM HOLE, CLOSED 2026-11-05 (CLAUDE.md 40, 44.1). With no handler,
+    # SIGTERM killed the node without act.stop(), and the board holds its last
+    # speed with no timeout (16.12): only Ctrl-C reached the clean stop. A
+    # dropped ssh session sends SIGHUP, which did the same. Both now take the
+    # Ctrl-C path: stop() ends the loop at its next step, 20 ms at 50 Hz, and
+    # ctl.run()'s finally writes the stop. The flag is set BEFORE anything is
+    # printed, because after a hangup stdout is a dead terminal and a print can
+    # raise; the stop must not depend on it.
+    import signal as _signal
+
+    def _stop_on_signal(signum, _frame):
+        ctl.stop()
+        try:
+            print(f"\n  {_signal.Signals(signum).name}: stopping the AMR", flush=True)
+        except OSError:
+            pass
+
+    for _sig in (_signal.SIGTERM, _signal.SIGHUP):
+        _signal.signal(_sig, _stop_on_signal)
+
     try:
         reason = ctl.run()
     finally:
@@ -4407,4 +4439,16 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # THE EXIT CRASH (MID360_PLAN 8.10): after a normal stop the interpreter
+    # aborted with "_enter_buffered_busy" and dumped core, because a daemon
+    # thread still held stdout's lock while Python tore stdout down. By here
+    # the motors are stopped and every log is closed, so leave without that
+    # teardown. Only when run as a program: tests that import main() keep a
+    # normal return.
+    _rc = main()
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        pass
+    os._exit(_rc or 0)

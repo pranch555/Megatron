@@ -65,8 +65,21 @@ CELL_FREE = 1
 CELL_OCCUPIED = 2
 CELL_LOW = 3
 
-from sensor_fan import (SENSOR_DEAD_ZONE_M, SENSOR_FORWARD_OFFSET_M,
-                        all_angles_rad)
+from sensor_fan import (LIVE_FOV_DEG, SENSOR_DEAD_ZONE_M,
+                        SENSOR_FORWARD_OFFSET_M, all_angles_rad)
+
+# THE REAR WEDGE: the AMR's own tower and enclosure, 2026-11-05 (MID360_PLAN
+# 8.10, CLAUDE.md 44.1). The Mid-360 sees the back of the AMR at 0.09-0.16 m
+# from the LiDAR, |bearing| 150-180 deg, plus a streak at 145-150 deg out to
+# 0.41 m. Painted into the grid those swing ahead when the AMR turns: the
+# phantom cage of CLAUDE.md 20 with a new painter. A body-shaped box removed
+# none of it; dropping returns at |bearing from the LiDAR| >= 145 deg within
+# 0.60 m took scans with something inside the 0.30 m stop from 5.8% to 2.8%
+# on drive 5, at no cost ahead (tools/mid360/xc_streak.py, the same test).
+# The sim already treats that sector as blind (LIVE_FOV_DEG 290), so the
+# angle is DERIVED from it and cannot drift from the training: 290 / 2 = 145.
+REAR_WEDGE_DEG = 0.5 * LIVE_FOV_DEG
+REAR_WEDGE_RANGE_M = 0.60
 
 # Sim-matched. Sources: sensor_fan.py, sim/tank_spec_sim.py, sim/sim_grid.py.
 N_RAYS = 32                       # the LEGACY full-circle count, which is
@@ -308,7 +321,10 @@ class OccupancyGridV2(OccupancyGrid):
     """Rolling grid that also remembers what it has actually looked at."""
 
     def __init__(self, *args, low_enabled: bool = LOW_ENABLED_DEFAULT,
-                 **kwargs):
+                 rear_wedge: bool = True, **kwargs):
+        # The AMR's own rear, see REAR_WEDGE_DEG. On by default because the
+        # Mid-360 is what is fitted; False only for a comparison.
+        self.rear_wedge = bool(rear_wedge)
         # The low channel is OFF by default and then reports "nothing low
         # within LOW_RAY_MAX" on every ray - which is what the simulator
         # shows the policy on 97.3% of fan rays, so an off channel is IN the
@@ -361,6 +377,10 @@ class OccupancyGridV2(OccupancyGrid):
         the v1 extractor expects. `yaw` places the sensor ahead of the centre
         of rotation; pass the robot's heading in radians.
         """
+        # The AMR's own rear first, so it neither paints nor anchors a
+        # visibility ray, nor reaches the low channel or the world map.
+        if self.rear_wedge:
+            points = self.drop_rear_wedge(points, robot_xy, yaw)
         # The visibility pass has to run BEFORE the parent's decay, because
         # it is what says which cells are allowed to fade. Recentre first so
         # _cells() is valid, then mark, then hand the mask down.
@@ -771,6 +791,24 @@ class OccupancyGridV2(OccupancyGrid):
     def _sensor_xy(self, robot_xy, yaw: float):
         return (float(robot_xy[0]) + SENSOR_FORWARD_OFFSET_M * math.cos(yaw),
                 float(robot_xy[1]) + SENSOR_FORWARD_OFFSET_M * math.sin(yaw))
+
+    def drop_rear_wedge(self, points: np.ndarray, robot_xy, yaw: float) -> np.ndarray:
+        """`points` without the returns the AMR's own rear makes: bearing from
+        the LiDAR, relative to the nose, at or past REAR_WEDGE_DEG either side,
+        and nearer than REAR_WEDGE_RANGE_M in the horizontal. The same test as
+        tools/mid360/xc_streak.py's `wedge`, written in the odom frame."""
+        p = np.asarray(points)
+        if p.size == 0:
+            return p
+        sx, sy = self._sensor_xy(robot_xy, yaw)
+        dx = p[:, 0] - sx
+        dy = p[:, 1] - sy
+        c, s = math.cos(yaw), math.sin(yaw)
+        fwd = dx * c + dy * s                 # along the nose, from the LiDAR
+        left = -dx * s + dy * c
+        bearing = np.degrees(np.abs(np.arctan2(left, fwd)))
+        drop = (bearing >= REAR_WEDGE_DEG) & ((dx * dx + dy * dy) < REAR_WEDGE_RANGE_M ** 2)
+        return p[~drop] if drop.any() else p
 
     def extract_rays_v2(self, robot_xy, yaw: float, rays_spec=None,
                         max_range: float = RAY_MAX):

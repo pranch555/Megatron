@@ -1,0 +1,19 @@
+# The Jetson's own environment for the signs, /mnt/ssd/vision_venv, kept apart
+# from /mnt/ssd/tank_venv, which drives the AMR (decision 28). Pinned from its
+# `pip freeze` of 2026-11-05. The system Python has no `venv` module (it needs
+# sudo apt install python3.10-venv), so it was made without pip and given one:
+#
+#   python3 -m venv /mnt/ssd/vision_venv          # fails at ensurepip, leaves bin/python
+#   PYTHONPATH=/mnt/ssd/tank_venv/lib/python3.10/site-packages \
+#       /mnt/ssd/vision_venv/bin/python -m pip install --no-deps --ignore-installed pip
+#   /mnt/ssd/vision_venv/bin/python -m pip install -r d455_vision/requirements_jetson.txt \
+#       --extra-index-url https://pypi.jetson-ai-lab.io/jp6/cu126
+#
+# onnxruntime-gpu comes from the Jetson AI Lab index, for JetPack 6 and CUDA 12.6;
+# pypi's plain onnxruntime is CPU only, 300 ms a frame for the pose model here
+# against 38 ms on the GPU. Do not install both: each provides `onnxruntime`.
+mediapipe==1.2.2
+numpy==2.2.6
+onnxruntime-gpu==1.24.0
+opencv-contrib-python==5.0.0.93
+pyrealsense2==2.58.4.10922

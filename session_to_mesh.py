@@ -530,9 +530,11 @@ class Session:
         else:
             from sensor_geom import load_lidar_offset
             print("[session] meta.json predates 'lidar_offset_m'; falling "
-                  "back to today's tank_lidar_offset.json, which may not be "
+                  "back to the L2's tank_lidar_offset.json, which may not be "
                   "the number this session was recorded with")
-            out["lidar_offset"] = load_lidar_offset()
+            # The L2's, by name: every session from before that key was the
+            # L2's, and the default set is the Mid-360's now (CLAUDE.md 44.1).
+            out["lidar_offset"] = load_lidar_offset(sensor="l2")
             out["source"] = "tank_lidar_offset.json"
         out["yaw_align_rad"] = float(self.meta.get("yaw_align_rad", 0.0))
         # Default TRUE for an older session, because the alignment being in

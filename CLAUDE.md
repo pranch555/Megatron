@@ -8914,3 +8914,58 @@ which `gesture_detector.py` avoided on JetPack on purpose, and the D455 has been
 `42c489d`, which committed the whole file). Restored from that commit; the cut copy is in this session's scratchpad. **The
 iPhone app's section 42 is in neither:** it was written to the working copy on 11-04 about 21:20 and is not in `42c489d`. Its
 text survives in session `3b955dc3`'s log. Not restored yet.
+
+### 44.1 THE MID-360 CHAIN: `run_tank.sh --lidar mid360` (2026-11-05). WRITTEN, TESTED OFF THE ROBOT, NOT YET RUN ON IT
+
+Pranav, with the Jetson on: *"make sure that works when im trying out the model."* Everything 43 listed as needed before the
+model can drive itself, except the 1.3 s delay's cause, which the chain now refuses rather than explains.
+
+**The chain:** the Livox driver, then `measure_tilt.py --check` (the AMR must rest within 4 deg of its level file; over that
+refuses `--drive`), then FAST-LIO on `mid360.yaml`, then a 6 s pose age probe (`tools/mid360/odom_probe.py`) that throws the start
+away and restarts the pair, up to 6 times, until the pose is under 100 ms behind the IMU, then the node with `--lidar-model mid360`.
+Preflight requires the three Mid-360 files and that FAST-LIO's installed `mid360.yaml` is byte for byte the repo's copy (it is,
+and so is the driver's `MID360s_config.json`, checked by md5 on the Jetson). The pattern in `mid360_go.sh` read `p1 [0-9]+` and
+would have read a negative p1 as unreadable; this one allows it.
+
+**THE LEVEL ROTATION WOULD HAVE REVERSED THE AMR.** `measure_tilt.py` wrote the SHORTEST ARC that turns up onto +z. For the L2's
+30 deg tilt that is right to 0.4 deg. The Mid-360 is upside down, so the shortest arc is a 165 deg turn about its side axis, and
+on drive 5's IMU it sends +x to (-0.97, -0.04, -0.26): the node, which takes levelled +x as the nose, would have driven on a
+mirrored world with no error anywhere. Now `sensor_geom.level_rotation_from_up` keeps +x as forward (the cross-check's own
+construction, which drive 5 validated: nose 14.78, side -0.27), and `load_level_rotation` refuses any file whose +x does not stay
+ahead (L2 0.869, Mid-360 0.967).
+
+**The guard on the calibration files.** One set per sensor (`sensor_geom.SENSOR_CALIB_FILES`), the Mid-360's the default and STRICT:
+missing, or not tagged `"sensor": "mid360"`, is a `CalibrationError` at startup. Before, the L2's files loaded by a fixed name and a
+missing one fell back to "level", which on this sensor is the floor above the AMR. The node takes `--lidar-model` and logs it.
+Values: level from drive 5's first 3 s parked (`tank_level_calib_mid360.json`, to be re-measured live), pose offset 12.3 cm ahead
+and 2.0 right (the IMU, which `/Odometry` reports), nose -2.0 deg (MID360_PLAN 8.10).
+
+**The rear wedge** is in the robot's grid now (`ray_extractor_v2.OccupancyGridV2.drop_rear_wedge`): |bearing from the LiDAR| >=
+145 deg within 0.60 m, the angle DERIVED from the sim's `LIVE_FOV_DEG` 290, the test identical to `xc_streak.py`'s. It sits before
+paint, visibility, the low channel and the world map; only the display cloud still gets the raw scan.
+
+**The SIGTERM hole and the exit crash are closed.** SIGTERM and SIGHUP (a dropped ssh) now set `ctl.stop()` and take Ctrl-C's path to
+`act.stop()`; the node exits through `os._exit` after its cleanup, so the `_enter_buffered_busy` abort at shutdown cannot happen.
+
+**Verified (Mac):** `test_no_lidar` 56 of 56, with a new group that sends SIGTERM and SIGHUP to the real node mid-drive and finds the
+log's `stopped` event (written right after `act.stop()`) and exit 0; `verify_fixlists` 20.3 now runs its fade grid with the wedge
+off, since its object sits inside the wedge, and 44.1 adds seven checks. **NOT verified:** the chain has not run on the robot,
+because the LiDAR was unpowered.
+
+### 44.2 THE SIGNS ON THE AMR: `d455_vision/sign_host.py` (2026-11-05). TESTED WITH FAKES, NOT YET WITH THE CAMERA
+
+`gesture_mission.GestureMission` was written to be hosted and never was. `sign_host.py` hosts it: the same per-frame pipeline as
+`live_gestures.py` (pose model, `classify`, MediaPipe hands with wrist close-ups, `merge`, `Bridge`, `GestureTracker`), depth from
+the D455 aligned to colour, the person placed on the map from the torso's depth (a wrist when too close) through
+`colour_fusion.camera_to_odom`, and the mission's intents sent to `/api/cmd`. It sends only `goto`, `cancel` and `save_map`, never
+wheel speeds; in MANUAL or ESTOP it sends nothing, and resumes into ARMED only. A separate process in `/mnt/ssd/vision_venv`, never
+`tank_venv`, at nice 10. The node must not take `--camera local`: one process opens the D455.
+
+**Measured on the Jetson:** `vision_venv` needed pip bootstrapped (no `python3-venv` without sudo). The pose model 300 ms a frame on
+the CPU (p95 917), 38 ms on the GPU with `onnxruntime-gpu` 1.24.0 from the Jetson AI Lab index; MediaPipe's hand model 121 ms on the
+CPU. Both model files copied to the Jetson, sha256 matching the README.
+
+**Verified:** `test_sign_host.py` 9 of 9: placement against hand arithmetic, left and right included, no position without depth,
+FOLLOW sends one goal 0.65 m short, STOP sends cancel, MANUAL and `--dry-run` send nothing. A run on a real drill photo with the real
+models and mission sent goto then cancel. **NOT done:** the D455's place on the AMR (`d455_mount.json`, without which FOLLOW and
+POINT are off and STOP and SCAN still work), and any run with the camera on the robot.
