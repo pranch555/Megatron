@@ -9488,7 +9488,12 @@ one gimbal: two owners fight (46.4).
 - `logs/drive_v3_2026-11-02_22-16-52.jsonl`, **2.39 GB**: 10.5 h of MANUAL with no LiDAR. Over
   GitHub's 2 GB per-file LFS limit, so it cannot be pushed at all. Listed in the Jetson's own
   `.git/info/exclude` (local, not versioned) so it no longer shows in `git status` there.
-- The Jetson's three stashes and its `Megatron-weld` worktree: untouched.
+- The Jetson's three stashes: untouched. Its `Megatron-weld` worktree held weld work from
+  10-07 to 10-15 that had never been committed (WELD_INSPECTION.md 8.24 to 8.35: the defect
+  model, `weld_send.py`, the review page, the liquid lens). It was committed on its own branch
+  as `c111a6e` and pushed, after `test_weld_orbit` 66 of 66, `test_weld_send` 12 of 12 and
+  `test_liquid_lens` passed there. `weld-inspection` is still NOT merged into `main`. The
+  only thing left out is an empty stray file named `dgx`.
 
 **That log and `drive_v3_2026-11-09_22-21-05.jsonl` (about 80 min, mostly IDLE) both end in a
 run of zero bytes.** Both sessions ended in a power cut, and the file's new length reached the
@@ -9524,9 +9529,10 @@ outside `tests/`, so `run_all_tests.py` does not run them; they were run by hand
 
 ### 47.7 Open
 
-1. **The Jetson's checkout is `eb0fd91`, one commit behind `main`.** Nothing was pulled onto the
-   robot. `git pull` there brings the vision files, the LOCK rule and the colour fix; the merge
-   changes no file of the driving stack.
+1. ~~**The Jetson's checkout is `eb0fd91`, one commit behind `main`.**~~ **CLOSED the same
+   evening.** With nothing running on the AMR, its checkout was fast-forwarded to the merge,
+   which changes no file of the driving stack. Still on branch `mid360-retrain`, which now
+   points where `main` does.
 2. **Section 42's original text** is in session `3b955dc3`'s log, which looks to be on the Mac.
 3. **The two sign stacks** (47.4) want one owner of the camera and the gimbal before either runs
    with the other on the AMR. That is a decision, not a fix.
