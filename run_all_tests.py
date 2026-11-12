@@ -125,6 +125,15 @@ TESTS = [
      "the weld IMAGE lock at 50 cm: frames rendered through the TRUE camera, "
      "the weld kept centred and the circle re-centred through a wrong tape "
      "and wrong zeros, the AMR stopping when the weld is lost", []),
+    ("test_weld_send.py",
+     "a lap sent to the DGX: byte for byte, checked by sha256sum ON the far "
+     "side, one flipped bit caught and repaired, a lap still running never "
+     "sent", []),
+    ("test_liquid_lens.py",
+     "the liquid lens: a MAX14574 code that never reads back is never "
+     "applied, a chip that resets when woken is refused, the sensor noise "
+     "subtracted from the score, and the fast up/down sweep landing on a "
+     "peak it was not told about through a lens lag it measures", []),
     ("test_home.py",
      "the DOORS at /: the AMR's live fan relayed with angles from sensor_fan, "
      "the console probe live, locked and offline, and the page logic", []),

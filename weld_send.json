@@ -1,0 +1,5 @@
+{
+  "to": "dgx@spark-381b:/home/dgx/weld_runs",
+  "saved": "2026-10-07 17:11",
+  "note": "weld_send.py's destination: USER@HOST:/path (over SSH) or a local folder"
+}

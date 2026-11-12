@@ -197,6 +197,30 @@ for _ in range(60):
 check("the second lap takes ONLY the missed station", st.complete() and st.missed == [],
       f"done {len(st.done)}")
 
+# 45 deg stops (WELD_INSPECTION.md 8.28): with half-spacing windows a stop
+# taken the moment its window opened came 22.5 deg early, and stations 0 and
+# 1 were shot 5 deg apart. Nothing is taken in the first 20 deg here, as
+# ORBIT_SETTLE_S does on the robot, so station 0 must come at the END.
+st = W.Stations(45.0, +1, 0.0, W.STATION_TOL_DEG)
+th, taken = 0.0, {}
+for _ in range(1000):
+    th += math.radians(0.5)
+    p = st.update(W.wrap(th))
+    k = st.owed()
+    if k is not None and p >= 20.0:
+        st.take(k)
+        taken[k] = p
+    if p >= st.lap_end():
+        break
+marks = {k: 360.0 if k == 0 else 45.0 * k for k in range(8)}
+worst = max((abs(taken[k] - marks[k]) for k in taken), default=float("nan"))
+check("45 deg stops with the 5 deg window: all 8 taken, each within 5 deg of "
+      "its mark, station 0 on the way past the start",
+      len(taken) == 8 and worst <= W.STATION_TOL_DEG + 1e-9,
+      f"{len(taken)} taken, worst {worst:.1f} deg off; at {sorted(round(v, 1) for v in taken.values())}")
+check("at 10 deg spacing the 5 deg window IS the old half-spacing one",
+      W.Stations(10.0, +1, 0.0, W.STATION_TOL_DEG).tol == W.Stations(10.0, +1, 0.0).tol == 5.0)
+
 # ==========================================================================
 print("\n== 5. closed loop, nominal: a full lap with the lock on ==")
 r = orbit(1, randomise=False)
@@ -243,6 +267,19 @@ check(f"standing still: worst weld image speed under {W.SIM_PAUSE_SPEED_MAX_PXS:
       r["spmax"] <= W.SIM_PAUSE_SPEED_MAX_PXS, f"worst {r['spmax']:.1f}")
 check("the drive command was ZERO at every shot",
       all(abs(s["v_cmd"]) < 1e-9 for s in r["shots"]))
+# The robot's case (WELD_INSPECTION.md 8.28): 45 deg stops at the transit
+# speed. Every shot within the 5 deg window of its mark, and the lap over by
+# lap_end, never a second lap.
+r = orbit(8, pause=0.6, cfg_kw={"station_deg": 45.0})
+mk = {k: (360.0 if k == 0 else 45.0 * k) for k in range(8)}
+offs = [abs(s["progress_deg"] - mk[s["station"]]) for s in r["shots"]]
+st = r["mis"].stations
+check("45 deg stop-and-shoot: done with 8 of 8, every shot within 5 deg of "
+      "its mark",
+      r["phase"] == W.DONE and r["stations"] == 8 and max(offs) <= W.STATION_TOL_DEG,
+      f"{r['stations']} stations, worst {max(offs):.1f} deg off, {r['reason'][:40]}")
+check("... and it stops after ONE lap (never past 360 + the window)",
+      st.progress <= st.lap_end() + 1.0, f"ended at {st.progress:.1f} deg")
 
 # ==========================================================================
 print("\n== 8. the guards, which must FIRE (and section 5 shows they stay quiet) ==")
@@ -372,6 +409,59 @@ bgr = BF.to_bgr(BF.Frame(rggb, "BayerRG8", 0, 0, 1, 0, 0, 0))
 check("BayerRG8 (red at 0,0) develops RED, not blue - the OpenCV name is offset",
       bgr[8:24, 8:24, 2].mean() > 150 and bgr[8:24, 8:24, 0].mean() < 30,
       f"B {bgr[..., 0].mean():.0f} R {bgr[..., 2].mean():.0f}")
+
+# THE CAMERA UPSIDE DOWN (2026-10-13, WELD_INSPECTION.md 8.27). A scene with
+# four differently coloured quarters, mosaicked as the sensor would (BayerRG8),
+# then turned. Developed under its NEW label it must be the same colour
+# picture turned 180 deg: a wrong label swaps red and blue, and a flip in one
+# axis puts the wrong quarter in the corner.
+import weld_develop as WD                                     # noqa: E402
+H_, W_ = 64, 96
+scene = np.zeros((H_, W_, 3), np.uint8)                       # BGR
+scene[:H_ // 2, :W_ // 2] = (30, 30, 220)     # top left     red
+scene[:H_ // 2, W_ // 2:] = (30, 220, 30)     # top right    green
+scene[H_ // 2:, :W_ // 2] = (220, 30, 30)     # bottom left  blue
+scene[H_ // 2:, W_ // 2:] = (200, 200, 200)   # bottom right grey
+mos = np.zeros((H_, W_), np.uint8)
+mos[0::2, 0::2] = scene[0::2, 0::2, 2]        # R at (0,0)
+mos[0::2, 1::2] = scene[0::2, 1::2, 1]
+mos[1::2, 0::2] = scene[1::2, 0::2, 1]
+mos[1::2, 1::2] = scene[1::2, 1::2, 0]        # B at (1,1)
+turned, fmt_t = BF.turn_180(mos, "BayerRG8")
+check("a turned BayerRG8 frame is labelled BayerBG8 (blue lands at 0,0)",
+      fmt_t == "BayerBG8" and turned.flags["C_CONTIGUOUS"]
+      and not np.shares_memory(turned, mos), fmt_t)
+
+
+def quarter(img, top, left):
+    ys = slice(4, H_ // 2 - 4) if top else slice(H_ // 2 + 4, H_ - 4)
+    xs = slice(4, W_ // 2 - 4) if left else slice(W_ // 2 + 4, W_ - 4)
+    return img[ys, xs].reshape(-1, 3).mean(axis=0)
+
+
+for name, dev in (("blackfly.to_bgr", lambda m, f: BF.to_bgr(BF.Frame(m, f, 0, 0, 1, 0, 0, 0))),
+                  ("weld_develop.develop", lambda m, f: WD.develop(m, "none", f))):
+    up = dev(turned, fmt_t)
+    want = scene[::-1, ::-1]
+    errs = [float(np.abs(quarter(up, t, l) - quarter(want, t, l)).max())
+            for t in (True, False) for l in (True, False)]
+    check(f"{name}: the turned frame develops as the scene turned 180 deg, "
+          f"every quarter its own colour (top left is the grey that was bottom right)",
+          max(errs) < 12, f"worst quarter off by {max(errs):.0f} of 255")
+odd_refused = False
+try:
+    BF.turn_180(np.zeros((63, 96), np.uint8), "BayerRG8")
+except ValueError:
+    odd_refused = True
+check("an odd-sized mosaic is refused, not mislabelled", odd_refused)
+with tempfile.TemporaryDirectory() as td:
+    old = WD.pixel_format(td)
+    with open(os.path.join(td, "meta.json"), "w") as f:
+        f.write('{"camera": {"pixel_format": "BayerBG8"}}')
+    new = WD.pixel_format(td)
+check("weld_develop reads the layout from the run's meta.json; a run with "
+      "none is the BayerRG8 every run before 2026-10-13 was",
+      old == "BayerRG8" and new == "BayerBG8", f"{old} / {new}")
 
 # ==========================================================================
 print("\n== 12. boresight: the zeros come back from one marker ==")

@@ -51,6 +51,7 @@ a user set, so a power cycle restores the camera's own defaults.
 """
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -69,6 +70,9 @@ from gi.repository import Aravis  # noqa: E402
 
 import cv2  # noqa: E402
 
+import blackfly as BF  # noqa: E402  (CAMERA_UPSIDE_DOWN, the one switch)
+import liquid_lens as LL  # noqa: E402  (the liquid lens and its autofocus)
+
 PORT = 8092                 # 8080 console, 8090 twins
 DEFAULT_GIMBAL = "tcp://100.127.194.60:5557"   # the Pi on Tailscale, as
                                                # weld_orbit_run.DEFAULT_GIMBAL
@@ -82,7 +86,36 @@ LIGHT_RESEND_S = 2.0        # as weld_orbit_run.LIGHT_RESEND_S
 SHOT_SPEED_MOVING_PXS = 400.0
 SHOT_SPEED_STOPPED_PXS = 30.0
 FRAME_RATE_HZ = 8.0
-POP_TIMEOUT_US = 2_000_000
+POP_TIMEOUT_US = 250_000    # short, so a pause for autofocus is noticed at once;
+                            # a stall is judged on STALL_S, not on one pop
+PREVIEW_BUFFERS = 2         # 250 ms of slack at 8 fps for a loop that only copies
+                            # the frame now (~10-20 ms); close_stream waits one
+                            # frame for each, so each one costs an autofocus ~43 ms
+# THE AUTOFOCUS WINDOW (WELD_INSPECTION.md 8.33), measured 2026-10-15 on this
+# camera. With the camera's ISP on, which BGR8 needs, a frame takes ~3.2 ms
+# plus 19.6 us A ROW whatever the width: 512 x 512 runs at 76 fps, 1024 x 192
+# at 145, 1024 x 128 at 177. Turning the ISP OFF lifts a 512 x 512 window to
+# 200 fps, but the next stream start after ANY ISP toggle takes 1.08 s instead
+# of 0.16 s, both ways: 1.8 s lost to win ~0.2. So the window stays in the
+# preview's own BGR8 with the ISP on, and is a wide strip: no format change
+# and no ISP toggle, one 160 ms stream start each way.
+# INSIDE THE ORANGE BOX (2026-10-15): the first window, a 1024 x 192 strip
+# through the click, ran ~300 px outside the box the page shows and covered
+# only a thin band of it, so autofocus sharpened something other than what
+# Pranav was judging ("it still looks blur even after it focused"). It is now
+# centred on the box itself, as wide as it, and drawn green on the picture.
+# 288 rows at the measured 19.6 us a row: ~8.8 ms a frame, ~113 fps (derived
+# from the row rule above, not yet measured at this size).
+AF_W_PX, AF_H_PX = 712, 288    # 712: the box's 720 less a 4-pixel grid step each side,
+                                # so the camera's grid can never push it out of the box
+AF_EXPOSURE_MAX_US = 5000.0     # under the window's ~8.8 ms frame
+AF_LIGHT_LOSS_MAX = 20.0        # never less than 1/20 of the preview's light (+26 dB of
+                                # gain). Measured 2026-10-15, the real lens on a box: at 1/8
+                                # the peak read 70 to 93 x the noise, so 20 leaves ~30x
+AF_BUFFERS = 12                 # 83 ms of slack at 145 fps for a scorer that takes
+                                # ~1.5 ms; and close_stream waits one frame for each
+STALL_S = 3.0               # no frame this long and the stream is restarted;
+                            # as weld_detect_live.STALL_S (auto tops out at 0.1 s)
 CENTRE_FRAC = 0.30          # sharpness square, as a fraction of the frame
 CROP_PX = 720               # side of the 1:1 centre crop, sensor pixels
 FULL_W = 1024               # width of the scaled whole frame
@@ -93,6 +126,13 @@ FULL_W = 1024               # width of the scaled whole frame
 # care about motion blur, so it may expose for longer.
 AE_UPPER_US = 100_000.0
 MANUAL_EXPOSURE_MAX_US = 500_000.0
+def upright(img):
+    """A BGR8 frame off the camera as an upright copy: turned 180 deg when
+    blackfly.CAMERA_UPSIDE_DOWN says the camera is mounted upside down, so the
+    click point, the sharpness box, the model and every saved picture see the
+    same upright frame as the orbit's capture. Copies either way, so the
+    camera's buffer can be handed straight back."""
+    return BF.turn_180(img, "BGR8")[0] if BF.CAMERA_UPSIDE_DOWN else img.copy()
 
 
 def set_feature(dev, kind, name, value):
@@ -133,6 +173,192 @@ def window(h, w, cx, cy, side):
     return y0, y0 + side, x0, x0 + side
 
 
+def af_box(focus_frac, w, h, win_w=AF_W_PX, win_h=AF_H_PX):
+    """(x, y, win_w, win_h) in the UPRIGHT picture: the autofocus window,
+    centred on the orange box _publish draws (the CROP_PX square round the
+    click, pushed inside the frame), so it measures what the 1:1 view shows.
+    On a 4-pixel x and 2-pixel y grid, which af_region relies on."""
+    fx, fy = focus_frac
+    y0, y1, x0, x1 = window(h, w, int(fx * w), int(fy * h), CROP_PX)
+    win_w = int(min(win_w, x1 - x0)) // 4 * 4
+    win_h = int(min(win_h, y1 - y0)) // 2 * 2
+
+    def on_grid(centre, lo, hi, size, step):
+        """The grid point nearest the centring one, still inside lo..hi."""
+        first, last = -(-lo // step) * step, (hi - size) // step * step
+        return int(min(max(round((centre - size / 2) / step) * step, first), last))
+    x = on_grid((x0 + x1) / 2, x0, x1, win_w, 4)
+    y = on_grid((y0 + y1) / 2, y0, y1, win_h, 2)
+    return x, y, win_w, win_h
+
+
+def af_region(focus_frac, w, h, win_w=AF_W_PX, win_h=AF_H_PX, upside_down=None):
+    """af_box in SENSOR pixels, for the camera. upright() turns the sensor's
+    frame 180 deg when the camera is upside down, so the box is turned back
+    here; with w, h, win_w and win_h on the grid, the sensor offsets are too."""
+    x, y, bw, bh = af_box(focus_frac, w, h, win_w, win_h)
+    if BF.CAMERA_UPSIDE_DOWN if upside_down is None else upside_down:
+        x, y = w - x - bw, h - y - bh
+    return x, y, bw, bh
+
+
+class AfFeed:
+    """The autofocus window as liquid_lens.fast_autofocus reads it. Its own
+    thread pops every frame, turns it grey and halves it (an area average:
+    less noise to subtract), scores it, and hands the buffer straight back,
+    so the stream never runs dry: a starved Aravis stream stops for good
+    (measured 2026-10-15, 8.33)."""
+
+    def __init__(self, cam, exposure_s, region, gain_db, buffers=AF_BUFFERS):
+        self.cam, self.exposure_s, self.region, self.gain_db = cam, exposure_s, region, gain_db
+        self.buffers = buffers          # close_stream takes every one back
+        self.cv = threading.Condition()
+        self._s = []                     # (t_pop, raw score)
+        self._g = []                     # (t_pop, grey), the last few
+        self.frames = self.incomplete = 0
+        self.running = False
+        self.thread = None
+        self.period_s = 0.005
+        self.pop_to_start_s = self.pop_to_mid_s = exposure_s + self.period_s
+
+    def start(self):
+        self.stream = self.cam.create_stream(None, None)
+        payload = self.cam.get_payload()
+        for _ in range(self.buffers):
+            self.stream.push_buffer(Aravis.Buffer.new_allocate(payload))
+        self.running = True
+        self.thread = threading.Thread(target=self._loop, name="af-feed", daemon=True)
+        self.thread.start()
+        self.cam.start_acquisition()
+        got = self.wait(0.0, 3, 2.0)
+        if not got:
+            self.stop()
+            raise RuntimeError("the autofocus window delivered no frames")
+        # The frame period, measured, and how long before its pop a frame's
+        # exposure started: exposure plus readout and transfer, taken as one
+        # frame period. An error in that is a constant delay, which the
+        # sweep's lag fit absorbs.
+        self.period_s = float(np.median(np.diff([t for t, _s in got])))
+        self.pop_to_start_s = self.exposure_s + self.period_s
+        self.pop_to_mid_s = self.exposure_s / 2.0 + self.period_s
+        return self
+
+    def _loop(self):
+        while self.running:
+            buf = self.stream.timeout_pop_buffer(50_000)
+            if buf is None:
+                continue
+            t = time.monotonic()
+            if buf.get_status() != Aravis.BufferStatus.SUCCESS:
+                self.incomplete += 1
+                self.stream.push_buffer(buf)
+                continue
+            w, h = buf.get_image_width(), buf.get_image_height()
+            bgr = np.frombuffer(buf.get_data(), np.uint8).reshape(h, w, 3)
+            grey = cv2.resize(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), (w // 2, h // 2),
+                              interpolation=cv2.INTER_AREA)
+            self.stream.push_buffer(buf)
+            s = LL.total_score(grey)
+            with self.cv:
+                self.frames += 1
+                self._s.append((t, s))
+                self._g.append((t, grey))
+                del self._g[:-8]
+                self.cv.notify_all()
+
+    def now(self):
+        return time.monotonic()
+
+    def sleep(self, s):
+        if s > 0:
+            time.sleep(s)
+
+    def samples(self, since):
+        with self.cv:
+            return [x for x in self._s if x[0] > since]
+
+    def wait(self, since, n, timeout):
+        t_end = time.monotonic() + timeout
+        with self.cv:
+            while True:
+                got = [x for x in self._s if x[0] > since]
+                if len(got) >= n:
+                    return got[:n]
+                left = t_end - time.monotonic()
+                if left <= 0 or not self.running:
+                    return None
+                self.cv.wait(left)
+
+    def pair(self, since, timeout):
+        if self.wait(since, 2, timeout) is None:
+            return None
+        with self.cv:
+            g = [x for x in self._g if x[0] > since][:2]
+        return (g[0][1], g[1][1]) if len(g) == 2 else None
+
+    def describe(self):
+        with self.cv:
+            mean = float(self._g[-1][1].mean()) if self._g else None
+        return {"window": list(self.region), "exposure_ms": round(self.exposure_s * 1e3, 2),
+                "gain_db": round(self.gain_db, 1), "fps": round(1.0 / self.period_s, 1),
+                "frames": self.frames, "incomplete": self.incomplete,
+                "mean": round(mean, 1) if mean is not None else None}
+
+    def stop(self):
+        """The pop thread first (so nothing else touches the stream), then
+        close_stream(), then the last reference goes and Aravis destroys it."""
+        self.running = False
+        with self.cv:
+            self.cv.notify_all()
+        if self.thread is not None:
+            self.thread.join(timeout=1.0)
+        stream, self.stream = self.stream, None
+        if stream is not None:
+            close_stream(self.cam, stream, self.buffers)
+            del stream                  # destroyed here, with nothing queued
+
+
+# HOW A STREAM IS TORN DOWN (2026-10-15, 8.33): STARVE IT, STOP, DESTROY.
+# Aravis 0.8.20's USB stream thread, read in its source (src/arvuvstream.c):
+# on destroy it cancels every USB transfer still queued and then waits for
+# each cancel to report back,
+#       while (ctx->num_submitted > 0) { lock; g_cond_wait (no timeout); unlock; }
+# checking the count OUTSIDE the lock, so a report that lands between the
+# check and the wait is lost and it waits forever. Measured on the robot:
+#  - destroyed after stop_acquisition, transfers still queued: it hung for
+#    good, more than once in 30 cycles, and an autofocus froze the page;
+#  - destroyed while the camera still sent: it cancelled transfers with data
+#    in flight and the Tegra xHCI controller DIED ("Transfer event TRB DMA ptr
+#    not part of current TD", "HC died": every USB device on the Jetson gone
+#    until a reset), after 30 clean cycles. NEVER do this.
+# Both need transfers queued at destroy. So none are left queued: while the
+# camera still runs, take EVERY buffer back and give none back, so the
+# stream thread has nothing to submit and each buffer's transfers complete
+# normally with its frame. Then stop the camera, then destroy: the cancel
+# loop finds nothing queued and never waits, and nothing in flight is
+# cancelled. It costs one frame per buffer, hence the small buffer counts.
+STARVE_SETTLE_S = 0.02      # the trailer callback hands a buffer over BEFORE
+                            # it lowers its count; let that finish first
+
+
+def close_stream(cam, stream, n_buffers, limit_s=2.0):
+    """Starve, then stop (see above). The CALLER then drops its last
+    reference, which destroys the stream. True when every buffer came back:
+    only then is nothing left queued. A camera that has stopped sending
+    cannot hand them back, and that stream is closed as before."""
+    held = 0
+    t_end = time.monotonic() + limit_s
+    while held < n_buffers and time.monotonic() < t_end:
+        if stream.timeout_pop_buffer(50_000) is not None:
+            held += 1
+    time.sleep(STARVE_SETTLE_S)
+    try:
+        cam.stop_acquisition()
+    except Exception:  # noqa: BLE001
+        pass
+    return held >= n_buffers
+
+
 def sharpness(grey, cx=None, cy=None):
     h, w = grey.shape
     s = int(min(h, w) * CENTRE_FRAC)
@@ -152,12 +378,29 @@ class Viewer:
                      "on the Jetson, and was setup_blackfly.sh run?")
         self.cam = Aravis.Camera.new(None)
         self.dev = self.cam.get_device()
+        # ONE THREAD AT A TIME ON THE CAMERA'S CONTROL CHANNEL. Aravis is not
+        # thread safe, and this page reaches the camera from the frame loop,
+        # the publisher, HTTP handlers and autofocus. Measured 2026-10-15: the
+        # publisher's exposure read and autofocus's GainAuto write, at the
+        # same moment, BOTH hung 2 s (a read_memory timeout and a write
+        # "busy"), and one of those errors ended a sweep. Every control call
+        # takes this lock; frames (the stream channel) do not need it.
+        self.cam_lock = threading.RLock()
+        self._eg, self._eg_t = (float("nan"), float("nan")), 0.0
         # ASYNC: SYNC mode delivers only the 52-byte leader on this Jetson
         # (blackfly_probe.py, WELD_INSPECTION.md 3a).
         if hasattr(self.dev, "set_usb_mode"):
             self.dev.set_usb_mode(Aravis.UvUsbMode.ASYNC)
         self.cam.set_pixel_format_from_string("BGR8")
+        # THE WHOLE SENSOR, SET, not assumed. The camera keeps every setting
+        # until it loses power, and a USB reset is not a power cut: on
+        # 2026-10-15 it came back still on a 1024 x 192 test window and this
+        # page showed a strip, and autofocus then "restored" the strip.
+        self.full = (0, 0, int(self.dev.get_integer_feature_value("WidthMax")),
+                     int(self.dev.get_integer_feature_value("HeightMax")))
+        retry(self.cam.set_region, *self.full)
         try:
+            self.dev.set_boolean_feature_value("AcquisitionFrameRateEnable", True)
             self.cam.set_frame_rate(FRAME_RATE_HZ)
         except Exception:  # noqa: BLE001
             pass
@@ -175,82 +418,276 @@ class Viewer:
         self.peak = 0.0
         self.frames = 0
         self.incomplete = 0
+        self.restarts = 0
         self.running = True
+        # The focus box of every published frame, for autofocus: it waits
+        # for frames that arrived AFTER the lens moved (fresh_crops).
+        self.frame_cv = threading.Condition()
+        self.pub_seq = 0
+        self.focus_grey = None
+        # The camera loop hands each frame to the publisher and gets on with
+        # popping (see run). Autofocus pauses the loop to open its own window.
+        self._latest_cv = threading.Condition()
+        self._latest, self._latest_seq = None, 0
+        self._pause_req = threading.Event()
+        self._paused = threading.Event()
 
     def set_auto(self, on):
-        """Auto exposure and gain on or off. Through Aravis's own call first,
-        then by the GenICam names, because after one refused write the
-        convenience call was seen to report "No available entry found in
-        ExposureAuto" for a value the camera has."""
-        mode = Aravis.Auto.CONTINUOUS if on else Aravis.Auto.OFF
-        name = "Continuous" if on else "Off"
-        try:
-            retry(self.cam.set_exposure_time_auto, mode)
-        except Exception:  # noqa: BLE001
-            retry(self.dev.set_string_feature_value, "ExposureAuto", name)
-        try:
-            retry(self.cam.set_gain_auto, mode)
-        except Exception:  # noqa: BLE001
-            try:
-                retry(self.dev.set_string_feature_value, "GainAuto", name)
-            except Exception:  # noqa: BLE001
-                pass
-        self.auto = bool(on)
+        """Auto exposure and gain on or off. By the GenICam names first, then
+        through Aravis's own call. Measured 2026-10-15: Aravis's
+        set_gain_auto(OFF) fails on this camera every time ("No available
+        entry found in 'GainSelector'"), and retried six times it cost 407 ms
+        before the name was tried, where the name alone takes ~5 ms. The
+        convenience call was also seen (2026-10-05) to report "No available
+        entry found in ExposureAuto" for a value the camera has."""
+        with self.cam_lock:
+            mode = Aravis.Auto.CONTINUOUS if on else Aravis.Auto.OFF
+            name = "Continuous" if on else "Off"
+            for feature, call in (("ExposureAuto", self.cam.set_exposure_time_auto),
+                                  ("GainAuto", self.cam.set_gain_auto)):
+                try:
+                    retry(self.dev.set_string_feature_value, feature, name, tries=3)
+                except Exception:  # noqa: BLE001
+                    try:
+                        retry(call, mode, tries=3)
+                    except Exception:  # noqa: BLE001
+                        if feature == "ExposureAuto":
+                            raise
+            self.auto = bool(on)
 
     def set_manual(self, exposure_ms=None, gain_db=None):
         """Auto off, then the values asked for, clamped to the camera's own
         bounds. Returns a note if a value had to be clamped."""
-        self.set_auto(False)
-        note = []
-        if exposure_ms is not None:
-            us = float(exposure_ms) * 1000.0
-            if us > MANUAL_EXPOSURE_MAX_US:
-                note.append(f"exposure held to {MANUAL_EXPOSURE_MAX_US / 1000:.0f} "
-                            f"ms (a longer one stalls this page; a run wants a "
-                            f"few ms)")
-                us = MANUAL_EXPOSURE_MAX_US
-            try:
-                lo, hi = self.cam.get_exposure_time_bounds()
-                if not lo <= us <= hi:
-                    note.append(f"exposure held to {lo / 1000:.3f}-{hi / 1000:.0f} ms")
-                us = min(max(us, lo), hi)
-            except Exception:  # noqa: BLE001
-                pass
-            retry(self.cam.set_exposure_time, us)
-        if gain_db is not None:
-            g = float(gain_db)
-            try:
-                lo, hi = self.cam.get_gain_bounds()
-                if not lo <= g <= hi:
-                    note.append(f"gain held to {lo:.0f}-{hi:.1f} dB")
-                g = min(max(g, lo), hi)
-            except Exception:  # noqa: BLE001
-                pass
-            retry(self.cam.set_gain, g)
-        return "; ".join(note)
+        with self.cam_lock:
+            self.set_auto(False)
+            note = []
+            if exposure_ms is not None:
+                us = float(exposure_ms) * 1000.0
+                if us > MANUAL_EXPOSURE_MAX_US:
+                    note.append(f"exposure held to {MANUAL_EXPOSURE_MAX_US / 1000:.0f} "
+                                f"ms (a longer one stalls this page; a run wants a "
+                                f"few ms)")
+                    us = MANUAL_EXPOSURE_MAX_US
+                try:
+                    lo, hi = self.cam.get_exposure_time_bounds()
+                    if not lo <= us <= hi:
+                        note.append(f"exposure held to {lo / 1000:.3f}-{hi / 1000:.0f} ms")
+                    us = min(max(us, lo), hi)
+                except Exception:  # noqa: BLE001
+                    pass
+                retry(self.cam.set_exposure_time, us)
+            if gain_db is not None:
+                g = float(gain_db)
+                try:
+                    lo, hi = self.cam.get_gain_bounds()
+                    if not lo <= g <= hi:
+                        note.append(f"gain held to {lo:.0f}-{hi:.1f} dB")
+                    g = min(max(g, lo), hi)
+                except Exception:  # noqa: BLE001
+                    pass
+                retry(self.cam.set_gain, g)
+            return "; ".join(note)
+
+    def fresh_crops(self, n, skip=1, timeout=3.0):
+        """n grey crops of the focus box from frames published AFTER this
+        call, the first `skip` thrown away (one may have been exposing while
+        the lens moved). None if the camera does not deliver in time."""
+        out = []
+        t_end = time.time() + timeout
+        with self.frame_cv:
+            seen = self.pub_seq
+            while len(out) < n:
+                left = t_end - time.time()
+                if left <= 0 or not self.frame_cv.wait_for(
+                        lambda: self.pub_seq > seen, timeout=left):
+                    return None
+                seen = self.pub_seq
+                if skip > 0:
+                    skip -= 1
+                else:
+                    out.append(self.focus_grey)
+        return out
+
+    def hold_for_sweep(self):
+        """Freeze exposure and gain where auto has them, for an autofocus
+        sweep, and return what puts them back. A held exposure is left held."""
+        if not self.auto:
+            return lambda: None
+        with self.cam_lock:
+            exp_ms = float(self.cam.get_exposure_time()) / 1000.0
+            gain = float(self.cam.get_gain())
+            self.set_manual(exp_ms, gain)
+        return lambda: self.set_auto(True)
 
     def run(self):
-        stream = self.cam.create_stream(None, None)
-        payload = self.cam.get_payload()
-        for _ in range(6):
-            stream.push_buffer(Aravis.Buffer.new_allocate(payload))
-        self.cam.start_acquisition()
-        try:
-            while self.running:
-                buf = stream.timeout_pop_buffer(POP_TIMEOUT_US)
-                if buf is None:
-                    continue
-                if buf.get_status() != Aravis.BufferStatus.SUCCESS:
-                    self.incomplete += 1
+        """Pop, hand over, repeat; and a stream silent for STALL_S is torn
+        down and started again.
+
+        WHY THE STREAM STALLED (found 2026-10-15, 8.33). 8.32 saw it stop for
+        good under an autofocus and added the restart below. The cause,
+        measured: an Aravis USB stream whose consumer is slower than the
+        camera runs out of buffers and stops PERMANENTLY, in 0.3 to 1.5 s
+        (8 to 11 frames, then nothing, at 6 and 8 buffers). This loop used to
+        build two JPEGs per frame before handing the buffer back, so any
+        hiccup ran it dry. Now it only copies the frame upright and hands it
+        to the publisher thread, which takes the newest and skips the rest.
+        The restart stays, for a stall from anything else.
+
+        It also stops while autofocus has the camera (af_feed)."""
+        import gc
+        threading.Thread(target=self._publish_loop, name="lens-publish", daemon=True).start()
+        while self.running:
+            if self._pause_req.is_set():
+                self._paused.set()
+                time.sleep(0.01)
+                continue
+            self._paused.clear()
+            with self.cam_lock:
+                stream = self.cam.create_stream(None, None)
+                payload = self.cam.get_payload()
+                for _ in range(PREVIEW_BUFFERS):
+                    stream.push_buffer(Aravis.Buffer.new_allocate(payload))
+                self.cam.start_acquisition()
+            last = time.monotonic()
+            stalled = False
+            try:
+                while self.running and not self._pause_req.is_set():
+                    buf = stream.timeout_pop_buffer(POP_TIMEOUT_US)
+                    if buf is None:
+                        if time.monotonic() - last > STALL_S:
+                            self.restarts += 1
+                            stalled = True
+                            print(f"   camera: no frame for {time.monotonic() - last:.1f} s, "
+                                  f"restarting the stream ({self.restarts})", flush=True)
+                            break
+                        continue
+                    if buf.get_status() != Aravis.BufferStatus.SUCCESS:
+                        self.incomplete += 1
+                        stream.push_buffer(buf)
+                        continue
+                    w, h = buf.get_image_width(), buf.get_image_height()
+                    img = upright(np.frombuffer(buf.get_data(), np.uint8).reshape(h, w, 3))
                     stream.push_buffer(buf)
+                    last = time.monotonic()
+                    self.frames += 1
+                    with self._latest_cv:
+                        self._latest, self._latest_seq = img, self._latest_seq + 1
+                        self._latest_cv.notify_all()
+            finally:
+                with self.cam_lock:
+                    close_stream(self.cam, stream, PREVIEW_BUFFERS)
+                del stream              # see close_stream: nothing queued when destroyed
+                gc.collect()
+            if self.running and stalled:
+                time.sleep(0.5)
+
+    def _exposure_gain(self):
+        """(exposure us, gain dB) for the stats: read at most every 0.5 s,
+        and only when nothing else holds the camera, else the last values.
+        It used to be two control reads EVERY frame, the commonest thing on
+        the channel and the one autofocus collided with."""
+        if time.monotonic() - self._eg_t >= 0.5 and self.cam_lock.acquire(blocking=False):
+            try:
+                self._eg = (float(self.cam.get_exposure_time()), float(self.cam.get_gain()))
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                self._eg_t = time.monotonic()
+                self.cam_lock.release()
+        return self._eg
+
+    def _publish_loop(self):
+        """Publish the newest frame, whenever there is one newer than the
+        last published. Frames that arrive while it works are skipped."""
+        seen = 0
+        while self.running:
+            with self._latest_cv:
+                self._latest_cv.wait_for(lambda: self._latest_seq != seen or not self.running,
+                                         timeout=0.5)
+                if self._latest_seq == seen:
                     continue
-                w, h = buf.get_image_width(), buf.get_image_height()
-                img = np.frombuffer(buf.get_data(), np.uint8).reshape(h, w, 3).copy()
-                stream.push_buffer(buf)
-                self.frames += 1
+                img, seen = self._latest, self._latest_seq
+            try:
                 self._publish(img)
+            except Exception as exc:  # noqa: BLE001 - a bad frame must not end the page
+                print(f"   publish: {exc}", flush=True)
+
+    @contextlib.contextmanager
+    def af_feed(self):
+        """The camera, for one autofocus: the preview stops, the AF_W_PX x
+        AF_H_PX window opens inside the orange box at ~113 fps (AfFeed), and on the
+        way out everything the preview had is put back and it restarts. Same
+        pixel format and ISP as the preview, so each switch is one 160 ms
+        stream start (see AF_W_PX).
+
+        Exposure: the preview's, capped at AF_EXPOSURE_MAX_US so the strip
+        runs at its full rate, with the gain raised to keep the brightness,
+        but never below 1/AF_LIGHT_LOSS_MAX of the preview's light (in a very
+        dim room the strip then runs slower rather than drowning in noise).
+
+        The exposure is switched, and the frame-rate cap lifted, WHILE THE
+        PREVIEW STILL STREAMS: its teardown has to wait for a frame per
+        buffer (close_stream), and those then come at ~23 fps instead of 8.
+        cam_lock is held from the window's switch to the restore, so nothing
+        else reaches the camera mid-sweep; it is taken only once the frame
+        loop has stopped, which keeps the two from waiting on each other."""
+        cam, dev = self.cam, self.dev
+        full = self.full                # what __init__ set, never what it reads now
+        was_auto = self.auto
+        with self.cam_lock:
+            exp_us, gain = float(cam.get_exposure_time()), float(cam.get_gain())
+            g_hi = float(cam.get_gain_bounds()[1])
+
+        def restore():
+            for fn, args in ((cam.set_region, full),
+                             (dev.set_boolean_feature_value,
+                              ("AcquisitionFrameRateEnable", True)),
+                             (cam.set_frame_rate, (FRAME_RATE_HZ,))):
+                try:
+                    retry(fn, *args)
+                except Exception as exc:  # noqa: BLE001 - say it, keep restoring
+                    print(f"   autofocus: could not restore the camera ({exc})", flush=True)
+            try:
+                if was_auto:
+                    self.set_auto(True)
+                else:
+                    self.set_manual(exp_us / 1000.0, gain)
+            except Exception as exc:  # noqa: BLE001
+                print(f"   autofocus: could not restore exposure ({exc})", flush=True)
+
+        e_af = min(exp_us, max(AF_EXPOSURE_MAX_US, exp_us / AF_LIGHT_LOSS_MAX))
+        g_af = min(gain + 20.0 * math.log10(exp_us / e_af), g_hi)
+        with self.cam_lock:
+            try:
+                self.set_auto(False)
+                retry(cam.set_exposure_time, e_af)
+                retry(cam.set_gain, g_af)
+                try:
+                    retry(dev.set_boolean_feature_value, "AcquisitionFrameRateEnable", False)
+                except Exception:  # noqa: BLE001 - slower without, not wrong
+                    pass
+            except Exception:
+                restore()
+                raise
+        self._pause_req.set()
+        if not self._paused.wait(3.0):
+            with self.cam_lock:
+                restore()
+            self._pause_req.clear()
+            raise RuntimeError("the preview stream did not stop")
+        self.cam_lock.acquire()
+        feed = None
+        try:
+            win = af_region(self.focus_frac, full[2], full[3])
+            retry(cam.set_region, *win)
+            feed = AfFeed(cam, e_af / 1e6, win, g_af).start()
+            yield feed
         finally:
-            self.cam.stop_acquisition()
+            if feed is not None:
+                feed.stop()
+            restore()
+            self.cam_lock.release()
+            self._pause_req.clear()
 
     def _publish(self, img):
         h, w = img.shape[:2]
@@ -258,6 +695,11 @@ class Viewer:
         cx, cy = int(fx * w), int(fy * h)
         grey = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         sharp = sharpness(grey, cx, cy)
+        fy0, fy1, fx0, fx1 = window(h, w, cx, cy, int(min(h, w) * CENTRE_FRAC))
+        with self.frame_cv:
+            self.focus_grey = grey[fy0:fy1, fx0:fx1].copy()
+            self.pub_seq += 1
+            self.frame_cv.notify_all()
         self.peak = max(self.peak, sharp)
         y0, y1, x0, x1 = window(h, w, cx, cy, CROP_PX)
         crop = img[y0:y1, x0:x1]
@@ -266,15 +708,15 @@ class Viewer:
         # where the crop is, and the frame centre, drawn on the whole frame
         cv2.rectangle(full, (int(x0 * k), int(y0 * k)), (int(x1 * k), int(y1 * k)),
                       (60, 200, 255), 2)
+        # and, green inside it, exactly what autofocus measures
+        ax, ay, aw, ah = af_box(self.focus_frac, w, h)
+        cv2.rectangle(full, (int(ax * k), int(ay * k)), (int((ax + aw) * k), int((ay + ah) * k)),
+                      (80, 220, 80), 1)
         cv2.drawMarker(full, (int(w * k / 2), int(h * k / 2)), (80, 220, 80),
                        cv2.MARKER_CROSS, 28, 1)
         ok1, j1 = cv2.imencode(".jpg", full, [cv2.IMWRITE_JPEG_QUALITY, 80])
         ok2, j2 = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 92])
-        try:
-            exp_us = float(self.cam.get_exposure_time())
-            gain = float(self.cam.get_gain())
-        except Exception:  # noqa: BLE001
-            exp_us, gain = float("nan"), float("nan")
+        exp_us, gain = self._exposure_gain()
         stats = {
             "sharp": round(sharp, 1), "peak": round(self.peak, 1),
             "mean": round(float(grey.mean()), 1),
@@ -285,7 +727,7 @@ class Viewer:
             "exposure_us": round(exp_us, 1),
             "smear_moving_px": round(SHOT_SPEED_MOVING_PXS * exp_us * 1e-6, 2),
             "smear_stopped_px": round(SHOT_SPEED_STOPPED_PXS * exp_us * 1e-6, 2),
-            "incomplete": self.incomplete, "size": [w, h],
+            "incomplete": self.incomplete, "restarts": self.restarts, "size": [w, h],
             "t": round(time.time(), 2),
         }
         with self.lock:
@@ -567,6 +1009,7 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8">
  button { font:inherit; padding:6px 11px; border-radius:8px; border:1px solid #444;
           background:#262626; color:#eee; cursor:pointer; }
  button.on { background:#3fbf6f; color:#111; border-color:#3fbf6f; }
+ button:disabled, input:disabled { opacity:.4; cursor:default; }
  input[type=number] { width:5.5em; font:inherit; padding:5px 6px; border-radius:6px;
           border:1px solid #444; background:#1d1d1d; color:#eee; }
  input[type=range] { width:140px; }
@@ -599,6 +1042,17 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8">
   <input id="exp" type="number" step="0.1" min="0.02" value="2.0"> ms
   <input id="gain" type="number" step="0.5" min="0" value="12"> dB
   <button id="setx">Set</button>
+ </div>
+ <div class="grp" style="width:100%"><div class="lab">liquid lens <span id="lnstate"></span></div>
+  <button id="afb" title="after a good focus, refocuses near it; the whole range if the peak is not there">Autofocus</button>
+  <button id="aff" title="the whole range, every time">Full sweep</button>
+  <button data-ls="-16">-16</button><button data-ls="-4">-4</button>
+  <input id="lcode" type="range" min="0" max="1023" step="1" style="width:220px">
+  <button data-ls="4">+4</button><button data-ls="16">+16</button>
+  <span id="lcodev">-</span>
+  <svg id="lcurve" viewBox="0 0 300 40" preserveAspectRatio="none"
+       style="width:220px;height:40px;background:#1d1d1d;border-radius:6px"></svg>
+  <span id="afmsg"></span>
  </div>
  <div class="grp"><div class="lab">gimbal <span id="gstate"></span></div>
   pan <input id="pan" type="number" step="0.5" value="80">
@@ -667,6 +1121,52 @@ $('pa').onclick = () => fetch('/aim.json').then(r => r.json()).then(a => {
   if (t[0] == null) { lastNote = 'no recorded aim yet'; return; }
   $('pan').value = (+t[0]).toFixed(1); $('tilt').value = (+t[1]).toFixed(1); aim();
 });
+let lsliding = false;
+$('afb').onclick = () => post('/autofocus').then(say);
+$('aff').onclick = () => post('/autofocus', {full: true}).then(say);
+document.querySelectorAll('[data-ls]').forEach(b => b.onclick = () => post('/lens', {step: +b.dataset.ls}).then(say));
+$('lcode').oninput = () => { lsliding = true; };
+$('lcode').onchange = () => post('/lens', {code: +$('lcode').value}).then(say).then(() => { lsliding = false; });
+function lensUi(L, A) {
+  if (L && L.present && L.awake === false) {
+    $('lnstate').textContent = '(bus ' + L.bus + ', ' + L.addr + ': ' + L.error + ')';
+    $('lnstate').className = 'bad';
+    document.querySelectorAll('#afb,#aff,[data-ls],#lcode').forEach(e => e.disabled = true);
+    $('afmsg').textContent = A && A.state === 'failed' ? A.msg : '';
+    $('afmsg').className = 'bad';
+    return;
+  }
+  if (!L || !L.present) {
+    $('lnstate').textContent = L === null ? '(off: started with --lens none)' :
+      '(driver NOT found on I2C bus 1 or 7 at 0x77: wire its JST to pin 1 3.3 V, 6 GND, 27 SDA, 28 SCL)';
+    $('lnstate').className = L === null ? '' : 'bad';
+    document.querySelectorAll('#afb,#aff,[data-ls],#lcode').forEach(e => e.disabled = true);
+    return;
+  }
+  const run = A.state === 'running';
+  $('lnstate').textContent = '(bus ' + L.bus + ', ' + L.addr + ', ' + (L.temp_c ?? '-') + ' C'
+    + (L.faults && L.faults.length ? '; driver reports: ' + L.faults.join('; ') : '') + ')';
+  $('lnstate').className = L.faults && L.faults.length ? 'bad' : 'ok';
+  document.querySelectorAll('#afb,#aff,[data-ls],#lcode').forEach(e => e.disabled = run);
+  if (!lsliding && L.code != null) $('lcode').value = L.code;
+  $('lcodev').textContent = L.code != null ? 'code ' + L.code + ' = ' + L.volts + ' V' : '-';
+  const how = A.mode === 'fast'
+    ? ' in ' + A.seconds + ' s (' + (A.camera ? A.camera.fps + ' fps, ' : '') + A.frames
+      + ' frames moving, ' + A.points + ' settled, lens lag ' + A.lag_ms + ' ms'
+      + (A.local ? ', refocus' : A.local_missed ? ', refocus missed: whole range' : '') + ')'
+    : ', ' + A.points + ' points in ' + A.seconds + ' s';
+  $('afmsg').textContent = run ? 'focusing...' :
+    A.state === 'done' ? A.msg + how :
+    A.state === 'failed' ? A.msg : '';
+  $('afmsg').className = A.state === 'failed' ? 'bad' : A.state === 'done' ? 'ok' : 'warn';
+  const c = A.curve || [];
+  if (!c.length) { $('lcurve').innerHTML = ''; return; }
+  const m = Math.max(...c.map(p => p[1])) || 1;
+  const x = v => (v / 1023 * 300).toFixed(1), y = v => (38 - v / m * 35).toFixed(1);
+  $('lcurve').innerHTML = '<polyline fill="none" stroke="#3fbf6f" stroke-width="1.5" points="'
+    + c.map(p => x(p[0]) + ',' + y(p[1])).join(' ') + '"/>'
+    + (A.best != null ? '<line x1="' + x(A.best) + '" x2="' + x(A.best) + '" y1="0" y2="40" stroke="#ffcc33"/>' : '');
+}
 $('lv').oninput = () => { $('lvv').textContent = $('lv').value; };
 $('lv').onchange = () => post('/light', {level: +$('lv').value});
 $('lon').onclick = () => post('/light', {level: +$('lv').value || 255});
@@ -717,6 +1217,7 @@ async function poll() {
       $('lstate').textContent = '(' + g.light_state + ')';
       $('lstate').className = g.light_state.startsWith('NOT') ? 'bad' : '';
     } else { $('gstate').textContent = '(off: started with --gimbal none)'; }
+    lensUi(s.lens, s.af || {});
     const n = [];
     if (s.clip_pct > 2) n.push(s.clip_pct + '% clipped: too bright');
     if (s.mean < 40) n.push('dark: open the iris, more light, or more exposure');
@@ -730,7 +1231,7 @@ poll();
 </script></body></html>"""
 
 
-def make_handler(v, gh=None):
+def make_handler(v, gh=None, lc=None):
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
@@ -762,6 +1263,7 @@ def make_handler(v, gh=None):
                     return self._send(404, "application/json", b"{}")
             if p == "/stats.json":
                 stats["gimbal"] = gh.snapshot() if gh is not None else None
+                stats.update(lc.snapshot() if lc is not None else {"lens": None, "af": {}})
                 return self._send(200, "application/json",
                                   json.dumps(stats).encode())
             return self._send(404, "text/plain", b"not yet")
@@ -797,6 +1299,23 @@ def make_handler(v, gh=None):
                         gh.want(target=(float(body["pan"]), float(body["tilt"])))
                 elif p == "/light" and gh is not None:
                     gh.want(light=int(body.get("level", 0)))
+                elif p in ("/lens", "/autofocus"):
+                    if lc is None:
+                        return self._send(409, "application/json", json.dumps(
+                            {"ok": False, "note": "started with --lens none"}).encode())
+                    if p == "/autofocus":
+                        ok, msg = lc.start_autofocus(full=bool(body.get("full")))
+                        note = "" if ok else msg
+                    else:
+                        code = int(body["code"]) if "code" in body else None
+                        step = int(body["step"]) if "step" in body else None
+                        if code is None and step is None:
+                            raise ValueError("want code or step")
+                        ok = lc.set(code=code, step=step) is not None
+                        note = "" if ok else ("autofocus is sweeping" if lc.af.get(
+                            "state") == "running" else "the liquid lens driver is not connected")
+                    return self._send(200 if ok else 409, "application/json", json.dumps(
+                        {"ok": ok, "note": note}).encode())
                 elif p == "/record":
                     rec = record_aim(v, gh, body)
                     return self._send(200, "application/json",
@@ -840,6 +1359,12 @@ def main():
                     help="also open a browser window on the Jetson's screen (:0)")
     ap.add_argument("--gimbal", default=DEFAULT_GIMBAL,
                     help="the Pi's gimbal_server, or 'none' for camera only")
+    ap.add_argument("--lens", default="1,7",
+                    help="I2C buses to look for the liquid lens driver on, in order "
+                         "(default 1,7), or 'none'")
+    ap.add_argument("--slow-af", action="store_true",
+                    help="autofocus with the 2026-10-14 sweep on the preview stream "
+                         "(~14 s) instead of the 200 fps window (WELD_INSPECTION.md 8.33)")
     args = ap.parse_args()
 
     v = Viewer()
@@ -855,12 +1380,26 @@ def main():
         except Exception as exc:  # noqa: BLE001
             print(f"   gimbal: could not open {args.gimbal}: {exc}")
             gh = None
-    srv = ThreadingHTTPServer(("0.0.0.0", args.port), make_handler(v, gh))
+    lc = None
+    if args.lens.lower() != "none":
+        buses = tuple(int(b) for b in args.lens.split(","))
+
+        def moved():
+            v.peak = 0.0            # a new focus, a new peak for the meter
+        lc = LL.LensControl(finder=lambda: LL.find_lens(buses), grab=v.fresh_crops,
+                            hold=v.hold_for_sweep, on_moved=moved,
+                            fast=None if args.slow_af else v.af_feed).start_watch()
+        print(f"   liquid lens: looking for its driver on I2C bus "
+              f"{' and '.join(map(str, buses))} at 0x{LL.LENS_ADDR:02x}")
+    srv = ThreadingHTTPServer(("0.0.0.0", args.port), make_handler(v, gh, lc))
     print("lens view, open any of:")
     for u in addresses(args.port):
         print(f"   {u}")
     for n in v.notes:
         print(f"   (camera setting not applied: {n})")
+    if BF.CAMERA_UPSIDE_DOWN:
+        print("   picture turned 180 deg: the camera is mounted upside down "
+              "(blackfly.CAMERA_UPSIDE_DOWN)")
     if args.open:
         env = dict(os.environ, DISPLAY=":0")
         try:
@@ -876,6 +1415,8 @@ def main():
         pass
     finally:
         v.running = False
+        if lc is not None:
+            lc.close()          # lens output off: it relaxes to its rest focus
         if gh is not None:
             gh.close()          # light off; the Pi parks the camera after 2 s
         srv.server_close()

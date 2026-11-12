@@ -57,6 +57,34 @@ GENICAM_TO_CV2 = {             # GenICam names the pixel at (0, 0); OpenCV
     "BayerBG8": "COLOR_BayerRG2BGR",
 }
 
+# THE CAMERA IS MOUNTED UPSIDE DOWN (2026-10-13): rolled 180 deg about its
+# lens on the gimbal. Pranav: "the camera is flipped 180 from before", and
+# the live picture agreed, the near side of the marker sheet at the top of
+# the frame (WELD_INSPECTION.md 8.27). The ONE switch for the weld camera:
+# Blackfly turns its frames here and lens_view.upright() reads it. A roll
+# about the lens leaves the pointing alone, so weld_aim.json and
+# weld_camera_mount.json stand. Set False if the camera is turned back.
+CAMERA_UPSIDE_DOWN = True
+
+# What a 180 deg turn does to each layout. On an EVEN width and height the
+# turn brings the pixel at (h-1, w-1) to (0, 0), which in a Bayer mosaic is
+# the one diagonally opposite in its 2x2 tile: red and blue swap corners and
+# the two greens swap rows. So a turned BayerRG8 frame IS BayerBG8, and is
+# labelled so. Nothing is interpolated: the sensor's own numbers, rearranged.
+TURNED_180 = {"BayerRG8": "BayerBG8", "BayerBG8": "BayerRG8",
+              "BayerGR8": "BayerGB8", "BayerGB8": "BayerGR8",
+              "BGR8": "BGR8", "Mono8": "Mono8"}
+
+
+def turn_180(data: np.ndarray, fmt: str):
+    """(data, fmt) turned 180 deg: a new contiguous copy, and its layout."""
+    if fmt not in TURNED_180:
+        raise ValueError(f"no 180 deg turn for {fmt}")
+    if fmt.startswith("Bayer") and (data.shape[0] % 2 or data.shape[1] % 2):
+        raise ValueError(f"{fmt} {data.shape[1]} x {data.shape[0]}: an odd-sized "
+                         f"mosaic does not turn into {TURNED_180[fmt]}")
+    return data[::-1, ::-1].copy(), TURNED_180[fmt]
+
 
 @dataclass
 class Frame:
@@ -232,10 +260,20 @@ class Blackfly(_Source):
         self.exposure_us = float(self.cam.get_exposure_time())
         self.gain_db = float(self.cam.get_gain())
         self.fps = float(fps)
+        # Decided once, so every frame of a run matches its meta.json. An
+        # odd-sized mosaic is refused HERE rather than killing the stream.
+        self.turned = CAMERA_UPSIDE_DOWN
+        self.out_fmt = TURNED_180.get(pixel_format, "") if self.turned else pixel_format
+        if self.turned:
+            _, _, rw, rh = self.cam.get_region()
+            turn_180(np.zeros((rh, rw), np.uint8)
+                     if pixel_format != "BGR8" else np.zeros((rh, rw, 3), np.uint8),
+                     pixel_format)
         self.info = {k: self._feature(k) for k in (
             "DeviceModelName", "DeviceSerialNumber", "DeviceFirmwareVersion",
             "DeviceTemperature")}
-        self.info.update(pixel_format=pixel_format,
+        self.info.update(pixel_format=self.out_fmt, sensor_pixel_format=pixel_format,
+                         turned_180=self.turned,
                          exposure_us=self.exposure_us, gain_db=self.gain_db,
                          fps=self.fps)
 
@@ -277,8 +315,12 @@ class Blackfly(_Source):
                 w, h = buf.get_image_width(), buf.get_image_height()
                 raw = np.frombuffer(buf.get_data(), dtype=np.uint8)
                 data = (raw.reshape(h, w, 3) if self.fmt == "BGR8"
-                        else raw.reshape(h, w)).copy()
-                fr = Frame(data, self.fmt, t_pop - back, t_pop,
+                        else raw.reshape(h, w))
+                if self.turned:
+                    data, fmt = turn_180(data, self.fmt)
+                else:
+                    data, fmt = data.copy(), self.fmt
+                fr = Frame(data, fmt, t_pop - back, t_pop,
                            int(buf.get_frame_id()), int(buf.get_timestamp()),
                            self.exposure_us, self.gain_db)
                 stream.push_buffer(buf)

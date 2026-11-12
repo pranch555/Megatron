@@ -25,6 +25,11 @@
 #   3. weld_orbit_run.py, in the foreground: click the weld on its live page
 #      (:8092), press Start.
 #
+# And beside them the REVIEW page on :8094 (`weld_review.py`): every picture
+# a lap takes, as it is taken, checked by the weld defect model, with the
+# lap's live view, Start and a latched STOP on the same page. It starts after
+# the frontend and stops after the base, like the frontend.
+#
 # When a lap ends (or Ctrl-C ends it) you are asked whether to run another;
 # the base stays up in between (the LiDAR stack takes a minute to start).
 # Answer q, or press Ctrl-C at that prompt, to stop everything. Started with
@@ -68,6 +73,8 @@ BASE_KIND=""
 BASE_LOG=""
 TWIN_PID=""
 TWIN_LOG=""
+REVIEW_PID=""
+REVIEW_LOG=""
 cleanup() {
     trap - INT TERM EXIT
     if [ -n "$BASE_PID" ] && kill -0 "$BASE_PID" 2>/dev/null; then
@@ -94,6 +101,16 @@ cleanup() {
         done
         kill -0 "$TWIN_PID" 2>/dev/null && kill -TERM -"$TWIN_PID" 2>/dev/null
         grn "  stopped. Its log: $TWIN_LOG"
+    fi
+    if [ -n "$REVIEW_PID" ] && kill -0 "$REVIEW_PID" 2>/dev/null; then
+        step "stopping the review page (weld_review.py)"
+        kill -INT -"$REVIEW_PID" 2>/dev/null
+        for _ in $(seq 1 10); do
+            kill -0 "$REVIEW_PID" 2>/dev/null || break
+            sleep 0.5
+        done
+        kill -0 "$REVIEW_PID" 2>/dev/null && kill -TERM -"$REVIEW_PID" 2>/dev/null
+        grn "  stopped. Its log: $REVIEW_LOG"
     fi
 }
 trap 'cleanup; exit 130' INT TERM
@@ -143,6 +160,30 @@ else
     else
         ylw "  did not come up (the AMR is not affected). Last lines of its log:"
         tail -8 "$TWIN_LOG" | sed 's/^/    /'
+    fi
+fi
+
+# ------------------------------------------------------------------ 0b. review
+step "0b   the review page on :8094: every picture, checked by the defect model"
+review_up() {
+    curl -s -m 1 -o /dev/null -w '%{http_code}' http://127.0.0.1:8094/api/laps \
+        2>/dev/null | grep -q 200
+}
+if review_up; then
+    grn "  already running, reused and left running on exit: $(holder 8094)"
+elif ss -ltnH "sport = :8094" 2>/dev/null | grep -q .; then
+    ylw "  port 8094 is held by something else ($(holder 8094)); no review page. The AMR is not affected."
+else
+    REVIEW_LOG="$LOGS/weld_review_$STAMP.log"
+    (cd "$HERE" && exec "$MAIN/gpu_python.sh" -u "$HERE/weld_review.py") \
+        > "$REVIEW_LOG" 2>&1 < /dev/null &
+    REVIEW_PID=$!
+    for _ in $(seq 1 30); do review_up && break; sleep 0.5; done
+    if review_up; then
+        grn "  up, pid $REVIEW_PID, log $REVIEW_LOG (the model loads behind it)"
+    else
+        ylw "  did not come up (the AMR is not affected). Last lines of its log:"
+        tail -8 "$REVIEW_LOG" | sed 's/^/    /'
     fi
 fi
 
@@ -230,9 +271,18 @@ else
     echo "  AMR map and STOP    http://$IP:8080/"
 fi
 echo "  weld live view      http://$IP:8092/   (click the weld, press Start)"
+echo "  weld review         http://$IP:8094/   (every picture and the model's boxes; Start and STOP too)"
 
 # ------------------------------------------------------------------ 3. orbit
 while true; do
+    # A STOP (the review page's, or the base's own STOP page) latches the
+    # base's estop and the lap aborts on it. The next lap would be refused
+    # MANUAL and exit at once, over and over, each leaving an empty lap folder,
+    # so wait here for Clear stop instead.
+    if answers && ! state_ok; then
+        ylw "  the AMR base is STOPPED (latched): Clear stop on :8094 or :8080 and the next lap comes up"
+        until state_ok || ! answers; do sleep 1; done
+    fi
     step "3/3  the weld orbit: open the live page, click the weld, press Start"
     echo "  STOP button: http://$IP:8080/"
     echo "  Ctrl-C ends this lap; then answer q to stop everything."
@@ -240,6 +290,15 @@ while true; do
     echo
     run=$(ls -td "$LOGS"/orbit_* 2>/dev/null | head -1)
     [ -n "$run" ] && echo "  run folder: $run"
+    # TO THE DGX, lossless (weld_send.py): the lap folder as captured, every
+    # file's SHA-256 checked on the DGX. Now, while the AMR is stopped, so the
+    # upload cannot slow the gimbal's link during a lap. Only with a
+    # destination saved (weld_send.py --to USER@HOST:/path once).
+    if [ -n "$run" ] && [ -f "$HERE/weld_send.json" ]; then
+        step "sending the lap to the DGX (as captured, checked bit for bit there)"
+        "$PY" -u "$HERE/weld_send.py" "$run" \
+            || ylw "  not sent; the lap stays here. Later: $PY $HERE/weld_send.py --new"
+    fi
     if [ -t 0 ]; then
         read -r -p "Run another lap? Enter = yes, q then Enter = stop everything: " ans || ans=q
         case "$ans" in q|Q|quit|n|N|no) break ;; esac

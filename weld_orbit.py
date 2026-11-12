@@ -581,14 +581,18 @@ class Stations:
     Progress is the UNWRAPPED, direction-signed azimuth travelled, so a CW
     orbit counts up exactly like a CCW one and crossing +-180 is not an
     event. Station k is owed at progress k * spacing, and it is CURRENT for
-    half a spacing either side; a station whose window passes uncaptured is
-    MISSED and can be taken on a second lap.
+    `tol_deg` either side (half a spacing when not given, so the windows
+    touch); a station whose window passes uncaptured is MISSED and can be
+    taken when its window comes round again.
     """
 
-    def __init__(self, spacing_deg: float, direction: int, theta0: float):
+    def __init__(self, spacing_deg: float, direction: int, theta0: float,
+                 tol_deg: Optional[float] = None):
         self.spacing = float(spacing_deg)
         self.n = max(1, int(round(360.0 / self.spacing)))
         self.spacing = 360.0 / self.n
+        half = 0.5 * self.spacing
+        self.tol = half if tol_deg is None else min(float(tol_deg), half)
         self.s = int(direction)
         self._last = float(theta0)
         self.progress = 0.0
@@ -599,34 +603,31 @@ class Stations:
     def update(self, theta: float) -> float:
         self.progress += self.s * math.degrees(wrap(theta - self._last))
         self._last = theta
-        cur = self.current()
-        # Anything strictly behind the current window and never taken is
-        # missed on this lap.
+        # Every window that has CLOSED (progress past its mark + tol) whose
+        # station was never taken is missed. The last closed index is the
+        # largest i with i * spacing + tol < progress.
+        closed = int(math.ceil((self.progress - self.tol) / self.spacing)) - 1
         for k in range(self.n):
-            if k in self.done or k in self.missed:
-                continue
-            lap_k = self._lap_index(k)
-            if lap_k is not None and lap_k < cur:
+            if k not in self.done and k not in self.missed and k <= closed:
                 self.missed.append(k)
         return self.progress
 
-    def _lap_index(self, k: int) -> Optional[int]:
-        """The unwrapped index of station k's most recent window."""
-        idx = int(math.floor(self.progress / self.spacing + 0.5))
-        lap = idx // self.n
-        cand = lap * self.n + k
-        if cand > idx:
-            cand -= self.n
-        return cand if cand >= 0 else None
+    def current(self) -> Optional[int]:
+        """Unwrapped index of the window the robot is in now, or None
+        between windows (only possible when tol is under half a spacing)."""
+        i = int(math.floor((self.progress + self.tol) / self.spacing))
+        return i if self.progress <= i * self.spacing + self.tol else None
 
-    def current(self) -> int:
-        """Unwrapped index of the window the robot is in now."""
-        return int(math.floor(self.progress / self.spacing + 0.5))
+    def lap_end(self) -> float:
+        """Progress at which one lap is over: back at the start plus station
+        0's window, so a station 0 not taken while the orbit settled is taken
+        on the way past the start."""
+        return 360.0 + self.tol
 
     def owed(self) -> Optional[int]:
         """The station whose window this is, if it still wants a picture."""
         idx = self.current()
-        if idx < 0:
+        if idx is None or idx < 0:
             return None
         k = idx % self.n
         if k in self.done:
@@ -952,6 +953,15 @@ PAUSE_BLIND_S = 1.5         # coasting with no fix: wait this long for one,
 # or 1, 150-275 px off centre against a lap median of 30-50. Station 0's
 # window passes untaken and is picked up at the end of the lap.
 ORBIT_SETTLE_S = 1.5
+# A station is shot within this of its mark. Pranav, 2026-10-13: "every 45
+# degrees i need an image". The window used to be half a spacing either side
+# and the AMR stops the moment a window opens, so at 45 deg every stop was
+# shot about 18 deg EARLY and stations 0 and 1 came 5 deg apart
+# (WELD_INSPECTION.md 8.28). 5 deg is just over the coast from deciding to
+# stop to the shot, measured 3.4-4.9 deg on that lap at 0.15 m/s, so the shot
+# lands within a degree or two of the mark. At 10 deg spacing it IS the old
+# half-spacing window, so a 10 deg run behaves exactly as before.
+STATION_TOL_DEG = 5.0
 # Stop-and-shoot (pause_s > 0): nothing is shot while moving, so the slow
 # orbit speed (chosen for a sharp picture IN MOTION) buys nothing between
 # stops. Pranav, 2026-10-06, after the first locked lap: "it drives super slow
@@ -967,7 +977,14 @@ class MissionConfig:
     v_orbit: float = 0.0          # 0 -> orbit_speed_for_counts(geo, 2)
     v_enter: float = 0.07
     station_deg: float = 10.0
-    max_laps: float = 2.0         # a second lap takes only missed stations
+    station_tol_deg: float = STATION_TOL_DEG
+    # One lap, then DONE with any missed station reported. Pranav,
+    # 2026-10-13, choosing "finish at 360" after a lap that missed station 5
+    # drove on to 567 deg for it and ended on the far side of the weld. The
+    # lap ends at Stations.lap_end() (360 + tol) so a station 0 skipped while
+    # the orbit settled is still taken on the way past the start. 2.0 brings
+    # back a second lap that takes only the missed stations.
+    max_laps: float = 1.0
     aim_tol_deg: float = 1.5      # measured gimbal vs the lock, to capture
     settle_s: float = 0.5         # aim inside tolerance this long to start
     acquire_timeout_s: float = 8.0
@@ -1370,7 +1387,7 @@ class OrbitMission:
                 self._ok_since = self._ok_since if self._ok_since else t
                 if t - self._ok_since >= cfg.enter_hold_s:
                     self.stations = Stations(cfg.station_deg, geo.direction,
-                                             theta)
+                                             theta, cfg.station_tol_deg)
                     self._orbit_t0 = t
                     self._last_progress = (t, 0.0)
                     self._set(ORBIT, t, out, theta_deg=round(math.degrees(theta), 2),
@@ -1399,9 +1416,13 @@ class OrbitMission:
         # there left the AMR "almost there" (Pranav, 2026-10-06: "it didnt
         # make a full circle"). With close_lap it drives on, shooting
         # nothing, until it is back where the orbit began.
+        # And a missed station does not send it round again unless max_laps
+        # asks: the last lap ends at its lap_end, back at the start plus
+        # station 0's window (WELD_INSPECTION.md 8.28).
         if st.complete() and cfg.close_lap and st.laps() < 1.0:
             out.tele["closing"] = True
-        elif st.complete() or st.laps() >= cfg.max_laps:
+        elif st.complete() or st.progress >= (360.0 * (cfg.max_laps - 1.0)
+                                              + st.lap_end()):
             self._set(DONE, t, out, taken=len(st.done), missed=sorted(
                 set(range(st.n)) - set(st.done)), laps=round(st.laps(), 3))
             out.phase, out.drive = self.phase, (0.0, 0.0)

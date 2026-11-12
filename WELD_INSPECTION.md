@@ -1338,3 +1338,897 @@ Then, from the same lap, two operator reports:
   unaffected.
 
 Suites: `test_weld_orbit` 57/57, `test_weld_lock` 50/50.
+
+### 8.24 THE WELD DEFECT MODEL ON THE AMR'S PICTURES (2026-10-07)
+
+Pranav: *"its the model that's trained on the welds so i want to see how
+the model interprets the images from the AMR."* The model is
+`weld_defects_yoloe/` (YOLOE-11s with spatter, porosity and slag class
+vectors from the WeldInsight booth), which lives on MAIN by his request.
+
+**Installed into `/mnt/ssd/tank_venv_gpu`** (the sim venv, not the AMR's),
+run through `/mnt/ssd/Megatron/gpu_python.sh`. The CUDA torch was kept with
+a constraints file (torch 2.11.0, numpy 2.2.6, pillow 12.3.0, torchvision
+0.26.0, opencv-python <5): torchvision 0.26.0 from the jp6/cu126 index
+`--no-deps`, then `ultralytics==8.4.138`. Every install `--dry-run` first,
+`--no-cache-dir`, `TMPDIR=/mnt/ssd/pip_tmp` (the system disk has ~395 MB).
+
+**Run it on the CPU** (`--device cpu`) while the robot stack is up. On the
+GPU it died in the mask step (`NVML_SUCCESS == r INTERNAL ASSERT FAILED`:
+an allocation failing on a Jetson, which has no NVML), and the GPU shares
+the 8 GB with the control node. On the CPU memory never went under 2.2 GB
+free. Self-test against its README: booth photos 50/7/6 and 9/4/2 exact,
+101/1/5 (README 101/1/6), phone 163/2/14 (161/3/14): fp32 here against the
+booth's fp16, borderline boxes flipping.
+
+**Results**, best frame of each stop, raw frames developed with grey world
+(`for_model/`, `defects/`, `defects_tiles/` in each run folder):
+
+```
+   lap 2026-10-06 16:50   spatter (shrunk to 1600)   spatter (--mode tiles)
+     0 deg                          24                       42
+    45                              28                       45
+    90                              29                       39
+   135                              22                       27
+   180                               6                        8
+   225                              10                        9
+   270                               5                        6
+   315                               3                        6
+   lap 2026-10-07 16:30: 0 / 45 / 90 deg   16 / 16 / 7     22 / 23 / 17
+```
+
+- **It reads the AMR's pictures sensibly.** The spatter boxes sit on real
+  spatter balls on the plate; nothing on the carpet. False ones: a few
+  specks on the white marker paper, the "Too Cold" handwriting called slag
+  once, and a shiny bead end called spatter, all of which its README warns
+  about. Porosity and slag: almost nothing, 0 or 1 a frame.
+- **It misses most small spatter.** Many visible specks are unboxed. The
+  booth was 22 px/mm, close up and lit; the AMR is ~12.7 px/mm at 0.72 m
+  with no lamp (8 ms, 40 dB).
+- **`--mode tiles` (full resolution) finds 1.3-2.4x more** on the side
+  views, with no new false boxes seen on the carpet. ~25 s a picture on
+  the CPU against 5-7 s.
+- **The view matters more than anything:** 22-29 spatter from 0-135 deg,
+  3-10 from 180-315 deg, where the beads are seen end-on and the frame is
+  darker and grainier.
+- What would help most: the LAMP (it still does not light from software)
+  and the autofocus lens closer in. Both raise px/mm and cut the gain noise.
+
+Today's two laps (16:30, 16:33) both ABORTED on the shift bound: "the camera
+puts the weld more than 10 cm from where it was given". The LiDAR link was
+up, so the bound was FAST-LIO's 0.10 m, not wheel odometry's 0.25. Not yet
+diagnosed.
+
+### 8.25 LAPS TO THE DGX, BIT FOR BIT: `weld_send.py` (2026-10-07)
+
+Pranav: *"all that the Jetson has to do is send the images but there should
+be no drop in quality because that's what the model will need."*
+
+The lap folder goes exactly as captured: `images/*.pgm` are the camera's raw
+BayerRG8 frames, nothing converted, compressed or resized on the Jetson,
+with `frames.jsonl` and `meta.json`, and `weld_develop.py` beside them in
+`_tools/` so the DGX makes the colour pictures itself. `rsync -a --partial`
+carries it; then **`sha256sum -c MANIFEST.sha256` runs ON THE DGX** against
+the copies it received, and only a full match writes `SENT.json` into the
+lap. A failed check re-sends by CONTENT (`--checksum`) and checks again, so
+a copy damaged with its size and time intact is still repaired. A lap
+without `finished` in its meta.json is never sent. 115 MB a full lap.
+
+`run_weld.sh` sends each lap as it ends, before asking for another (the AMR
+is stopped, so the upload cannot slow the gimbal's link), once a
+destination is saved: `weld_send.py --to USER@HOST:/path --new` the first
+time, which also sends every earlier lap. `--new` later catches up anything
+missed while the DGX was away.
+
+Tested here to a local folder standing in for the DGX
+(`tests/test_weld_send.py` 12/12): byte-for-byte copies, one flipped bit
+caught on the far side, silent damage repaired, a running lap refused,
+`--new` skipping what was sent. **NOT tested over SSH: the DGX
+(`spark-381b` on Tailscale) was offline, and it has never accepted this
+Jetson's key (HANDOFF section 2).**
+
+### 8.26 THE DEFECT MODEL ON THE LIVE CAMERA: built, and the picture is out of focus (2026-10-09, PAUSED HERE)
+
+Pranav: *"i have the weld in front of it and the model that is supposed to
+detect if its defect or not. i want to see how the model does here."* Then,
+mid-session: *"ok lets stop for now... we will pick back up from where we
+left."* **This section is where it stopped.**
+
+**`weld_detect_live.py` (new, uncommitted):** the Blackfly's live picture
+beside the model's last look, in a browser on port **8093**. It calls the
+`weld_defects_yoloe` folder's own `detect()` and `draw()` with its own
+settings.json, so a box there is a box `detect_defects.py` would draw. The page
+shows counts per class, the model's scaled view, both views at 1:1 at a
+clicked point, a list of detections, pause, whole/tiles, per-class thresholds,
+exposure, and "Save this look" (lossless PNG + `_defects.jpg` + `_defects.json`
+to `/mnt/ssd/weld_captures/live_detect/`). It runs in `tank_venv_gpu` with
+Ubuntu's python3-gi appended to the path for Aravis.
+
+```
+   /mnt/ssd/Megatron/gpu_python.sh /mnt/ssd/Megatron-weld/weld_detect_live.py
+   # http://<jetson>:8093/     only one process can hold the camera
+```
+
+**Measured today:**
+
+- **The GPU cannot run this model on this Orin, even with nothing else
+  running** (4.2 GB available): the mask step fails with the NVML assert
+  (8.24), and with `PYTORCH_NO_CUDA_MEMORY_CACHING=1` it is a plain
+  `CUDA error: out of memory`. So the CPU, at **5.3 to 5.7 s a look** in
+  whole mode with 3 torch threads (8.2 s for the first look).
+- **A starved camera thread stalls the Blackfly stream for good.** With the
+  model on 4 threads and `lens_view.Viewer`'s own loop (which encodes two
+  JPEGs between pops), the live rate fell 8 -> about 1 fps -> 0. The camera
+  stayed on USB, no kernel event, no traceback, the Aravis stream thread
+  waiting, `usbfs_memory_mb` still 1000. Fixed in this script only
+  (`lens_view.py` untouched): the camera thread only pops, copies and returns
+  buffers, encoding has its own thread, 12 buffers at 5 fps, a restart after
+  3 s without a frame, the model on 3 threads. After that: **5.0 fps steady
+  through 6 looks, 0 restarts, 0 incomplete.** The restart path has never
+  fired, so it is untested.
+- The camera exposes **no lens or focus features** over GenICam, so focus is
+  by hand on the lens. Which lens is fitted was not checked this session.
+- **The picture is completely out of focus**: a smooth blue-grey blur with no
+  edge anywhere, sharpness about 52 at the centre, auto exposure at its
+  100 ms ceiling and 11.5 dB, brightness 158 of 255. **The model put 0 boxes
+  on every look, and that says NOTHING about the model yet**: there is no
+  weld in the picture for it to find.
+
+**NOT tested:** the page in a real browser (only its endpoints, by curl),
+Save, tiles mode, applying thresholds or exposure from the page.
+
+**Where to pick up, in order:**
+
+1. Find out which lens is on (the Fujinon 25 mm focuses no closer than
+   100 mm) and how far the weld is from it.
+2. Focus on the weld: start the page, click the weld in the live view, and
+   turn the focus ring against the 1:1 view and the sharpness number
+   (or use `lens_view.py`, which has the peak bar).
+3. Hold the exposure (more light rather than 100 ms if the camera will be
+   moved), then read the model's boxes and save a few looks.
+4. Then judge the model: boxes on real spatter, porosity, slag; misses; false
+   boxes off the weld. It has no model of the bead itself, so a clean weld
+   reads as zero boxes.
+
+### 8.27 THE CAMERA IS NOW UPSIDE DOWN, and the live tools turn it back (2026-10-13)
+
+Pranav, picking 8.26 back up with the weld on the AMR's right: *"the camera
+is flipped 180 from before so can you change that."* The picture agreed: on
+the marker sheet round the coupon, the top row of markers was drawn about
+30% larger than the bottom row, so the top of the frame was the NEAR side,
+which a camera tilted down only shows upside down. It is a roll about the
+lens, so the pointing is unchanged: the gimbal at the recorded aim
+(pan -80, tilt 30, measured -80.3 / 30.0 by `gimbal_point.py`) still has
+the coupon in view.
+
+**ONE SWITCH, `blackfly.CAMERA_UPSIDE_DOWN = True`**, read by every weld
+camera tool, so the lap, the lock and the live views all see one upright
+frame (and with it, the recorded aim, the mount zeros and the lock's signs
+mean what they meant before the camera was turned):
+
+- `blackfly.Blackfly` (the orbit's raw capture) turns each frame 180 deg as
+  it is copied off the camera, with `blackfly.turn_180()`. A raw BayerRG8
+  mosaic turned 180 deg on even sides puts the BLUE pixel at (0, 0), so the
+  frames are labelled **BayerBG8**: the sensor's own numbers rearranged,
+  nothing interpolated. `meta.json` says so (`camera.pixel_format`
+  BayerBG8, `sensor_pixel_format` BayerRG8, `turned_180` true, and the
+  `frames_note`). An odd-sized region is refused when the camera opens,
+  rather than killing the stream.
+- `weld_develop.py` reads the layout from each run's `meta.json`, so laps
+  from before today (BayerRG8, or no meta.json) still develop right. It
+  goes to the DGX beside every lap (`_tools/`), so the DGX reads it too.
+- `lens_view.upright()` (lens_view.py, weld_detect_live.py, both of which
+  print it at startup) turns their BGR8 frames with the same function.
+
+Checked: `tests/test_weld_orbit.py` group 11 builds a four-colour scene,
+mosaics it as the sensor does, turns it, and develops it under the new
+label through BOTH developers: every quarter comes back its own colour in
+the turned position (a wrong label would swap red and blue; a one-axis flip
+would put the wrong quarter in the corner), plus the odd-size refusal and
+the meta.json read. Suites: `test_weld_orbit` 62/62, `test_weld_lock`
+50/50, `test_weld_send` 12/12, `test_weld_base` 20/20. On the camera: frames
+arrive BayerBG8 / turned, no errors, and the developed raw frame is upright
+with true colours (blue carpet, brass floor box, white sheet).
+
+**Exposure for the lap: 8 ms at 15 dB, not run_weld.sh's 40 dB**, measured
+on raw frames of the coupon: 15 dB mean 90 with 0.04% clipped, 18 dB 29%
+clipped (the white sheet), 24 dB 34%. With the gimbal lamp at 255 (it now
+lights from software: the lap's status reads "255 ok") the sheet peaks at
+217 and the plate averages 38, nothing clipped. The camera's own BGR8 view
+read 84 at 15 dB, about the same as raw on this scene; a different view (the
+gimbal parked, the room out of focus) read raw 23, so measure on the coupon.
+
+Also seen bringing it up: the first frames were black (mean 0.5 of 255 at
+100 ms and 17.9 dB) until the lens was uncovered, and on that black frame
+the model still put 2 to 3 spatter boxes at 0.15 to 0.21 on sensor noise.
+
+First upright look, the "Too Cold" coupon, stopped, room light, auto
+exposure 47 ms at 0 dB, whole mode, 7.4 s on the CPU: **57 spatter,
+3 slag, 0 porosity**. The spatter boxes sit on real spatter balls on the
+plate and none on the paper or carpet; many smaller specks are unboxed, as
+8.24 found. All 3 slag boxes are on the "Too Cold" handwriting (false, as
+8.24). Centre sharpness 66; at 1:1 the specks are slightly soft.
+
+### 8.28 THE FIRST UPRIGHT LAP, 2026-10-13 11:37: 8 of 8, and 207 deg too far
+
+`orbit_2026-10-13_11-37-41`, `./run_weld.sh --marker-frame --gain-db 15`,
+LiDAR link down (wheel odometry), lamp at 255 confirmed. **DONE, 8 of 8
+stations, 24 frames, BayerBG8 turned**, sent to the DGX and checked there
+(`SENT.json`). Developed best-of-burst, `developed/contact_sheet.jpg`:
+every view upright with true colours, the whole plate and all five beads
+in frame from every side, the bead group near the centre throughout (the
+operator clicked the middle of it; the automatic marker lock had first put
+the weld estimate on the sheet about 9 cm away, see 8.23).
+
+**Pranav: "it went an extra 180 degrees. its on the other side of where it
+started."** Measured from `track.jsonl`: the lap ended at progress
+**566.8 deg**, not 360. Two separate causes:
+
+- **Station 5 (225 deg) was MISSED.** It paused at 204 deg, the lock had
+  lost the markers ("no locked marker in the picture"), it held 5.6 s and
+  drove on. After station 7 the mission kept going for the missed one
+  (`max_laps` 2.0: a second lap takes only missed stations), shot it at
+  562.7 deg and stopped at 566.8. `close_lap` never applied, because the
+  stations were not complete at 360.
+- **Every station was shot about 18 deg EARLY, and two were 5 deg apart.**
+  `Stations` makes station k owed for half a spacing either side of
+  k x spacing, and the mission pauses the moment one is owed. At 45 deg
+  that is 22.5 deg early: stations 2-7 paused at 67.8, 112.9, 157.6,
+  204.3, 247.9, 292.6 and were shot at 72.7, 116.3, 161.9, -, 251.5, 296.3.
+  Station 0 was shot LATE at 20.6 (the lock was not ready at the start),
+  and station 1's window opened at 22.5, so it was shot at 26.0. Hence the
+  near-identical 0 and 45 deg pictures, and an 85 deg gap from 296 back
+  round to 380.6. At the original 10 deg spacing the window was +/-5 deg
+  and this did not show.
+
+**FIXED the same hour.** Pranav chose "finish at 360" over a second lap or
+reversing to the missed stop.
+
+- `weld_orbit.STATION_TOL_DEG = 5.0`: a station is CURRENT within 5 deg of
+  its mark (`Stations(..., tol_deg)`), not half a spacing. 5 deg is just
+  over the measured coast from deciding to stop to the shot (3.4-4.9 deg on
+  this lap at 0.15 m/s), so the shot lands at the mark. At 10 deg spacing
+  it equals the old window, so 10 deg runs and `TrackSession` (no tol)
+  behave exactly as before.
+- `MissionConfig.max_laps` 2.0 -> **1.0**: the lap is DONE at
+  `Stations.lap_end()`, 360 deg plus station 0's window, with any missed
+  station reported. Station 0, which `ORBIT_SETTLE_S` keeps from being
+  shot at the start, is taken on the way past the start. 2.0 brings back
+  the second lap.
+- `test_weld_orbit` 66/66 (four new: 45 deg windows, all 8 within 5 deg of
+  their marks with station 0 at the end; the 10 deg window unchanged; a sim
+  stop-and-shoot lap at 45 deg done 8 of 8, worst shot 2.9 deg off its
+  mark, ending at 360.1 deg), `test_weld_lock` 50/50 (its 45 deg frame lap
+  8 of 8, 1.005 laps). The miss itself ending the lap at lap_end is NOT
+  exercised in the sim: no test forces a miss. The waiting lap was
+  restarted so the next lap runs this code.
+
+**The defect model on this lap.** `detect_defects.py` on each developed
+best-of-burst view separately, full 2448 x 2048, whole mode, CPU about
+7 s a view; results beside the lap in `defects/` (one `_defects.jpg` and
+`_defects.json` per view, plus a contact sheet made afterwards for
+viewing):
+
+```
+   view   0    45   90   135   180   225   270   315 deg
+   spatter 6   11   12   14    41    35    14    13
+   porosity 0   0    0    0     0     1     0     1
+   slag     1   2    1    1     1     1     0     0
+```
+
+The spatter boxes sit mostly on real specks on the plate. Seen as false by
+eye on the contact sheet: one box at the frame's corner on the carpet at
+180 and 225, one below the plate on the sheet at 90, one on the brass floor
+box at 315, and 315's porosity box on the "Too Cold" handwriting (as 8.24).
+Slag boxes sit at bead ends. 180 and 225, looking along the beads, carry
+three times the spatter of the other views. Many small specks stay
+unboxed, as 8.24 found; `--mode tiles` (full resolution) was not run on
+this lap.
+
+**The capture folder moved into the main tree**, on request ("let the
+capture folder be here but make sure to include that into gitignore"):
+`/mnt/ssd/Megatron/weld_captures/` is the real folder, `weld_captures/` is
+in main's `.gitignore` (added before the move, so git never listed it), and
+`/mnt/ssd/weld_captures` is a symlink to it, so every tool's path and every
+path already written into earlier laps and `weld_aim.json` still resolves.
+Moved with the next lap's page waiting; it kept writing throughout.
+
+### 8.29 THE REVIEW PAGE: every picture, checked by the model, beside Start and STOP (2026-10-13)
+
+Pranav: *"i want to first see how the images were processed. were the
+defects correctly shown? make a quick UI that imports the images taken and
+run against the model ... and in the same UI add the start and stop for
+capturing around the weld"*, then *"every image taken should be shown there
+right after capturing and the model should detect to see if it found
+anything."*
+
+`weld_review.py`, http://<jetson>:8094/, run through
+`/mnt/ssd/Megatron/gpu_python.sh` (the model's venv). `run_weld.sh` now
+starts it too (step 0b; reused if already up, stopped after the base).
+
+- **Pictures.** The newest lap (and any lap picked on the page) is read
+  every 0.5 s. Each frame appears when the lap writes its line in
+  `frames.jsonl`, developed from its RAW mosaic with `weld_develop.develop`
+  (the lap's layout from meta.json, grey world), and that array is what the
+  model gets: no JPEG between the sensor and the model. A retaken stop
+  writes over its files, so a frame is keyed by file AND shot time, and the
+  newest line wins. All frames of each stop are shown, the sharpest starred.
+- **The model** is main's `weld_defects_yoloe/` (its own detect, draw and
+  settings), on the CPU, the sharpest frame of each stop first, then the
+  rest. Results stay in the lap's `review/` folder: drawn pictures at three
+  sizes and the boxes as JSON in `detect_defects.py`'s format plus the
+  input, station and shot time. Click a frame: the picture with or without
+  boxes, two 1:1 close-ups side by side (as captured, and with boxes; 2:1
+  too) wherever the picture or a detection row is clicked, and every box
+  listed by confidence. `#<frame>` in the address opens that frame.
+- **It runs beside a lap, so it runs below it**: its own process (no shared
+  interpreter lock with the lap, unlike the 8.26 stall) at `nice` 10 with
+  3 torch threads.
+- **Capture** drives the existing pieces, it runs no lap itself: the lap's
+  live view and weld click (:8092 `/view.jpg`, `/click`), Start (`/go`,
+  whose refusals are shown), and STOP = the base's latched estop (:8080
+  `/api/cmd estop`), the same as the STOP page there. (Space was STOP here; removed, 8.30.) Space was always STOP
+  on the page (a browser would otherwise press the focused button, which
+  after Start is Start).
+- **`run_weld.sh` waits while the base is STOPPED** before the next lap.
+  Without it a latched estop made each new lap exit at once on "refused
+  MANUAL", over and over, each leaving an empty lap folder. The edit was
+  made on a copy and moved into place, because bash reads a running script
+  from disk as it goes; the running copy keeps the old file.
+
+Checked on the AMR: the page up with the lap's live view and the base's
+state; all 24 frames of `orbit_2026-10-13_11-37-41` shown and checked
+(about 7.3 s a look, the 8 sharpest first); the viewer, close-ups and table
+rendered in headless Chromium; STOP through the page latched the base
+(ESTOP, wheels 0, "review page STOP"), the waiting lap aborted on it, Clear
+stop released it and a fresh lap came up waiting for Start. Found on the
+way: the viewer showed when empty (`[hidden]` lost to `display: grid`, as
+CLAUDE.md 29.4 recorded on the twins), and the stopped lap's empty folder
+was sent to the DGX like any finished lap.
+
+NOT checked: a lap driven with the page running (whether the model at
+nice 10 leaves the lock's frame rate alone: read `vision.skipped_moving`
+and `fixes` from that lap's meta.json against 11:37's 1457 and 1755), the
+page on a phone, `tiles` mode from the page, and the new `run_weld.sh`
+(review start and the STOP wait) from a fresh start. There is no test file.
+
+### 8.30 THE PAGE STOPPED THE AMR FOUR TIMES, AND THE LAP COULD NOT LOCK FROM WHERE IT PARKED (2026-10-13)
+
+**Space was STOP on the review page, and it latched the base four times
+with nothing moving** (base log: 12:22:10 was the test; 13:41:41, 13:43:57
+and 13:45:14 were from the page while the wheels had not been commanded to
+move for 15 minutes). Space is how a long page is scrolled. Each stop
+aborted the waiting lap, and the RUNNING `run_weld.sh` was the copy from
+before 8.29's wait, so it relaunched a lap every ~11 s, each refused
+MANUAL and each leaving an empty lap folder (about 10 of them,
+`orbit_2026-10-13_13-42-*` to `13-46-*`; empty, left in place). **Removed:
+no keyboard STOP on the page**; the STOP button and the :8080 STOP page
+are the stops. Rejected: Escape as STOP (still a key someone presses
+without meaning to stop a robot).
+
+**Start was greyed out and said nothing.** Pranav: *"i aborted it because i
+couldnt start it, the button was not highlighted to start."* It lit only
+when the lap reported `waiting_go`, which is false while the base is
+stopped or the lock has not settled, so the page refused silently. **Start
+is now pressable whenever a lap is up**, and the lap's own refusal (no weld
+clicked, base not ready) is shown under it.
+
+**The real reason the lap would not start: where the AMR was parked.** The
+11:37 lap ended at 567 deg, on the far side of the plate (the 180-225 deg
+side). From there the plate hides the sheet's top row of markers and the
+bottom row is out of the picture, so the marker lock registered markers it
+then could not see ("no locked marker in the picture (locked: 11, 12)") and
+a started lap aborted 8 s later on "could not lock onto the weld". That is
+the same side where the 11:37 lap missed its 225 deg stop. **Start a lap
+from where the first one started** (weld on the AMR's right, about 50 cm
+from its side, beads diagonal in the view with markers round the plate).
+Not changed in code; a lap that checks its lock has markers in view before
+offering Start would make this visible.
+
+**Asked, not built: Pranav's next idea.** *"When the weld is placed in the
+designated area then the AMR should activate and drive to the pre set
+location and start the capture sequence"*, from a fixed AMR start, with
+its live position and goal-setting in the twin. The twin half was built on
+main the same day by another session (CLAUDE.md 36: the room twin draws
+the real AMR, anchored at the tape-measured start, x 4.53, z 2.20; 37: tap
+the room twin to send a goal). What remains is the weld half: knowing a
+weld has been placed (a camera or a button), driving to the capture spot,
+and starting `weld_orbit_run` there. Not started.
+
+`run_weld.sh`'s STOP wait and review-page start (8.29) take effect the
+next time it is started; the copy running during 8.30 was the old one.
+
+### 8.31 THE LIQUID LENS: autofocus built, and the driver is not wired yet (2026-10-14)
+
+Pranav: *"the camera connected and the new lens as well. i want to test out
+the auto focus and see how much it can see and how far."* Then the three
+parts, as Edmund product pages:
+
+```
+   camera   Blackfly S BFS-U3-50S4C (as section 3: IMX547, 2.74 um, 1/1.8")
+   lens     Edmund #33-646: 16 mm, fixed f/5, focus 100 mm to infinity,
+            a Corning Varioptic A-25H0 liquid lens inside, built for
+            2.74 um pixels, 11.0 mm image circle (the sensor is 8.75 mm)
+   driver   Edmund #12-248: a Maxim MAX14574 board, "I2C/DC input": DC
+            power and I2C on one 4-pin JST, and NO USB
+```
+
+It replaces the Fujinon HF25SA-1 of 3b. **Focus is now a voltage**, 24.4 to
+69.9 V rms in 1024 codes from the MAX14574, and the camera still has no
+focus control of its own (none of its 318 GenICam nodes, walked today).
+
+**THE DRIVER IS NOT CONNECTED TO ANYTHING THE JETSON CAN SEE.** No new USB
+device, no serial port, and `i2cdetect` on every bus finds nothing at 0x77
+(bus 7 was empty too, so the motor board was off). An undriven liquid lens
+sits at its rest focus, which is why the picture today was a smooth blur
+with no edge anywhere. 8.26's "completely out of focus" picture looks the
+same, and 8.26 never checked which lens was on; that the liquid lens was
+already fitted and undriven then is possible, not established.
+
+**What it can see, on paper** (pinhole, 2.74 um, 16 mm; blur up to 2 pixels
+counted as sharp):
+
+```
+   field of view    23.7 x 19.9 deg (30.6 diagonal)
+   focused at   view            per pixel   smallest QR*   sharp from - to
+     0.25 m     105 x  88 mm     0.043 mm     2.6 mm       0.243 - 0.257 m
+     0.5 m      210 x 175 mm     0.086 mm     5.1 mm       0.475 - 0.528 m
+     1.0 m      419 x 351 mm     0.171 mm    10.3 mm       0.903 - 1.120 m
+     2.0 m      838 x 701 mm     0.342 mm    20.5 mm       1.648 - 2.544 m
+     5.0 m     2.10 x 1.75 m     0.856 mm    51.4 mm       3.26 - 10.7 m
+   hyperfocal 9.36 m: focused there, sharp from 4.68 m to infinity
+   * 25 modules at 2.4 px a module, measured on this Orin (main CLAUDE.md 29.3)
+     an 8 cm label reads to about 7.8 m when it is in focus
+```
+
+At the orbit's 50 cm a weld fills 210 x 175 mm at 0.086 mm a pixel, against
+the Fujinon's 0.066 at 0.6 m, and **the sharp zone is only 53 mm deep**. That
+is why focus has to be driven to the weld rather than set once.
+
+**A SCORE THAT WAS MOSTLY NOISE, measured before building anything.** With
+the lens undriven, a plain gradient score of the centre was 96 to 99%
+sensor noise, and it moved 4x with gain alone on an unchanged scene
+(0.0037 at 18 dB, 0.0150 at 24 dB, 50 ms). A peak hold caught one noisy
+frame while auto exposure settled and read 58% for nothing. `lens_view.py`'s
+own meter does the same: peak 112.3 against 58 now, on a still scene, a few
+seconds after start. Its page already says to hold exposure and reset the
+peak, so that meter is left as it is. The autofocus does not use it.
+
+**The fix is to measure the noise and subtract it.** On a still scene two
+consecutive frames differ only by noise, so the gradient energy of
+`a - b`, halved, is the noise's own energy. Over brightness squared it does
+not move with exposure or gain. Measured the same way, the detail term held
+at 0.00013 to 0.00019 from 0 to 24 dB while the raw score moved 4x.
+
+**Built:**
+
+- `liquid_lens.py` (new): the MAX14574 driver, the noise-subtracted score,
+  the sweep, and `LensControl`, which finds the driver within 2 s of it
+  appearing (and drops it if it stops answering), takes focus commands,
+  and runs autofocus on its own thread.
+- `lens_view.py`: a **liquid lens** row on the page, with Autofocus, a focus
+  slider, -16/-4/+4/+16, the code in volts, the driver's temperature and
+  faults, and the sweep curve. Autofocus scores the focus box you click.
+  `Viewer.fresh_crops` hands it frames that arrived after the lens moved,
+  with the first one thrown away. Exposure and gain are held for the sweep
+  and given back after. `--lens 1,7` picks the I2C buses, `--lens none`
+  turns it off. On exit the lens output is switched off.
+- `tests/test_liquid_lens.py`, 39 checks, in `run_all_tests.py`.
+
+**The sweep:** every 32 codes over 0 to 1023, then every 4 within 48 of the
+coarse best, about 55 points. The noise floor is measured once from a frame
+pair (it depends on gain, not focus, and gain is held), so each point costs
+two frames, one thrown away and one scored. At lens_view's 8 fps that is
+about 0.31 s a point, **about 17 s a sweep, estimated, not measured**. Two
+honest failures it reports: NOT FOUND when even the best point has no
+detail above a quarter of the noise (measured 0.034 to 0.046 undriven, so
+the bar is 5x above that), and EDGE when the best is at the end of the
+range.
+
+**Every code is read back before it is applied.** The code is written to
+all four outputs, read back, and only then is UPDATE sent; up to 3 tries.
+A board on this robot has dropped and truncated I2C writes with no error
+before (main CLAUDE.md 16.4, 16.12c). A code that never reads back is never
+applied, and the page counts retries and failures.
+
+**The register map is NOT from the datasheet.** Analog Devices' MAX14574
+PDF timed out and Corning's lens and module sheets returned 403, so it comes
+from the public library github.com/hftsai/MAX14574 (const.py, from Maxim's
+max14574.h): address 0x77, registers 5 to 8 the high eight bits, register 4
+the low two bits of each output, register 9 UPDATE. Its 0.0445 V a code from
+24.4 V agrees with Corning's A-PE-25H sheet ("24 V to 70 V, 44 mV steps").
+That cross-check is the only one. If the real chip disagrees, the page says
+so: the read-back fails, or the driver's own fault check reports it.
+
+**Wiring, as the page and the docstring say it:** the board's JST to the
+40-pin header, 3.3 V to pin 1, GND to pin 6, SDA to pin 27, SCL to pin 28
+(bus 1). Check the board's silkscreen for which wire is which. 3.3 V keeps
+the I2C lines at the Jetson's own logic level. The board's supply range was
+NOT confirmed: Edmund sends the manual on request. Bus 7 (pins 3 and 5) is
+searched too, and the addresses do not clash (motor board 0x34), but that
+harness has dropped writes before.
+
+**Found on the way:**
+
+- **This started on MAIN as `measure_lens.py`**, a separate page on :8095,
+  before it was clear the Blackfly is the weld camera. It was moved here and
+  merged into `lens_view.py`; nothing of it is left on main.
+- **It also assumed 3.45 um pixels (IMX264), the mistake section 3 already
+  corrects**, and put the field of view 26% too wide (29.6 deg). The camera's
+  own SensorWidth, 2472 x 2064, is the IMX547's full array, not the
+  IMX264's 2464 x 2056.
+- **Its page compared the server's timestamp with the browser's clock** and
+  called a live feed "stalled": main CLAUDE.md 15.4's two clocks again.
+  `lens_view.py` does not do this; noted so the next page does not.
+
+**Verified:** `tests/test_liquid_lens.py` 39/39: the score (noise
+subtracted, brightness free), the register writes against a fake chip (a
+dropped write retried, an unread code never applied, clamping, faults,
+stop), the sweep (four hidden peaks found within one fine step, EDGE, NOT
+FOUND, stop), `LensControl` end to end with frames that blur by the fake
+chip's APPLIED code (lands on 640 of a hidden 640, exposure held for all 56
+grabs and given back), `fresh_crops` (skips the first new frame, never
+returns an old one), and the page's `/lens` and `/autofocus`. **Mutation
+tested:** removing the read-back, the exposure hold, or the NOT FOUND
+verdict each fails it. `lens_view.py` ran on the real camera with the new
+row, `--gimbal none`, 8 fps, and the row shows the wiring instruction.
+
+**NOT verified, and it is the whole lens:** no code has reached the real
+MAX14574, the A-25H0 has never moved, the settle time (`SETTLE_S` 0.06 s)
+is unmeasured, the sweep's 17 s is an estimate, and the depth of field in
+codes (which sets `AF_COARSE` 32) is a guess.
+
+**Next, in order:**
+
+1. Wire the driver board, then watch the lens row: it should say the bus,
+   0x77 and a temperature within 2 s. "Open circuit" means the lens cable is
+   not in the board's FPC connector.
+2. Click something with edges in the whole frame, press Autofocus, and read
+   the curve. One clean peak is the lens working.
+3. "How far": a printed label, refocused at each distance, walked back until
+   it stops reading. The table above says about 7.8 m for an 8 cm label.
+4. Measure the settle time, and record code against distance at three or four
+   tape-measured distances. With that table the orbit can set focus from its
+   own radius in one step instead of sweeping.
+
+### 8.32 THE LIQUID LENS FOCUSES, AND THE PAGE'S STREAM STALLED UNDER IT (2026-10-14)
+
+Pranav moved the driver board's supply from the header's 5 V pin to 3.3 V
+and wired its I2C to pins 27/28: **found on bus 1 at 0x77**, and his own
+Autofocus press found **code 460 (44.87 V), 55 points in 13.8 s**. On the
+weld plate, with the focus box on the beads, lens_view's sharpness number
+went **58 undriven to 533 at code 460**, and the 1:1 crop shows bead ripples
+and single spatter drops crisp. The lens works.
+
+**THE CAMERA STREAM STOPPED, TWICE, AT THE START OF A SWEEP.** First at
+frame 37372: the page sat on a frozen picture for minutes, the camera still
+on USB, while the sweep "scored" missing frames as 0.0 at every point. Then
+again at frame 144, one point into a sweep. Two suspects were tested ALONE
+on the live page and neither stalls it: holding and releasing the exposure
+(frames kept coming at ~8 a second through both), and the lens jumping
+460 -> 0 -> 460 (14 s, no stall). Both stalls came while Pranav was using the
+page at the same time, so the likeliest cause is two threads talking to the
+camera at once (this page reads exposure and gain on every frame from the
+camera thread while HTTP and the sweep write them). **Not established.**
+
+Fixed regardless, because both failures were silent:
+
+- `lens_view.Viewer.run` now restarts the stream after `STALL_S` 3 s with
+  no frame, as `weld_detect_live.py` already did (8.26 found this loop
+  stalling and fixed it only there). The restart fired once since, at
+  4.0 s, and the picture came back on its own. `restarts` is in the stats.
+- `LensControl` stops a sweep the moment frames stop (`NoFrames`), says so,
+  and puts the lens back at the code it started from, instead of carrying on
+  with zeros. Pinned by a new check in `tests/test_liquid_lens.py`, 40/40.
+
+**THE DRIVER'S FAULT CHECK SAYS EVERY OUTPUT IS OPEN** (FAIL register 0x4F:
+"open between outputs" and LL1 to LL4 all failed), while the lens visibly
+focuses. An open lens cannot do that, so either the MAX14574's open-load
+test does not suit the A-25H0, or the FPC is only partly seated. Reseat the
+cable with the latch closed and read it again; if it still reads 0x4F with
+the focus working, treat the check as uninformative for this lens.
+
+**WHY "FOCUS ISN'T GREAT" WHERE IT ISN'T:** the plate is tilted to the
+camera, and at f/5 the sharp zone at ~0.5 m is about 5 cm deep (8.31's
+table), so the near ends of the beads fall outside it. The exposure was also
+held at 100 ms, where any shake smears. Autofocus focuses the clicked box
+only.
+
+5 V on the board's supply: it answered once on 3.3 V and drives the lens
+normally, so nothing is known to be damaged. The board's rated supply range
+is still unconfirmed.
+
+### 8.33 AUTOFOCUS IN UNDER A SECOND, AND THE LENS CANNOT WAKE (2026-10-15)
+
+Pranav: *"the camera works but the auto focus is super slow. its supposed to
+be possible with ms so check out why its taking so long to focus and make
+sure to make it super fast."*
+
+**Why it was slow.** 8.32's sweep took 13.8 s for 55 points, and the time
+was the CAMERA, not the lens: `lens_view` streams full 5 MP BGR8 frames
+capped at 8 fps, and each point waited 60 ms, threw a frame away and scored
+the next, so about 0.25 s a point.
+
+**THE LENS CANNOT MOVE TODAY, and the old code hid it.** The driver answers
+on bus 1 at 0x77, but writing USERMODE with bit 0 set (`SM`, "no-sleep" in
+the library's own comments: with it clear the chip SLEEPS and drives
+nothing) makes it stop answering ~3 ms later and come back with EVERY
+register zero. Measured over all 16 DRIVERCONF settings (boost current limit
+and startup time): it resets every time. A sleep bit is not a reset by
+design, so the board is browning out as its 70 V boost starts: its SUPPLY.
+On 2026-10-14 the same board woke and focused (8.32), so something on that
+supply has changed since: **check the 3.3 V (pin 1) and GND (pin 6) wires
+are short and seated.** The old `start()` wrote ACTIVE|SM, the chip reset,
+the codes then read back correctly FROM THE SLEEPING CHIP, and a 14 s sweep
+of a lens that never moved reported a "best" code. Mode 0x02 (outputs on,
+asleep) holds and drives nothing: the temperature reads 0 and the picture at
+codes 256 and 1023 is identical.
+
+Now `LiquidLens.start()` checks the chip is still awake 30 ms (`WAKE_S`, 5x
+the measured 6 ms) after waking it and raises `LensWontWake`; the page shows
+the driver PRESENT but NOT AWAKE with the reason, autofocus is refused with
+it, and the watch tries again only every 10 s (`WAKE_RETRY_S`: each try
+resets the board). Measured on the robot: caught in 34 ms. `stop()` now
+writes USERMODE 0 (asleep): SM alone would WAKE it.
+
+**THE CAMERA, measured on the robot:**
+
+```
+   full frame, BGR8 (ISP on)              23 fps   bandwidth (15 MB a frame)
+   full frame, BayerRG8, ISP off          64 fps
+   512 x 512, ISP off                    200 fps   the camera's cap
+   ISP on: ~3.2 ms + 19.6 us A ROW, whatever the width
+     512 x 512                            76 fps
+     1024 x 192                          145 fps   <- the autofocus window
+     1024 x 128                          177 fps
+   a stream start                        160 ms   every time, any size
+   a stream start after ANY ISP toggle  1080 ms   both ways
+```
+
+So the window keeps the preview's BGR8 and ISP and is a wide strip: no
+format change, no ISP toggle, one 160 ms start each way. (Setting BGR8 turns
+the ISP on and it STAYS on after switching back to Bayer: that is why a
+Bayer window read 75.7 fps until `IspEnable` was cleared.)
+
+**THE NEW SEARCH** (`liquid_lens.fast_autofocus`). The lens goes to code 0
+while the window's stream starts. It is then swept through the whole range
+CONTINUOUSLY, one 32-code step per frame, up and then back down, with no
+waiting. A lens that lags shows its sharpest frame late on the way up and
+early on the way down; modelled as a first-order lag behind the exact codes
+written, the one time constant that makes both passes name the same code IS
+the lens's own lag, measured every sweep (`lag_ms`). A settled pass of 5
+points (every 8 codes within 16), waiting 3 x that lag, and a parabola
+through the best three land it. A sweep whose best moving frame never rises
+above half `DETAIL_FLOOR` stops there and says nothing to focus on.
+
+On a virtual lens (tests group 7, 8 random targets per row): within 4 codes
+at lags of 0, 10 and 30 ms (errors 0 to 1), and a 20 ms lag measured as
+20.0 ms. A 3-point settled pass saved 40 ms and missed by up to 9 codes; a
+third frame a point bought nothing. The first lag model (half the up/down
+difference) missed by 31 to 37 codes near the ends of the range at a 50 ms
+lag, because it thought the lens stopped when the codes did.
+
+**Measured on the real camera** (the lens stand-in skipping the wake check,
+its codes going to the sleeping chip, so the verdict is correctly "nothing
+to focus on"; this times the camera path end to end):
+
+```
+                                      press to result   picture back
+   held 5 ms exposure, 139 fps             0.92 s           +0.09 s
+   this dim room (preview 100 ms,
+     window 12.5 ms at 68 fps)             1.53 to 1.57 s   +0.08 s
+```
+
+The window never gets below 1/8 of the preview's light (`AF_LIGHT_LOSS_MAX`,
++18 dB of gain at most), so a dim room runs slower rather than drowning in
+noise. With the weld light it is the 0.9 s row. The flat scene's moving
+passes peaked at 0.043 to 0.079 x noise over five sweeps; the nothing bar is
+0.125.
+
+**THREE THINGS THAT STALLED OR HUNG THE CAMERA, found on the way:**
+
+1. **Two threads on the control channel.** The publisher read exposure and
+   gain from the camera on EVERY frame, from its own thread, while
+   autofocus reconfigured it: both calls hung 2.0 s (a read_memory timeout
+   and a write "busy"), and one raised and ended a sweep. Aravis is not
+   thread safe. Every control call in `lens_view` now takes `cam_lock`,
+   autofocus holds it from switch-in to restore, and the publisher reads
+   exposure at most twice a second and only when the lock is free. This is
+   very likely 8.32's "two threads talking to the camera at once".
+2. **A starved stream stops for good.** Measured: a consumer slower than the
+   camera runs Aravis out of buffers and the stream stops PERMANENTLY in
+   0.3 to 1.5 s (8 to 11 frames, then nothing, at 6 and 8 buffers). The
+   frame loop used to build two JPEGs before handing a buffer back; it now
+   copies the frame and hands it to a publisher thread that takes the
+   newest and skips the rest. This is the mechanism behind 8.26's and
+   8.32's stalls; the 3 s restart stays for anything else.
+3. **Aravis 0.8.20's stream teardown.** Its stop sets `cancel` and
+   broadcasts WITHOUT the stream mutex, so destroyed right after
+   `stop_acquisition` a stream hangs for good now and then: a stream thread
+   just woken by the last frame misses the wakeup, and a stopped camera
+   never sends another. It hung within 30 repetitions every time it was
+   tried, in every thread arrangement. The page's preview loop has always
+   done this, but only on a stall restart; autofocus does it twice a sweep.
+
+**AND THE EXPERIMENT THAT KILLED THE USB.** Destroying the stream WHILE the
+camera still sent avoided the hang 30 times out of 30, and then the Tegra
+xHCI controller died: "Transfer event TRB DMA ptr not part of current TD",
+an IOMMU fault, "xHCI host controller not responding, assume dead", and
+every USB device on the Jetson disconnected (the camera, both onboard hubs,
+Bluetooth). Cancelling USB transfers with data in flight is what it cannot
+survive. **The camera is off the bus until the controller is reset (a
+reboot).** Nothing shipped ever did that order.
+
+~~So teardown is now three steps: stop acquisition, pop until quiet, THEN
+destroy.~~ **WRONG, SUPERSEDED BY 8.34.** It was argued from a summary of
+Aravis's source, not the source, and the first real autofocus with it hung
+the page for good. 8.34 has the actual mechanism and the order that held
+for 205 cycles on the camera.
+
+Also found: Aravis's `set_gain_auto(OFF)` fails on this camera every time
+("No available entry found in 'GainSelector'"), and `set_auto` retried it
+six times before writing `GainAuto` directly: 407 ms per call. The GenICam
+names are now written first (~5 ms); this speeds up "Hold exposure" too.
+
+**Files:** `liquid_lens.py` (`LensWontWake`, `awake()`, `set_code(verify=)`,
+`fast_autofocus`, `LensControl(fast=)`), `lens_view.py` (`af_region`,
+`AfFeed`, `Viewer.af_feed`, `close_stream`, `cam_lock`, the publisher
+thread, `--slow-af` for the old sweep), `tests/test_liquid_lens.py`
+groups 7 to 9.
+
+**Verified:** `tests/test_liquid_lens.py` **75/75**, with five mutations each
+caught: no wake check, drain before stop, AfFeed stopping before joining
+its thread, no lag fit (errors up to 21 codes), and Aravis's gain call
+first. The camera numbers above, the wake failure and the stall and hang
+mechanisms were measured on the robot.
+
+**NOT verified (at the time; 8.34 closes all three):** a focus on a lens
+that moves (it could not); the real A-25H0's lag; the teardown order on the
+camera.
+
+**Next:** done the same day, see 8.34.
+
+### 8.34 THE LENS FOCUSES IN 1.5 s, AND THE TEARDOWN THAT HOLDS (2026-10-15)
+
+**The supply was the 3.3 V wire.** Pranav reconnected it, and the driver now
+wakes and stays awake: start 36 ms, awake on every read, temperature 29.6 C
+(it read nothing asleep), codes 0, 1023 and 460 applied with read-back. The
+USB was brought back with a `tegra-xusb` unbind/bind, no reboot.
+
+**THE PAGE THEN SHOWED A STRIP, and that was my test.** A USB reset is not a
+power cut, so the camera kept every setting, including the 1024 x 192
+window my crashed teardown test had left it on. `lens_view` never set the
+frame size, so it previewed the strip, and autofocus then "restored" the
+strip. `Viewer.__init__` now SETS the whole sensor (WidthMax x HeightMax)
+and autofocus restores to that, never to what it reads.
+
+**AND THE FIRST REAL AUTOFOCUS HUNG THE PAGE**, after its two moving passes,
+frames frozen, Aravis's `arv_uv_stream` thread parked in a futex wait, no
+USB errors. 8.33's drain order did not hold. Aravis 0.8.20's own source
+(`src/arvuvstream.c`, read this time, not summarised), on destroy:
+
+```
+   thread loop ends on `cancel`, then for every buffer context:
+       libusb_cancel_transfer (each transfer)
+       while (ctx->num_submitted > 0) {        <- checked OUTSIDE the lock
+           lock; g_cond_wait (no timeout); unlock;
+       }
+```
+
+A cancel that reports back between the check and the wait is lost, and the
+thread waits forever. That needs transfers QUEUED at destroy. Destroying
+while the camera sends keeps completions coming (no hang) but cancels
+transfers with data in flight (the xHCI death, 8.33). So neither order is
+safe while transfers are queued, and the fix is to have NONE queued:
+
+**STARVE, STOP, DESTROY** (`close_stream`). While the camera still runs,
+take every buffer back and give none back: the stream thread has nothing to
+submit, and each buffer's transfers complete normally with its frame. Then
+wait 20 ms (`STARVE_SETTLE_S`: the trailer callback hands a buffer over
+BEFORE it lowers its count), stop the camera, and destroy: the cancel loop
+finds nothing queued and never waits, and nothing in flight is cancelled.
+It costs one frame per buffer, so the buffer counts went down: 12 for the
+window (32 before), 3 for the preview (6), both well inside the slack a
+loop that only copies the frame needs.
+
+```
+   on the camera, lens_view.close_stream itself, 2026-10-15
+   window 1024 x 192, 145 fps, 12 buffers     190 cycles   0 hung, 0 unclean
+   preview 2448 x 2048, 8 fps, 3 buffers       15 cycles   0 hung, 0 unclean
+   destroy afterwards                          2.9 to 4.5 ms
+   kernel USB errors                           none
+```
+
+Stop-first had hung within 10 to 30 cycles every time it was tried, so 205
+clean is the difference, not luck.
+
+**THE REAL AUTOFOCUS, the page's own Viewer and LensControl, the real lens,
+on a K&F Concept box at the focus box:**
+
+```
+   sharpest at code 450 to 452 (44.42 to 44.51 V), every run
+   peak detail 36 to 93 x noise; 1 to 3 x away from it: one clean peak
+   lens lag fitted 0 to 11.5 ms (the fit also absorbs frame-timing error)
+   preview sharpness 31 to 120 before, 340 to 384 after
+   the small "K&F CONCEPT" print unreadable before, crisp after
+   driver "open circuit" fault set throughout: uninformative for this lens
+```
+
+**Speed, press to focused, in this dim room (preview at 100 ms exposure):**
+
+```
+   2026-10-14 slow sweep                         13.8 s
+   first real fast run (1/8 of the light, 68 fps)  2.2 to 2.4 s
+   now (1/20 of the light, 139 fps)              1.52 to 1.59 s
+      exposure switched while the preview streams       27 ms
+      the preview takes back its 3 buffers and stops   255 ms
+      the window opens (160 ms start + 4 frames)       217 ms
+      the sweep: two moving passes, 6 settled points   932 ms
+   then the picture back                         +0.28 s
+```
+
+`AF_LIGHT_LOSS_MAX` 8 -> 20: at 1/8 the peak read 70 to 93 x noise, and at
+1/20 it read 36 to 42, as predicted, with the window at 139 fps instead of
+68. In good light the preview's own exposure is short and none of that
+applies. The exposure is now switched WHILE THE PREVIEW STILL STREAMS, so
+the frames its teardown waits for come at ~23 fps, not 8.
+
+**Verified:** `tests/test_liquid_lens.py` **76/76**; the stop-before-starve
+mutation fails three checks. The 205 teardown cycles and the three real
+autofocuses (twice) above, on the robot, with no USB errors.
+
+**The next step down is not more speed in the sweep.** It is focusing
+WITHOUT a sweep: this lens is fast (single-digit ms) and repeatable (450 to
+452 on every run), so a table of code against distance, three or four
+tape-measured points, sets focus in one I2C write (~5 ms) plus one settle,
+from the distance the orbit already knows (its radius, or the ArUco marker
+frame). 8.31's item 4, and now measurable.
+
+### 8.35 FASTER REFOCUS, AND AUTOFOCUS NOW MEASURES WHAT THE BOX SHOWS (2026-10-15)
+
+Pranav: *"it still takes a little longer than i expected"*, and then, with a
+screenshot of the 1:1 view after a focus on cloth and carpet: *"after it was
+focused it still looks blur even after it focused."*
+
+**THE BLUR: autofocus was judging a different patch than he was.** His page's
+own record of that focus: click at (2304, 322) near the top right, window
+(sensor) 0, 1628, 1024 x 192, i.e. a strip from x 1424 to 2448 upright: about
+300 px OUTSIDE the orange box on its left, and only 192 of the box's 720 rows.
+The scene was dark (window mean 43 of 255 at 32.5 dB) and the peak only 8.9 to
+14.5 x noise (36 to 93 on the lit box of 8.34), broad over codes 320 to 511.
+And the box held cloth, floor and a chair leg at different distances: at f/5
+only centimetres of depth are sharp (8.31's table), so no code makes all of it
+sharp.
+
+- The window is now `af_box()`: 712 x 288, centred on the orange box itself
+  and always inside it (712 = the box's 720 less a grid step each side, so the
+  camera's 4-pixel offset grid cannot push it out), and DRAWN GREEN on the
+  whole-frame picture. Test group 9 checks it lies inside the box for clicks at
+  every corner and edge. 288 rows at the measured 19.6 us a row is ~8.8 ms a
+  frame, ~113 fps: DERIVED, not yet measured at this size.
+- A weak peak (under 20 x noise in the moving passes) now averages 4 frames a
+  settled point instead of 2 (`FAST_FINE_FRAMES_WEAK`).
+
+**THE SPEED:**
+
+- **Refocus.** After a good focus the next press sweeps +-160 codes round the
+  lens's code (`FAST_LOCAL_SPAN`), 11 steps a pass instead of 33, and the
+  whole range only if the peak is not safely inside (`local_missed`).
+  **Full sweep** on the page forces the whole range. On the virtual lens:
+  22 to 27 frames against 49 to 53, 0.42 to 0.52 s against 0.64 to 0.70 s,
+  every target within 1 code; a target moved out of the window falls back and
+  still lands.
+- **A short way-down pass.** It covers only `FAST_DOWN_SPAN` 256 codes below
+  where the way up peaked (the lens lags, so the way down meets the peak
+  2 x lag x rate lower; 192 measured short at a 20 ms virtual lag), and
+  carries on to the end only if it is still sharpening there. Only a pass
+  that ends at an end of the RANGE waits on for a lens still arriving.
+- The preview hands back 2 buffers, not 3 (one ~43 ms frame each); the
+  window starts on 3 frames, not 4; the noise pair is the window's own first
+  frames (the lens is placed before the window opens and is still).
+
+**Verified:** `tests/test_liquid_lens.py` **81/81** on the virtual lens.
+**NOT run on the camera:** Pranav's page held it, running the 12:59 code.
+The step response of the real lens (to replace 3 x the fitted lag, which
+includes frame-timing error, with the lens's own settle) is still to measure:
+it needs the page closed for a minute.

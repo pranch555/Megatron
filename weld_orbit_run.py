@@ -80,8 +80,11 @@ THE RUN FOLDER (default /mnt/ssd/weld_captures/orbit_<stamp>/):
   frames.jsonl   one line per saved frame: station, azimuth, pose and gimbal
                  angles at the shutter, where the weld should be in the image,
                  slant distance, aim error, sharpness, timestamps
-  images/        s<station>_<burst>.pgm, the sensor's raw BayerRG8 mosaic,
-                 lossless. `weld_develop.py` makes PNGs of them.
+  images/        s<station>_<burst>.pgm, the sensor's raw Bayer mosaic,
+                 lossless, layout in meta.json camera.pixel_format (BayerBG8
+                 while the camera is mounted upside down and each frame is
+                 turned 180 deg, blackfly.CAMERA_UPSIDE_DOWN).
+                 `weld_develop.py` makes PNGs of them.
   track.jsonl    the control log at 20 Hz
 """
 
@@ -1199,6 +1202,16 @@ def wait_for(cond, timeout_s, step=0.05):
     return None
 
 
+def _frames_note(info: Dict) -> str:
+    """meta.json's word on images/*.pgm, from what the camera delivered."""
+    fmt = info.get("pixel_format", "BayerRG8")
+    turned = (" Turned 180 deg as captured: the camera is mounted upside down, "
+              f"so the sensor's {info.get('sensor_pixel_format', '')} reads "
+              f"as {fmt}." if info.get("turned_180") else "")
+    return (f"images/*.pgm are raw {fmt} mosaics.{turned} "
+            f"weld_develop.py reads camera.pixel_format and turns them into PNG.")
+
+
 def resolve_weld(args, poller) -> Tuple[float, float, float]:
     if args.weld is not None:
         return (args.weld[0], args.weld[1], args.weld_z)
@@ -1425,8 +1438,7 @@ def run(args) -> int:
                      "f_number_assumed": args.f_number,
                      "note": "intrinsics are the SPEC SHEET, not a calibration"},
             "camera": getattr(cam, "info", {}), "args": vars(args),
-            "frames_note": "images/*.pgm are raw BayerRG8 (R at 0,0). "
-                           "weld_develop.py turns them into PNG."}
+            "frames_note": _frames_note(getattr(cam, "info", {}))}
     results: "queue.Queue" = queue.Queue()
     capt = Capturer(cam, poller, gim, weld, mount, run_dir, args.burst,
                     args.pose_age, results)
