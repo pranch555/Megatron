@@ -293,6 +293,12 @@ function fitFrustum() {
   const feed = document.querySelector('.feed').getBoundingClientRect();
   const wide = feed.left > w * 0.5;
   const free = { x0: 12, x1: wide ? feed.left - 8 : w - 12, y0: wide ? 150 : 200, y1: wide ? h - 64 : feed.top - 60 };
+  // Never let the room collapse. On a short screen (a small phone held sideways) the
+  // panels can leave no space between y0 and y1, and a negative height turns the
+  // frustum inside out, which draws an empty page with no error anywhere. A scene
+  // the panels partly cover is better than none.
+  free.y0 = Math.max(Math.min(free.y0, free.y1 - 120), 0);
+  free.y1 = Math.max(free.y1, free.y0 + 120);
   const W = layout.floor.w, D = layout.floor.d, H = layout.walls.height;
   const tmp = new THREE.PerspectiveCamera();
   tmp.position.copy(new THREE.Vector3(W / 2, 0, D / 2)).addScaledVector(isoDir(), 100);

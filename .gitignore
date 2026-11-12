@@ -61,3 +61,8 @@ romm images/
 # paths are unchanged. Never committed: each lap goes to the DGX instead,
 # checksummed there (weld_send.py on the weld-inspection branch).
 weld_captures/
+
+# macOS AppleDouble files ("._name"), written beside every file a Mac copies onto
+# a non-Mac disk. They are Finder metadata, never project content: 25 of them
+# arrived with the iPhone app work in tools/mid360/ (2026-11).
+._*

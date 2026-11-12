@@ -220,7 +220,10 @@ body.has-goalbar #toasts { bottom: 128px; }
   .status { margin-left: auto; }
   .kpis { top: 112px; grid-template-columns: repeat(2, 1fr); right: 12px; }
   .kpi:nth-child(n+3) { display: none; }
-  .feed { top: auto; height: 30vh; left: 12px; right: 12px; width: auto; }
+  /* `bottom` is what puts the feed under the scene. Without it the feed sat at the
+     top of the screen, and fitFrustum's room for the scene (feed.top - 60) came out
+     negative, so on any phone the 3D view drew nothing at all. */
+  .feed { top: auto; bottom: 12px; height: 30vh; left: 12px; right: 12px; width: auto; }
   .legend { display: none; }
   .controls { left: 50%; transform: translateX(-50%); bottom: calc(30vh + 22px); max-width: calc(100vw - 24px); overflow-x: auto; }
   #btn-top, .controls .sep { display: none; }

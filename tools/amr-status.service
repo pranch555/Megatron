@@ -1,0 +1,40 @@
+# What the iPhone app's home screen reads, and what its Start and Stop buttons talk to:
+# amr_status.py on port 8091.
+# A user service, so it needs no root, and it runs from boot because lingering is
+# on for this user (`loginctl enable-linger jetson1`, reversed by disable-linger).
+#
+# Install or update, on the Jetson:
+#   mkdir -p ~/.config/systemd/user
+#   cp /mnt/ssd/Megatron/tools/amr-status.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now amr-status
+#   systemctl --user restart amr-status      # after amr_status.py changes
+#
+# Its log: journalctl --user -u amr-status
+#
+# NO Nice=, CPUQuota= OR MemoryMax= HERE, tempting as they look on something meant to be
+# light. This process starts run_tank.sh, the control node inherits Nice= and lives in this
+# service's cgroup, and a cap meant for a status page would land on the 50 Hz control loop.
+# The worker threads lower their own priority instead (amr_status._lower_my_priority).
+[Unit]
+Description=AMR status for the Megatron app (read only)
+# /mnt/ssd can mount after the user manager starts, so keep trying for ever.
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=/mnt/ssd/Megatron
+# -S skips python's site setup, 1.9 MB. Imported, not run as a script, so it comes from its
+# compiled cache: a script is compiled from source on every start, and that cost 3.9 MB that
+# python never gave back. Measured on the Jetson, CLAUDE.md 42.8. The line above it makes sure
+# the cache is there on the first start after an update, the start that may stay up for months.
+ExecStartPre=/mnt/ssd/tank_venv/bin/python -S -m py_compile /mnt/ssd/Megatron/amr_status.py
+ExecStart=/mnt/ssd/tank_venv/bin/python -S -c "import sys, amr_status; sys.exit(amr_status.main())"
+Restart=always
+RestartSec=3
+# ONLY THIS PROCESS. The default, control-group, would send SIGTERM to run_tank.sh and the
+# node it started whenever this service restarts, and the node has no SIGTERM handler, so
+# it would die with the motors still running at their last speed (CLAUDE.md 40.3).
+KillMode=process
+
+[Install]
+WantedBy=default.target
