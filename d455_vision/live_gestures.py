@@ -124,7 +124,11 @@ SKELETON_IDX = [(GD.KEYPOINT_NAMES.index(a), GD.KEYPOINT_NAMES.index(b)) for a, 
 # BGR
 COLOUR = {GV.C_STOP: (40, 40, 230), GV.C_FOLLOW: (60, 200, 60),
           GV.C_SCAN_AND_STORE: (230, 200, 40), GV.C_POINT_TO_GO: (200, 80, 220),
-          GV.C_NONE: (170, 170, 170)}
+          GV.C_LOCK: (0, 170, 255), GV.C_NONE: (170, 170, 170)}
+# Every command gesture_vocab can return needs a colour, or the first frame that
+# reads it raises KeyError mid-session. LOCK arrived from the vision branch on the
+# 2026-11-12 merge and did exactly that, so a new command now fails here, at import.
+assert set(GV.COMMANDS) <= set(COLOUR), sorted(set(GV.COMMANDS) - set(COLOUR))
 OK_JOINT, BAD_JOINT, BAND = (80, 220, 80), (60, 60, 230), (255, 255, 255)
 
 PLAIN_REASON = {

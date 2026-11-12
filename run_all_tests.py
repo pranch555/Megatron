@@ -106,8 +106,11 @@ TESTS = [
      "the AMR runs and drives BY HAND with no LiDAR, and nothing but a person "
      "can move it; with a LiDAR chain, quiet scans still stop it", []),
     ("test_delay_test.py",
-     "the AMR runs and drives BY HAND with no LiDAR, and nothing but a person "
-     "can move it; with a LiDAR chain, quiet scans still stop it", []),
+     "the motor delay bench script, run against its fake AMR: it moves the "
+     "AMR, so every way it can end must stop the motors", []),
+    ("test_amr_status.py",
+     "the iPhone app's status service: every row says what is on and how it "
+     "knows, in both directions, and it cannot move a wheel", []),
     ("test_room_live.py",
      "the room twin's AMR is the REAL one: its pose anchored at the dock "
      "through the node's odom_origin, from a state-only read-only stream "
@@ -127,6 +130,16 @@ TESTS = [
     ("test_gesture_mission.py",
      "FOLLOW, SCAN_AND_STORE and POINT_TO_GO as GOAL SOURCES - the standoff "
      "the tank never closes inside, and STOP from any state", []),
+    ("test_face_id.py",
+     "who counts: anyone can stop the AMR, only an enrolled person can send "
+     "it, what is kept about a face, and vision_node's console link", []),
+    ("test_face_enroll.py",
+     "the phone-style enrolment: the head's direction from five landmarks, "
+     "every side taken once, the pace, and blurred or foreign views refused",
+     []),
+    ("test_person_lock.py",
+     "the LOCK sign, a lock re-found by face only, the gimbal ray against a "
+     "brute-force camera, and the AMR pivoting under a locked camera", []),
     ("test_flowchart.py",
      "FLOWCHART.md is current, every .py parses, every file has a subsystem, "
      "and the prose names only files that exist", []),

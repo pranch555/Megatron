@@ -3,6 +3,24 @@
 Autonomous tracked tank: LiDAR navigation via hierarchical RL trained in Isaac Lab,
 deploying to a Jetson Orin Nano.
 
+> **2026-11-12: ONE BRANCH AGAIN.** `main` now holds everything: the Mid-360
+> work from the Jetson (sections 40 to 44; read `HANDOFF_MID360.md` first) and the
+> laptop's faces, LOCK sign and gimbal follow (sections 45 and 46, which were
+> numbered 40 and 41 before the merge). Section 47 is the merge, what stayed on the
+> Jetson, and what to check. Section 42, the iPhone app, is still lost; a stand-in
+> written from the code holds its place.
+>
+> **2026-11-06: LOCKING ON. A HAND FLAT ON THE CHEST LOCKS THE CAMERA ON YOU,
+> AND THE GIMBAL KEEPS IT THERE WHILE THE AMR DRIVES.** Section 46.
+> `person_lock.py`, `gimbal_tracker.py`. Built and tested against stand-ins:
+> no real person, gimbal, D455 or AMR. Voice commands were built the same day
+> and REMOVED on Pranav's instruction (46.6); nothing of them remains.
+>
+> **2026-11-04: FACES AND HAND SIGNALS ARE BUILT, FOR THE PI, AND HAVE NOT MET A
+> REAL PERSON, THE PI OR THE AMR.** Section 45. `vision_node.py` and `face_id.py`.
+> Armed, it can send `cancel` and nothing else. The rear guard (REALSENSE_PLAN
+> 13.1) is declined by Pranav.
+>
 > **2026-11-03: A NEW SESSION READS `HANDOFF_MID360.md` FIRST.** It says what is
 > running right now, what Pranav has decided, what is left before the retrain, and
 > the exact commands. The driving data on the Mid-360 is collected; the parked checks
@@ -8846,6 +8864,45 @@ reverse with the LiDAR on, then choose, match the sim, re-run the suites and bot
 
 ---
 
+## 42. THE IPHONE APP AND `amr_status.py` (2026-11-04). THE ORIGINAL TEXT IS LOST; THIS IS A STAND-IN
+
+**Written 2026-11-12 from the code, not from the original.** The section written on 11-04
+at about 21:20 never reached a commit (44 records how the working copy was cut) and survives
+only in session `3b955dc3`'s log. That log is on neither the Jetson nor the Windows laptop; the
+macOS `._*` files that arrived beside the app's code say it came from a Mac. If the log turns
+up, put the original back in place of this. `amr_status.py` cites **42.8** for its memory
+measurements, and that subsection is part of what is lost.
+
+**What is in the repo** (committed from the Jetson on 2026-11-12, `eb0fd91`; it had sat
+uncommitted there since 11-04):
+
+- **`ios/`**, the iPhone app, SwiftUI. A home screen of what is online on the AMR, Start and
+  Stop for its software, and the AMR map and the twins in a web view. It tries
+  `10.0.0.233` then the Tailscale `100.91.139.105` (`Status.swift`, `Prefs.defaultHosts`). A
+  token goes in Settings only if `run_tank.sh` or `amr_status.py` was started with `--token`.
+  HANDOFF_MID360 2: built and on the phone.
+- **`amr_status.py`**, port 8091, standard library only. `GET /api/status` gives one row per
+  part of the AMR, each saying what it read and what that does and does not prove.
+  `POST /api/run` starts or stops `./run_tank.sh` and nothing else; `--no-control` removes it.
+  It cannot move a wheel: it has no path to `tank_api.CommandQueue`, and it follows the console
+  through the read-only `/ws?maps=0&readonly=1` the twins use. Stop is SIGINT only. Its
+  docstring gives the reason as "the node has no SIGTERM handler (40.3)"; that was true when it
+  was written and stopped being true on 11-05, when 44.1 gave the node SIGTERM and SIGHUP
+  handlers. SIGINT is still the right signal; only the stated reason is out of date. It does no
+  work while nobody is asking, because it shares the Jetson with the 50 Hz loop (21.4, 38.1).
+- **`tools/amr-status.service`**, a user service with `KillMode=process`, so a restart of the
+  service cannot SIGTERM the AMR software it started. Install steps are in its header.
+  **Not installed**: checked on the Jetson 2026-11-12, no unit in `~/.config/systemd/user` and
+  `Linger=no`, matching HANDOFF_MID360 2 ("not installed at boot until Pranav says so").
+- **`tests/test_amr_status.py`**, 207 checks, 207 passed on the Jetson 2026-11-12. Registered
+  in `run_all_tests.py` on the merge (section 47); it had never been registered.
+- **`web/twin`**: on a phone the feed is pinned to the bottom, and `fitFrustum` never gives the
+  scene a negative height, which had drawn an empty page on any phone with no error.
+
+**NOT verified here:** the app itself. Neither machine this was checked from has Xcode.
+
+---
+
 ## 43. THE TRACKS HAVE SLACK, AND THE SIM NOW KNOWS (2026-11-04 night). GATED, NOT TRAINED, NOT DRIVEN
 
 `MID360_PLAN.md` 8.14 and 8.15 are the full record. Pranav ran the four settings, the turn check and left-right flips by hand, on wood, with the enclosure on.
@@ -8969,3 +9026,507 @@ CPU. Both model files copied to the Jetson, sha256 matching the README.
 FOLLOW sends one goal 0.65 m short, STOP sends cancel, MANUAL and `--dry-run` send nothing. A run on a real drill photo with the real
 models and mission sent goto then cancel. **NOT done:** the D455's place on the AMR (`d455_mount.json`, without which FOLLOW and
 POINT are off and STOP and SCAN still work), and any run with the camera on the robot.
+
+---
+
+## 45. FACES AND HAND SIGNALS, ON THE PI (2026-11-04)
+
+Pranav wants the gimbal camera used for vision that "greets people, recognizes
+them individually", and named "the hand sign commands and face recognition" as
+the main thing, with no new load on the Jetson. **Built and tested on the laptop.
+It has not met a real person, the Pi, the D455, the AI cam or the AMR.**
+
+### 45.1 Decided
+
+- **All of it runs on the Pi.** The Jetson gets no camera and no vision work, only
+  the same `cancel` the console's button sends. This is why: 39's loop stall.
+- **Anyone can stop the AMR; only an enrolled person can send it anywhere.**
+  Faces are an intent filter, not security. A printed photo will probably pass.
+- **RECOMMENDED, NOT YET CONFIRMED: the D455 back on the gimbal, on the Pi**, rather
+  than buying an OAK-D Lite. A GoPro was also asked about and is a poor fit for live
+  use: webcam mode is reported at 1080p30 H.264 over a USB network device, with no
+  official Linux support.
+- **No rear guard, REALSENSE_PLAN 13.1 declined.** Pranav does not want the depth
+  camera looking behind the AMR because it has a minimum distance, recalled as about
+  30 cm. The repo's figure is worse, which supports the call: 0.52 m spec, with a
+  1st percentile hint of 0.469 m, never properly measured (HANDOFF_NEARFIELD).
+
+### 45.2 Built
+
+`face_id.py`: YuNet and SFace through OpenCV on the CPU, `Gallery`, `IdentityVote`
+(3 matches in 5 looks, a 5 s hold with no face in view, 3 strangers' faces revoke
+at once), `head_crop` (faces are only looked for where the pose model found a
+person), `PersonTracker` (a new track starts with no identity), `CommandGate`.
+
+`vision_node.py`: camera (`webcam`, `d455` colour only with no depth or alignment,
+`picam`, `image:PATH`) to pose to face to `gesture_vocab` to `CommandGate` to
+`GestureTracker` to `GestureMission` to `ConsoleLink`. Dry run by default. `--armed`
+needs `--console`. **`ALLOWED_COMMANDS` is `("cancel",)`**, so armed, a STOP signal
+cancels the goal and that is all. FOLLOW and POINT_TO_GO are recognised and refused
+by the mission, because they need a position in odom from depth and the gimbal,
+which is not written. SCAN_AND_STORE stops the AMR and its `save_map` is refused
+here, because a hand signal would overwrite `maps/room.npz` with no way to name it.
+**A STOP does nothing while an operator holds MANUAL or ESTOP** (`gesture_mission`
+rule 5), so this is not an emergency stop.
+
+Stranger embeddings are never kept. Enrolled ones are in `face_data/gallery.npz`,
+no images, and `face_data/` is gitignored because it is biometric data, as are the
+logs that name people. `models/vision/` is also gitignored, 50 MB, checksummed at
+startup. **Enrolling needs `--consent-on-file`, and matching still scans whoever
+walks past: Illinois's BIPA applies, so ask LTTS legal before running this where
+other people work.**
+
+### 45.3 Measured, on this laptop
+
+**The repo's pose code had never met a real model, and it is correct.** Against
+Ultralytics decoding the same ONNX file on the same input, 20 people: all matched,
+0.63 px mean keypoint distance, no systematic offset (+0.15, +0.43 px). A first
+comparison read 7.4 px, which was only Ultralytics' different padding of the `.pt`
+input. Against COCO labels: 16 of 19 people matched, median error 4.5% of body
+size. Nothing in those photos read as a command by accident. 36 ms a frame here.
+
+**How small a face can be**, LFW, 1000 same and 1000 different pairs, enrolled from
+one full-size photo, the other scaled so the face is N px wide on a 640 x 480 frame
+with noise (sigma 4) and JPEG q85, at `MATCH_COS` 0.363:
+
+```
+   face width, px       100    60    40    32    24    16
+   face found, %        100   100   100   100    99    85
+   same person kept, %   97    96    96    95    91    59
+   stranger passed, %   0.1   0.1   0.0   0.0   0.0   0.0
+```
+
+So `MIN_FACE_PX` is 32, about 3 m on a D455 and about 7 m on the AI cam at
+2028 x 1520, on paper. **This is the best case**: scaling a good photo has no motion
+blur, no bad light and no turned heads. 0.363 survived: at 32 px, 0.45 takes the
+same person from 95% to 88% for no gain on strangers. YuNet 24 ms on a full 640 x
+480 frame and SFace 13 ms here. **Nothing is measured on the Pi.**
+
+### 45.4 ULTRALYTICS BROKE THE LAPTOP'S PYTHON, AND I CAUSED IT
+
+`YOLO("x.onnx")` calls `check_requirements`, which tried to `pip install
+onnxruntime-gpu` from inside the run that already had `onnxruntime` loaded. On
+Windows the loaded `.pyd` cannot be replaced, so pip died after overwriting the
+Python files and adding a 194 MB CUDA DLL, and left no record of the attempt: pip
+still said 1.28.0, `__version__` said 1.31.1, and every `InferenceSession.run`
+raised `AttributeError: is_webgpu_graph_capture_enabled`. It presented as three
+tests failing in a suite that had just passed. Repaired with `pip install
+--force-reinstall --no-deps onnxruntime==1.28.0` and deleting the stray DLL. The
+earlier export also auto-installed `onnxslim` 0.1.99, which was left in place.
+
+> **Set `YOLO_AUTOINSTALL=false` around any Ultralytics call on a machine you care
+> about, the Jetson's and the Pi's venvs above all (CLAUDE.md 15.10 trap 4 is pip
+> replacing torch there). When a test fails with an impossible attribute on a
+> compiled module, compare the package's file dates with your own recent runs
+> before reading the code.**
+
+### 45.5 Verified, and what is not
+
+`tests/test_face_id.py` **129 checks**, with real faces when `LFW_DIR` is set, and
+**mutation tested**: 14 of 14 deliberately broken rules were caught (on a copy).
+The real program ran on photos: the right person was greeted, somebody else was
+not, and enrolling without the consent flag was refused. `verify_fixlists.py` 451
+ok, 1 skipped for data this machine lacks, in full on Windows, before the repair
+below.
+
+`run_all_tests.py` 39 passed and 3 failed, BEFORE the repair above: `test_face_id`
+was the broken install and passes now, with `test_gesture_vocab`,
+`test_gesture_mission` and `test_flowchart` re-run after it. **The whole suite was
+not re-run after the repair.** `test_camera_planner` is 28.8's fold timing, 476 ms
+against 200. `test_twin` check 33 is a Windows-only artefact, untouched by this
+work: a refused localhost connection takes 2.04 s here and the check looks at 0.8 s.
+
+NOT verified: a real person's arm signals, which is the whole of `gesture_vocab`'s
+thresholds (its own header says none is a measurement), `--view` on a real webcam, the
+Pi's OpenCV (Bookworm's apt 4.6 is too old for this YuNet file and `face_id`
+refuses by name), `D455ColourSource`, `AiCamSource`, CPU load on the Pi, `--armed`
+against the real console. Whether the LiDAR mount blocks the camera's forward view
+is unchecked. The Pi and Jetson were offline on Tailscale all session.
+
+### 45.6 Next
+
+1. Try it on a laptop webcam: enrol, then each sign (commands in `vision_node.py`'s
+   header). That is the first real data on `gesture_vocab`'s thresholds.
+2. D455 on the gimbal, into the Pi. Set up a venv with
+   `--system-site-packages` for `pyrealsense2` and `picamera2`, add `onnxruntime`
+   and `opencv-python-headless`, copy `models/vision/`. Measure the rate. If it
+   cannot hold 5 Hz, that is the reason to move pose to the Hailo.
+3. A short armed drive: one STOP signal against a real goal, read the `signal` and
+   `sent` lines in `face_data/vision_<stamp>.jsonl`.
+4. Feedback: the gimbal nods when a sign is accepted, and a spoken or on-screen
+   greeting, which today is only a log line. There is no speaker.
+5. FOLLOW, once the person's position comes from D455 depth, the gimbal angles and
+   `colour_fusion.camera_to_odom`. Widening `ALLOWED_COMMANDS` to `goto` is that
+   decision, and it gets its own armed test.
+
+---
+
+## 46. LOCKING ON: THE GIMBAL FOLLOWS ONE PERSON (2026-11-06)
+
+Pranav: *"when it detects me it should lock onto me if i show a hand sign and
+whereever the AMR drives the gimble should lock onto my body so that i can give
+it signs to move."* **Built and tested on the laptop against stand-ins. It has
+not met a real person, the gimbal, the D455 or the AMR.** The Jetson and the Pi
+were both offline all session.
+
+Face recognition is section 45's, unchanged except two additions (46.3). Nobody
+is enrolled on any machine yet, which is the first step (46.5).
+
+### 46.1 The LOCK sign
+
+One hand flat on the chest, the other arm hanging down ("this is me"), held for
+`GESTURE_DWELL_S` (0.8 s). The camera NODS. The same sign again lets go and the
+camera SHAKES; there is no screen and no speaker, so the camera answers.
+
+`gesture_vocab.C_LOCK`, the fifth rule. It is the only rule with a wrist INBOARD
+of its own shoulder, so it cannot share a frame with STOP, FOLLOW, SCAN_AND_STORE
+or POINT_TO_GO by construction: `test_gesture_vocab.py` group 5 now sweeps 14,400
+arm pairs including inboard wrists, none satisfies two rules, and LOCK is reached
+96 times. Gates, all ASSUMED geometry with the derivation beside each constant:
+wrist at least 0.35 shoulder widths inboard (`LOCK_INBOARD_FRAC`), not above the
+shoulder and at most 1.0 below it (`LOCK_DROP_MAX_FRAC`), elbow bent to 120 deg or
+less (`LOCK_MAX_ELBOW_DEG`); the other arm down, not out and NOT inboard, which
+refuses folded arms and two hands on the chest.
+
+### 46.2 The lock, `person_lock.py`
+
+UNLOCKED, LOCKED (the locked track in view), SEARCHING (not in view; given up
+after `LOCK_GIVE_UP_S` 20 s). While locked, only the locked person's signs count,
+STOP still from anyone (`face_id.CommandGate.choose(locked_track=)`), and their
+face must have been seen inside `IDENTITY_HOLD_S`.
+
+**RE-FOUND BY FACE, NEVER BY PLACE.** A dropped track returns as a new track with
+no identity (section 45's rule), and the lock follows it only once the same NAME
+is recognised. A stranger stepping into the spot gets neither the camera nor the
+gate. The other way round: if strangers' faces outvote the locked track's
+identity, the body is somebody else and the lock lets go of it.
+`face_id.IdentityVote.revoked` was added for exactly that, because an identity
+that merely EXPIRED (a face turned away) must keep the lock on the body.
+
+Aim point: the shoulder midpoint plus 0.25 shoulder widths down
+(`AIM_DROP_FRAC`), so raised hands stay in frame for the signs.
+
+### 46.3 The camera follows, `gimbal_tracker.py`
+
+```
+pixel -> the exact ray through it
+      +  the gimbal's angle AT THE FRAME'S CAPTURE TIME (an angle history)
+      +  the AMR's yaw then (the console's read-only websocket, CLAUDE.md 36)
+      =  the person's bearing in the ROOM
+every 50 ms: bearing - the AMR's yaw predicted 0.17 s ahead = pan
+```
+
+The AMR turning under the camera is cancelled from its own yaw at 20 Hz without
+waiting for the 5 Hz frames. Without `--console` it is plain visual servoing.
+Also: a dead band (frozen within 1.5 deg, moves past 4, under the servo's
+measured 1.96 deg settle band), slew limits under the measured servo rates, a
+gentle search sweep, a home pose, and limits from `tank_gimbal_calib.json`.
+
+**The ray is written out because the small-angle form is wrong at tilt:** more
+than 10% short in pan at 30 deg of tilt (group 5 of the test, against a
+brute-force camera built from rotation matrices; 334 random targets, worst
+error under 1e-6 deg).
+
+**A CLOSED LOOP, simulated** (group 9): servo with the measured 0.17 s lag and
+280/164 deg/s, frames at 5 Hz arriving 0.2 s late, the person 40 deg left, the
+AMR pivoting 86 deg at 1.5 rad/s as a STEP:
+
+```
+                       max    rms    mid-pivot
+   yaw fed forward    27.5    8.2      2.6 deg
+   frames only        47.9   23.4     47.9 deg     (briefly out of shot)
+```
+
+The remaining 17 to 27 deg are the pivot's start and stop, and they are the
+information delay, not the controller: about 0.3 s (stream, snapshot cadence,
+servo) times 86 deg/s. The real AMR cannot step its turn rate, so this is a bound.
+
+**TWO BUGS OF MINE, caught by that test and by a measurement:**
+
+1. **The yaw lead counted the stream lag twice.** Samples are already stamped
+   `STREAM_LAG_S` early, so the lead is the servo lag alone. Double counted, every
+   stop overshot 35 deg.
+2. **The thread ran at 17.3 Hz on Windows for a 20 Hz target**, every wait rounding
+   up to the OS timer tick. Now on absolute deadlines: 20.0 Hz.
+
+### 46.4 Wiring, `vision_node.py`
+
+`--gimbal tcp://127.0.0.1:5557` (gimbal_server.py on the same Pi) or a serial
+port. `--console` also feeds the yaw. One clock for frames, gimbal angles and
+yaw. `ALLOWED_COMMANDS` is still `("cancel",)`: the lock and the gimbal touch no
+wheel. **Do not also pass `--gimbal` to `run_tank.sh`**: two owners fight.
+
+### 46.5 How to bring it up
+
+1. **Enrol and try the sign on the LAPTOP, with a D455 plugged into it**, no
+   AMR. Measured 2026-11-06: `pyrealsense2` 2.59.1 installed (it replaced
+   nothing), D455 serial 261422304758 on USB 3.2, colour 1280x720 with its own
+   intrinsics (fx 643.4), and the whole vision node held 4.93 Hz with pose at
+   58 ms. That serial is NOT the AMR's D455 (313522303117, gesture_vocab's
+   HFOV note), so `tank_camera_mount.json` does not describe it.
+
+   ```
+   cd C:\Users\user\Desktop\Megatron
+   python vision_node.py --source d455 --enroll "Pranav" --consent-on-file --view
+   python vision_node.py --source d455 --view
+   ```
+
+   Enrolment shows a ring round your face: look straight until it moves on,
+   then roll your head slowly until every segment is green (46.5b). Expect
+   `[hello] Pranav`, then hand on chest: `[lock] Pranav: LOCK sign` and
+   "LOCKED on Pranav" over the picture, and soon after `[faces] model released`.
+2. **The machines, as HANDOFF_NEARFIELD section 1 records them:** the D455 is
+   on the JETSON (`ssh jetson1@100.91.139.105`), the gimbal on the PI's GPIO
+   UART (`ssh ras1@100.127.194.60`, `/dev/ttyAMA0`, folder `~/megatron_bench`).
+   So the gimbal is served from the Pi and the vision node runs where the
+   camera is. On the Pi:
+
+   ```
+   cd ~/megatron_bench
+   python3 gimbal_server.py --port /dev/ttyAMA0 --bind tcp://*:5557
+   ```
+
+3. **Copy the gallery and the models to the Jetson** (both are gitignored):
+
+   ```
+   ssh jetson1@100.91.139.105 "mkdir -p /mnt/ssd/Megatron/face_data /mnt/ssd/Megatron/models"
+   scp face_data/gallery.npz jetson1@100.91.139.105:/mnt/ssd/Megatron/face_data/
+   scp -r models/vision jetson1@100.91.139.105:/mnt/ssd/Megatron/models/
+   ```
+
+4. **On the Jetson**, dry run first:
+
+   ```
+   cd /mnt/ssd/Megatron
+   /mnt/ssd/tank_venv/bin/python vision_node.py --source d455 --console http://127.0.0.1:8080 --gimbal tcp://100.127.194.60:5557
+   ```
+
+   Then add `--armed` (that only lets STOP send `cancel`; the gimbal moves
+   either way). `onnxruntime` may not be in `tank_venv`: install it with
+   `--dry-run` first (15.10 trap 4).
+
+**THIS PUTS VISION ON THE JETSON, which 45.1 chose against** because of the
+loop stalls of sections 38 and 39. It may be fine (pose about 50 ms a frame at
+5 Hz on this laptop's CPU, unmeasured on the Orin), but it is the thing to
+check: drive once with the vision node running and read `analyse_drive.py`
+section 6 for the loop rate and slow steps before trusting it.
+
+### 46.5b Three changes on request, same day: unloading, enrolment, range
+
+Pranav: *"after it recognizes me the face recognition model should offload"*,
+*"it should move one by one like the iphone face ID enrolling"*, and *"the model
+should be able to detect my face from a far distance as well"*.
+
+**THE FACE MODEL LEAVES MEMORY ONCE EVERYBODY IN VIEW IS KNOWN.** Measured on
+the laptop: YuNet and SFace hold about 90 MB and give all but 6 MB back on
+release, steady over four cycles; a reload is 125 to 175 ms plus 60 to 110 ms
+for the first recognition. `face_id.LazyFaceEngine` loads on first use;
+`face_id.FaceScheduler` says whose face to look at and keeps a KNOWN person's
+identity alive on their tracked body (`IdentityVote.keep`), which is the price
+of the model leaving: permission rides on track continuity, not on seeing the
+face every 5 s. It comes back for a new person, two people CROSSING (boxes
+overlapping, IoU 0.10, where a tracker can swap them; neither identity is kept
+then), a stranger walking closer (1.5x bigger) or every 5 s, and a 60 s
+re-check that only revokes on contradiction. Released 2 s after the last look.
+`--view` shows "face model: in memory / released"; the log has `faces` events.
+
+**ENROLMENT IS GUIDED** (`face_enroll.py`). Look straight, three straight views,
+then roll the head slowly: twelve segments round the face, each turning GREEN
+once that side is taken, each taken ONCE, after holding 0.3 s, at least 0.5 s
+apart, and only if as sharp as the straight views (a moving head blurs). The
+direction comes from YuNet's five landmarks (nose against eyes and mouth),
+mirrored like a phone's front camera. A timeout keeps the set if the centre
+and 9 of 12 sides are done. Enrolling a name again REPLACES it.
+
+**RECOGNITION RANGE.** Measured on LFW test pairs (500 same, 500 different),
+the probe shrunk to N px and cut out as a head crop, then CONFIRMED with the
+shipped code. Per look, same person kept:
+
+```
+                  16 px   20 px   24 px   32 px    strangers passed
+   before          57.8    79.2    87.6    93.8     0.0 to 0.2 %
+   now             80.6    92.8    96.2    97.6     0.0 to 0.4 %
+```
+
+Two changes: small head crops are enlarged to 240 px before YuNet and SFace
+(inside `OpenCvFaceEngine`), and enrolment also stores each straight view as
+it looks from afar (24 and 32 px, `far_views`; 21 templates in all). So
+`MIN_FACE_PX` went 32 -> 20: the same per-look quality at about **4.8 m on
+a D455 where it was 3.0 m**. 16 px (about 6 m) still keeps 81% a look.
+
+**Verified:** `tests/test_face_enroll.py` (new, registered), `test_face_id` with
+a new group 8b on unloading, `test_person_lock`, `test_gesture_vocab`,
+`test_flowchart` all pass. **Mutation tested: 6 of 6** (identities never kept,
+crossing ignored, a stranger coming closer not re-checked, the model never
+released, a filled side taken again, a blurred face taken). The live node on
+the D455 loads the model once at start-up, releases it, and with nobody
+enrolled never reloads it. **NOT verified:** the ring on a real head (the
+landmark direction constants are generic face geometry), and range on a real
+person at real distance: LFW scaled down has no motion blur or bad light.
+
+### 46.6 Voice commands: built, measured, and REMOVED
+
+Built the same day on request (Whisper small.en on the RTX laptop, a wake word,
+commands to the console, a lock endpoint on the vision node), then cancelled by
+Pranav: *"lets keep everythign else except for the Voice commands. lets cancel
+that completly."* The modules, test, endpoint, logs, the three pip packages and
+the downloaded model were all removed. Two measurements worth keeping if it is
+ever revisited: small.en ran at 70 to 100 ms per utterance on this GPU, and
+**Whisper PRIMED with the command phrases said them on silence and noise and
+once acted on a click burst**; unprimed it heard all six test phrases and
+returned empty text on every noise case.
+
+### 46.7 Verified, and what is not
+
+- `tests/test_person_lock.py` **93 checks**, registered in `run_all_tests.py`.
+  **Mutation tested on copies: 7 of 7** (yaw feed-forward removed, small-angle
+  pan, dead band never holding, re-find by place, a revoked body kept, the gate
+  ignoring the lock, folded arms as LOCK).
+- `test_face_id` 126, `test_gesture_vocab` 74, `test_gesture_mission` 89,
+  `test_flowchart` all pass. FLOWCHART.md regenerated.
+- `run_all_tests.py`, on this laptop with nothing else running: **41 passed, 2
+  failed**, both pre-existing and untouched by this: `test_twin` check 33 (the
+  Windows refused-connection timing, 45.5) and `test_camera_planner` (28.8's
+  fold timing, 654 ms against 200). `verify_fixlists.py`: **all 451 checks
+  passed, 1 skipped**, the same as 45.5.
+- The real processes, on a blank image: the vision node with a `--gimbal` that
+  nothing answers starts, says so, and keeps sending; nothing crashed.
+
+**NOT verified:** a real person (every `gesture_vocab` threshold, the new ones
+included, is still unmeasured), the gimbal, the D455, the Pi's CPU with pose,
+faces and the tracker together, the console's yaw stream from the real AMR, and
+whether the LiDAR mount blocks the camera at some pans. BIPA (45.2) still
+applies.
+
+### 46.8 Open
+
+1. **"Signs to move" do not move it yet.** FOLLOW and POINT_TO_GO are still
+   refused, because they need the person's position in the map: D455 depth at
+   the aim point, the gimbal angle and the AMR pose through
+   `colour_fusion.camera_to_odom`. The lock and the yaw stream are now in place;
+   depth is the missing piece, and widening `ALLOWED_COMMANDS` to `goto` is
+   Pranav's decision (45.6 item 5).
+2. **Where the D455 is plugged in.** The request said "connected to the
+   docker", and nothing in this repo runs in Docker. The last record
+   (HANDOFF_NEARFIELD) has it on the Jetson, which 46.5 assumes; section 45.1
+   had planned the Pi. Confirm before the first run.
+3. Tune on a real person: `SETTLE_IN/OUT_DEG`, the gains, `AIM_DROP_FRAC`, the
+   LOCK gates, `HOME_TILT_DOWN_DEG`.
+
+---
+
+## 47. ONE BRANCH AGAIN: THE JETSON AND THE LAPTOP MERGED INTO `main` (2026-11-12)
+
+Pranav, with the Jetson online: *"get everything from there and update this. i want a upto
+date repo."* He chose `main` as the place for it, and every new log except the 2.39 GB one.
+
+### 47.1 What was where
+
+```
+                    branch              what only it had
+   Jetson           mid360-retrain      469dd9d, already on GitHub, plus UNCOMMITTED since
+                                        11-04: ios/, amr_status.py, its test and service,
+                                        the twin's phone fix, 67 new logs
+   Windows laptop   vision-lock-faces   239084f: faces, the LOCK sign, gimbal follow
+   main                                 9695352 (10-15), behind both
+```
+
+Both branches started from `9695352`. Nothing COMMITTED was missing from GitHub; the gap was
+the Jetson's working copy and the split between the two branches.
+
+### 47.2 What was done
+
+1. **On the Jetson:** its uncommitted work committed on `mid360-retrain` as `eb0fd91` and
+   pushed, 54 LFS objects, 454 MB. Every staged log was checked to be an LFS pointer first
+   (15.11's guard). The twelve that are not are empty files, which LFS leaves alone. The
+   macOS `._*` files that came with the app went into `.gitignore`, not into git.
+2. **On the laptop:** `main` fast-forwarded to `eb0fd91`, then `vision-lock-faces` merged in.
+   All code merged with no conflict; four documentation files conflicted, and
+   `FLOWCHART.md` was regenerated rather than hand-merged. `amr_status.py` got a flowchart
+   group of its own (`phone`), and `test_amr_status.py` was registered in `run_all_tests.py`,
+   which it never had been. `test_delay_test.py` there had been carrying `test_no_lidar.py`'s
+   description; it has its own now.
+3. `main`, `mid360-retrain` and `vision-lock-faces` all point at the merge, so whichever one a
+   machine has checked out, a `git pull` brings it everything.
+
+### 47.3 Renumbered, and why it is the vision side that moved
+
+Both branches had written a section 40 and a 41. The Mid-360 ones keep their numbers, because
+`HANDOFF_MID360.md`, `MID360_PLAN.md`, `amr_status.py`, `control_node_v3.py`, `tank_api.py`
+and the tests all cite them. The vision ones moved:
+
+```
+   faces and hand signals (11-04)           40 -> 45
+   locking on, the gimbal follows (11-06)   41 -> 46
+```
+
+with every reference to them updated: inside 45 and 46, the banner, `decision.md` 17.11's
+entries, `vision_node.py` and `gimbal_tracker.py`. So from 43 on the numbers are not in date
+order: 45 is older than 44.
+
+### 47.4 A bug that only the merge could make
+
+The vision branch gave `gesture_vocab` a fifth command, `C_LOCK`. `d455_vision/live_gestures.py`,
+written on the other branch a day earlier, colours every reading from a table of the four older
+commands, so the first frame that read LOCK would have raised `KeyError` and killed the drill
+viewer. Neither branch was wrong on its own. LOCK has a colour now, and the module asserts at
+import that every command in `gesture_vocab.COMMANDS` has one. Mutation tested: drop the entry
+and the import fails, naming `LOCK`.
+
+**On the AMR, LOCK does nothing.** `d455_vision/sign_host.py` hands a fired LOCK to
+`gesture_mission`, whose `_on_gesture` returns None for it, so it is logged as a sign and
+ignored. The lock itself exists only in `vision_node.py` (46).
+
+**Two sign stacks now sit side by side**, both on `gesture_vocab`: `d455_vision/` (arm and
+finger signs; `sign_host.py` hosts the mission on the AMR, 44.2) and the laptop's
+`vision_node.py` (faces, the LOCK, the gimbal following, 45 and 46). They were built a day apart
+on different machines and know nothing of each other. Do not run both against one console and
+one gimbal: two owners fight (46.4).
+
+### 47.5 What stayed on the Jetson, and why two logs end in zeros
+
+- `logs/drive_v3_2026-11-02_22-16-52.jsonl`, **2.39 GB**: 10.5 h of MANUAL with no LiDAR. Over
+  GitHub's 2 GB per-file LFS limit, so it cannot be pushed at all. Listed in the Jetson's own
+  `.git/info/exclude` (local, not versioned) so it no longer shows in `git status` there.
+- The Jetson's three stashes and its `Megatron-weld` worktree: untouched.
+
+**That log and `drive_v3_2026-11-09_22-21-05.jsonl` (about 80 min, mostly IDLE) both end in a
+run of zero bytes.** Both sessions ended in a power cut, and the file's new length reached the
+disk before its last contents did. `step_logger.py` flushes to the OS every 25 steps and never
+fsyncs, deliberately, since it runs on the control thread, so any session a power cut ends can
+look like this. `analyse_drive.py` already drops any line that is not JSON, so it reads them; any
+new reader must stop at the first NUL rather than trust the length.
+
+### 47.6 Verified, and what is not
+
+- `verify_fixlists.py` on the Windows laptop, merged tree: **469 passed, 1 skipped**, the same
+  skip as before (`capture_study/frames.jsonl` is gitignored, so no clone can answer it).
+- `run_all_tests.py` on the laptop: **41 passed, 6 failed, and none of the six is the merge.**
+  `test_twin` check 33 and `test_camera_planner`'s fold (342 ms against 200, 28.8) are the known
+  Windows timing failures (45.5, 46.7). The other four, `test_amr_status`, `test_no_lidar`,
+  `test_delay_test` and `test_steering_response`, stop on POSIX-only calls (`signal.SIGHUP`,
+  `os.killpg`, `os.getuid`) that Windows does not have.
+- **Those four pass on Linux.** On the Jetson, merged tree in a throwaway worktree:
+  `test_amr_status` 207 of 207, `test_no_lidar` 56 of 56. On the Jetson's own checkout, whose
+  copies of the other two tests and of everything they import are identical to the merge:
+  `test_delay_test` 41 of 41, `test_steering_response` all passed.
+- Also on the Jetson, merged tree: `test_gesture_vocab`, `test_gesture_mission`,
+  `test_person_lock` and `test_flowchart` pass, and in `vision_venv`
+  `d455_vision/test_sign_host.py` 9 of 9 and `test_hand_signs.py` pass with the LOCK rule in;
+  `live_gestures.py` imports there with all six commands coloured.
+- `tools/flowchart.py --check`: current, 309 files.
+- `CLAUDE.md` against the Jetson's side of the merge: 540 lines added and **none removed**, so
+  no Mid-360 text was lost in the hand merge.
+
+**NOT verified:** nothing was driven or run on hardware, and the Jetson's checkout was not
+moved. The iPhone app was not built (no Xcode on either machine). `d455_vision/test_*.py` sit
+outside `tests/`, so `run_all_tests.py` does not run them; they were run by hand above.
+
+### 47.7 Open
+
+1. **The Jetson's checkout is `eb0fd91`, one commit behind `main`.** Nothing was pulled onto the
+   robot. `git pull` there brings the vision files, the LOCK rule and the colour fix; the merge
+   changes no file of the driving stack.
+2. **Section 42's original text** is in session `3b955dc3`'s log, which looks to be on the Mac.
+3. **The two sign stacks** (47.4) want one owner of the camera and the gimbal before either runs
+   with the other on the AMR. That is a decision, not a fix.

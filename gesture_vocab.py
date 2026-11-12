@@ -3,7 +3,7 @@
     cd /mnt/ssd/Megatron
     /mnt/ssd/tank_venv/bin/python tests/test_gesture_vocab.py
 
-WHAT THIS IS. Four commands, each one rule, each rule a comparison between two
+WHAT THIS IS. Five commands, each one rule, each rule a comparison between two
 distances or an angle at a joint. `classify()` is pure: 17 keypoints in, a
 `GestureReading` out. `GestureTracker` is the part with a memory, and it holds
 the dwell and the release. Neither opens anything, neither reads a clock: time
@@ -47,7 +47,16 @@ reason.
                      (or the mirror image)
     POINT_TO_GO      straight, OUT, not ABOVE     clearly BELOW, not OUT
                      (or the mirror image)
+    LOCK             bent, wrist INBOARD at the   clearly BELOW, not OUT,
+                     chest ("this is me")         not INBOARD
+                     (or the mirror image)
     NONE             anything else
+
+LOCK is not a driving command. It tells the camera WHO to watch: the vision
+node points the gimbal at whoever made it and keeps it there while the AMR
+drives (`person_lock`, `gimbal_tracker`). It is the only sign whose wrist
+crosses INBOARD of its own shoulder, which is what keeps it apart from the
+other four by construction rather than by ladder order.
 
 -- THE DEAD BAND IS THE HYSTERESIS, AND IT IS GEOMETRIC -----------------
 
@@ -94,8 +103,10 @@ C_STOP = "STOP"
 C_FOLLOW = "FOLLOW"
 C_SCAN_AND_STORE = "SCAN_AND_STORE"
 C_POINT_TO_GO = "POINT_TO_GO"
+C_LOCK = "LOCK"
 
-COMMANDS = (C_NONE, C_STOP, C_FOLLOW, C_SCAN_AND_STORE, C_POINT_TO_GO)
+COMMANDS = (C_NONE, C_STOP, C_FOLLOW, C_SCAN_AND_STORE, C_POINT_TO_GO,
+            C_LOCK)
 
 # THE LADDER. STOP is first and it is not a style choice: a command surface
 # that steers a tracked vehicle needs its abort to be the most reliable thing
@@ -111,7 +122,12 @@ COMMANDS = (C_NONE, C_STOP, C_FOLLOW, C_SCAN_AND_STORE, C_POINT_TO_GO)
 # `tests/test_gesture_vocab.py` group 5 asserts that on the four canonical
 # poses. The order therefore expresses intent and is not load bearing for
 # those four - it is load bearing for everything in between them.
-LADDER = (C_STOP, C_SCAN_AND_STORE, C_FOLLOW, C_POINT_TO_GO)
+#
+# LOCK is last and its place does not matter: it is the only rule with a wrist
+# INBOARD of its shoulder, and no other rule accepts that, so it cannot share a
+# frame with any of them. Group 5 of the test sweeps that claim rather than
+# trusting this sentence.
+LADDER = (C_STOP, C_SCAN_AND_STORE, C_FOLLOW, C_POINT_TO_GO, C_LOCK)
 
 # refusal reasons, named so a log says WHY rather than "no gesture"
 R_OK = ""
@@ -209,6 +225,33 @@ POINT_MIN_ELBOW_DEG = 160.0
 #: `point_to_go` imports THIS rather than typing 10.0, so the two cannot
 #: drift apart.
 RAY_AMBIGUITY_DEG = 0.5 * (180.0 - POINT_MIN_ELBOW_DEG)
+
+# -- LOCK: a hand flat on the chest, "this is me" ----------------------------
+#
+# How far INBOARD of its own shoulder the acting wrist must be, in shoulder
+# widths. ASSUMED geometry, like everything above: a hand on the sternum sits
+# about 0.5 shoulder widths in from its own shoulder, and one on the opposite
+# side of the chest about 0.75. 0.35 accepts both. The bound below is the
+# resting hand, which hangs 0.12 to 0.25 OUTBOARD (see POINT_LATERAL_FRAC), so
+# the gap from rest to the gate is at least 0.47 shoulder widths against the
+# 0.25 that JITTER_MARGIN jitters cost at the range gate. A hand on the near
+# side of the chest (about 0.25 in) does NOT count, on purpose: it is too close
+# to a hand brushing the body.
+LOCK_INBOARD_FRAC = 0.35
+
+# How far BELOW the shoulder line the acting wrist may be, in shoulder widths.
+# ASSUMED: shoulder to navel is about 1.0 shoulder width on an adult (0.4 m on
+# the assumed 0.40 m shoulder). Past it the hand is on the belly or the belt,
+# which is where hands rest, so it is refused. The top of the band is "not
+# ABOVE" (RAISE_FRAC), which is what keeps LOCK apart from FOLLOW and STOP.
+LOCK_DROP_MAX_FRAC = 1.00
+
+# The acting elbow must be BENT at least this much, in degrees, interior angle.
+# A wrist cannot reach inboard of its own shoulder at chest height with a
+# straight arm unless the arm points across the body at the camera, which is
+# foreshortened and unreadable (the same case POINT_TO_GO refuses). 120 leaves
+# a hand on the chest, typically 50 to 100 degrees, well inside the gate.
+LOCK_MAX_ELBOW_DEG = 120.0
 
 
 # --------------------------------------------------------------------------
@@ -348,11 +391,20 @@ class ArmMeasures:
     out: bool = False
     straight: bool = False
     have_elbow: bool = False
+    inboard: bool = False                # wrist past LOCK_INBOARD_FRAC inward
+    bent: bool = False                   # elbow at or under LOCK_MAX_ELBOW_DEG
 
     @property
     def level(self) -> bool:
         """Neither up nor down: inside the dead band. See the header."""
         return not self.up and not self.down
+
+    @property
+    def chest_high(self) -> bool:
+        """Not ABOVE the shoulder and no lower than LOCK_DROP_MAX_FRAC under
+        it. NaN fails both comparisons, so a degenerate arm is never chest
+        high."""
+        return bool(not self.up and self.raise_frac >= -LOCK_DROP_MAX_FRAC)
 
     def as_dict(self) -> Dict[str, Any]:
         return {"side": self.side,
@@ -361,7 +413,8 @@ class ArmMeasures:
                 "elbow_deg": (None if not np.isfinite(self.elbow_deg)
                               else round(float(self.elbow_deg), 1)),
                 "up": self.up, "down": self.down, "level": self.level,
-                "out": self.out, "straight": self.straight}
+                "out": self.out, "straight": self.straight,
+                "inboard": self.inboard, "bent": self.bent}
 
 
 @dataclass(frozen=True)
@@ -449,12 +502,15 @@ def _measure_arm(pose: GD.PoseDetection, side: str, shoulder_px: float,
                  else float("nan"))
     straight = bool(np.isfinite(elbow_deg)
                     and elbow_deg >= POINT_MIN_ELBOW_DEG)
+    bent = bool(np.isfinite(elbow_deg) and elbow_deg <= LOCK_MAX_ELBOW_DEG)
     return ArmMeasures(side=side, raise_frac=raise_frac,
                        lateral_frac=lateral_frac, elbow_deg=elbow_deg,
                        up=bool(raise_frac >= RAISE_FRAC),
                        down=bool(raise_frac <= -RAISE_FRAC),
                        out=bool(lateral_frac >= POINT_LATERAL_FRAC),
-                       straight=straight, have_elbow=have_elbow)
+                       straight=straight, have_elbow=have_elbow,
+                       inboard=bool(lateral_frac <= -LOCK_INBOARD_FRAC),
+                       bent=bent)
 
 
 # --------------------------------------------------------------------------
@@ -500,10 +556,10 @@ def classify(pose: Optional[GD.PoseDetection], *,
 
     -- WHICH KEYPOINTS EACH RULE NEEDS -----------------------------------
 
-    All four rules need both shoulders and both wrists, so those four are the
+    All five rules need both shoulders and both wrists, so those four are the
     base set and a frame missing any of them is refused outright.
-    SCAN_AND_STORE additionally needs both elbows and POINT_TO_GO needs the
-    acting arm's elbow; a rule whose elbow is missing is SKIPPED, and the
+    SCAN_AND_STORE additionally needs both elbows, and POINT_TO_GO and LOCK
+    need the acting arm's elbow; a rule whose elbow is missing is SKIPPED, and the
     detail says which, rather than the whole frame being refused for a joint
     three of the four rules do not read.
     """
@@ -657,6 +713,29 @@ def classify(pose: Optional[GD.PoseDetection], *,
                                f"{a.raise_frac:+.2f}",
                         **common)
 
+        elif cmd == C_LOCK:
+            for a, b in ((L, Rt), (Rt, L)):
+                if not a.have_elbow:
+                    skipped.append(f"LOCK needs the {a.side} elbow")
+                    continue
+                # A hand flat on the chest with the other arm hanging. The
+                # INBOARD wrist is what no other rule accepts. The other arm
+                # must be DOWN and neither out nor inboard, which refuses
+                # folded arms and two hands on the chest: both are things
+                # people do while doing nothing at all.
+                if (a.inboard and a.chest_high and a.bent
+                        and b.down and not b.out and not b.inboard):
+                    return GestureReading(
+                        command=C_LOCK, side=a.side,
+                        rule=f"{a.side} hand on the chest, {b.side} arm down",
+                        reason=R_OK,
+                        detail=f"lateral {a.lateral_frac:+.2f} shoulder widths "
+                               f"(gate {-LOCK_INBOARD_FRAC:+.2f}), raise "
+                               f"{a.raise_frac:+.2f}, elbow "
+                               f"{a.elbow_deg:.0f} deg (gate "
+                               f"{LOCK_MAX_ELBOW_DEG:.0f})",
+                        **common)
+
     note = "; ".join(sorted(set(skipped)))
     return GestureReading(
         command=C_NONE, reason=R_NO_RULE,
@@ -779,8 +858,9 @@ class GestureTracker:
                             reading=reading, note=note)
 
 
-__all__ = ["ARM_OVER_SHOULDER", "ArmMeasures", "C_FOLLOW", "C_NONE",
+__all__ = ["ARM_OVER_SHOULDER", "ArmMeasures", "C_FOLLOW", "C_LOCK", "C_NONE",
            "C_POINT_TO_GO", "C_SCAN_AND_STORE", "C_STOP", "COMMANDS",
+           "LOCK_DROP_MAX_FRAC", "LOCK_INBOARD_FRAC", "LOCK_MAX_ELBOW_DEG",
            "DWELL_FRAMES", "GESTURE_DWELL_S", "GestureEvent",
            "GestureReading", "GestureTracker", "JITTER_MARGIN",
            "KP_JITTER_PX", "LADDER", "MIN_SHOULDER_PX", "NOMINAL_HFOV_DEG",

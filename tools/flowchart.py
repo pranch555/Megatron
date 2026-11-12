@@ -80,7 +80,8 @@ SUBSYSTEMS = [
     ("camera", "Camera, colour point cloud and gimbal", True, [
         "camera_*.py", "colour_fusion.py", "pi_camera_node.py", "gimbal*.py"]),
     ("missions", "Box and gesture missions", True, [
-        "box_*.py", "gesture_*.py", "point_to_go.py", "Box_Detector_Train.ipynb"]),
+        "box_*.py", "gesture_*.py", "point_to_go.py", "face_id.py", "face_enroll.py",
+        "vision_node.py", "person_lock.py", "Box_Detector_Train.ipynb"]),
     ("vision_lab", "D455 hand signs, faces and follow, tried on the laptop first (d455_vision/)", True, [
         "d455_vision/*"]),
     ("sim", "Simulator, training and grading", True, [
@@ -90,6 +91,8 @@ SUBSYSTEMS = [
     ("twins", "Doors page and digital twins (twin_server.py on :8090)", True, [
         "twin_*.py", "weld_layout.py", "room_layout.py", "web/home/*",
         "web/twin/*", "web/weld/*", "web/room/*", "web/theme/*"]),
+    ("phone", "iPhone app's status service (amr_status.py on :8091; the app itself is ios/)", True, [
+        "amr_status.py"]),
     ("recon", "Room reconstruction, drift watch and the DGX room service", True, [
         "session_to_*.py", "tsdf_volume.py", "splat_viewpath.py", "roomstore/*",
         "capture_study/*", "drift_check.py", "driftwatch/*"]),
