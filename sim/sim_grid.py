@@ -98,6 +98,18 @@ SELF_RADIUS = 0.20
 # marching from 0.10 m reads real, previously observed geometry rather than
 # the robot's own returns.
 RAY_MIN_M = 0.10
+# WHAT THE ROBOT MAY FORGET, mirrored for the view model (2026-11-17,
+# CLAUDE.md 48.4 and 49). ray_extractor_v2 fades a near cell when a beam
+# demonstrably passed it: from RAY_MIN_M up to an in-band return beyond the
+# dead zone (since 2026-08-24, 20.3), or, on a bearing with NO in-band return
+# this scan, up to FLOOR_FADE_FRAC of the floor range (since 2026-11-17: the
+# Mid-360 looks down, so open floor ahead is all the proof there is). The sim
+# only ever faded what it marked SEEN, beyond the dead zone and up to an
+# in-band hit, so a mover's trail near the tank or over open floor was never
+# forgotten: measured with the scripted driver, 11.8 such cells within 0.6 m
+# of the tank at level 5, 8.7 at level 7, 0.0 at level 3 where nothing moves.
+# Same value as ray_extractor_v2.FLOOR_FADE_FRAC; test_sim_grid pins the pair.
+FLOOR_FADE_FRAC = 0.80
 # Startup pivot stand-in for the warm-start seed; see prefill().
 # PASSES raised 2 -> 4 with OCCUPIED_AT 3.0: confirmation now takes 4
 # consecutive scans (1 + 0.98 + 0.98^2 + 0.98^3 = 3.88 >= 3.0), so a
@@ -211,6 +223,9 @@ class SimOccupancyGrid:
         # _obs_flat so the same fixed-size scatter works on both.
         self._seen_flat = torch.zeros(self.n_envs * self.n * self.n + 1,
                                       dtype=torch.bool, device=self.device)
+        # Cells the current scan may FORGET, a superset of _seen_flat under
+        # the view model. See FLOOR_FADE_FRAC. Same layout.
+        self._fade_flat = torch.zeros_like(self._seen_flat)
         # Second accumulation layer: things on the floor BELOW the main band.
         # Same lattice, same decay, same threshold, so a low reading means the
         # same kind of thing a main reading does.
@@ -387,6 +402,14 @@ class SimOccupancyGrid:
         d2 = off * off + tt * tt + 2.0 * off * tt * torch.cos(a).view(-1, 1)
         okc = (d2 >= SELF_RADIUS * SELF_RADIUS) & (tt >= NEAR_HIT_M)
         self._near_hit = self.t[torch.argmax(okc.int(), dim=1)]
+        # Where each bearing's TOP beam meets the floor, the farthest floor
+        # return it can give: LIDAR_HEIGHT_M / tan(depression). A top beam at
+        # or above level reaches no floor in range, so the march length
+        # stands in. The lean stretches it per episode, see update().
+        slope = self._top_slope
+        self._floor_reach = torch.where(
+            slope > 0.005, MV.LIDAR_HEIGHT_M / slope.clamp(min=0.005),
+            torch.full_like(slope, RAY_MAX))
 
     @property
     def observed(self) -> torch.Tensor:
@@ -487,6 +510,7 @@ class SimOccupancyGrid:
                 "with two different evidence cadences is how the low channel "
                 "went wrong the first time (CLAUDE.md 22).")
         self._seen_flat[:] = False
+        self._fade_flat[:] = False
         self._hit_flat[:] = False
         self._lowhit_flat[:] = False
 
@@ -570,6 +594,28 @@ class SimOccupancyGrid:
                     # No in-band return on this bearing means nothing was
                     # looked through as far as the map can say.
                     seen = seen & got.unsqueeze(-1)
+                    # WHAT MAY BE FORGOTTEN, as ray_extractor_v2 decides it.
+                    # With an in-band return beyond the dead zone: from
+                    # RAY_MIN_M up to it. With none: up to FLOOR_FADE_FRAC
+                    # of where the top beam meets the floor, stretched by
+                    # this episode's lean, and never at or past the first
+                    # solid cell, which no beam passes in reality.
+                    far_ok = (self.t >= RAY_MIN_M).view(1, 1, -1)
+                    anchored = got & (t_stop >= DEAD_ZONE_M)
+                    fade = ((s_idx <= first.unsqueeze(-1)) & inside & far_ok
+                            & anchored.unsqueeze(-1))
+                    reach = (FLOOR_FADE_FRAC * self._floor_reach[lo:hi]
+                             / self.lean_k[eids][:, lo:hi])          # (E, R)
+                    lim = torch.where(any_hit, first,
+                                      torch.full_like(first, n_s))
+                    floor = ((self.t.view(1, 1, -1) <= reach.unsqueeze(-1))
+                             & (s_idx < lim.unsqueeze(-1)) & inside & far_ok
+                             & ~got.unsqueeze(-1))
+                    fade = fade | floor
+                    lin_f = eids.view(-1, 1, 1) * nn + flat
+                    lin_f = torch.where(fade, lin_f,
+                                        torch.full_like(lin_f, sentinel))
+                    self._fade_flat[lin_f.view(-1)] = True
 
                 # Mark observed, fixed size: samples that are NOT seen are
                 # redirected to the sentinel slot instead of being filtered
@@ -632,10 +678,14 @@ class SimOccupancyGrid:
         updflat = upd.view(b, 1, 1).expand(b, self.n, self.n).reshape(-1)
 
         gflat = self.grid.view(-1)
-        factor = torch.where(seen_m, self.decay, 1.0)
+        # The view model fades the wider mask, as the robot does; the exact
+        # view keeps seen == fade, byte for byte the old rule. Unconfirmed
+        # expiry still keys on SEEN and compounds, the robot's order.
+        fade_m = self._fade_flat[:-1] | seen_m if self.view_model else seen_m
+        factor = torch.where(fade_m, self.decay, 1.0)
         factor = torch.where(updflat & ~seen_m & ~hit_m
                              & (gflat < OCCUPIED_AT),
-                             UNCONFIRMED_DECAY, factor)
+                             factor * UNCONFIRMED_DECAY, factor)
         gflat.mul_(factor)
         gflat.add_(hit_m.float() * HIT_INCREMENT)
 

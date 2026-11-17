@@ -234,6 +234,42 @@ MARK_BINS = 720                   # azimuth bins for visibility marking
 MARK_MAX_M = 4.0                  # half the 8 m window; beyond this nothing
                                   # in the observation can reference a cell
 
+# FLOOR RETURNS MAY LET A CELL BE FORGOTTEN (2026-11-17, CLAUDE.md 48).
+#
+# `_visibility` only ever anchored a bearing on an IN-BAND return, and the
+# Mid-360 looks DOWN: its highest beam dead ahead leaves the band floor at
+# 1.66 m (sim/mid360_view.TOP_SLOPE, (0.259 - 0.05) / 0.1257). So with
+# nothing standing within 1.66 m ahead, no bearing there ever has an anchor,
+# and a near cell painted by something that has since LEFT is never faded.
+# On 2026-11-09 the AMR parked 1.7 m from a wall after goal 2; the returns
+# 0.22-0.32 m dead ahead (-17 to +2 deg) persisted from 46 s to past 178 s,
+# reached the planner's map, and every goal for three minutes was refused as
+# "walled off". Reproduced on this class with a synthetic Mid-360 scan
+# (tests/test_mid360_fade.py): a person who stood 0.30 m ahead for 3 s and
+# left was still a FULL obstacle in the planner's map 10 s later with the
+# wall at 1.70 m, and gone in 5 s with it at 1.20 m.
+#
+# The beams were there all along: they reached the FLOOR. A floor return at
+# horizontal range D came down a straight beam from a sensor h above the
+# floor, so that beam was above the band floor for the first
+# (1 - BAND_Z_MIN / h) of its length, 0.807 at the Mid-360's 0.259 m and
+# 0.799 at the L2's 0.249. Anything standing there tall enough to matter
+# would have stopped it. FLOOR_FADE_FRAC is the smaller, rounded down.
+#
+# What it may do is deliberately narrow, after the reverted blind-arc fade
+# above ("do not fade what you cannot see" has two jobs):
+#   - it only FADES. `seen`, the free-space claim, never takes it, so
+#     nothing is newly called free in `observed`, the validity flags or the
+#     planner's map; the planner's map only stops being told it is occupied.
+#   - only on bearings where THIS scan put a beam on the floor, so nothing
+#     the sensor is not looking at is forgotten.
+#   - never on a bearing with ANY in-band return this scan, at any range,
+#     inside the dead zone included: a real obstacle the beams hit keeps
+#     every cell of its bearing. Only something a whole bearing's beams
+#     passed over or through is forgotten, and then at the usual DECAY.
+FLOOR_FADE_FRAC = 0.80
+FLOOR_FADE_Z_MIN = -0.10          # m; floor returns, not reflections under it
+
 # THE CHASSIS FOOTPRINT, for clear_footprint(). Mirrored from
 # sim/tank_spec_sim.py rather than imported, because this module is on the
 # Jetson's deployment path and must import without the sim package present.
@@ -691,12 +727,14 @@ class OccupancyGridV2(OccupancyGrid):
         approach by 7x.
         """
         p = np.asarray(points, dtype=np.float32)
+        p_all = p
         z = p[:, 2]
         keep = (z >= self.z_min) & (z <= self.z_max)
         if self.self_radius > 0.0:
             dx = p[:, 0] - float(robot_xy[0])
             dy = p[:, 1] - float(robot_xy[1])
             keep &= (dx * dx + dy * dy) >= (self.self_radius ** 2)
+        band_any = keep.copy()             # in-band, beyond the body, ANY range
         sx, sy = self._sensor_xy(robot_xy, yaw)
         # nothing real can return from inside the sensor's dead zone; a
         # point there is noise and must not anchor a visibility ray
@@ -741,7 +779,44 @@ class OccupancyGridV2(OccupancyGrid):
         out[iy[seen], ix[seen]] = True
         out_fade = np.zeros((self.n, self.n), dtype=bool)
         out_fade[iy[fade], ix[fade]] = True
+        self._fade_from_floor(p_all, band_any, robot_xy, sx, sy, out_fade)
         return out, out_fade
+
+    def _bins(self, dx: np.ndarray, dy: np.ndarray) -> np.ndarray:
+        az = np.arctan2(dy, dx)
+        b = np.floor((az + math.pi) / (2.0 * math.pi) * MARK_BINS).astype(np.int64)
+        return np.clip(b, 0, MARK_BINS - 1)
+
+    def _fade_from_floor(self, p: np.ndarray, band_any: np.ndarray, robot_xy,
+                         sx: float, sy: float, out_fade: np.ndarray) -> None:
+        """Add to `out_fade`, in place, the cells floor returns prove a beam
+        passed over. See FLOOR_FADE_FRAC for what it may and may not do."""
+        z = p[:, 2]
+        fl = (z < self.z_min) & (z >= FLOOR_FADE_Z_MIN)
+        if self.self_radius > 0.0:
+            dx = p[:, 0] - float(robot_xy[0])
+            dy = p[:, 1] - float(robot_xy[1])
+            fl &= (dx * dx + dy * dy) >= (self.self_radius ** 2)
+        if not fl.any():
+            return
+        blocked = np.zeros(MARK_BINS, dtype=bool)
+        if band_any.any():
+            blocked[self._bins(p[band_any, 0] - sx, p[band_any, 1] - sy)] = True
+        fx, fy = p[fl, 0] - sx, p[fl, 1] - sy
+        proof = np.zeros(MARK_BINS, dtype=np.float32)
+        np.maximum.at(proof, self._bins(fx, fy),
+                      (FLOOR_FADE_FRAC * np.hypot(fx, fy)).astype(np.float32))
+        use = ~blocked & (proof > RAY_MIN_M)
+        if not use.any():
+            return
+        ang = self._bin_mid[use]
+        stop = np.minimum(proof[use], MARK_MAX_M)
+        t = self._t
+        px = sx + np.cos(ang)[:, None] * t[None, :]
+        py = sy + np.sin(ang)[:, None] * t[None, :]
+        ix, iy, inside = self._cells(px, py)
+        f = inside & (t[None, :] <= stop[:, None]) & (t[None, :] >= RAY_MIN_M)
+        out_fade[iy[f], ix[f]] = True
 
     # -- extraction ---------------------------------------------------------
 

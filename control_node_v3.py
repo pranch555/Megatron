@@ -59,6 +59,7 @@ from cloud_map import (CloudMap, MAX_CUTS as CLOUD_MAX_CUTS,
                        PROMOTE_RATIO as CLOUD_PROMOTE_RATIO,
                        PROMOTE_LATENCY_S as CLOUD_PROMOTE_LATENCY_S)
 from stall_watch import Escape, StallWatch
+from pose_slip import PoseSlipWatch
 # `camera_client` and everything under it import cleanly with NO camera, no
 # ZeroMQ and no OpenCV present - both are imported lazily at the point of use -
 # so this costs nothing on a machine with none of them. The two real
@@ -690,6 +691,11 @@ class TankController:
         # getting anywhere - was never asked. See stall_watch.
         self.stall = StallWatch()
         self.escape = Escape()
+        # THE WHEELS AS A REFEREE FOR FAST-LIO. On 2026-11-09 the pose slid
+        # 1.25 m with both tracks stopped and painted the room's walls onto
+        # open floor; nothing on the AMR noticed. See pose_slip and
+        # _watch_slip.
+        self.slip = PoseSlipWatch()
         self._last_rear = None
         self._stall_goal = None
         self._lead_used = 0.0
@@ -885,6 +891,16 @@ class TankController:
                 cloud = self.src.take_cloud()
                 self._stage["grid"] = self._stage["rays"] = 0.0
                 self._stage["world"] = self._stage["cloudm"] = 0.0
+                # A POSE THAT IS NOT TRUSTED PAINTS NOTHING. While the
+                # divergence latch is set (a jump, a runaway speed, or the
+                # wheels disagreeing, see _watch_slip) every scan would be
+                # drawn where the lying pose says it was: on 2026-11-09 that
+                # put real walls onto open floor and made a goal "inside an
+                # obstacle". The wheels are at zero while latched, so the
+                # rays below are read from the frozen grid and nothing is
+                # driven on them; the scan watchdog stays fed so the only
+                # stop on the console is the one that explains itself.
+                paint = not self.safety.diverged
                 if cloud is not None:
                     # DISPLAY ONLY, and it is a HANDOFF, not the work: this
                     # copies the scan and wakes a daemon thread. Folding it
@@ -894,7 +910,7 @@ class TankController:
                     # on the control thread (CLAUDE.md 21.4). Measured here at
                     # 0.024 ms median, 0.12 ms worst. Nothing downstream reads
                     # self.cloud.
-                    if self.cloud is not None:
+                    if self.cloud is not None and paint:
                         _t = _mark()
                         # `yaw` places the sensor ahead of the centre of
                         # rotation, and without it the cloud layer will not
@@ -905,8 +921,9 @@ class TankController:
                         self.cloud.submit(cloud, (x, y), yaw)
                         self._stage["cloudm"] = _mark() - _t
                     _t = _mark()
-                    self.grid.update(cloud, (x, y), yaw)
-                    self._obs_rev += 1
+                    if paint:
+                        self.grid.update(cloud, (x, y), yaw)
+                        self._obs_rev += 1
                     self._stage["grid"] = _mark() - _t
                     _t = _mark()
                     rays, vb = self.grid.extract_rays_v2((x, y), yaw,
@@ -919,7 +936,8 @@ class TankController:
                     self.safety.feed_scan(self.src.t_cloud)
                     _t = _mark()
                     try:
-                        self.world.integrate_grid(self.grid, (x, y))
+                        if paint:
+                            self.world.integrate_grid(self.grid, (x, y))
                     except MemoryError as exc:
                         self.arbiter.estop(True)
                         self._note = str(exc)
@@ -943,6 +961,8 @@ class TankController:
                 # With no LiDAR those same wheel speeds ARE the pose.
                 if self.no_lidar:
                     self.src.advance(v, w)
+                else:
+                    self._watch_slip(new_odom, x, y, v)
 
                 # THE POSE THE STEERING LOOP SEES, advanced by its own
                 # measured lateness. Computed AFTER the velocity, because it
@@ -961,7 +981,8 @@ class TankController:
                 # cells its own body had driven over. See
                 # OccupancyGridV2.clear_swept.
                 _t = _mark()
-                self.grid.clear_swept((x, y), yaw)
+                if paint:
+                    self.grid.clear_swept((x, y), yaw)
                 self._stage["sweep"] = _mark() - _t
                 # the rear sectors, for the escape's reverse guard. safety.py
                 # watches the FORWARD arc only and the sensor is blind behind,
@@ -1094,6 +1115,11 @@ class TankController:
                                      plead=round(getattr(self, "_lead_used",
                                                          self.pose_lead_s), 3),
                                      yawp=round(lyaw, 5),
+                                     # metres FAST-LIO has moved beyond what
+                                     # the tracks rolled in the current
+                                     # disagreement, 0 when there is none.
+                                     # pose_slip.ACC_M is where it acts.
+                                     slip=round(self.slip.accumulated_m, 3),
                                      # ODOM ARRIVAL AGE, so POSE_LEAD_S can
                                      # be FITTED instead of guessed. The
                                      # total pose age is this plus
@@ -1386,6 +1412,50 @@ class TankController:
         v = 0.5 * (wl + wr) * S.WHEEL_RADIUS_M
         w = S.YAW_GAIN * (wr - wl)
         return float(v), float(w)
+
+    def _watch_slip(self, new_odom: bool, x: float, y: float,
+                    v: float) -> Optional[str]:
+        """Hold FAST-LIO's pose against the encoders. See pose_slip.
+
+        Returns "stop", "warn" or None. WHO IS DRIVING decides the response.
+        While the policy drives (AUTO, EXPLORE) a slipping pose is steering
+        the tank and painting the map, so it latches the same stop a
+        divergence does, the loop stops painting, and clearing the estop
+        clears it. Under a human (MANUAL, IDLE, ESTOP) the commonest cause
+        is the human: lifting or pushing the AMR moves the pose and not the
+        tracks. There it warns once and logs.
+
+        Only judged on ENCODER speed: compared against the command model,
+        or against a speed differentiated from this same pose, it would be
+        the pose checking itself.
+        """
+        measured = (self.vel_from_wheels and getattr(
+            self.act, "vel_source_live", None) == "encoder")
+        self.slip.feed_wheels(self._clock(), v, measured)
+        if not new_odom or self.src.t_odom is None:
+            return None
+        vd = self.slip.feed_pose(float(self.src.t_odom), x, y)
+        if vd is None:
+            return None
+        mode = self.arbiter.mode
+        reason = vd.reason()
+        if mode in (MODE_AUTO, MODE_EXPLORE):
+            action = "stop"
+            self.safety.latch_diverged(reason)
+            self.arbiter.estop(True)
+            self._note = "pose disagrees with the wheels - stopped"
+        else:
+            action = "warn"
+            self._note = "pose disagrees with the wheels - map may be off"
+        self.log(f"{self._note}: {reason}")
+        if self.logger:
+            self.logger.event("pose_slip", action=action, mode=mode,
+                              acc_m=round(vd.accumulated_m, 3),
+                              held_s=round(vd.held_s, 2),
+                              pose_m=round(vd.pose_m, 3),
+                              wheels_m=round(vd.wheels_m, 3),
+                              x=round(x, 3), y=round(y, 3))
+        return action
 
     # -- planning -----------------------------------------------------------
 
@@ -1706,15 +1776,36 @@ class TankController:
         # AUTO / EXPLORE
         x, y, yaw = pose
         if self.goal is not None:
-            if math.hypot(self.goal[0] - x, self.goal[1] - y) < c["arrival_radius"]:
+            to_goal = math.hypot(self.goal[0] - x, self.goal[1] - y)
+            # THE ROUTE'S OWN END, once the planner has had to MOVE it. goto
+            # already stores a goal nudged at the click as self.goal, but the
+            # 2 s refresh rebuilds the route for self.goal against a map that
+            # has grown since, and when that goal has become blocked the
+            # planner nudges it again, up to wp.GOAL_NUDGE_M, without telling
+            # self.goal. Measured on drive_v3_2026-11-09_23-57-28 leg 2: the
+            # route's end walked (4.85,-0.05) -> -0.15 -> -0.25 as the wall
+            # beside the goal filled in, the AMR sat within 0.25 m of it for
+            # 16.4 s of the 27.6 s leg, never came closer than 0.280 m to
+            # self.goal, stalled, and was cancelled. Reaching the end of the
+            # only route there is IS arriving: it is as close as the map
+            # allows, which is the same promise a nudge at the click makes.
+            end = self.plan.goal_xy if (self.plan.ok and self.plan.nudged) \
+                else None
+            at_end = (end is not None and math.hypot(end[0] - x, end[1] - y)
+                      < c["arrival_radius"])
+            if to_goal < c["arrival_radius"] or at_end:
                 if mode == MODE_AUTO:
+                    where = "goal" if to_goal < c["arrival_radius"] else "route_end"
                     self.goal = None
                     self.plan = wp.Plan(ok=True, reason="arrived")
                     self.arbiter.set_mode(MODE_IDLE)
-                    self._note = "arrived"
-                    self.log("arrived")
+                    self._note = ("arrived" if where == "goal" else
+                                  f"arrived as close as the map allows, "
+                                  f"{to_goal:.2f} m from the goal")
+                    self.log(self._note)
                     if self.logger:
-                        self.logger.event("arrived", x=x, y=y)
+                        self.logger.event("arrived", x=x, y=y, at=where,
+                                          goal_m=round(to_goal, 3))
                     return 0.0, 0.0, "arrived"
                 self.goal = None            # EXPLORE picks the next frontier
                 return 0.0, 0.0, "explore_hop"
@@ -1918,6 +2009,11 @@ class TankController:
             if not on:
                 self.safety.clear_estop()
                 self.safety.clear_diverged()
+                # A run the watch has already spoken about would otherwise
+                # stay silent for its whole length, so a slip still going
+                # when the operator clears it could be driven on. Starting
+                # over means it has to build up ACC_M again, from scratch.
+                self.slip.reset()
             else:
                 self.safety.estop()
             self._note = "ESTOP" if on else "estop cleared"

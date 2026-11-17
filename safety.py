@@ -227,6 +227,21 @@ class SafetyLayer:
         """Latch the emergency stop. Survives until clear_estop()."""
         self._estop = True
 
+    def latch_diverged(self, reason: str) -> None:
+        """Latch the divergence stop on evidence from outside this layer.
+
+        pose_slip.PoseSlipWatch is the caller: a pose can disagree with the
+        wheels at a speed the tank really can do, which feed_pose cannot
+        see. Same latch, same clear, so the operator has one thing to read
+        and one thing to clear."""
+        self._diverged = True
+        self._diverge_reason = reason
+
+    @property
+    def diverged(self) -> bool:
+        """The pose is not to be trusted until clear_diverged()."""
+        return self._diverged
+
     def clear_diverged(self) -> None:
         """Clear a latched divergence. Only after restarting FAST-LIO."""
         self._diverged = False

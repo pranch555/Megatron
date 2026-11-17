@@ -3,6 +3,20 @@
 Autonomous tracked tank: LiDAR navigation via hierarchical RL trained in Isaac Lab,
 deploying to a Jetson Orin Nano.
 
+> **2026-11-17: THE FIRST MID-360 DRIVE, READ, AND FOUR FIXES MADE WITHOUT THE
+> AMR.** Section 48. The model drove well whenever the map was right; FAST-LIO's
+> POSITION (not its heading) slipped from about 5:40 and smeared real walls onto
+> open floor. New: a wheel check that stops autonomy and freezes the map when the
+> pose moves further than the tracks allow (`pose_slip.py`), every Mid-360 run
+> recorded, near cells now forgotten using floor returns (the cause of three
+> minutes of "walled off"), and arrival at the end of a route the planner moved.
+> All tested off the robot; NOTHING DRIVEN. **Section 49: phase 2 is prepared and
+> gated** (the sim now forgets a mover's trail as the robot does, which doubled the
+> scripted driver's success at levels 5-7); `tools/mid360/rtx_run_phase2.ps1`
+> starts it, but **phase 2 is ON HOLD** until phase 1 is complete enough. **Section 50
+> and `DATA_SESSION.md`: the next session with the AMR, ready to run** (obstacle
+> checks, the late pose, motor gaps, a recorded test course).
+>
 > **2026-11-12: ONE BRANCH AGAIN.** `main` now holds everything: the Mid-360
 > work from the Jetson (sections 40 to 44; read `HANDOFF_MID360.md` first) and the
 > laptop's faces, LOCK sign and gimbal follow (sections 45 and 46, which were
@@ -9536,3 +9550,309 @@ outside `tests/`, so `run_all_tests.py` does not run them; they were run by hand
 2. **Section 42's original text** is in session `3b955dc3`'s log, which looks to be on the Mac.
 3. **The two sign stacks** (47.4) want one owner of the camera and the gimbal before either runs
    with the other on the AMR. That is a decision, not a fix.
+
+---
+
+## 48. THE FIRST MID-360 DRIVE, AND WHAT COULD BE FIXED WITHOUT THE AMR (2026-11-17)
+
+Pranav, about `drive_v3_2026-11-09_23-57-28`: *"There was a lot of things that went wrong in it
+like IMU drifting, phantom objects, etc., so what was found from this?"*, then, with the AMR away:
+*"what can we do that does not need it now"*. He chose all four fixes offered. **None of this has
+been driven.** The Jetson was offline all session, so the log read is the copy committed on 11-12.
+
+### 48.1 What the drive showed
+
+The only armed drive on the Mid-360 and `2026-11-05_21-37-48/model_1999` (`cmd_lead` on), 502 s.
+9 goals accepted, 3 reached; 21 more refused ("walled off", "boxed in", "inside an obstacle").
+
+- **The model drives well when the map is right.** Leg 1: 2.38 m at 12 deg/m. Clean-map overshoot
+  median 4 deg against 105 for `model_3000` (21.3) and 18-56 for `model_4000` (38.4); 87.8%
+  toward the waypoint. 16 crossings, so encouraging rather than settled.
+- **"IMU drift" is FAST-LIO losing POSITION, not heading.** Pose yaw over wheel yaw on 81 turning
+  windows: 0.964. Position, lag-corrected 1 s windows where the pose moved over 5 cm more than the
+  tracks rolled: 0 of 39 in the first 240 s, then 16 of 100, 15 of 41, and 45 of 80 after 420 s.
+  At 466.0-469.5 s both tracks were stopped and the pose slid 1.25 m at about 0.35 m/s; through a
+  pivot inside it the pose's heading followed the tracks (-58 deg) while the position kept
+  sliding. An estimator coasting on a wrong velocity, not a person carrying the AMR.
+- **Parked, it holds.** The dry run 4 minutes earlier: 2 minutes parked, 2.8 x 2.1 cm, 0.7 deg,
+  nothing under 0.6 m. In the drive the parked pose wandered (10-15 cm, 3 deg) only while
+  something stood within 10 cm of the AMR.
+- **The pivot fit decays with it.** The reported centre sat 0-5 cm from the turning point (scatter
+  under 1 cm) until 304 s, and 8-25 cm in changing directions after 340 s. An unsigned version of
+  this fit first read "12.2 cm offset error"; the signed per-pivot fit retracted it.
+- **Cause not found.** The slips were in the narrow lower passages, but the unexplained motion was
+  only 57-72% along the passage axis, so not the textbook corridor degeneracy, and no recording
+  existed to replay. 48.3 is that.
+- **Phantoms have two sources.** (a) The slip: real walls painted where the wrong pose put them.
+  The goal at (0.20, -4.06) became "inside an obstacle" at 468.3 s, mid-slide, and the 3-D map
+  grew 110k to 136k voxels inside a 2 x 3 m patch. (b) Near returns while parked with a steady
+  pose, 48.4.
+- **Carried by hand at 251-254 s** (133 deg and 0.84 m, smooth, tracks stopped). Pranav: *"i moved
+  the AMR towards the beginning and nothing after that."* So the jumps from about 8:03 (483-500 s,
+  about 1 m in 2 s with the tracks nearly still) were FAST-LIO too, not handling.
+- Loop 50 Hz median, 3.9% of steps over 40 ms, mostly the denser cloud on the control thread.
+  Pose age 105-141 ms, inside the 40-400 ms the model trained on.
+
+### 48.2 `pose_slip.py`: the wheels as a referee for FAST-LIO
+
+On every new pose: how far the pose moved over 1 s against how far the tracks rolled, the encoders
+shifted by `LAG_S` 0.05 (the measured 30-66 ms lead). Over `XY_TOL_M` 0.12 m per second the excess
+is integrated, and at `ACC_M` 0.8 m it speaks, once per run. Heading is not compared.
+
+Why accumulated metres and not one sample or a duration, replayed over 56 encoder-era drive logs,
+counting AUTO only:
+
+| | worst run |
+|---|---|
+| drives that went fine (08-24 x2, 08-25, 08-28 10:14, 10-13, 10-19) | 0.37-0.66 m |
+| estimator failures (08-28 10:39, 09-02, 09-03 x2, 09-04) | 1.08-3.38 m |
+| 11-09 Mid-360 | 0.99 m at 347 s, 2.16 m at 465 s |
+
+Durations overlapped (healthy runs to 2.8 s, the shortest failure 3.4 s). The margin did not move
+with `LAG_S` from 0 to 0.1; `XY_TOL_M` from 0.10 to 0.15 moved the worst healthy run between 0.59
+and 0.72 m while every failure stayed at 1.98 m or more. **The L2's FAST-LIO overstated motion
+too**: on the 7-of-7 drive (08-24 20:33) it read 0.49 m/s at 315 s against the encoders' 0.23,
+for two seconds, and recovered. On 11-09 it would have latched at 349.3 s and 467.9 s.
+
+`TankController._watch_slip`: under the policy (AUTO, EXPLORE) it latches the existing divergence
+stop through the new `SafetyLayer.latch_diverged`; under a human it only warns, because lifting or
+pushing the AMR is the usual cause there. Skipped with no LiDAR, and when the speed came from the
+command model. **While the divergence latch is set nothing is painted** (3-D cloud, live grid,
+planner's map, body sweep), whatever set it; clearing the estop clears it and restarts the count.
+Drive logs gain a per-step `slip` (metres) and a `pose_slip` event.
+
+`tests/test_pose_slip.py`, 9 groups, the replay above and the real loop's freeze among them.
+Mutation tested 4 ways (fire on one sample, judge the command model, keep painting while latched,
+latch under a human): 7, 2, 1 and 2 checks fail.
+
+### 48.3 Every `--lidar mid360` run is recorded
+
+`tools/mid360/bag_record.sh`, started by `run_tank.sh` once the pose age check has passed:
+`/livox/lidar /livox/imu /Odometry` to `/mnt/ssd/bags/mid360_<stamp>`, in its own process group,
+under `timeout -s INT` at `--record-minutes` (60), refused under 20 GB free, confirmed by SIZE
+only (40.5: reading the `.db3` killed a recorder), a warning and never a stop when it fails, and
+closed FIRST in `cleanup` with SIGINT. `--no-record` turns it off; the banner prints the path.
+
+**`timeout` turned out to be the guard that matters.** It installs its own SIGINT handler whatever
+it inherited and starts its child with the default, so restoring SIGINT is the SECOND guard: a
+mutation removing only the restore passed, which is how that was found, and group 5 now removes
+each guard alone. `tests/test_bag_record.py` under WSL Ubuntu 22.04 on the laptop: all pass,
+including a recorder that ignores SIGINT (escalated after 15 s and reported "NOT closed" with the
+`ros2 bag reindex` repair). It SKIPS on Windows and says so. **Not run against a real `ros2`.**
+
+### 48.4 Three minutes of "walled off": near cells that nothing could forget
+
+A cell is forgotten only on a bearing where a beam demonstrably passed it, and `_visibility` only
+counted IN-BAND returns as that proof. The Mid-360 looks down: its top beam dead ahead leaves the
+band floor at (0.259 - 0.05) / 0.1257 = 1.66 m. Parked 1.7 m from a wall after goal 2, the returns
+at -17 to +2 deg, 0.22-0.32 m, stayed from 46 s to past 178 s, and every goal was refused.
+
+Reproduced on the real `OccupancyGridV2`, `WorldMap` and planner with a synthetic Mid-360 scan
+(`sim/mid360_view` slopes, the 59 deg field): a person 0.30 m ahead for 3 s, then gone. Wall at
+1.70 m: still a full obstacle in the planner's map 10 s later. Wall at 1.20 m, the control: gone
+in 5 s. In a 0.8 m corridor the planner said exactly "no route - it is walled off". (The synthetic
+phantom clears by 15 s because its 1 cm noise occasionally lifts a wall return into the band; the
+real one lasted minutes.)
+
+**Fix: `ray_extractor_v2.FLOOR_FADE_FRAC` 0.80.** A floor return at range D proves its beam was
+above the band floor for the first (1 - 0.05 / h) of its length, 0.807 at the Mid-360's 0.259 m.
+It only adds to the FADE mask (never `seen`, so nothing is newly called free), only on bearings
+this scan put on the floor, and never on a bearing with any in-band return, dead zone included.
+The departed person: gone in 5 s with the wall at 1.70 m, like the control. A person who stays, a
+10 cm box and a 3 cm pole that stay: occupied on every scan, as before. The corridor: routed
+within 5 s. `tests/test_mid360_fade.py`, 6 groups, mutation tested 2 ways; `test_map_hygiene`,
+`test_retrain_fixes` (its section 9 killed the blind-arc fade of 20.21), `test_low_channel` and
+`test_self_mask` all pass with it.
+
+**The simulator does NOT do this.** `sim_grid`'s view model marks a bearing "ONLY when it has an
+in-band return". In phase 1 nothing ever leaves, so nothing differs; **mirror it in `sim_grid`
+before phase 2 trains moving obstacles.**
+
+### 48.5 Arrival at the end of a route the planner moved
+
+`goto` already stores a goal nudged at the click, but the 2 s refresh nudges again when the goal
+has become blocked since, without telling `self.goal`. Leg 2: the route's end walked
+(4.85,-0.05) -> -0.15 -> -0.25 as the wall filled in; the AMR was within 0.25 m of it for 16.4 s
+of 27.6 s, never closer than 0.280 m to `self.goal`, stalled, and was cancelled. Now arriving
+within the radius of the route's end counts when the plan is `nudged`, and the `arrived` event
+gains `at` (`goal` or `route_end`) and `goal_m`. `tests/test_arrival.py`, through the real
+background refresh, both directions; removing the clause fails 3 checks.
+
+### 48.6 Verified, and what is not
+
+On this laptop: `verify_fixlists.py` **469 passed, 1 skipped**, unchanged. `run_all_tests.py`
+**45 passed, 6 failed**, the same six as 47.6: `test_no_lidar`, `test_amr_status`,
+`test_delay_test` and `test_steering_response` stop on `signal.SIGHUP` / `os.killpg`, `test_twin`
+check 33 is the Windows refused-connection timing, and `test_camera_planner`'s fold read 898 ms.
+`test_no_lidar`'s in-process loop groups, which run the new slip path, all pass. The four new
+suites pass; `test_bag_record` passes under WSL and skips on Windows. `FLOWCHART.md` regenerated.
+
+**Not verified:** any of it on the AMR. The POSIX-only suites have not run on Linux against these
+changes (WSL has no torch, so the node cannot start there); run them on the Jetson. The recorder
+has not met a real `ros2 bag`. The slip thresholds rest mostly on L2 drives plus one Mid-360 drive.
+The floor fade has only met a modelled Mid-360 scan.
+
+### 48.7 Open
+
+1. **Why FAST-LIO slipped.** Drive with the recording on (48.3), then replay it.
+2. Was anything really about 20 cm ahead of the AMR when it stopped after goal 2? (The carry is
+   answered in 48.1.)
+3. ~~Mirror `FLOOR_FADE_FRAC` in `sim_grid` before phase 2 (48.4).~~ Done, section 49.
+4. A person pushing the AMR while the policy drives also stops it. That is intended.
+
+---
+
+## 49. PHASE 2 PREPARED: THE SIM FORGETS WHAT THE ROBOT FORGETS (2026-11-17)
+
+Pranav: *"lets move onto phase2 as well, lets prepare for that"*. Phase 2 is 20.16's plan: resume
+the phase 1 model (`checkpoints/2026-11-05_21-37-48/model_1999.pt`) with the level ceiling at 7,
+moving obstacles (5) and maps that lie (6, 7). **Prepared and gated here. NOT STARTED, NOT
+COMMITTED.**
+
+### 49.1 The sim could not forget a mover's trail, and the robot now can
+
+`sim_grid`'s view model only faded what it marked SEEN: beyond the 0.36 m dead zone and up to an
+in-band hit. So a mover's trail near the tank, or over open floor ahead (1.66 m of view), stayed
+until the episode ended. The robot has forgotten near cells since 20.3 and, since 48.4, over open
+floor too. In phase 1 nothing ever leaves, so it never showed; phase 2 is all leaving.
+
+Measured with the scripted driver, cells the sim's map held occupied where nothing was solid or
+visible, per env (compared in the grid's own `[iy, ix]` layout; the first count compared against
+`world.truth` untransposed and read 29 at level 3, which was the transpose, not the sim):
+
+| | within 0.6 m | within 1.5 m |
+|---|---|---|
+| level 3, static | 0.0 -> 0.0 | 0.0 -> 0.0 |
+| level 5 | 11.8 -> 4.8 | 28.4 -> 19.0 |
+| level 7 | 8.7 -> 3.5 | 21.0 -> 14.0 |
+
+**Applied, under the view model only** (the exact view, and every exact-scene test, unchanged):
+a separate fade mask, from `RAY_MIN_M` up to an in-band return beyond the dead zone, or on a
+bearing with none, up to `FLOOR_FADE_FRAC` (0.80, the robot's, pinned equal) of where that
+bearing's top beam meets the floor, stretched by the episode's lean and never at or past the first
+solid cell. Unconfirmed expiry still keys on SEEN and compounds, the robot's order. `observed`
+never takes it. `sim/tests/test_sim_grid.py` group 9, both directions: a departed thing over open
+floor is forgotten (and is not with the floor rule off), a wall anchors the near fade (which the
+exact view does not do), real obstacles at 0.25 and 0.60 m that stay are never forgotten, and
+`observed` is identical.
+
+**The expert gate is the controlled measure of what it changes.** Same laptop, same seed, only
+`SimOccupancyGrid.update` swapped back to the committed one:
+
+| level | success, old -> new | timeouts | bumps |
+|---|---|---|---|
+| 5 | 17.2% -> 34.3% | 75.0% -> 56.7% | 89.1% -> 86.6% |
+| 6 | 25.4% -> 36.4% | 68.7% -> 56.1% | 77.6% -> 78.8% |
+| 7 | 18.8% -> 38.5% | 71.9% -> 53.8% | 95.3% -> 86.2% |
+
+The reflex was timing out, held up by trails of obstacles that had gone. Phase 2 on the old grid
+would have taught the policy to work around phantoms the robot no longer has.
+
+Cost: `env.step` at 4096 envs, level 5, CUDA, three alternating runs each: 493-528 ms committed,
+519-539 ms new, **+2.5%**. A first single pair read +31%; that was warm-up.
+
+### 49.2 Both gates, on this tree
+
+- **Sim suites:** `test_sim_grid`, `test_tank_task`, `test_world_gen`, `test_dynamics`,
+  `test_footprint`, `test_camera_sim`, all pass.
+- **Expert gate PASSED**, 64 envs, 64 episodes, CPU:
+
+```
+lv  eps  success  ratio  flips/m  minclr   bump  stuck  tmout  goals
+ 0   64   100.0%  0.842     2.80   0.351   0.0%   0.0%   0.0%   3.72
+ 1   64    95.3%  0.857     3.36   0.196  17.2%   4.7%   0.0%   3.70
+ 2   64    92.2%  0.838     3.43   0.199  12.5%   7.8%   0.0%   3.48
+ 3   64    95.3%  0.837     3.59   0.129  17.2%   4.7%   0.0%   3.66
+ 4   64    82.8%  0.829     4.13   0.119  29.7%  17.2%   0.0%   3.19
+ 5   67    34.3%  0.801     5.85   0.017  86.6%   9.0%  56.7%   2.09
+ 6   66    36.4%  0.852     5.95   0.030  78.8%   7.6%  56.1%   2.32
+ 7   65    38.5%  0.912     6.15   0.012  86.2%   7.7%  53.8%   2.37
+```
+
+- **The 200-iteration check, RESUMED as phase 2 will run it** (`--resume_ckpt` model_1999,
+  `--start_level 4 --max_level 7`, 64 envs, CPU), graded by the new
+  `tools/mid360/grade_phase2_check.py`: every check passes. Arrival paid on 199 of 200 iterations,
+  progress on 200 of 200, mean_level 4.51 -> 5.68, noise 0.154. **Read the rest as the starting
+  point, not a failure:** first fifth to last fifth, success 61% -> 15%, bumps 22% -> 92%, mean
+  reward +26 -> -64. A model that has never met a mover is promoted straight into them (any goal
+  promotes) and mostly bumps; the scripted reflex bumps 79-87% at levels 5-7 too.
+
+Phase 1's grader required mean_level never above 4, which is wrong for a run whose point is to go
+above it; hence the new grader (ceiling 7, the curriculum must pass 4.2, no collapse under 3).
+
+### 49.3 How to start it
+
+On this laptop, from a clean copy pinned to a commit, as phase 1 ran (8.16):
+
+```
+git -C C:\Megatron_mid360 fetch C:\Users\user\Desktop\Megatron main
+git -C C:\Megatron_mid360 checkout <commit>
+powershell -ExecutionPolicy Bypass -File C:\Megatron_mid360\tools\mid360\rtx_run_phase2.ps1 -Commit <commit>
+```
+
+`tools/mid360/rtx_run_phase2.ps1` refuses a copy at another commit or with changes, runs the
+200-iteration check on the CPU beside 4096 envs x 1500 iterations on the GPU, applies the
+fast-cores fix itself a minute in, and stops the long run if the check fails. `STATUS_phase2.txt`
+and `train_phase2.log` in `C:\Megatron_mid360_runs`. At phase 1's 24.6 s an iteration that is
+about 10.5 hours; a Colab A100 would be about a third of that, but needs a notebook pinned to the
+new commit, and so a push.
+
+### 49.4 Watch, and what is NOT changed
+
+- **The curriculum's equilibrium.** +1 on any goal and -1 on any bump (20.15) settles where bumps
+  roughly match goals; with movers that may sit at a high bump rate and make contact the main
+  gradient. Watch `Episode / bump_rate` against `mean_level`; if the level climbs while bumps stay
+  above about 80%, it is buying level with contact, as 20.15 measured on the L2.
+- **A mover can hit a STATIONARY tank** (22.7 item 7). Levels 5-7 are the first place parking is
+  not safe. Not changed here.
+- Rewards, observation and action are unchanged from phase 1: the same contract, so the resumed
+  weights load and the robot needs nothing new to run the result.
+
+### 49.5 Verified, and what is not
+
+Phase 2 is ON HOLD by Pranav until phase 1 is complete enough (section 50). Everything above stays
+ready.
+
+Verified: everything in 49.1 and 49.2, on this laptop's RTX GPU and CPU; after the sim change,
+`verify_fixlists.py` 469 passed and 1 skipped (unchanged) and `test_camera_parity` passes. **Not verified:** the
+phase 2 run itself; the launcher end to end (it has not been run; it reuses phase 1's pattern);
+the sim's forgetting against a real Mid-360 cloud with a person walking past.
+
+---
+
+## 50. THE NEXT DATA SESSION IS READY (2026-11-17)
+
+Pranav: *"i wont go ahead with phase 2 yet until phase 1 is done to a certain level of
+completness. so have everything ready for phase 1 so that i can get the data i need to train a
+new model"*. Phase 1 here is the loop `HANDOFF_MID360.md` section 1 names: measure what the
+retrain needs from the AMR, change the simulator to match, train. He chose all four parts
+offered. **`DATA_SESSION.md` is the checklist, in order, with every command. Nothing in it has run
+on the AMR; every tool is tested on stand-ins.**
+
+| Part | Tool | What it feeds | Tested |
+|---|---|---|---|
+| Obstacle checks: board, pole, box, a person walking past, parked | `tools/mid360/obstacle_check.py` (`plan`, `report`, `walkpast`, `summary`) | `sim/mid360_view.HIT_PROB` and `THIN_RATIO`, the range scale (`S.RAND_RANGE_SCALE`), and 48.4's forgetting on a real cloud | `tests/test_obstacle_check.py`, 67 checks on synthetic captures in `mid360_capture`'s exact packet format; mutation tested 5 ways |
+| The late pose: six fresh starts | `tools/mid360/lag_watch.sh`, now repo-relative with a clean/late count | the 1.3 s start of MID360_PLAN 5 (driving, not training) | syntax only |
+| Motor gaps | `tools/mid360/motor_gaps.py` (`reversal-straight`, `long-hold`, `first-move`), reusing `delay_test.py`'s stops and checks | `TRACK_SLACK_RAD`, `DEAD_ZONE_PIVOT`, `CMD_DEAD_STEPS_*` (8.15's "still assumed") | `tests/test_motor_gaps.py`, 57 of 57 on Windows, 60 of 60 under WSL; mutation tested 8 ways |
+| The test course, recorded | `tools/mid360/course.py` (built-in `open180`, `square`, `straight`; room courses `mark`ed by hand) and `tools/mid360/session_report.py` | the FAST-LIO slip (48.1), replayed from the recording, and the per-leg score a new model must beat | `tests/test_course.py`, a fake console: start-frame maths, refusal, ESTOP, timeout cancels, marked course refused in another FAST-LIO session; the report against a synthetic log |
+
+Three decisions inside the tools, worth knowing before reading their numbers:
+
+- **The obstacle plan has no board 3 m dead ahead.** The beams leave the band by 1.66 m dead ahead
+  and end on the floor by about 2.2 m, so the range scale is measured at 2 and 3 m at 90 deg
+  left, where they reach. An EMPTY-room capture comes first and every later capture is compared
+  with it, so **the AMR must not be touched for the whole part**.
+- **Straight chassis motion is read from the IMU accelerometer** integrated along the line of
+  travel (the gyro cannot see a straight, the encoders are on the wrong side of the slack, and
+  FAST-LIO cannot run while the tool holds the IMU port), with the wheel-speed dip as an
+  encoder-only cross-check. It refuses a verdict when the two disagree.
+- **A course marked by hand only runs in the FAST-LIO session it was marked in**, because the
+  frame restarts with FAST-LIO.
+
+`session_report.py` on the 2026-11-09 drive (no course file, so AUTO stretches): three arrivals,
+the 45% `blocked` of leg 2, slip 0.99 m at 276 s and 2.16 m at 418 s, the same as 48.1 found by
+hand. Its loop rate is steps over the run (50.0 Hz), not the median gap, which read 57.7.
+
+**Not verified:** none of the four has met the AMR. `obstacle_check`'s frames and `motor_gaps`'s
+IMU socket drain are new code against real data; `DATA_SESSION.md` section 0 includes one free
+check on a real capture that already exists. The Linux-only suites run on the Jetson first.

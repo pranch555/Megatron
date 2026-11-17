@@ -20,6 +20,14 @@
 # calibration files, which it refuses to run without. The policy is
 # tank_api.DEPLOYED_CKPT, the Mid-360 model. Goals are accepted.
 #
+# 2026-11-17: EVERY --lidar mid360 RUN IS RECORDED. /livox/lidar, /livox/imu
+# and /Odometry go to /mnt/ssd/bags/mid360_<stamp> from the moment the pose is
+# clean, so a drive whose position goes wrong can be replayed through
+# FAST-LIO afterwards (CLAUDE.md 48: the 2026-11-09 drive could not be).
+# It stops by itself after --record-minutes (60), refuses to start with under
+# 20 GB free, and Ctrl-C closes it FIRST so it is never cut off mid-write.
+# --no-record leaves it out. tools/mid360/bag_record.sh does the work.
+#
 # 2026-08-23: obs 13/14 now come from the ENCODERS by default, differenced
 # over 150 ms. Until this change the policy's sense of its own rotation was a
 # model of its own COMMAND, which the drive logs measured reading 1.3-1.5
@@ -162,6 +170,9 @@ SKIP_CHECKS=0
 START_TWIN=1
 TWIN_VIEW_ONLY=0
 CONSOLE_TOKEN=""
+RECORD=1
+RECORD_MINUTES=60
+BAG_ROOT=/mnt/ssd/bags
 PASSTHRU=()
 
 # ---------------------------------------------------------------- args
@@ -174,6 +185,8 @@ while [ $# -gt 0 ]; do
         --skip-checks) SKIP_CHECKS=1; shift ;;
         --no-twin)     START_TWIN=0; shift ;;
         --twin-view-only) TWIN_VIEW_ONLY=1; shift ;;
+        --no-record)   RECORD=0; shift ;;
+        --record-minutes) RECORD_MINUTES="${2:-}"; shift; [ $# -gt 0 ] && shift ;;
         --token)       CONSOLE_TOKEN="$2"; PASSTHRU+=(--token "$2"); shift 2 ;;
         --checkpoint)  CKPT="$2"; shift 2 ;;
         --port)        PORT="$2"; PASSTHRU+=(--port "$2"); shift 2 ;;
@@ -188,6 +201,9 @@ while [ $# -gt 0 ]; do
             echo "--lidar l2     start the Unitree L2 driver and FAST-LIO first."
             echo "--lidar mid360 start the Livox Mid-360 driver and FAST-LIO, check"
             echo "            the pose is fresh, then the policy: the AMR drives itself."
+            echo "            The LiDAR, IMU and pose are recorded to $BAG_ROOT."
+            echo "--no-record     with --lidar mid360, do not record."
+            echo "--record-minutes N   stop recording after N minutes (60)."
             echo "--no-twin   do not start twin_server.py (the doors page and the"
             echo "            twins on :$TWIN_PORT). By default it starts first, or an"
             echo "            already running one is reused."
@@ -234,16 +250,28 @@ case "$LIDAR_MODE" in
     none|l2|mid360) ;;
     *) red "FAILED: --lidar takes none, l2 or mid360, got '$LIDAR_MODE'"; exit 2 ;;
 esac
+case "$RECORD_MINUTES" in
+    ''|*[!0-9]*|0) red "FAILED: --record-minutes takes a whole number of minutes, got '$RECORD_MINUTES'"; exit 2 ;;
+esac
 
 # ---------------------------------------------------------------- cleanup
 LIDAR_PID=""
 FASTLIO_PID=""
 TWIN_PID=""
+BAG_PID=""
+BAG_OUT=""
 
 cleanup() {
     trap - INT TERM EXIT
     echo
     step "shutting down"
+    # The recording FIRST, with SIGINT, so it closes while the topics still
+    # exist. A TERM to the group mid-write leaves no metadata.yaml.
+    if [ -n "$BAG_PID" ]; then
+        echo "  closing the recording (pgid $BAG_PID)"
+        bash tools/mid360/bag_record.sh stop "$BAG_PID" "$BAG_OUT"
+        BAG_PID=""
+    fi
     # Reverse order, and kill the whole process GROUP: ros2 launch spawns
     # children that outlive the launcher if you only signal the launcher.
     for entry in "FAST-LIO:$FASTLIO_PID" "LiDAR:$LIDAR_PID" "twins:$TWIN_PID"; do
@@ -749,6 +777,28 @@ if [ "$LIDAR_MODE" = mid360 ]; then
     start_mid360_chain
 fi
 
+# ---------------------------------------------------------------- recording
+# After the pose is clean, so a thrown-away late start is never recorded.
+# A recording that will not start is a warning, never a stop: the AMR does
+# not need it to drive.
+RECORD_NOTE="off"
+if [ "$LIDAR_MODE" = mid360 ] && [ "$RECORD" -eq 1 ]; then
+    step "recording the LiDAR, IMU and pose"
+    BAG_OUT="$BAG_ROOT/mid360_$STAMP"
+    if BAG_PID=$(bash tools/mid360/bag_record.sh start "$BAG_OUT" \
+            "$RECORD_MINUTES" "$LOG_DIR/bag_mid360_$STAMP.log"); then
+        RECORD_NOTE="$BAG_OUT, stops by itself after $RECORD_MINUTES min"
+        grn "  recording to $BAG_OUT (pgid $BAG_PID), growing"
+        grn "  it stops by itself after $RECORD_MINUTES min; Ctrl-C closes it first"
+    else
+        BAG_PID=""
+        RECORD_NOTE="FAILED to start, see $LOG_DIR/bag_mid360_$STAMP.log"
+        ylw "  NOT recording: $RECORD_NOTE. The AMR still runs."
+    fi
+elif [ "$LIDAR_MODE" = mid360 ]; then
+    RECORD_NOTE="off (--no-record)"
+fi
+
 # ---------------------------------------------------------------- 3. control
 step "control node"
 
@@ -790,6 +840,7 @@ else
     grn "  OPEN THIS:  http://$IP:$PORT/"
     ylw "  twins: $TWIN_NOTE"
 fi
+[ "$LIDAR_MODE" = mid360 ] && echo "  RECORDING:  $RECORD_NOTE"
 echo
 
 # Foreground, so Ctrl-C lands here and the trap tears the other two down.

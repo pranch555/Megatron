@@ -41,6 +41,28 @@ TESTS = [
     ("test_stall_watch.py",
      "stall detection and the bounded escape, replayed against real drives",
      []),
+    ("test_pose_slip.py",
+     "the wheels as a referee for FAST-LIO: the 2026-11-09 runaway stops the "
+     "AMR and freezes the map, drives that went fine are never stopped", []),
+    ("test_bag_record.py",
+     "every --lidar mid360 run is recorded, and Ctrl-C closes the recording "
+     "properly (POSIX only: skips on Windows)", []),
+    ("test_mid360_fade.py",
+     "the Mid-360 looks down, so a FLOOR return may let a near cell be "
+     "forgotten: the 2026-11-09 'walled off' reproduced and fixed", []),
+    ("test_course.py",
+     "the data session's test course: it drives through the console's API, "
+     "cancels a stuck leg, stops on an ESTOP, and the report scores each leg", []),
+    ("test_obstacle_check.py",
+     "parked captures of a real board, pole, box and person against the "
+     "sim's view of the Mid-360, on synthetic captures in the real format", []),
+    ("test_motor_gaps.py",
+     "bench tests for the three motor behaviours the sim still guesses, on a "
+     "fake AMR: every exit stops the motors (POSIX signal parts skip on "
+     "Windows)", []),
+    ("test_arrival.py",
+     "reaching the end of a route the planner had to MOVE is arriving: "
+     "the 2026-11-09 leg 2 stall, through the real refresh", []),
     ("test_plan_cache.py",
      "the geodesic field is cached, the descent is not - the planner is off "
      "the control thread", []),

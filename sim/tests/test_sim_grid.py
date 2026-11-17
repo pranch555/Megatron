@@ -398,6 +398,72 @@ def test_batching():
           f"valid counts {counts.tolist()}")
 
 
+def test_view_model_forgets_like_the_robot():
+    """CLAUDE.md 49: the sim mirrors what ray_extractor_v2 may FORGET.
+
+    Before this, the view model faded only what it marked seen, beyond the
+    dead zone and up to an in-band hit, so a mover's trail near the tank or
+    over open floor stayed forever, while the robot clears it."""
+    print("\n9. the view model forgets what the robot forgets")
+    import ray_extractor_v2 as RX2
+    import sim.sim_grid as SG
+    check("FLOOR_FADE_FRAC and RAY_MIN_M are the robot's",
+          SG.FLOOR_FADE_FRAC == RX2.FLOOR_FADE_FRAC
+          and SG.RAY_MIN_M == RX2.RAY_MIN_M,
+          f"sim {SG.FLOOR_FADE_FRAC}/{SG.RAY_MIN_M}, robot "
+          f"{RX2.FLOOR_FADE_FRAC}/{RX2.RAY_MIN_M}")
+    rx = torch.tensor([0.0]); ry = torch.tensor([0.0]); yaw = torch.tensor([0.0])
+    near_x = SENSOR_FORWARD_OFFSET_M + 0.25           # 0.25 m ahead of the sensor
+
+    def cell(x, y=0.0):
+        return int((x - ORIGIN) // RESOLUTION), int((y - ORIGIN) // RESOLUTION)
+
+    def run(truth, view_model, frac, scans=60, x=near_x):
+        old = SG.FLOOR_FADE_FRAC
+        SG.FLOOR_FADE_FRAC = frac
+        try:
+            torch.manual_seed(0)                      # the hit draws, identical per run
+            g = make_grid(view_model=view_model, decay=0.98)
+            ix, iy = cell(x)
+            g.grid[0, iy, ix] = 5.0                   # painted by something
+            for _ in range(scans):
+                g.update(truth, rx, ry, yaw)
+            return float(g.grid[0, iy, ix]), g
+        finally:
+            SG.FLOOR_FADE_FRAC = old
+
+    empty = truth_from_boxes([])
+    v, _ = run(empty, True, RX2.FLOOR_FADE_FRAC)
+    v0, _ = run(empty, True, 0.0)
+    check("open floor ahead: a departed thing 0.25 m ahead is FORGOTTEN",
+          v < OCCUPIED_AT, f"hits {v:.2f} after 60 scans")
+    check("and with the floor rule off it is not, which was the old sim",
+          v0 >= OCCUPIED_AT, f"hits {v0:.2f}")
+
+    wall = truth_from_boxes([(1.10, 1.20, -1.0, 1.0)])
+    vw, _ = run(wall, True, 0.0)
+    ve, _ = run(wall, False, 0.0)
+    check("a wall 1.0 m ahead anchors the near fade (the robot's 20.3 rule)",
+          vw < OCCUPIED_AT, f"hits {vw:.2f}")
+    check("which the exact view, the sim's old rule, does not do",
+          ve >= OCCUPIED_AT, f"hits {ve:.2f}")
+
+    for x, label in ((near_x, "0.25 m"),
+                     (SENSOR_FORWARD_OFFSET_M + 0.60, "0.60 m")):
+        ix, iy = cell(x)                              # a box ON the probed cell
+        cx = ORIGIN + (ix + 0.5) * RESOLUTION
+        cy = ORIGIN + (iy + 0.5) * RESOLUTION
+        box = truth_from_boxes([(cx - 0.026, cx + 0.026, cy - 0.026, cy + 0.026)])
+        vs, _ = run(box, True, RX2.FLOOR_FADE_FRAC, x=x)
+        check(f"a REAL obstacle {label} ahead that stays is never forgotten",
+              vs >= OCCUPIED_AT, f"hits {vs:.2f}")
+
+    _, ga = run(wall, True, RX2.FLOOR_FADE_FRAC, scans=30)
+    _, gb = run(wall, True, 0.0, scans=30)
+    check("forgetting never claims new free space: `observed` is identical",
+          torch.equal(ga.observed, gb.observed))
+
+
 def main():
     print("=" * 74)
     print("sim/sim_grid.py verification")
@@ -410,6 +476,7 @@ def main():
     test_accumulation()
     test_sensor_offset()
     test_batching()
+    test_view_model_forgets_like_the_robot()
 
     print("\n" + "=" * 74)
     if FAILURES:
