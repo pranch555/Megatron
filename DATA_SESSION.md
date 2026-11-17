@@ -18,6 +18,13 @@ Every command below runs on the Jetson. Paste them as they are.
 
 - Battery charged (3S, at least 11.8 V; `motor_bridge` reads it).
 - On the Jetson: `cd /mnt/ssd/Megatron && git pull`
+  **If it says "refusing to merge unrelated histories"**: GitHub's history was rewritten
+  between 11-12 and 11-17 (same files, new commit ids; CLAUDE.md 50). Check nothing tracked
+  is changed with `git status` (new logs are fine), then:
+  ```
+  cd /mnt/ssd/Megatron && git fetch origin && git reset --keep origin/mid360-retrain
+  ```
+  `--keep` refuses rather than lose any change you have not committed.
 - Run the suites that only run on Linux, which have not run against the 2026-11-17 changes:
   ```
   cd /mnt/ssd/Megatron

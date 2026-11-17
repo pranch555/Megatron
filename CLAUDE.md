@@ -9856,3 +9856,13 @@ hand. Its loop rate is steps over the run (50.0 Hz), not the median gap, which r
 **Not verified:** none of the four has met the AMR. `obstacle_check`'s frames and `motor_gaps`'s
 IMU socket drain are new code against real data; `DATA_SESSION.md` section 0 includes one free
 check on a real capture that already exists. The Linux-only suites run on the Jetson first.
+
+**GITHUB'S HISTORY WAS REWRITTEN between 11-12 and 11-17, by someone else.** On fetching, `main`,
+`mid360-retrain` and `vision-lock-faces` on GitHub were all at `8ac80d8`: the same 173 commits,
+messages, author and dates as this laptop's `d65f8e7` history, with new ids and no common
+ancestor, and an identical tip tree (`18deac0d`). The shape of a cleanup that removed something
+from old commits. So the old history was NOT pushed back: this laptop's `main` was moved onto
+`origin/main` (`git reset --mixed`, nothing lost, identical files), and today's work went up on
+top of it as `43467c9`, a plain fast-forward on all three branches. Any machine still on the old
+history (the Jetson, the Mac) will see "unrelated histories" on `git pull`; `DATA_SESSION.md`
+step 0 has the safe way through. Who rewrote it, and why, is not recorded here.
