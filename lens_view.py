@@ -750,7 +750,19 @@ UNITS_M = {"in": 0.0254, "cm": 0.01, "m": 1.0}
 GB_TILT_STOP = 30.0     # the firmware's tilt stop, gimbal_driver FW_TILT_UP_MIN_DEG
 
 
-def record_aim(v, gh, body):
+def _lens_code(lc):
+    """The liquid lens's current focus code, or None (no driver, never set)."""
+    if lc is None:
+        return None
+    try:
+        lens = lc.snapshot().get("lens") or {}
+    except Exception:  # noqa: BLE001
+        return None
+    code = lens.get("code")
+    return None if code is None else int(code)
+
+
+def record_aim(v, gh, body, lc=None):
     """Pranav, 2026-10-05: "the AMR will be 15 inches from the weld for now
     and i will set the angle the gimbal is supposed to be at so make sure to
     record that tilt angle."
@@ -886,6 +898,13 @@ def record_aim(v, gh, body):
            "closest_radius_m": round(r_min, 4),
            "zone_side_m": round(plate_m, 4),
            "weld_z_m": round(weld_z, 4),
+           # THE LIQUID LENS'S FOCUS at this circle: weld_orbit_run sets it for
+           # the lap (start_lens), because closing this page switches the lens
+           # off and it falls back to a blurred rest focus. None when the lens
+           # driver is not connected or was never focused here.
+           "lens_code": _lens_code(lc),
+           "lens_volts": (None if _lens_code(lc) is None
+                          else round(LL.code_volts(_lens_code(lc)), 2)),
            "exposure_warning": (
                f"Exposure {st.get('exposure_us', 0) / 1000:.1f} ms smears the "
                f"weld up to {SHOT_SPEED_MOVING_PXS * st.get('exposure_us', 0) * 1e-6:.0f} px "
@@ -1317,7 +1336,7 @@ def make_handler(v, gh=None, lc=None):
                     return self._send(200 if ok else 409, "application/json", json.dumps(
                         {"ok": ok, "note": note}).encode())
                 elif p == "/record":
-                    rec = record_aim(v, gh, body)
+                    rec = record_aim(v, gh, body, lc=lc)
                     return self._send(200, "application/json",
                                       json.dumps({"ok": True, "record": rec}).encode())
                 else:

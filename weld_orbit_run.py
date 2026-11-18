@@ -297,6 +297,72 @@ STILL_TRACK_S = 0.15       # still this long before a frame is tracked
 BRACKET_WAIT_S = 1.5       # a frame not bracketed by two poses by then is dropped
 STILL_LOCK_S = 0.4         # and this long before one is LOCKED on
 
+# The liquid lens is checked this often during a lap and woken again if it
+# has dropped asleep (its driver reset when its supply wire was loose,
+# WELD_INSPECTION.md 8.33). One register read, ~1 ms on I2C bus 1.
+LENS_CHECK_S = 5.0
+
+
+def start_lens(code: Optional[int], buses, finder=None, log=print):
+    """The liquid lens to the focus recorded with the aim, or why not.
+
+    Returns (lens or None, note). THE LAP NEVER DROVE THE LENS until
+    2026-11-18: lens_view.py focuses it, and closing lens_view (which the lap
+    needs, for the camera) switches the driver off, so the lens fell back to
+    its rest focus and every lap picture was blurred. Every station of a lap
+    is the same distance from the weld (0.714-0.784 m measured on the October
+    laps, inside the 0.670-0.783 m the 16 mm lens holds sharp at 0.722 m), so
+    ONE code, the one lens_view's autofocus found at the recorded circle,
+    focuses the whole lap. The lens is repeatable to 2 codes (8.34).
+    """
+    if code is None:
+        return None, ("no focus code: autofocus on the weld in lens_view.py and "
+                      "Record this aim (it saves the code), or pass "
+                      "--lens-code N (the code lens_view shows). The pictures "
+                      "will be at the lens's REST focus: blurred")
+    import liquid_lens as LL
+    if finder is None:
+        def finder():
+            return LL.find_lens(buses)
+    try:
+        lens = finder()
+    except Exception as exc:  # noqa: BLE001
+        lens, why = None, str(exc)
+    else:
+        why = ""
+    if lens is None:
+        return None, (f"no liquid lens driver answered at 0x{LL.LENS_ADDR:02x} on "
+                      f"I2C bus {', '.join(str(b) for b in buses)}{': ' + why if why else ''}. "
+                      f"The lens sits at its REST focus and every picture will be "
+                      f"blurred. Check its 4-pin cable (3.3 V pin 1, GND pin 6, "
+                      f"SDA pin 27, SCL pin 28)")
+    try:
+        ok = lens.start(int(code))
+    except Exception as exc:  # noqa: BLE001  (LensWontWake, OSError)
+        lens.close()
+        return None, f"the liquid lens driver would not start: {exc}"
+    if not ok:
+        lens.stop()
+        lens.close()
+        return None, (f"focus code {code} never read back from the lens driver "
+                      f"(the I2C writes are not landing)")
+    return lens, (f"focus code {int(code)} = {LL.code_volts(int(code)):.2f} V on "
+                  f"I2C bus {getattr(lens, 'bus_no', '?')}")
+
+
+def keep_lens(lens, code: int, log=print) -> bool:
+    """Wake the lens again if it has dropped asleep. True if it is awake."""
+    try:
+        if lens.awake():
+            return True
+        ok = lens.start(int(code))
+        log(f"  ** the liquid lens had dropped asleep; woken again at code "
+            f"{code}: {'ok' if ok else 'FAILED'}")
+        return bool(ok)
+    except Exception as exc:  # noqa: BLE001
+        log(f"  ** the liquid lens is not answering: {exc}")
+        return False
+
 
 class GimbalIO:
     """read() -> (pan, tilt, rx_t) of the newest MEASURED angle, or None."""
@@ -558,6 +624,10 @@ def apply_aim(args, log=print) -> None:
     if args.zone_side is None:
         args.zone_side = float(aim.get("zone_side_m", 0.145))
         used.append(f"plates {args.zone_side:.3f} m")
+    if getattr(args, "lens_code", None) is None and aim.get("lens_code") is not None:
+        args.lens_code = int(aim["lens_code"])
+        used.append(f"liquid lens code {args.lens_code} (focused at the "
+                    f"recorded circle)")
     if args.weld_z:
         used.append(f"weld {100 * args.weld_z:.1f} cm up (the plate's top)")
     if not aim.get("auto_exposure", True):
@@ -1512,6 +1582,20 @@ def run(args) -> int:
                 except Exception:  # noqa: BLE001
                     pass
             threading.Thread(target=_enter, daemon=True).start()
+    # THE LIQUID LENS, to the focus recorded with the aim (start_lens says why
+    # the lap has to do this itself). A lens that will not start is a LOUD
+    # warning, not a stop: the lap still drives and shoots, blurred.
+    lens, lens_note = None, ("simulated camera, no lens" if sim
+                             else "not driven (--no-lens)")
+    if not sim and not args.no_lens:
+        lens, lens_note = start_lens(args.lens_code, args.lens_bus)
+        if lens is None:
+            print(f"\n  ** LIQUID LENS NOT FOCUSED: {lens_note}\n")
+        else:
+            print(f"liquid lens: {lens_note}")
+    meta["lens"]["liquid_lens"] = {"driven": lens is not None,
+                                   "code": args.lens_code, "note": lens_note}
+    t_lens = 0.0
     try:
         if drives:
             if not node.cmd({"cmd": "set_mode", "mode": "MANUAL"}):
@@ -1539,6 +1623,9 @@ def run(args) -> int:
             said_safety = why
             out = mission.step(obs)
             light.tick(obs.t)
+            if lens is not None and obs.t - t_lens >= LENS_CHECK_S:
+                t_lens = obs.t
+                keep_lens(lens, args.lens_code)
             if worker is not None and out.lock_request is not None:
                 worker.request_lock_xy(out.lock_request)
             te = out.tele
@@ -1588,6 +1675,9 @@ def run(args) -> int:
             k, ok, n = results.get()
             mission.capture_result(k, ok)
         light.off()
+        if lens is not None:           # after the last bursts are saved
+            lens.stop()
+            lens.close()
         st = mission.stations
         est = getattr(mission, "est", None)
         meta.update(outcome=outcome,
@@ -1926,6 +2016,16 @@ def main(argv=None) -> int:
     ap.add_argument("--aim-tol", type=float, default=1.5,
                     help="capture only when the gimbal is within this of the "
                          "lock, deg (with --no-vision)")
+    ap.add_argument("--lens-code", type=int, default=None, metavar="N",
+                    help="liquid lens focus code for the lap (0-1023, what "
+                         "lens_view.py shows after Autofocus on the weld at "
+                         "the circle). Default: the code saved in weld_aim.json")
+    ap.add_argument("--no-lens", action="store_true",
+                    help="do not drive the liquid lens (it sits at its blurred "
+                         "rest focus)")
+    ap.add_argument("--lens-bus", type=lambda s: [int(b) for b in s.split(",")],
+                    default=[1, 7], metavar="1,7",
+                    help="I2C buses to look for the liquid lens driver on")
     ap.add_argument("--no-vision", action="store_true",
                     help="aim from the pose alone, no image lock")
     ap.add_argument("--lock", choices=("auto", "marker", "floor"),

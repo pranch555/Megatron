@@ -46,7 +46,7 @@ def check(name, ok, detail=""):
 MOUNT = CF.CameraMount()
 
 
-def orbit(seed, randomise=True, direction=+1, focus=1.2, lag=0.24,
+def orbit(seed, randomise=True, direction=+1, focus=1.2, lag=0.12,
           pause=0.0, start_off=(0.15, -0.10, 15.0), mount=MOUNT,
           true_mount=None, on_tick=None, t_max=400.0, cfg_kw=None,
           start_radial=None):
@@ -110,7 +110,8 @@ check("a weld on the floor below the lens needs a POSITIVE tilt (down-positive)"
       0.0 < t < 30.0, f"tilt {t:+.1f}")
 u, v, _ = W.project(pose, (0.0, 1.0, 0.0), MOUNT, p + 1.0, t)
 check("pan the camera 1 deg further LEFT and the weld moves RIGHT in the image",
-      u > W.CX_PX + 100, f"u {u - W.CX_PX:+.0f} px, expected ~+{W.F_PX * math.radians(1):.0f}")
+      u > W.CX_PX + 0.8 * W.F_PX * math.radians(1.0),
+      f"u {u - W.CX_PX:+.0f} px, expected ~+{W.F_PX * math.radians(1):.0f}")
 u, v, _ = W.project(pose, (0.0, 1.0, 0.0), MOUNT, p, t - 1.0)
 check("tilt the camera 1 deg UP and the weld moves DOWN in the image",
       v > W.CY_PX + 100, f"v {v - W.CY_PX:+.0f} px")
@@ -121,14 +122,21 @@ check("the zeros are SUBTRACTED from the command: a +3 deg pan zero commands 3 d
       f"pan {p:.3f} -> {p2:.3f}, tilt {t:.3f} -> {t2:.3f}")
 
 # ==========================================================================
-print("\n== 2. optics: the lens numbers WELD_INSPECTION.md 3b works from ==")
-near, far = W.dof_band(1.2, 8.0)
-check("f/8 at 1.2 m is sharp 1.11-1.31 m (WELD_INSPECTION.md 3b table)",
-      abs(near - 1.107) < 0.005 and abs(far - 1.310) < 0.005, f"{near:.3f}-{far:.3f}")
-check("1 deg/s for 15 ms smears 2.4 px at 9124 px of focal length",
-      abs(W.blur_px(1.0, 0.015) - 2.39) < 0.02, f"{W.blur_px(1.0, 0.015):.3f} px")
-check("half field of view 7.6 x 6.4 deg", abs(W.HALF_HFOV_DEG - 7.64) < 0.02
-      and abs(W.HALF_VFOV_DEG - 6.40) < 0.02,
+print("\n== 2. optics: the 16 mm liquid lens, WELD_INSPECTION.md 8.31's table ==")
+check("the lens is the 16 mm liquid lens at its fixed f/5, not the 25 mm Fujinon",
+      W.LENS_F_MM == 16.0 and W.DEFAULT_F_NUMBER == 5.0,
+      f"{W.LENS_F_MM} mm f/{W.DEFAULT_F_NUMBER}")
+near, far = W.dof_band(1.0)
+check("f/5 focused at 1.0 m is sharp 0.903-1.120 m (8.31's table)",
+      abs(near - 0.903) < 0.003 and abs(far - 1.120) < 0.003, f"{near:.3f}-{far:.3f}")
+near, far = W.dof_band(0.722)
+check("... and at the lap's 0.722 m, 0.670-0.783 m: the 0.714-0.784 m the "
+      "October laps measured fits in it",
+      abs(near - 0.670) < 0.003 and abs(far - 0.783) < 0.003, f"{near:.3f}-{far:.3f}")
+check("1 deg/s for 15 ms smears 1.5 px at 5839 px of focal length",
+      abs(W.blur_px(1.0, 0.015) - 1.529) < 0.01, f"{W.blur_px(1.0, 0.015):.3f} px")
+check("half field of view 11.8 x 9.9 deg (8.31: 23.7 x 19.9 whole)",
+      abs(W.HALF_HFOV_DEG - 11.84) < 0.02 and abs(W.HALF_VFOV_DEG - 9.95) < 0.02,
       f"{W.HALF_HFOV_DEG:.2f} x {W.HALF_VFOV_DEG:.2f}")
 
 # ==========================================================================
@@ -229,7 +237,7 @@ check("36 of 36 stations", r["stations"] == 36, f"{r['stations']}")
 tol = r["geo"].dist_tol_m()
 check("the circle holds inside the lens's sharp band", r["max_er"] < tol,
       f"max radial {r['max_er'] * 100:.1f} cm vs {tol * 100:.1f}")
-check("every frame's TRUE slant is inside f/8's sharp band",
+check("every frame's TRUE slant is inside the lens's sharp band",
       r["geo"].near_m < r["slant"][0] and r["slant"][1] < r["geo"].far_m,
       f"{r['slant'][0]:.3f}-{r['slant'][1]:.3f} in {r['geo'].near_m:.3f}-{r['geo'].far_m:.3f}")
 check("the TRUE aim stays under 1.5 deg at every shot (frame half-height 6.4)",

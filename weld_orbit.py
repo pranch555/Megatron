@@ -13,9 +13,11 @@ No sockets, no camera, no clock. `weld_orbit_run.py` does the I/O and
 
 -- WHY A CIRCLE, NOT THE SQUARE'S EDGES ----------------------------------
 
-The lens decides it, not taste. The Fujinon is 25 mm on a 2.74 um sensor,
+The lens decides it, not taste. The Fujinon was 25 mm on a 2.74 um sensor,
 9124 px of focal length, and at f/8 it is sharp over only 14 to 20 cm of
-depth at 1.0 to 1.2 m (WELD_INSPECTION.md 3b). A path along the square's
+depth at 1.0 to 1.2 m (WELD_INSPECTION.md 3b). (Since 2026-10-14 it is the
+16 mm f/5 liquid lens, 5839 px, sharp 0.668-0.780 m when focused at 0.722 m:
+LENS_F_MM below. The tables in this docstring are the Fujinon's.) A path along the square's
 edges changes the camera-to-weld distance by the corner-to-edge ratio,
 sqrt(2) = 1.41, so 1.2 m on an edge becomes 1.7 m at a corner: 50 cm out of a
 20 cm sharp band. On a circle centred on the weld the distance is CONSTANT,
@@ -84,25 +86,32 @@ import gimbal as GB
 from sim import tank_spec_sim as S
 
 # ==========================================================================
-# the lens and sensor: Blackfly S BFS-U3-50S4C + Fujinon HF25SA-1
+# the lens and sensor: Blackfly S BFS-U3-50S4C + Edmund #33-646 liquid lens
 # ==========================================================================
 
-LENS_F_MM = 25.0            # Fujinon HF25SA-1, WELD_INSPECTION.md 3b
+# Edmund #33-646, 16 mm, FIXED f/5, a Varioptic A-25H0 liquid lens inside,
+# on the camera since 2026-10-14 (WELD_INSPECTION.md 8.31). It replaced the
+# Fujinon HF25SA-1 (25 mm, 3b), and this constant stayed at 25 until
+# 2026-11-18, so every pixel-to-angle step was 1.56x off for a month.
+LENS_F_MM = 16.0
 PIXEL_UM = 2.74             # Sony IMX547, WELD_INSPECTION.md 3
 IMAGE_W_PX = 2448
 IMAGE_H_PX = 2048
-# 25 / 0.00274 = 9124 px. From the SPEC SHEET, not a calibration: the
-# checkerboard (WELD_INSPECTION.md 6 item 3) replaces it. A 25 mm C-mount
-# lens is usually within 1-2% of its label, which moves a pixel offset by the
-# same 1-2% and nothing else.
+# 16 / 0.00274 = 5839 px. From the SPEC SHEET, not a calibration: the
+# checkerboard (WELD_INSPECTION.md 6 item 3) replaces it. A C-mount lens is
+# usually within 1-2% of its label, which moves a pixel offset by the same
+# 1-2% and nothing else.
 F_PX = LENS_F_MM / (PIXEL_UM * 1e-3)
 CX_PX = 0.5 * (IMAGE_W_PX - 1)
 CY_PX = 0.5 * (IMAGE_H_PX - 1)
-HALF_HFOV_DEG = math.degrees(math.atan(0.5 * IMAGE_W_PX / F_PX))   # 7.64
-HALF_VFOV_DEG = math.degrees(math.atan(0.5 * IMAGE_H_PX / F_PX))   # 6.40
+HALF_HFOV_DEG = math.degrees(math.atan(0.5 * IMAGE_W_PX / F_PX))   # 11.84
+HALF_VFOV_DEG = math.degrees(math.atan(0.5 * IMAGE_H_PX / F_PX))   # 9.95
+#   8.31's table: 23.7 x 19.9 deg. At the 0.722 m lap the picture is
+#   30.3 x 25.3 cm against the Fujinon's 19.3 x 16.1, round a 13 x 14.5 cm
+#   plate: 8.6 cm of slack each side across, not 3.
 
-DEFAULT_F_NUMBER = 8.0      # WELD_INSPECTION.md 3b: past ~f/8 diffraction
-                            # (Airy 10.7 um = 4 px) softens every image
+DEFAULT_F_NUMBER = 5.0      # the liquid lens is a FIXED f/5 (8.31). It was
+                            # 8.0, where the Fujinon's iris was set (3b).
 COC_PX = 2.0                # "full sharpness" circle of confusion, 3b
 
 # ==========================================================================
@@ -136,11 +145,14 @@ ZONE_MARGIN_M = 0.10        # chassis to the zone's circumcircle, at least.
 # radius error or the path wobble cannot pin the gimbal on the stop.
 TILT_MARGIN_DEG = 1.5
 
-# MIRROR of control_node_v3.POSE_LEAD_S (0.24 s, FAST-LIO's internal lag)
-# plus half the node's 10 Hz publish period (0.05 s): the expected age of the
-# pose in a /api/state snapshot when it is read. Not imported because the
-# node module drags in the planner, the cloud map and the camera client.
-POSE_AGE_S = 0.24 + 0.05
+# The expected age of the pose in a /api/state snapshot when it is read: how
+# late FAST-LIO's pose is at the node, plus half the node's 10 Hz publish
+# period (0.05 s). Was 0.24 + 0.05, the L2's FAST-LIO lag (main CLAUDE.md
+# 20.4). On the Mid-360, measured on the 2026-11-09 drive: 105-141 ms (main
+# CLAUDE.md 48.1), and main's control_node_v3.POSE_LEAD_S is now 0. Not
+# imported because the node module drags in the planner and the cloud map.
+# weld_base.py reports its own (`pose_age_s`), which wins when present.
+POSE_AGE_S = 0.12 + 0.05
 
 # tank_gimbal_calib.json latency_s, the pan axis (tilt is 0.12 s). The gimbal
 # target is computed for the pose this far in the future, so it arrives
@@ -222,9 +234,9 @@ def mm_per_px(distance_m: float) -> float:
 def blur_px(rate_dps: float, exposure_s: float) -> float:
     """Image smear, pixels, of a rotation at `rate_dps` during one exposure.
 
-    At 9124 px of focal length one degree a second is 159 px a second, so
-    this lens punishes motion: 1 deg/s for 15 ms (the auto exposure this
-    camera chose in room light) is 2.4 px.
+    At 5839 px of focal length (the 16 mm liquid lens) one degree a second
+    is 102 px a second: 1 deg/s for 15 ms (the auto exposure this camera
+    chose in room light) is 1.5 px. The Fujinon's 9124 px made it 2.4.
     """
     return math.radians(abs(rate_dps)) * F_PX * exposure_s
 
@@ -1025,8 +1037,9 @@ class MissionConfig:
     vision_coast_deg: float = 0.0
     vision_coast_s: float = 15.0
     # At a STOP the picture only has to hold the whole plate, not be centred
-    # to a centimetre: the frame at the 0.722 m focus is 19.3 x 16.1 cm, the
-    # plate 13 x 14.5 cm, so 2.4 cm of slack each side across the width.
+    # to a centimetre: the frame at the 0.722 m focus was 19.3 x 16.1 cm with
+    # the Fujinon (30.3 x 25.3 with the 16 mm liquid lens), the plate
+    # 13 x 14.5 cm, so 2.4 cm of slack each side across the width (now 8.6).
     # 1.75 deg at 0.722 m is 2.2 cm. On 2026-10-06 12:21 two stops in a row
     # settled 1.53 deg off (quiet, lock solid) and timed out with no picture
     # under the 0.75 deg gate. Shooting in motion keeps 0.75.

@@ -12,8 +12,11 @@ number rather than an ideal:
               cmd_to_wheels in control_node_v3._command_wheels.
   THE NODE    the 0.30 s MANUAL heartbeat (tank_api.MANUAL_HEARTBEAT_S), and a
               /api/state snapshot at 10 Hz (control_node_v3.PUBLISH_HZ)
-              carrying a pose `pose_lag_s` old (FAST-LIO's internal lag,
-              0.13-0.24 s measured, CLAUDE.md 23.4 and 20.23) plus jitter.
+              carrying a pose `pose_lag_s` old (FAST-LIO's lag at the node:
+              0.13-0.24 s on the L2, CLAUDE.md 23.4 and 20.23; 0.105-0.141 s
+              on the Mid-360, main CLAUDE.md 48.1, the default since
+              2026-11-18) plus jitter. It must agree with
+              weld_orbit.POSE_AGE_S less the 0.05 s publish half-period.
               An optional `blocked` flag strips forward motion and keeps the
               turn, which is safety.py case 5.
   THE GIMBAL  command-to-motion lag 0.17 s pan / 0.12 s tilt, slew 280 / 164
@@ -46,7 +49,7 @@ NODE_DT = 0.02                 # the node's 50 Hz loop
 
 class SimAMR:
     def __init__(self, pose0: Tuple[float, float, float], seed: int = 0,
-                 randomise: bool = False, pose_lag_s: float = 0.24,
+                 randomise: bool = False, pose_lag_s: float = 0.12,
                  pose_noise_m: float = 0.002, yaw_noise_deg: float = 0.1):
         torch.manual_seed(seed)
         self.rng = np.random.default_rng(seed)

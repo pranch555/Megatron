@@ -286,8 +286,14 @@ check("... and within 1.5 deg (240 px) at the worst shot of three laps",
 check("WITHOUT the lock, the same world puts it 5x further off at the median "
       "(the control: the lock is what is doing it)", med_off > 5 * med_on,
       f"median {med_off:.0f} px without vs {med_on:.0f} with")
-check("... and some of the lap outside the sharp band, which the lock fixes "
-      "by re-centring the circle", min(r["in_band"] for r in off) < 0.95,
+# With the Fujinon (6 cm sharp band at f/8) this lap left the band without the
+# lock, and the lock fixed it by re-centring the circle. The 16 mm f/5 liquid
+# lens is sharp over 11 cm at the lap's distance (weld_orbit.dof_band), so the
+# same world stays in band WITHOUT the lock: the property a lap on the pose
+# alone (--no-vision, 2026-11-18) depends on.
+check("WITHOUT the lock every shot is still inside the 16 mm lens's sharp "
+      "band (it was not with the Fujinon's 6 cm)",
+      min(r["in_band"] for r in off) >= 0.95,
       f"in band {[round(100 * r['in_band']) for r in off]}%")
 check("the circle's centre moved to the measured weld, inside the 10 cm "
       "bound", all(0.02 < r["mis"].est.shift_m() < 0.10 for r in on),
@@ -425,14 +431,15 @@ check("ONE 4.5 cm marker 10 cm from the weld: it locks, and the page is told "
 MK4 = [(0, (-0.065, 0.065), 0.045), (1, (0.065, 0.065), 0.045),
        (2, (0.065, -0.065), 0.045), (3, (-0.065, -0.065), 0.045)]
 ok4, msg4 = lock_msg(MK4, az=0.0)
-# MEASURED, not hoped: four 4.5 cm markers at the corners of a 14 cm plate sit
-# 9.2 cm from its centre, against a picture 8.7 cm either side of the weld on
-# this 0.5 m circle (9.7 on the real 0.595 m one). At most ONE is whole in the
-# picture at a time, so the click registers one and the others are never
-# seen beside it to be registered. Tried as a full lap: aborted, 0 stations.
-# The warning must say so at the click rather than let the lap find out.
-check("FOUR 4.5 cm markers at a 14 cm plate's corners: only one is in view "
-      "at a time, and the click says TOO FEW", ok4 and "TOO FEW" in msg4, msg4)
+# MEASURED with the Fujinon: four 4.5 cm markers at the corners of a 14 cm
+# plate sit 9.2 cm from its centre, against a picture 8.7 cm either side of
+# the weld on this 0.5 m circle, so at most ONE was whole in the picture and
+# a lap on them aborted at 0 stations. With the 16 mm liquid lens the picture
+# is 13.6 cm either side here (15.1 on the real 0.595 m circle), so all four
+# are in view at the click and there is nothing to warn about.
+check("FOUR 4.5 cm markers at a 14 cm plate's corners: with the 16 mm lens "
+      "all four lock at the click and nothing warns",
+      ok4 and "TOO FEW" not in msg4 and msg4.count(" cm") >= 4, msg4)
 # Where several markers DO work: three 3 cm ones 5.5 cm round the weld. From
 # any side at least one is whole in the picture and often two, so the ones
 # not in view at the click are registered later beside one that is.
@@ -467,10 +474,14 @@ check("... every picture keeps the whole plate in frame, coasted ones "
 # 1 cm below the weld and --marker-frame tells the lock so (marker_z).
 FRAME = WL.marker_frame_layout()
 okf, msgf = lock_msg(FRAME, az=0.0)
-check("the marker FRAME: several markers locked at the click, and the page "
-      "says the rest are added on the way rather than 'too few'",
+# With the Fujinon some of the frame was outside the picture at the click and
+# the page said the rest would be added on the way. With the 16 mm lens the
+# whole sheet can be in view at once; either way it must not say TOO FEW.
+check("the marker FRAME: several markers locked at the click (all 16 with "
+      "the 16 mm lens, or the rest added on the way), never 'too few'",
       okf and "TOO FEW" not in msgf and msgf.count("cm") >= 3
-      and "added as they come into view" in msgf, msgf)
+      and ("added as they come into view" in msgf
+           or msgf.count(" cm") >= len(FRAME)), msgf)
 # run_weld.sh's defaults since 2026-10-06 ("drive a little faster and space
 # out the images"): stop every 45 deg, 0.15 m/s between stops.
 r = lap(4, station=45.0, pause=0.6, marker=FRAME,
