@@ -183,6 +183,32 @@ class HttpNode:
             self.errors += 1
             return False
 
+    def cmd_ack(self, obj: Dict, timeout_s: float = 6.0) -> Dict:
+        """POST /api/cmd?wait=1: the control loop's OWN answer (`ok`,
+        `reason`), so a refused goal says why ("Can't go there: ..."). The
+        console holds the request up to its CMD_WAIT_S (3 s) for the loop. An
+        older console answers 202 "queued": reported as sent, not as taken."""
+        data = json.dumps(obj).encode()
+        sep = "&" if self.q else "?"
+        req = urllib.request.Request(f"{self.base}/api/cmd{self.q}{sep}wait=1",
+                                     data=data,
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as r:
+                body = json.loads(r.read().decode() or "{}")
+                if r.status == 202:
+                    body.setdefault("reason", "queued: this console does not "
+                                              "say whether the AMR took it")
+                return body
+        except urllib.error.HTTPError as e:
+            try:
+                return json.loads(e.read().decode() or "{}")
+            except ValueError:
+                return {"ok": False, "reason": f"HTTP {e.code}"}
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            self.errors += 1
+            return {"ok": False, "reason": f"no answer from the AMR's node: {e}"}
+
 
 class StatePoller:
     """Polls the node at TICK_HZ on its own thread; keeps the newest snapshot
@@ -1368,6 +1394,248 @@ def print_plan(geo: W.OrbitGeometry, mis_v: float, args, mount, mount_note):
           f"<= {worst * args.exposure_us * 1e-6:.2f} px worst while moving")
 
 
+# ==========================================================================
+# mark and approach: the AMR drives itself to the weld, then the lap
+# ==========================================================================
+# Pranav, 2026-11-18: the AMR starts away from the weld, drives round a corner
+# to it on its own, and does the scripted capture; no marker, and no trained
+# detector. So the weld's place on the AMR's map is MARKED once, with the AMR
+# parked at the lap's start (the weld on its side at the recorded circle, as
+# for "Record this aim"), and --approach sends the AMR there as an ordinary
+# goal: the planner and the policy drive, the safety layer guards, the camera
+# is aimed at the weld all the way, and the lap starts where it arrives.
+#
+# A MARK ONLY HOLDS IN THE RUN IT WAS MADE IN. FAST-LIO's map starts again
+# every time ./run_tank.sh starts, so the same numbers are somewhere else
+# after a restart. `node_started` tells the runs apart.
+
+MARK_S = 1.0                  # poses averaged for a mark
+MARK_STILL_V = 0.02           # m/s; faster than this is not parked
+MARK_STILL_W = 0.05           # rad/s
+MARK_SPREAD_M = 0.02          # the pose moved more than this while marking
+SESSION_TOL_S = 5.0           # two node start times this close are one run
+APPROACH_TIMEOUT_S = 180.0    # a 5 m route with a corner at the ~0.1 m/s a
+                              # cluttered room allows is under a minute
+APPROACH_POLL_S = 0.1
+APPROACH_AIM_STEP_DEG = 1.0   # re-aim the gimbal past this change only: each
+                              # command restarts the servo, and ten 0.1 deg
+                              # steps a second only make it buzz
+APPROACH_IDLE_GRACE_S = 2.0   # IDLE this soon after the goal may be the
+                              # snapshot from BEFORE it was taken
+APPROACH_MAX_MISS_M = 0.40    # the policy arrives within 0.25 m (its arrival
+                              # radius); the lap's ENTER drives onto the
+                              # circle from up to 0.6 m (start_max_m)
+
+
+def node_started(st: Optional[Dict], wall=time.time) -> Optional[float]:
+    """When the AMR's control node started, on this machine's wall clock. Its
+    snapshot's `t` is seconds since it started (control_node_v3._publish:
+    time.monotonic() - self.t0), so wall - t is the same number for a whole
+    run of ./run_tank.sh and a different one after a restart."""
+    try:
+        return float(wall()) - float(st["t"])
+    except (TypeError, KeyError, ValueError):
+        return None
+
+
+def weld_beside(pose, radius_m: float, side: str) -> Tuple[float, float]:
+    """The weld in odom for an AMR at `pose` with the weld `radius_m` to its
+    `side`, square to its centre: the aim recording's own geometry
+    (lens_view.record_aim's target (0, +-radius))."""
+    x, y, yaw = pose
+    by = float(radius_m) if side == "left" else -float(radius_m)
+    return (x - by * math.sin(yaw), y + by * math.cos(yaw))
+
+
+def mark_site(state_fn, radius_m: float, side: str, clock=time.monotonic,
+              sleep=time.sleep, wall=time.time) -> Dict:
+    """Where the weld is on the AMR's map, from where the AMR is parked now.
+    Raises RuntimeError with the reason when the pose cannot be trusted."""
+    samples = []
+    t_end = clock() + MARK_S
+    while True:
+        st = state_fn()
+        if st and st.get("pose"):
+            samples.append(st)
+        if clock() >= t_end:
+            break
+        sleep(0.1)
+    if len(samples) < 3:
+        raise RuntimeError("no state from the AMR's node: is ./run_tank.sh "
+                           "--lidar mid360 running?")
+    last = samples[-1]
+    why = W.safety_why((last.get("safety") or {}).get("state"))
+    if why:
+        raise RuntimeError(f"the AMR's position cannot be trusted now: {why}")
+    if last.get("odometry") == "wheels":
+        raise RuntimeError("this base drives on wheel odometry (weld_base.py, "
+                           "no LiDAR), and its position drifts: a mark needs "
+                           "FAST-LIO. Start ./run_tank.sh --lidar mid360")
+    for s in samples:
+        vel = s.get("vel") or {}
+        if (abs(float(vel.get("v", 0.0))) > MARK_STILL_V
+                or abs(float(vel.get("w", 0.0))) > MARK_STILL_W):
+            raise RuntimeError("the AMR is moving: park it first")
+    xs = [float(s["pose"]["x"]) for s in samples]
+    ys = [float(s["pose"]["y"]) for s in samples]
+    yaws = [float(s["pose"]["yaw"]) for s in samples]
+    spread = max(math.hypot(x - xs[0], y - ys[0]) for x, y in zip(xs, ys))
+    if spread > MARK_SPREAD_M:
+        raise RuntimeError(f"the AMR's position moved {100 * spread:.1f} cm "
+                           f"while it was parked: FAST-LIO is not settled")
+    yaw = math.atan2(sum(math.sin(a) for a in yaws), sum(math.cos(a) for a in yaws))
+    pose = (sum(xs) / len(xs), sum(ys) / len(ys), yaw)
+    wx, wy = weld_beside(pose, radius_m, side)
+    started = node_started(last, wall)
+    return {"weld_odom": [round(wx, 4), round(wy, 4)],
+            "mark_pose": [round(pose[0], 4), round(pose[1], 4), round(yaw, 5)],
+            "radius_m": round(float(radius_m), 4), "weld_side": side,
+            "node_started": None if started is None else round(started, 1),
+            "marked": time.strftime("%Y-%m-%d_%H-%M-%S"),
+            "note": "odom frame of ONE run of ./run_tank.sh: mark again "
+                    "after every restart"}
+
+
+def save_site(aim_path: str, site: Dict) -> None:
+    """The mark, into the recorded aim (weld_aim.json) as `site`."""
+    if not os.path.exists(aim_path):
+        raise RuntimeError(f"no {aim_path}: record the aim first (lens_view.py, "
+                           f"Record this aim) with the AMR parked where the "
+                           f"lap starts")
+    with open(aim_path, "r", encoding="utf-8") as f:
+        aim = json.load(f)
+    aim["site"] = site
+    tmp = aim_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(aim, f, indent=2)
+    os.replace(tmp, aim_path)
+
+
+def load_site(aim_path: str) -> Dict:
+    try:
+        with open(aim_path, "r", encoding="utf-8") as f:
+            site = json.load(f).get("site")
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"no recorded aim in {aim_path}: {exc}")
+    if not site or "weld_odom" not in site or "mark_pose" not in site:
+        raise RuntimeError(f"no weld marked in {aim_path}: park the AMR at the "
+                           f"lap's start and run weld_orbit_run.py --mark")
+    return site
+
+
+def session_problem(site: Dict, st: Optional[Dict], wall=time.time) -> str:
+    """'' when the mark was made in THIS run of the AMR software, else why
+    the approach is refused."""
+    then, now = site.get("node_started"), node_started(st, wall)
+    if now is None:
+        return "no state from the AMR's node, so the mark cannot be checked"
+    if then is None:
+        return "the mark does not say which run it was made in: mark it again"
+    if abs(float(then) - now) > SESSION_TOL_S:
+        return (f"the weld was marked in an EARLIER run of the AMR software "
+                f"({site.get('marked', '?')}). FAST-LIO's map starts again "
+                f"every time ./run_tank.sh starts, so that spot is somewhere "
+                f"else now: park the AMR at the lap's start and --mark again")
+    return ""
+
+
+def approach(node, state_fn, gim, mount, weld, spot, should_stop,
+             tilt_limit: Optional[float] = None, tick=None,
+             clock=time.monotonic, sleep=time.sleep, log=print,
+             timeout_s: float = APPROACH_TIMEOUT_S) -> Tuple[bool, str]:
+    """Send the AMR to `spot` (the marked lap start) as a goal, aiming the
+    camera at `weld` the whole way, and wait until it arrives. Returns
+    (arrived, what happened). Cancels the goal on a stop or a timeout."""
+    st = state_fn()
+    if not st:
+        return False, "no state from the AMR's node"
+    if st.get("mode") == "ESTOP":
+        return False, "the AMR is stopped (ESTOP): clear it on the AMR map first"
+    ack = node.cmd_ack({"cmd": "goto", "x": round(float(spot[0]), 3),
+                        "y": round(float(spot[1]), 3)})
+    if not ack.get("ok"):
+        return False, (f"the AMR refused the goal: "
+                       f"{ack.get('reason') or 'no reason given'}")
+    log(f"approach: driving to the lap's start ({spot[0]:+.2f}, {spot[1]:+.2f}); "
+        f"the camera follows the weld at ({weld[0]:+.2f}, {weld[1]:+.2f})")
+    t0 = clock()
+    seen_moving = False
+    sent = None
+    last = st
+    tilt_cap = tilt_limit if tilt_limit is not None else GB.TILT_MAX_DEG
+    while True:
+        if should_stop():
+            node.cmd({"cmd": "cancel"})
+            return False, "stopped by the operator during the approach"
+        st = state_fn()
+        if st:
+            last = st
+            p = st.get("pose")
+            if p:
+                pan, tilt, _l, _s = W.look_at((p["x"], p["y"], p["yaw"]),
+                                              weld, mount)
+                tilt = min(tilt, tilt_cap)
+                if (sent is None or abs(W.wrap_deg(pan - sent[0])) > APPROACH_AIM_STEP_DEG
+                        or abs(tilt - sent[1]) > APPROACH_AIM_STEP_DEG):
+                    gim.set_target(pan, tilt)
+                    sent = (pan, tilt)
+            mode, note = st.get("mode"), str(st.get("note", ""))
+            if mode in ("AUTO", "EXPLORE"):
+                seen_moving = True
+            if mode == "ESTOP":
+                return False, f"ESTOP during the approach ({note or 'a stop on the AMR map, or a safety stop'})"
+            if mode == "MANUAL":
+                return False, "someone took the wheels (MANUAL) during the approach"
+            if mode == "IDLE" and (seen_moving or clock() - t0 > APPROACH_IDLE_GRACE_S):
+                if note.startswith("arrived"):
+                    break
+                return False, f"the goal ended without arriving: {note or 'no reason given'}"
+        if tick is not None:
+            tick(clock())
+        if clock() - t0 > timeout_s:
+            node.cmd({"cmd": "cancel"})
+            return False, f"not there after {timeout_s:.0f} s: goal cancelled"
+        sleep(APPROACH_POLL_S)
+    p = last.get("pose") or {}
+    miss = math.hypot(float(p.get("x", 0.0)) - spot[0], float(p.get("y", 0.0)) - spot[1])
+    if miss > APPROACH_MAX_MISS_M:
+        return False, (f"arrived {miss:.2f} m from the lap's start, more than "
+                       f"{APPROACH_MAX_MISS_M:.2f}: the lap could not enter its "
+                       f"circle from there")
+    return True, f"arrived {miss:.2f} m from the lap's start in {clock() - t0:.0f} s"
+
+
+def do_mark(args) -> int:
+    """--mark: the weld's place on the AMR's map, from where it is parked."""
+    try:
+        with open(args.aim, "r", encoding="utf-8") as f:
+            aim = json.load(f)
+    except (OSError, ValueError) as exc:
+        print(f"NOT MARKED: no recorded aim in {args.aim} ({exc}). Record it "
+              f"first with lens_view.py (Record this aim), with the AMR parked "
+              f"where the lap starts.")
+        return 2
+    radius = float(args.radius_m) if args.radius_m else float(aim["radius_m"])
+    side = ("left" if args.weld_left is not None else
+            "right" if args.weld_right is not None else
+            str(aim.get("weld_side", "left")))
+    node = HttpNode(args.node, args.token, timeout_s=1.0)
+    try:
+        site = mark_site(node.state, radius, side)
+        save_site(args.aim, site)
+    except RuntimeError as exc:
+        print(f"NOT MARKED: {exc}")
+        return 1
+    print(f"MARKED: the weld is at ({site['weld_odom'][0]:+.3f}, "
+          f"{site['weld_odom'][1]:+.3f}) on the AMR's map, {radius:.3f} m to "
+          f"its {side} of where it is parked; the lap starts at "
+          f"({site['mark_pose'][0]:+.3f}, {site['mark_pose'][1]:+.3f}). Saved "
+          f"in {args.aim}.\nNow drive the AMR away (round the corner) and run "
+          f"with --approach. Do NOT restart ./run_tank.sh in between: the "
+          f"mark only holds in this run.")
+    return 0
+
+
 def run(args) -> int:
     GB.load_calibration()
     mount, mount_note = load_weld_mount(args.mount)
@@ -1596,8 +1864,33 @@ def run(args) -> int:
     meta["lens"]["liquid_lens"] = {"driven": lens is not None,
                                    "code": args.lens_code, "note": lens_note}
     t_lens = 0.0
+    approach_failed = ""
     try:
-        if drives:
+        # THE APPROACH (--approach): the AMR drives itself to the marked lap
+        # start as a goal, the camera on the weld, and the lap starts there.
+        if getattr(args, "approach", False) and drives:
+            if sim:
+                print("approach: the simulator has no planner; the lap starts "
+                      "where the simulated AMR is")
+            else:
+                light.on()
+                why = session_problem(args.approach_site, node.state())
+                if why:
+                    ok = False
+                else:
+                    ok, why = approach(node, lambda: poller.get()[0], gim, mount,
+                                       weld, args.approach_spot,
+                                       lambda: stop["flag"],
+                                       tilt_limit=args.tilt_limit,
+                                       tick=light.tick)
+                print(f"approach: {why}")
+                meta["approach"] = {"spot": list(args.approach_spot),
+                                    "site": args.approach_site,
+                                    "arrived": ok, "note": why}
+                if not ok:
+                    approach_failed = why
+                    outcome = f"abort: the approach did not reach the lap's start: {why}"
+        if drives and not approach_failed:
             if not node.cmd({"cmd": "set_mode", "mode": "MANUAL"}):
                 sys.exit("the node refused set_mode MANUAL")
             if not wait_for(lambda: (poller.get()[0] or {}).get("mode") == "MANUAL", 3.0):
@@ -1609,7 +1902,7 @@ def run(args) -> int:
         waiting_said = False
         said_safety = ""
         nxt = time.monotonic()
-        while not stop["flag"]:
+        while not stop["flag"] and not approach_failed:
             obs = build_obs(poller, gim)
             if not drives:
                 obs.mode = "MANUAL"
@@ -2016,6 +2309,18 @@ def main(argv=None) -> int:
     ap.add_argument("--aim-tol", type=float, default=1.5,
                     help="capture only when the gimbal is within this of the "
                          "lock, deg (with --no-vision)")
+    ap.add_argument("--mark", action="store_true",
+                    help="save where the weld is on the AMR's map, from where "
+                         "the AMR is parked NOW (the weld on its side at the "
+                         "recorded circle, as for Record this aim), into "
+                         "weld_aim.json, then exit. Needs ./run_tank.sh "
+                         "--lidar mid360 running, and holds only for that run")
+    ap.add_argument("--approach", action="store_true",
+                    help="orbit: first drive to the marked lap start as a goal "
+                         "(the planner and the policy drive, round corners), "
+                         "the camera on the weld, then start the lap there "
+                         "with no Start press. --mark first, in the same run "
+                         "of ./run_tank.sh")
     ap.add_argument("--lens-code", type=int, default=None, metavar="N",
                     help="liquid lens focus code for the lap (0-1023, what "
                          "lens_view.py shows after Autofocus on the weld at "
@@ -2118,6 +2423,27 @@ def main(argv=None) -> int:
     if args.print_marker_frame:
         print_marker_frame(args.print_marker_frame)
         return 0
+    if args.mark:
+        return do_mark(args)
+    args.approach_site, args.approach_spot = None, None
+    if args.approach:
+        if args.mode != "orbit":
+            ap.error("--approach is for --mode orbit")
+        try:
+            site = load_site(args.aim)
+        except RuntimeError as exc:
+            ap.error(str(exc))
+        args.approach_site = site
+        args.approach_spot = (float(site["mark_pose"][0]), float(site["mark_pose"][1]))
+        if all(getattr(args, n) is None for n in
+               ("weld", "weld_ahead", "weld_left", "weld_right")):
+            args.weld = [float(site["weld_odom"][0]), float(site["weld_odom"][1])]
+        if args.radius_m is None and not args.focus_explicit:
+            args.radius_m = float(site["radius_m"])
+        if site.get("weld_side") == "right" and not args.direction_explicit:
+            args.direction = "cw"
+        if args.confirm is None:
+            args.confirm = False         # it starts itself where it arrives
     if args.mode != "boresight":
         apply_aim(args)
     else:

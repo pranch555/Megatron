@@ -134,6 +134,15 @@ TESTS = [
      "applied, a chip that resets when woken is refused, the sensor noise "
      "subtracted from the score, and the fast up/down sweep landing on a "
      "peak it was not told about through a lens lag it measures", []),
+    ("test_weld_lens.py",
+     "the lap sets the liquid lens's focus: the code recorded with the aim, "
+     "a loud reason when there is no code or no driver, a lens that drops "
+     "asleep mid-lap woken again, --lens-code over weld_aim.json", []),
+    ("test_weld_approach.py",
+     "the AMR drives itself to the weld: --mark saves the weld's place from "
+     "a parked AMR with a trustworthy pose, in that run only; --approach is "
+     "one goal to the lap's start with the camera on the weld, cancelled on "
+     "a stop or a timeout, refused when it arrives too far off", []),
     ("test_home.py",
      "the DOORS at /: the AMR's live fan relayed with angles from sensor_fan, "
      "the console probe live, locked and offline, and the page logic", []),
