@@ -871,6 +871,15 @@ LOCK_RETRY_S = 2.0
 # start where the tilt stop keeps the aim 2-3 deg off can still lock.
 LOCK_AIM_DEG = 4.0
 
+# OrbitMission._at_stop: how far inside the circle a start must be before the
+# tilt stop alone may excuse the aim (1 cm: at the recorded circle the aim is
+# exactly at the stop, so anything inside needs more), and how close to the
+# stop the MEASURED tilt must sit to count as on it (it read 29.98 at the
+# 2026-11-19 abort, and sags PAST the stop under the Blackfly: 30.77 at 30
+# commanded on 2026-10-05, OrbitGeometry.solve's note).
+AT_STOP_INSIDE_M = 0.01
+AT_STOP_TILT_DEG = 0.5
+
 
 class WeldEstimate:
     """The weld's floor position as the camera measures it, two ways.
@@ -1144,6 +1153,22 @@ class OrbitMission:
         self.reason = reason
         self._set(ABORT, t, out, reason=reason)
 
+    def _at_stop(self, obs: Obs, g_age: Optional[float], e_r: float,
+                 pan: float, tilt: float) -> bool:
+        """The only thing between the camera and the weld is the tilt stop,
+        and the AMR is inside the circle, where moving out cures it: the
+        gimbal's MEASURED pan on the weld (within aim_tol_deg), its measured
+        tilt AT the stop, the weld asking for more tilt than the stop gives,
+        and the AMR more than AT_STOP_INSIDE_M inside the circle. Outside the
+        circle more tilt is never needed, so nothing there passes."""
+        if obs.gimbal is None or g_age is None or g_age > self.cfg.stale_s:
+            return False
+        return (e_r < -AT_STOP_INSIDE_M
+                and tilt > GB.TILT_MAX_DEG
+                and float(obs.gimbal[1]) >= GB.TILT_MAX_DEG - AT_STOP_TILT_DEG
+                and abs(wrap_deg(float(obs.gimbal[0]) - pan))
+                <= self.cfg.aim_tol_deg)
+
     def capture_result(self, station: int, ok: bool) -> None:
         """The runner reports whether the station's frames were usable."""
         if self.stations is None:
@@ -1297,11 +1322,27 @@ class OrbitMission:
             # a 0.5 m circle wants more tilt than the 30 deg stop gives, so the
             # aim cannot close until the AMR has moved out onto the circle.
             # Waiting for it there aborted a lap that was already locked.
-            elif (vis_ok and self.lock.quiet(t) if vis else aim_ok) and obs.go:
+            #
+            # WITHOUT the image lock the same trap is `_at_stop` (2026-11-19
+            # 12:55, --approach --no-vision): the recorded aim sat AT the
+            # stop, the approach arrived 0.23 m from the lap's start but
+            # 0.15 m INSIDE the circle, the weld wanted 46 deg of tilt against
+            # the 30 the gimbal has, and the lap aborted after 8 s with the
+            # camera right left to right. So: pan settled on the weld, tilt
+            # sitting at the stop, the weld asking for more, and the AMR
+            # inside the circle -> drive onto the circle, which is what cures
+            # it. Pictures are still taken only on aim_ok, at every station.
+            elif ((vis_ok and self.lock.quiet(t)) if vis
+                  else (aim_ok or self._at_stop(obs, g_age, e_r, pan, tilt))) \
+                    and obs.go:
                 self._ok_since = self._ok_since if self._ok_since else t
                 if t - self._ok_since >= cfg.settle_s:
                     self._set(ENTER, t, out,
                               aim_deg=None if aim is None else round(aim, 3),
+                              **({} if vis or aim_ok else
+                                 {"start": f"{-100 * e_r:.0f} cm inside the "
+                                           f"circle with the tilt at its stop; "
+                                           f"driving out onto it"}),
                               **({"weld": [round(target[0], 4),
                                            round(target[1], 4)],
                                   "shift_cm": round(100 * self.est.shift_m(), 2)}
@@ -1318,7 +1359,9 @@ class OrbitMission:
             else:
                 self._ok_since = None
                 waiting_go = ((vis_ok and self.lock.quiet(t)) if vis
-                              else aim_ok) and not obs.go
+                              else (aim_ok or self._at_stop(obs, g_age, e_r,
+                                                            pan, tilt))) \
+                    and not obs.go
                 out.tele["waiting_go"] = waiting_go
                 # The acquire clock runs only once Start is given. Before it,
                 # the operator is still placing the AMR and choosing the weld,

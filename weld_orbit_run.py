@@ -1701,6 +1701,19 @@ def run(args) -> int:
                               args.pixel_format).start()
         except Exception as exc:  # noqa: BLE001
             sys.exit(f"camera: {exc}")
+    # THE LIVE VIDEO (Pranav, 2026-11-19): everything the camera sees from
+    # here to the end of the run, approach and lap and the stop, into the run
+    # folder as live.mp4 (live_record.py says how). The folder is named NOW,
+    # not after the plan, so the video starts when the camera does. A
+    # recording that fails is printed and the run carries on.
+    stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
+    run_dir = os.path.join(args.out, f"{args.mode}_{stamp}" + ("_sim" if sim else ""))
+    live = None
+    if args.mode != "boresight" and not args.no_live_video:
+        import atexit
+        import live_record as LR
+        live = LR.LiveRecorder(cam, run_dir, scale=args.live_scale).start()
+        atexit.register(live.close)     # also on an early exit; close() runs once
     # WHAT KIND OF POSE IS THIS? The control node's comes from FAST-LIO,
     # ~0.29 s old when read (W.POSE_AGE_S). weld_base.py's comes from the
     # wheels, computed the same tick (it says so in `pose_age_s`), and DRIFTS
@@ -1765,8 +1778,6 @@ def run(args) -> int:
               f"the gimbal follows it, you drive. Focus at {geo.focus_m:.3f} m. "
               f"Ctrl-C to finish.")
 
-    stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
-    run_dir = os.path.join(args.out, f"{args.mode}_{stamp}" + ("_sim" if sim else ""))
     os.makedirs(os.path.join(run_dir, "images"), exist_ok=True)
     meta = {"mode": args.mode, "sim": bool(sim), "started": stamp,
             "weld": weld, "geometry": geo.as_dict(), "mount": mount.as_dict(),
@@ -1971,6 +1982,8 @@ def run(args) -> int:
         if lens is not None:           # after the last bursts are saved
             lens.stop()
             lens.close()
+        meta["live_video"] = (live.close() if live is not None else
+                              {"note": "not recorded (--no-live-video)"})
         st = mission.stations
         est = getattr(mission, "est", None)
         meta.update(outcome=outcome,
@@ -2321,6 +2334,14 @@ def main(argv=None) -> int:
                          "the camera on the weld, then start the lap there "
                          "with no Start press. --mark first, in the same run "
                          "of ./run_tank.sh")
+    ap.add_argument("--no-live-video", action="store_true",
+                    help="do not record the camera's live view to live.mp4 in "
+                         "the run folder (recorded by default, from when the "
+                         "camera opens to the end of the run)")
+    ap.add_argument("--live-scale", type=int, default=2, metavar="N",
+                    help="the live video is the camera's picture divided by N "
+                         "each way (default 2: 1224 x 1024); 1 is full size "
+                         "and four times the encoder's work")
     ap.add_argument("--lens-code", type=int, default=None, metavar="N",
                     help="liquid lens focus code for the lap (0-1023, what "
                          "lens_view.py shows after Autofocus on the weld at "

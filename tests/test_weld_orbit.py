@@ -531,6 +531,105 @@ check("... and once Start is given with still no lock, it aborts after the "
       f"aborted {ran - 30.0:.1f} s after Start: {mis.reason[:60]}")
 
 # ==========================================================================
+print("\n== 15. a start INSIDE the circle with the aim at the tilt stop "
+      "(no image lock) ==")
+# 2026-11-19 12:55, --approach --no-vision: the recorded aim sat AT the 30 deg
+# stop, the approach arrived 0.23 m from the lap's start but 0.15 m inside the
+# circle and 57 deg off its heading, the weld wanted 46 deg of tilt, and the
+# lap aborted after 8 s in ACQUIRE with the pan right. Driving onto the
+# circle cures it, so the lap now does that, and still shoots only on aim.
+WELD15 = (0.3, -0.2)
+
+
+def stop_geometry():
+    """The circle on which the weld needs the tilt the stop gives, as a
+    recorded aim at the stop builds it (tilt_limit_deg)."""
+    lo, hi = 0.2, 3.0
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        tl = W.look_at((WELD15[0] + mid, WELD15[1], 0.5 * math.pi),
+                       (WELD15[0], WELD15[1], 0.0), MOUNT)[1]
+        lo, hi = (mid, hi) if tl > GB.TILT_MAX_DEG - 0.05 else (lo, mid)
+    return W.OrbitGeometry.at_radius(WELD15, 0.0, hi, MOUNT, +1,
+                                     tilt_limit_deg=GB.TILT_MAX_DEG)
+
+
+def inside_start(inside_m, heading_deg, seed=3, t_max=200.0):
+    geo = stop_geometry()
+    cfg = W.MissionConfig(pause_s=0.6, station_deg=45.0)
+    mis = W.OrbitMission(geo, MOUNT, cfg)
+    th = 0.7
+    st = geo.tangent_pose(th)
+    st = (st[0] - inside_m * math.cos(th), st[1] - inside_m * math.sin(th),
+          st[2] + math.radians(heading_deg))
+    amr = WS.SimAMR(st, seed=seed, randomise=False, pose_lag_s=0.12)
+    gim = WS.SimGimbal(seed=seed)
+    res = WS.run_closed_loop(mis, amr, gim, MOUNT, t_max=t_max)
+    return geo, mis, res
+
+
+geo15 = stop_geometry()
+_p, t_need, _l, _s = W.look_at(
+    (WELD15[0] + geo15.radius_m - 0.15, WELD15[1], 0.5 * math.pi),
+    (WELD15[0], WELD15[1], 0.0), MOUNT)
+check("the setup: 15 cm inside this circle the weld needs more tilt than the "
+      "stop gives", t_need > GB.TILT_MAX_DEG + 3.0,
+      f"{t_need:.1f} deg against {GB.TILT_MAX_DEG:.0f}, circle "
+      f"{geo15.radius_m:.3f} m")
+for heading in (+57.0, -57.0):
+    geo, mis, res = inside_start(0.15, heading)
+    phases = [r["phase"] for r in res["trace"]]
+    stations = len({s["station"] for s in res["shots"]})
+    check(f"15 cm inside, {heading:+.0f} deg off its heading: it drives onto "
+          f"the circle and finishes the lap", mis.phase == W.DONE
+          and W.ORBIT in phases, f"phase {mis.phase} "
+          f"{getattr(mis, 'reason', '')[:70]}; {stations} stations")
+    check(f"... all 8 stations at 45 deg taken ({heading:+.0f})",
+          stations == 8, f"{stations}")
+    worst = max((s["aim_true_deg"] for s in res["shots"]), default=float("nan"))
+    check(f"... and every shot was on aim, as before the change ({heading:+.0f})",
+          worst <= mis.cfg.aim_tol_deg + 0.5, f"worst true aim {worst:.2f} deg")
+
+# Nothing else moves: the stop does not excuse a pan that is NOT on the weld,
+# or a start OUTSIDE the circle (where more tilt is never wanted).
+geo = stop_geometry()
+th = 0.7
+inside = geo.tangent_pose(th)
+inside = (inside[0] - 0.15 * math.cos(th), inside[1] - 0.15 * math.sin(th),
+          inside[2])
+pan_ok, tilt_want, _l, _s = W.look_at(inside, geo.weld, MOUNT)
+
+
+def still(pose, gimbal, secs=12.0):
+    mis = W.OrbitMission(geo, MOUNT, W.MissionConfig(pause_s=0.6,
+                                                     station_deg=45.0))
+    t = 100.0
+    while t < 100.0 + secs and mis.phase == W.ACQUIRE:
+        mis.step(W.Obs(t=t, pose=pose, pose_rx_t=t, gimbal=gimbal,
+                       gimbal_rx_t=t))
+        t += 0.05
+    return mis
+
+
+mis = still(inside, (pan_ok, GB.TILT_MAX_DEG))
+check("still, inside, pan on the weld, tilt at the stop: ENTER after the "
+      "settle", mis.phase == W.ENTER, f"phase {mis.phase}")
+mis = still(inside, (pan_ok + 5.0, GB.TILT_MAX_DEG))
+check("... the same with the pan 5 deg OFF the weld: no excuse, it aborts "
+      "after the acquire timeout", mis.phase == W.ABORT
+      and "did not settle" in mis.reason, f"{mis.phase} {mis.reason[:50]}")
+mis = still(inside, (pan_ok, GB.TILT_MAX_DEG - 3.0))
+check("... and with the tilt NOT at the stop (3 deg short of it): no excuse",
+      mis.phase == W.ABORT, f"{mis.phase}")
+outside = geo.tangent_pose(th)
+outside = (outside[0] + 0.15 * math.cos(th), outside[1] + 0.15 * math.sin(th),
+           outside[2])
+pan_out, tilt_out, _l, _s = W.look_at(outside, geo.weld, MOUNT)
+mis = still(outside, (pan_out, GB.TILT_MAX_DEG))
+check("... and OUTSIDE the circle, tilt wrongly at the stop: no excuse",
+      mis.phase == W.ABORT, f"{mis.phase} (wants {tilt_out:.1f} deg)")
+
+# ==========================================================================
 print(f"\n{n_checks[0] - len(fails)} of {n_checks[0]} checks passed")
 if fails:
     print("FAILED:")

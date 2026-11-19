@@ -125,6 +125,10 @@ TESTS = [
      "the weld IMAGE lock at 50 cm: frames rendered through the TRUE camera, "
      "the weld kept centred and the circle re-centred through a wrong tape "
      "and wrong zeros, the AMR stopping when the weld is lost", []),
+    ("test_live_record.py",
+     "the camera's whole live view recorded during a weld run: real time kept "
+     "(gaps repeated, late frames dropped), never stopping the lap, and a run "
+     "killed partway still leaving a playable video", []),
     ("test_weld_send.py",
      "a lap sent to the DGX: byte for byte, checked by sha256sum ON the far "
      "side, one flipped bit caught and repaired, a lap still running never "
