@@ -376,6 +376,169 @@ def start_lens(code: Optional[int], buses, finder=None, log=print):
                   f"I2C bus {getattr(lens, 'bus_no', '?')}")
 
 
+FOCUS_BOX_HALF_PX = 450       # full-res half side of the box focused on: the
+                              # plate is ~1000 px across at 0.7 m, and the
+                              # carpet round it is at the same distance
+CLIP_LEVEL = 250              # raw level counted as clipped (8-bit)
+CLIP_FRAC_MAX = 0.02          # more than this of the box clipped: gain down
+GAIN_STEP_DB = 6.0            # each step halves the signal
+GAIN_STEPS_MAX = 5
+
+
+def focus_box(poller, gim, mount, weld_xyz) -> Tuple[int, int, int, int]:
+    """(x0, y0, x1, y1), full resolution, round where the weld is in the
+    picture now (the believed weld through the pose and the MEASURED gimbal
+    angle), or round the centre when that cannot be worked out."""
+    u, v = W.CX_PX, W.CY_PX
+    try:
+        st = poller.get()[0] or {}
+        p = st.get("pose")
+        g = gim.read()
+        if p and g:
+            pu, pv, _d = W.project((p["x"], p["y"], p["yaw"]), weld_xyz, mount,
+                                   g[0], g[1])
+            if (math.isfinite(pu) and math.isfinite(pv)
+                    and 0 <= pu < W.IMAGE_W_PX and 0 <= pv < W.IMAGE_H_PX):
+                u, v = pu, pv
+    except Exception:  # noqa: BLE001
+        pass
+    h = FOCUS_BOX_HALF_PX
+    x0 = int(min(max(u - h, 0), W.IMAGE_W_PX - 2 * h))
+    y0 = int(min(max(v - h, 0), W.IMAGE_H_PX - 2 * h))
+    return x0, y0, x0 + 2 * h, y0 + 2 * h
+
+
+def tame_gain(cam, box, log=print) -> Dict:
+    """Turn the camera's gain DOWN, never up, until the focus box is not
+    clipped. Blown-out steel has no detail to focus on or to inspect (the
+    13:41 and 13:52 laps on 2026-11-19, lamp on, 8 ms at 40 dB). The
+    autofocus then holds this exposure for its whole sweep."""
+    x0, y0, x1, y1 = box
+    g0 = float(getattr(cam, "gain_db", 0.0))
+    g = g0
+    frac = None
+    for _ in range(GAIN_STEPS_MAX + 1):
+        frs = cam.frames_after(time.monotonic() + 0.05, 1, timeout_s=2.0)
+        if not frs:
+            return {"gain_db": g, "from_db": g0, "clipped": frac,
+                    "note": "no frame from the camera"}
+        roi = np.asarray(frs[0].data)[y0:y1, x0:x1]
+        frac = float((roi >= CLIP_LEVEL).mean())
+        if frac <= CLIP_FRAC_MAX or g <= 0.0 or not hasattr(cam, "cam"):
+            break
+        g = max(0.0, g - GAIN_STEP_DB)
+        try:
+            cam.cam.set_gain(float(g))
+            g = float(cam.cam.get_gain())
+            cam.gain_db = g
+        except Exception as exc:  # noqa: BLE001
+            return {"gain_db": g0, "from_db": g0, "clipped": frac,
+                    "note": f"gain not settable: {exc}"}
+        time.sleep(0.15)
+    if g != g0:
+        log(f"exposure: {100 * frac:.1f}% of the weld clipped after the gain went "
+            f"{g0:.0f} -> {g:.0f} dB")
+    return {"gain_db": round(g, 2), "from_db": round(g0, 2),
+            "clipped": None if frac is None else round(frac, 4)}
+
+
+def sweep_focus(lens, cam, box, log=print) -> Dict:
+    """ONE autofocus sweep on the lap's own camera stream, the AMR stopped on
+    its circle (Pranav, 2026-11-19: "i need the AMR to do one sweep when it
+    gets to the weld and thats all").
+
+    liquid_lens.autofocus does the search (33 coarse codes over the whole
+    range, then every 4 within 48 of the best) and its score is the one
+    lens_view uses: detail in the focus box with the SENSOR NOISE measured
+    once and subtracted (liquid_lens.focus_terms), so grain at high gain
+    cannot pass for sharpness. A frame is scored only if its exposure
+    STARTED after the lens was moved and settled (Frame.t_mono is the
+    exposure's middle), or it would score the code before. About 60 points
+    at roughly 0.15 s each on a 10 fps stream: 10 to 15 s. Leaves the lens
+    at the best code, or where it started when nothing had detail."""
+    import cv2
+    import liquid_lens as LL
+    x0, y0, x1, y1 = box
+    start = lens.code
+
+    def crop(fr):
+        # Area-averaging the Bayer mosaic by an EVEN factor mixes each 2 x 2
+        # cell evenly, so it is a fair luminance (blackfly.grey_small).
+        a = np.asarray(fr.data, dtype=np.float32)[y0:y1, x0:x1]
+        return cv2.resize(a, ((x1 - x0) // 4, (y1 - y0) // 4),
+                          interpolation=cv2.INTER_AREA)
+
+    moved = [time.monotonic()]
+
+    def frame_after_move():
+        fr = cam.frames_after(moved[0] + LL.SETTLE_S
+                              + 0.5 * float(getattr(cam, "exposure_us", 0.0)) * 1e-6,
+                              1, timeout_s=2.0)
+        if not fr:
+            raise LL.NoFrames("the camera stopped delivering frames")
+        return fr[0]
+
+    def move(code):
+        lens.set_code(int(code))
+        moved[0] = time.monotonic()
+
+    try:
+        # The noise floor, once, from two consecutive frames of the still
+        # scene at the starting code (exposure and gain held from here on).
+        a = crop(frame_after_move())
+        moved[0] = time.monotonic()
+        b = crop(frame_after_move())
+        _tot, noise = LL.focus_terms(a, b)
+        noise = max(noise, 1e-12)
+
+        def score():
+            d = max(LL.total_score(crop(frame_after_move())) - noise, 0.0)
+            return d, d / noise
+
+        res = LL.autofocus(move, score)
+    except Exception as exc:  # noqa: BLE001
+        try:
+            if start is not None:
+                lens.set_code(int(start))
+        except Exception:  # noqa: BLE001
+            pass
+        return {"found": False, "best": start, "reason": f"autofocus failed: {exc}"}
+    if not res.get("found"):
+        if start is not None:
+            lens.set_code(int(start))
+        res["reason"] = ("no detail above the sensor noise anywhere in the "
+                         "sweep: is the weld in the box?")
+        res["best"] = start
+    elif res.get("edge"):
+        res["reason"] = "the sharpest code is at the end of the lens's range"
+    return res
+
+
+def develop_jpegs(run_dir: str, fmt: str, log=print) -> int:
+    """Every saved frame of the run as a JPEG in <run>/jpg, for looking at.
+    The raw .pgm frames stay the record."""
+    import cv2
+    import blackfly as BF
+    src = os.path.join(run_dir, "images")
+    dst = os.path.join(run_dir, "jpg")
+    n = 0
+    try:
+        names = sorted(f for f in os.listdir(src) if f.endswith(".pgm"))
+        if names:
+            os.makedirs(dst, exist_ok=True)
+        for name in names:
+            raw = cv2.imread(os.path.join(src, name), cv2.IMREAD_UNCHANGED)
+            if raw is None:
+                continue
+            img = BF.to_bgr(BF.Frame(raw, fmt, 0.0, 0.0, 0, 0, 0.0, 0.0))
+            cv2.imwrite(os.path.join(dst, name[:-4] + ".jpg"), img,
+                        [cv2.IMWRITE_JPEG_QUALITY, 92])
+            n += 1
+    except Exception as exc:  # noqa: BLE001
+        log(f"  (could not develop the pictures to JPEG: {exc})")
+    return n
+
+
 def keep_lens(lens, code: int, log=print) -> bool:
     """Wake the lens again if it has dropped asleep. True if it is awake."""
     try:
@@ -752,6 +915,7 @@ class Capturer:
                 self._f.write(json.dumps(rec) + "\n")
                 self._f.flush()
             ok = len(frames) == self.burst
+            blurry = False
             if ok and scores:
                 best = max(scores)
                 med = float(np.median(self._sharp_hist)) if len(self._sharp_hist) >= 4 else None
@@ -760,8 +924,9 @@ class Capturer:
                 # number only compares frames of the same scene.
                 if med is not None and best < 0.5 * med:
                     ok = False
+                    blurry = True     # the lap refocuses this stop (--autofocus)
                 self._sharp_hist.append(best)
-            self.results.put((info["station"], ok, len(frames)))
+            self.results.put((info["station"], ok, len(frames), blurry))
 
     def close(self):
         self.q.put(None)
@@ -865,8 +1030,19 @@ class VisionWorker:
         # otherwise the floor patch. `self.trk` is whichever is locked.
         self.floor = WL.FloorTracker(plane_z=plane_z)
         self.marker = WL.MarkerTracker(plane_z=plane_z, marker_z=marker_z)
+        # "plate" (Pranav, 2026-11-19: "the weld always has to be in center of
+        # the frame"): weld_plate.PlateTracker finds the bare steel coupon by
+        # colour in every frame, so nothing is clicked and nothing is laid
+        # round the weld. It reads a small COLOUR image, the others grey.
+        self.plate = None
+        self.WP = None
+        if lock_mode == "plate":
+            import weld_plate as WP
+            self.WP = WP
+            self.plate = WP.PlateTracker(plane_z=plane_z)
         self.lock_mode = lock_mode
-        self.trk = self.marker if lock_mode == "marker" else self.floor
+        self.trk = (self.marker if lock_mode == "marker" else
+                    self.plate if lock_mode == "plate" else self.floor)
         self._lk = threading.Lock()
         self._want = None            # ("xy", (x, y)) or ("px", (u, v))
         self.fix = None
@@ -910,7 +1086,9 @@ class VisionWorker:
             last = dict(self.trk.last)
             return {"locked": self.trk.locked, "lock_id": self.trk.lock_id,
                     "by": ("marker " + str(self.trk.marker_id)
-                           if self.trk is self.marker else "floor patch"),
+                           if self.trk is self.marker else
+                           "steel plate" if self.trk is self.plate else
+                           "floor patch"),
                     "fixes": self.trk.fixes, "refreshes": self.trk.refreshes,
                     "reanchors": self.trk.reanchors,
                     "operator_locked": self.operator_locked,
@@ -951,7 +1129,8 @@ class VisionWorker:
                     break
                 time.sleep(0.02)
             g = self.gim.angle_at(fr.t_mono)
-            img = BF.grey_small(fr, WL.DEFAULT_SCALE)
+            img = (self.WP.colour_small(fr, WL.DEFAULT_SCALE) if self.plate is not None
+                   else BF.grey_small(fr, WL.DEFAULT_SCALE))
             with self._lk:
                 self.view = (img, pose, g, fr.t_mono)
             if pose is None or g is None:
@@ -972,7 +1151,8 @@ class VisionWorker:
                 ok, msg = False, ""
                 order = {"auto": (self.marker, self.floor),
                          "marker": (self.marker,),
-                         "floor": (self.floor,)}[self.lock_mode]
+                         "floor": (self.floor,),
+                         "plate": (self.plate,)}[self.lock_mode]
                 for tr in order:
                     if want[0] == "xy":
                         ok, msg = tr.lock(img, pose, self.mount, g[0], g[1],
@@ -1044,7 +1224,7 @@ class VisionWorker:
         if view is None:
             return None
         img, pose, g, _t = view
-        bgr = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        bgr = img.copy() if img.ndim == 3 else cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
         f, cx, cy = self.WL.intrinsics(img.shape, self.WL.DEFAULT_SCALE)
         c = (int(round(cx)), int(round(cy)))
         r_tol = int(round(f * math.tan(math.radians(0.75))))
@@ -1724,7 +1904,11 @@ def run(args) -> int:
     if args.pose_age is None:
         args.pose_age = float(st0.get("pose_age_s", W.POSE_AGE_S))
     if args.vision_max_shift is None:
-        args.vision_max_shift = (0.25 if st0.get("odometry") == "wheels"
+        # The plate lock finds THE plate, not a patch of floor near a taped
+        # spot, so it may move the weld further from the tape: 2026-11-19's
+        # laps had the real weld 6 to 19 cm from where it was recorded.
+        args.vision_max_shift = (0.30 if args.lock == "plate" else
+                                 0.25 if st0.get("odometry") == "wheels"
                                  else W.VISION_MAX_SHIFT_M)
     if st0.get("odometry") == "wheels":
         print(f"base: WHEEL ODOMETRY, no LiDAR (weld_base.py). Pose age "
@@ -1867,6 +2051,9 @@ def run(args) -> int:
     lens, lens_note = None, ("simulated camera, no lens" if sim
                              else "not driven (--no-lens)")
     if not sim and not args.no_lens:
+        if args.autofocus and args.lens_code is None:
+            import liquid_lens as _LL
+            args.lens_code = _LL.START_CODE     # the sweep finds the real one
         lens, lens_note = start_lens(args.lens_code, args.lens_bus)
         if lens is None:
             print(f"\n  ** LIQUID LENS NOT FOCUSED: {lens_note}\n")
@@ -1874,6 +2061,47 @@ def run(args) -> int:
             print(f"liquid lens: {lens_note}")
     meta["lens"]["liquid_lens"] = {"driven": lens is not None,
                                    "code": args.lens_code, "note": lens_note}
+    # --autofocus: ONE sweep once the AMR has settled onto its circle, stopped
+    # (the mission's FOCUS phase asks; sweep_focus does it on this thread's
+    # camera), then the lap at that code. The answer goes back to the mission
+    # as Obs.focus_done.
+    focus = {"done": None, "running": False, "runs": []}
+    if args.autofocus and args.mode == "orbit":
+        if lens is None:
+            print("  ** --autofocus: no liquid lens to drive, so no autofocus")
+        else:
+            mission.cfg.focus = True
+            print("autofocus: ON, one sweep when the AMR is on its circle")
+
+    def _focus_target():
+        if use_vision and mission.est.n > 0:
+            return (mission.est.aim[0], mission.est.aim[1], weld[2])
+        return tuple(weld)
+
+    def _run_focus(req_id):
+        try:
+            box = focus_box(poller, gim, mount, _focus_target())
+            exp = tame_gain(cam, box)
+            print(f"autofocus: sweeping the lens on the weld (gain "
+                  f"{exp.get('gain_db')} dB) ...")
+            res = sweep_focus(lens, cam, box)
+            res["exposure"], res["box"] = exp, list(box)
+            if res.get("found") and res.get("best") is not None:
+                args.lens_code = int(res["best"])
+                print(f"autofocus: focused at code {res['best']} "
+                      f"({res.get('volts', 0.0):.1f} V), detail "
+                      f"{res.get('detail_x_noise')} x the noise, "
+                      f"{res.get('seconds')} s, {res.get('points')} points"
+                      + (f"; NOTE {res['reason']}" if res.get("reason") else ""))
+            else:
+                print(f"\n  ** AUTOFOCUS FAILED: {res.get('reason')}. The lap "
+                      f"goes on at code {args.lens_code}.\n")
+        except Exception as exc:  # noqa: BLE001
+            res = {"found": False, "reason": f"autofocus crashed: {exc}"}
+            print(f"\n  ** AUTOFOCUS FAILED: {exc}\n")
+        focus["runs"].append(res)
+        focus["running"] = False
+        focus["done"] = req_id
     t_lens = 0.0
     approach_failed = ""
     try:
@@ -1921,13 +2149,24 @@ def run(args) -> int:
                 (obs.vision, obs.vision_note, obs.vision_misses,
                  obs.vision_lock_id) = worker.state()
             obs.go = go["go"]
+            obs.focus_done = focus["done"]
             why = W.safety_why(obs.safety) if drives else ""
             if why and why != said_safety:
                 print(f"\n  ** THE AMR CANNOT DRIVE: {why}\n")
             said_safety = why
             out = mission.step(obs)
             light.tick(obs.t)
-            if lens is not None and obs.t - t_lens >= LENS_CHECK_S:
+            if getattr(out, "focus_request", None) is not None:
+                if lens is None or not getattr(mission.cfg, "focus", False):
+                    focus["done"] = out.focus_request      # nothing to do
+                elif not focus["running"]:
+                    focus["running"] = True
+                    threading.Thread(target=_run_focus, args=(out.focus_request,),
+                                     daemon=True).start()
+            # Not while a sweep is moving the lens: keep_lens would wake it at
+            # the OLD code, and the lens driver is one I2C device.
+            if (lens is not None and not focus["running"]
+                    and obs.t - t_lens >= LENS_CHECK_S):
                 t_lens = obs.t
                 keep_lens(lens, args.lens_code)
             if worker is not None and out.lock_request is not None:
@@ -1951,8 +2190,8 @@ def run(args) -> int:
             if out.capture is not None:
                 capt.request(out.capture, time.monotonic(), obs.gimbal)
             while not results.empty():
-                k, ok, n = results.get()
-                mission.capture_result(k, ok)
+                k, ok, n, blurry = results.get()
+                mission.capture_result(k, ok, blurry=blurry)
             for name, info in out.events:
                 print(f"  [{name}] {info}")
             trk.write(json.dumps({k: (round(v, 4) if isinstance(v, float) else v)
@@ -1976,8 +2215,8 @@ def run(args) -> int:
             node.cmd({"cmd": "set_mode", "mode": "IDLE"})
         time.sleep(2.5)                  # let the last bursts finish saving
         while not results.empty():
-            k, ok, n = results.get()
-            mission.capture_result(k, ok)
+            k, ok, n, blurry = results.get()
+            mission.capture_result(k, ok, blurry=blurry)
         light.off()
         if lens is not None:           # after the last bursts are saved
             lens.stop()
@@ -1999,7 +2238,11 @@ def run(args) -> int:
                         weld_measured=(None if est is None or est.n == 0 else
                                        [round(c, 4) for c in est.aim]),
                         shift_m=(None if est is None else round(est.shift_m(), 4)))),
-                    finished=time.strftime("%Y-%m-%d_%H-%M-%S"))
+                    finished=time.strftime("%Y-%m-%d_%H-%M-%S"),
+                    autofocus={"on": bool(getattr(mission.cfg, "focus", False)),
+                               "final_code": args.lens_code,
+                               "runs": focus["runs"],
+                               "timeouts": getattr(mission, "focus_timeouts", 0)})
         with open(os.path.join(run_dir, "meta.json"), "w", encoding="utf-8") as f:
             json.dump(meta, f, indent=2, default=float)
         capt.close()
@@ -2016,6 +2259,11 @@ def run(args) -> int:
             sim.close()
     print(f"\n{outcome}. {capt.saved} frames, {capt.bytes / 1e6:.0f} MB, "
           f"stations {len(meta['stations_taken'])}/{meta['stations_total']}")
+    if capt.saved:
+        n_jpg = develop_jpegs(run_dir, (meta.get("camera") or {}).get("pixel_format")
+                              or args.pixel_format)
+        if n_jpg:
+            print(f"pictures as JPEG: {os.path.join(run_dir, 'jpg')} ({n_jpg})")
     print(f"run folder: {run_dir}")
     return 0 if outcome.startswith(("done", "stopped")) else 1
 
@@ -2334,6 +2582,11 @@ def main(argv=None) -> int:
                          "the camera on the weld, then start the lap there "
                          "with no Start press. --mark first, in the same run "
                          "of ./run_tank.sh")
+    ap.add_argument("--autofocus", action="store_true",
+                    help="orbit: once the AMR has settled onto its circle, stop "
+                         "and do ONE liquid lens focus sweep on the weld (after "
+                         "turning the gain down if the steel is clipped), then "
+                         "do the lap at that focus. Off by default for now")
     ap.add_argument("--no-live-video", action="store_true",
                     help="do not record the camera's live view to live.mp4 in "
                          "the run folder (recorded by default, from when the "
@@ -2354,11 +2607,13 @@ def main(argv=None) -> int:
                     help="I2C buses to look for the liquid lens driver on")
     ap.add_argument("--no-vision", action="store_true",
                     help="aim from the pose alone, no image lock")
-    ap.add_argument("--lock", choices=("auto", "marker", "floor"),
+    ap.add_argument("--lock", choices=("auto", "marker", "floor", "plate"),
                     default="auto",
                     help="what the image lock holds: auto = a printed ArUco "
                          "marker if one is in the picture when you click the "
-                         "weld, else the floor patch round the weld")
+                         "weld, else the floor patch round the weld; plate = "
+                         "the bare steel coupon, found by colour in every "
+                         "frame, nothing to click or lay down (weld_plate.py)")
     ap.add_argument("--print-markers", metavar="PNG",
                     help="write a printable A4 sheet of ArUco markers for "
                          "the weld lock and exit")

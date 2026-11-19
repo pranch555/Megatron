@@ -879,6 +879,11 @@ LOCK_AIM_DEG = 4.0
 # commanded on 2026-10-05, OrbitGeometry.solve's note).
 AT_STOP_INSIDE_M = 0.01
 AT_STOP_TILT_DEG = 0.5
+# OrbitMission._low_at_stop: a station is still shot with the weld this far
+# below where the tilt stop leaves the camera. The picture's half-height is
+# 9.95 deg (HALF_VFOV_DEG), so 4 deg keeps the weld in its middle 40% below
+# the centre, never cut off.
+AT_STOP_SHOT_MAX_DEG = 4.0
 
 
 class WeldEstimate:
@@ -960,6 +965,8 @@ class WeldEstimate:
 
 ACQUIRE, ENTER, ORBIT, PAUSE, DONE, ABORT = (
     "acquire", "enter", "orbit", "pause", "done", "abort")
+FOCUS = "focus"             # MissionConfig.focus: on the circle, stopped,
+                            # waiting for the runner's autofocus
 
 PENDING_TIMEOUT_S = 2.0     # a capture request unanswered this long is dropped
 PAUSE_SETTLE_S = 0.3        # stopped at a station this long before shooting:
@@ -1053,6 +1060,19 @@ class MissionConfig:
     # settled 1.53 deg off (quiet, lock solid) and timed out with no picture
     # under the 0.75 deg gate. Shooting in motion keeps 0.75.
     pause_aim_tol_deg: float = 1.75
+    # AUTOFOCUS (Pranav, 2026-11-19: "make it auto focus everytime to make
+    # sure its not blurred"). On: once the AMR has settled onto the circle
+    # it stops in FOCUS and asks the runner for an autofocus (Out.
+    # focus_request) before the first picture, because every stop on the
+    # circle is then at the lap's own distance; and a stop whose burst the
+    # runner reports BLURRED is refocused once and shot again. The same code
+    # recorded with the aim gave a sharp lap at 13:15 and blurred ones at
+    # 13:41 and 13:52 that day, so a stored code is not trusted.
+    focus: bool = False
+    focus_timeout_s: float = 45.0   # no answer by then: carry on, say so
+    # A blurred stop refocused once and shot again. Off: Pranav asked for ONE
+    # sweep at the weld and nothing else for now.
+    refocus_on_blur: bool = False
 
 
 @dataclass
@@ -1072,6 +1092,8 @@ class Obs:
     vision_misses: int = 0                    # frames rejected in a row
     vision_lock_id: Optional[int] = None      # the tracker's CURRENT lock
     go: bool = True                           # the operator has said start
+    focus_done: Optional[int] = None          # id of the newest FINISHED focus
+                                              # (Out.focus_request), done or failed
 
 
 @dataclass
@@ -1081,6 +1103,8 @@ class Out:
     gimbal: Optional[Tuple[float, float]] = None
     capture: Optional[Dict] = None
     lock_request: Optional[Tuple[float, float]] = None   # lock the image here
+    focus_request: Optional[int] = None       # autofocus now; the id comes
+                                              # back in Obs.focus_done
     events: List[Tuple[str, Dict]] = field(default_factory=list)
     tele: Dict = field(default_factory=dict)
 
@@ -1140,8 +1164,47 @@ class OrbitMission:
         self._acq_t: Optional[float] = None
         self._acq_lock_id: Optional[int] = None
         self._orbit_t0 = 0.0
+        # Autofocus (MissionConfig.focus): the ids handed out, the one being
+        # waited for and since when, and the station already refocused once.
+        self._focus_n = 0
+        self._focus_wait: Optional[int] = None
+        self._focus_t = 0.0
+        self._refocus_k: Optional[int] = None    # station refocused for
+        self._want_refocus = False
+        self.focus_requests = 0
+        self.focus_timeouts = 0
 
     # -- helpers ------------------------------------------------------------
+
+    def _ask_focus(self, t: float, out: Out) -> None:
+        self._focus_n += 1
+        self._focus_wait = self._focus_n
+        self._focus_t = t
+        self.focus_requests += 1
+        out.focus_request = self._focus_n
+
+    def _focus_answered(self, obs: Obs, t: float, out: Out) -> bool:
+        """True once the focus asked for has finished (or timed out)."""
+        if self._focus_wait is None:
+            return True
+        if obs.focus_done is not None and obs.focus_done >= self._focus_wait:
+            self._focus_wait = None
+            return True
+        if t - self._focus_t > self.cfg.focus_timeout_s:
+            self.focus_timeouts += 1
+            out.events.append(("focus_timeout", {
+                "t": round(t, 3), "after_s": round(t - self._focus_t, 1)}))
+            self._focus_wait = None
+            return True
+        return False
+
+    def _start_orbit(self, t: float, out: Out, theta: float) -> None:
+        self.stations = Stations(self.cfg.station_deg, self.geo.direction,
+                                 theta, self.cfg.station_tol_deg)
+        self._orbit_t0 = t
+        self._last_progress = (t, 0.0)
+        self._set(ORBIT, t, out, theta_deg=round(math.degrees(theta), 2),
+                  v_orbit=round(self.v_orbit, 4))
 
     def _set(self, phase: str, t: float, out: Out, **info) -> None:
         out.events.append((phase, dict(info, t=round(t, 3))))
@@ -1169,12 +1232,32 @@ class OrbitMission:
                 and abs(wrap_deg(float(obs.gimbal[0]) - pan))
                 <= self.cfg.aim_tol_deg)
 
-    def capture_result(self, station: int, ok: bool) -> None:
-        """The runner reports whether the station's frames were usable."""
+    def _low_at_stop(self, obs: Obs, g_age: Optional[float], pan: float,
+                     tilt: float) -> bool:
+        """At a station stop: the camera on the weld left to right and as far
+        down as it goes, the weld wanting at most AT_STOP_SHOT_MAX_DEG more.
+        The weld is then in the picture, low; shooting it beats skipping the
+        station, which is what the stop otherwise does after its timeout."""
+        if obs.gimbal is None or g_age is None or g_age > self.cfg.stale_s:
+            return False
+        return (GB.TILT_MAX_DEG < tilt <= GB.TILT_MAX_DEG + AT_STOP_SHOT_MAX_DEG
+                and float(obs.gimbal[1]) >= GB.TILT_MAX_DEG - AT_STOP_TILT_DEG
+                and abs(wrap_deg(float(obs.gimbal[0]) - pan))
+                <= self.cfg.pause_aim_tol_deg)
+
+    def capture_result(self, station: int, ok: bool, blurry: bool = False) -> None:
+        """The runner reports whether the station's frames were usable, and
+        whether a refused burst was refused for BLUR (then, with focus on,
+        this stop is refocused once and shot again)."""
         if self.stations is None:
             return
         if ok:
             self.stations.take(station)
+        elif (blurry and self.cfg.focus and self.cfg.refocus_on_blur
+              and self.phase == PAUSE
+              and station == self._paused_k and self._refocus_k != station):
+            self._refocus_k = station
+            self._want_refocus = True
         if self._pending == station:
             self._pending = None
 
@@ -1298,19 +1381,29 @@ class OrbitMission:
                   and g_age <= cfg.stale_s and aim <= cfg.aim_tol_deg)
         shot_ok = aim_ok and (not vis or aim <= cfg.vision_aim_tol_deg)
 
+        # With the image lock, a lock is asked for once the gimbal has settled
+        # on the SAID position, and asked again while no fix comes back. The
+        # runner may also lock elsewhere (the operator's click); the estimate
+        # follows whichever lock is newest. Asked in ANY phase until the first
+        # fix (2026-11-19, the plate lock): an approach that stops inside the
+        # circle at the tilt stop drives onto it unlocked (`_at_stop`), and
+        # the weld only comes into the picture on the way. The runner ignores
+        # a request while a lock exists, so this never replaces one.
+        # Only once the said weld is near the middle of the picture: asked
+        # while the tilt stop still held it off the bottom, the floor lock
+        # took a weak reference and the lap aborted (tests/test_weld_lock.py
+        # seeds 1 and 2, 2026-11-19).
+        if (vis and self.est.n == 0 and aim is not None
+                and aim <= LOCK_AIM_DEG
+                and self.lock.quiet(t)
+                and (self._lock_req_t is None
+                     or t - self._lock_req_t > LOCK_RETRY_S)):
+            out.lock_request = (float(target[0]), float(target[1]))
+            self._lock_req_t = t
+
         # -- ACQUIRE --------------------------------------------------------
         if self.phase == ACQUIRE:
             out.drive = (0.0, 0.0)
-            # With the image lock, a lock is asked for once the gimbal has
-            # settled on the SAID position, and asked again while no fix
-            # comes back. The runner may also lock elsewhere (the operator's
-            # click); the estimate follows whichever lock is newest.
-            if (vis and aim is not None and aim <= LOCK_AIM_DEG
-                    and self.lock.quiet(t) and self.est.n == 0
-                    and (self._lock_req_t is None
-                         or t - self._lock_req_t > LOCK_RETRY_S)):
-                out.lock_request = (float(target[0]), float(target[1]))
-                self._lock_req_t = t
             if abs(e_r) > cfg.start_max_m:
                 start = geo.tangent_pose(theta)
                 self._abort(t, out,
@@ -1332,7 +1425,9 @@ class OrbitMission:
             # sitting at the stop, the weld asking for more, and the AMR
             # inside the circle -> drive onto the circle, which is what cures
             # it. Pictures are still taken only on aim_ok, at every station.
-            elif ((vis_ok and self.lock.quiet(t)) if vis
+            elif ((vis_ok and self.lock.quiet(t)) or
+                  (self.est.n == 0 and self._at_stop(obs, g_age, e_r, pan, tilt))
+                  if vis
                   else (aim_ok or self._at_stop(obs, g_age, e_r, pan, tilt))) \
                     and obs.go:
                 self._ok_since = self._ok_since if self._ok_since else t
@@ -1388,7 +1483,11 @@ class OrbitMission:
 
         # -- LOST: the image lock has no fresh fix. Stop and wait, or (marker
         # lock, vision_coast_deg) drive on the last weld position for a while.
-        if vis and not vis_ok:
+        # NOT while driving onto the circle before the first fix: ACQUIRE let
+        # that start go unlocked (`_at_stop`) precisely because the weld is
+        # out of the picture until the AMR has moved out, so stopping for
+        # "lost" there would stop it where it can never see the weld.
+        if vis and not vis_ok and not (self.phase == ENTER and self.est.n == 0):
             if self._lost_since is None:
                 self._lost_since = t
                 self._lost_prog = (self.stations.progress
@@ -1442,18 +1541,29 @@ class OrbitMission:
             if settled:
                 self._ok_since = self._ok_since if self._ok_since else t
                 if t - self._ok_since >= cfg.enter_hold_s:
-                    self.stations = Stations(cfg.station_deg, geo.direction,
-                                             theta, cfg.station_tol_deg)
-                    self._orbit_t0 = t
-                    self._last_progress = (t, 0.0)
-                    self._set(ORBIT, t, out, theta_deg=round(math.degrees(theta), 2),
-                              v_orbit=round(self.v_orbit, 4))
+                    if cfg.focus:
+                        # On the circle: every stop from here is at this
+                        # distance, so focus HERE, stopped, before any picture.
+                        out.drive = (0.0, 0.0)
+                        self._set(FOCUS, t, out,
+                                  theta_deg=round(math.degrees(theta), 2))
+                        self._ask_focus(t, out)
+                    else:
+                        self._start_orbit(t, out, theta)
             else:
                 self._ok_since = None
                 if t - self._phase_t > cfg.enter_timeout_s:
                     self._abort(t, out, f"did not settle onto the circle in "
                                         f"{cfg.enter_timeout_s:.0f} s (radial "
                                         f"error {e_r:+.3f} m)")
+            out.phase = self.phase
+            return out
+
+        # -- FOCUS: stopped on the circle until the runner's autofocus answers
+        if self.phase == FOCUS:
+            out.drive = (0.0, 0.0)
+            if self._focus_answered(obs, t, out):
+                self._start_orbit(t, out, theta)
             out.phase = self.phase
             return out
 
@@ -1475,10 +1585,19 @@ class OrbitMission:
         # And a missed station does not send it round again unless max_laps
         # asks: the last lap ends at its lap_end, back at the start plus
         # station 0's window (WELD_INSPECTION.md 8.28).
+        # A STOP ALREADY UNDER WAY IS FINISHED FIRST (2026-11-19 13:41): the
+        # closing stop for station 0 began at 355 deg, the AMR coasted past
+        # the lap's end at 365 while stopping, and the lap ended 1.1 s into
+        # the stop with station 0 never shot.
+        finishing_stop = self.phase == PAUSE and (
+            (not self._pause_shot
+             and t - self._phase_t <= cfg.pause_s + PAUSE_TIMEOUT_S)
+            or self._want_refocus or self._focus_wait is not None)
         if st.complete() and cfg.close_lap and st.laps() < 1.0:
             out.tele["closing"] = True
-        elif st.complete() or st.progress >= (360.0 * (cfg.max_laps - 1.0)
-                                              + st.lap_end()):
+        elif not finishing_stop and (
+                st.complete() or st.progress >= (360.0 * (cfg.max_laps - 1.0)
+                                                 + st.lap_end())):
             self._set(DONE, t, out, taken=len(st.done), missed=sorted(
                 set(range(st.n)) - set(st.done)), laps=round(st.laps(), 3))
             out.phase, out.drive = self.phase, (0.0, 0.0)
@@ -1511,6 +1630,18 @@ class OrbitMission:
             self._last_progress = (t, prog)    # standing still on purpose
             stopped = abs(obs.v) < 0.01 and abs(obs.w) < 0.02
             k = self._paused_k
+            # A BLURRED burst at this stop (capture_result): refocus here, once,
+            # then shoot the stop again with its own settle and timeout.
+            if self._want_refocus and self._focus_wait is None:
+                self._want_refocus = False
+                out.events.append(("refocus", {"station": k, "t": round(t, 3)}))
+                self._ask_focus(t, out)
+            if self._focus_wait is not None:
+                if not self._focus_answered(obs, t, out):
+                    out.phase = self.phase
+                    return out
+                self._pause_shot = False
+                self._phase_t = t
             # With the image lock, shoot only on a fix from a frame taken
             # AFTER the AMR came to rest: a fix from the drive in carries the
             # motion (and any pose/frame timing error) into the aim, and at a
@@ -1520,7 +1651,8 @@ class OrbitMission:
                                     >= self._phase_t + PAUSE_SETTLE_S))
             stop_ok = (aim is not None and g_age is not None
                        and g_age <= cfg.stale_s
-                       and aim <= cfg.pause_aim_tol_deg)
+                       and (aim <= cfg.pause_aim_tol_deg
+                            or self._low_at_stop(obs, g_age, pan, tilt)))
             # COASTING (marker lock, no marker in view from this stop; the
             # LOST block has already checked the coast budget): shoot on the
             # last weld position rather than leave this side unseen, and say
@@ -1638,7 +1770,7 @@ class TrackSession:
         self._pending_t = 0.0
         self.lock = GimbalLock()
 
-    def capture_result(self, station: int, ok: bool) -> None:
+    def capture_result(self, station: int, ok: bool, blurry: bool = False) -> None:
         if self.stations is not None and ok:
             self.stations.take(station)
         if self._pending == station:

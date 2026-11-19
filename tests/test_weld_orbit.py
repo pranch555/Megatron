@@ -630,6 +630,82 @@ check("... and OUTSIDE the circle, tilt wrongly at the stop: no excuse",
       mis.phase == W.ABORT, f"{mis.phase} (wants {tilt_out:.1f} deg)")
 
 # ==========================================================================
+print("\n== 16. --autofocus: one sweep, stopped on the circle, before the lap ==")
+# 2026-11-19: the lap set ONE focus code saved with the aim; sharp at 13:15,
+# blurred at 13:41 and 13:52. With MissionConfig.focus the mission stops in
+# FOCUS once it has settled onto the circle, asks the runner for a sweep
+# (Out.focus_request) and starts the lap only when Obs.focus_done answers.
+geo16 = W.OrbitGeometry.solve((0.3, -0.2), 0.0, 1.2, MOUNT, +1)
+on_circle = geo16.tangent_pose(0.4)
+
+
+def tick_still(mis, secs, focus_done=None, t0=100.0):
+    """Step a mission with the AMR still at `on_circle` and the gimbal where it
+    was told; returns (phase timeline, every focus request, end time)."""
+    gim_, t, phases, reqs = None, t0, [], []
+    while t < t0 + secs:
+        fd = focus_done(t, reqs) if callable(focus_done) else focus_done
+        out = mis.step(W.Obs(t=t, pose=on_circle, pose_rx_t=t, gimbal=gim_,
+                             gimbal_rx_t=t, focus_done=fd))
+        gim_ = out.gimbal or gim_
+        if out.focus_request is not None:
+            reqs.append((t, out.focus_request))
+        if not phases or phases[-1][0] != mis.phase:
+            phases.append((mis.phase, t))
+        t += 0.05
+    return phases, reqs, t
+
+
+mis = W.OrbitMission(geo16, MOUNT, W.MissionConfig(pause_s=0.6, station_deg=45.0,
+                                                   focus=True))
+phases, reqs, _t = tick_still(mis, 20.0)
+names = [p for p, _ in phases]
+check("on the circle with focus on: ACQUIRE, ENTER, then FOCUS, and it WAITS "
+      "there with no answer", names[:3] == [W.ACQUIRE, W.ENTER, W.FOCUS]
+      and mis.phase == W.FOCUS, f"{names}")
+check("... asking for exactly one sweep", len(reqs) == 1, f"{reqs}")
+fid = reqs[0][1] if reqs else None
+
+
+def answer_after(delay):
+    def fd(t, reqs_):
+        return reqs_[0][1] if reqs_ and t >= reqs_[0][0] + delay else None
+    return fd
+
+
+mis = W.OrbitMission(geo16, MOUNT, W.MissionConfig(pause_s=0.6, station_deg=45.0,
+                                                   focus=True))
+phases, reqs, _t = tick_still(mis, 20.0, focus_done=answer_after(12.0))
+t_focus = next((t for p, t in phases if p == W.FOCUS), None)
+t_orbit = next((t for p, t in phases if p == W.ORBIT), None)    # the FIRST
+check("the sweep answers after 12 s: the lap starts then, not before",
+      t_focus is not None and t_orbit is not None
+      and 11.9 <= t_orbit - t_focus <= 12.2,
+      f"FOCUS at {t_focus}, ORBIT at {t_orbit}")
+mis = W.OrbitMission(geo16, MOUNT, W.MissionConfig(pause_s=0.6, station_deg=45.0,
+                                                   focus=True, focus_timeout_s=5.0))
+phases, reqs, _t = tick_still(mis, 15.0)
+check("no answer at all: after focus_timeout_s the lap goes on (and counts it)",
+      W.ORBIT in [p for p, _ in phases] and mis.focus_timeouts == 1,
+      f"{[p for p, _ in phases]}, timeouts {mis.focus_timeouts}")
+mis = W.OrbitMission(geo16, MOUNT, W.MissionConfig(pause_s=0.6, station_deg=45.0))
+phases, reqs, _t = tick_still(mis, 8.0)
+check("focus OFF (the default): straight from ENTER to ORBIT, no request, as "
+      "before", [p for p, _ in phases][:3] == [W.ACQUIRE, W.ENTER, W.ORBIT]
+      and not reqs, f"{[p for p, _ in phases]} {reqs}")
+
+# A blurred burst: refocused only with refocus_on_blur, never by default.
+for refocus in (False, True):
+    mis = W.OrbitMission(geo16, MOUNT, W.MissionConfig(
+        pause_s=0.6, station_deg=45.0, focus=True, refocus_on_blur=refocus))
+    mis.phase, mis._paused_k = W.PAUSE, 3
+    mis.stations = W.Stations(45.0, geo16.direction, 0.4, 5.0)
+    mis.capture_result(3, False, blurry=True)
+    check(f"a blurred stop with refocus_on_blur={refocus}: "
+          f"{'a refocus is asked for' if refocus else 'no refocus'}",
+          mis._want_refocus is refocus, f"{mis._want_refocus}")
+
+# ==========================================================================
 print(f"\n{n_checks[0] - len(fails)} of {n_checks[0]} checks passed")
 if fails:
     print("FAILED:")
